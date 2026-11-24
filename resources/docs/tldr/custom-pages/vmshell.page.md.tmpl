@@ -1,0 +1,19 @@
+# vmshell
+
+> Attach an interactive serial console to a Kikko Sandbox Guest VM (`Ctrl+]` to detach).
+
+- Attach as `dev` to the default VM (auto-starting if stopped and syncing terminal size):
+
+`vmshell <% .defaultVmId %> --auto-start -r`
+
+- Open an interactive `fzf` VM selector across `<% .vmRangeLabel %>`:
+
+`vmshell`
+
+- Attach to the Guest `admin` console (`hvc1`):
+
+`vmshell {{vm_id}} --admin --auto-start -r`
+
+- Attach to the Nth configured VM in `kikko.nix`:
+
+`vmshell --nth {{1}} -s -r`

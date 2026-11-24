@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{{ .Site.Title }}</title>
+    <style>
+      body { margin: 2rem auto; max-width: 48rem; background: #080808; color: #d0d0d0; font: 16px/1.6 monospace; padding: 0 1rem; }
+      h1, h2 { color: #ffffff; }
+      a { color: #ffffff; }
+    </style>
+  </head>
+  <body>
+    <main>{{ block "main" . }}{{ end }}</main>
+  </body>
+</html>

@@ -1,0 +1,5 @@
+# Co-locate patches for the `sandbox` Guest VM definition here and reference them in `default.nix` via:
+#   - `packagePatches = { waypipe = ./patches/fix.patch; };`
+#   - `extraPackages  = [ (vmLib.patchPkg "httpx" ./patches/fix.patch) ];`
+#   - `kernelPatches  = [ ./patches/0001-kvm.patch ];`
+#   - `provision      = [ (vmLib.installConf ./files/app.conf { patches = [ ./patches/local.patch ]; }) ];`

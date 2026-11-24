@@ -1,0 +1,5 @@
+# Orthodox vim-preto dust disk-usage configuration ($XDG_CONFIG_HOME/dust/config.toml)
+reverse = true
+bars-on-right = false
+no-colors = true
+ignore-hidden = false

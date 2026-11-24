@@ -1,0 +1,15 @@
+# kikko-doctor
+
+> Run a read-only Host security, 4096-byte storage alignment, and flake verification audit.
+
+- Run the full Host runtime + storage + flake verification check as root:
+
+`<% .privCmd %> kikko-doctor`
+
+- Run fast kernel/runtime/storage checks only (skipping `/etc/nixos/scripts/verify.janet`):
+
+`kikko-doctor --quick`
+
+- Emit a structured JSON health report:
+
+`<% .privCmd %> kikko-doctor --quick --json`

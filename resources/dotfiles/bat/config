@@ -1,0 +1,5 @@
+# Orthodox vim-preto monochrome bat configuration
+# Uses the terminal's 16-color ANSI table (mapped strictly to grayscale in foot.ini)
+--theme="ansi"
+--style="numbers,changes,header"
+--italic-text=always

@@ -1,0 +1,6 @@
+(lang dune 3.16)
+(name kikko_dream_app)
+(generate_opam_files true)
+(package
+ (name kikko_dream_app)
+ (depends ocaml dune dream lwt))

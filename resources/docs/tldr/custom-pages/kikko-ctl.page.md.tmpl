@@ -1,0 +1,23 @@
+# kikko-ctl
+
+> Monochrome Kikko Workstation TUI/CLI Control Center for differentiated SSH vs. strict SFTP airlocks, Sandbox VMs, App VMs, and `bcachefs` snapshots.
+
+- Launch the interactive monochrome Control Center TUI:
+
+`kikko-ctl`
+
+- Print live SSH/SFTP airlock posture, Guest VM, App VM, and snapshot status:
+
+`kikko-ctl status`
+
+- Open a self-closing 30-minute strict SFTP-only dropbox window (`<% .adminUser %>` SSH rejected):
+
+`kikko-ctl sftp window 30m`
+
+- Open a self-closing 30-minute full SSH & chrooted SFTP window on port `<% .sshPort %>`:
+
+`kikko-ctl ssh window 30m`
+
+- Create a timestamped read-only `bcachefs` root snapshot in `/.snapshots`:
+
+`kikko-ctl snapshot create`

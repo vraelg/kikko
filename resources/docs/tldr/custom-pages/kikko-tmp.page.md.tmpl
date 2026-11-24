@@ -1,0 +1,20 @@
+# kikko-tmp
+
+> Toggle Host `/tmp` between `nodev,nosuid,noexec` (default) and `nodev,nosuid,exec` on **<% .hostName %>**.
+> Useful when tools like `mise`, `cpanm`, `zef`, or AppImages need temporary execution on `/tmp`.
+
+- Inspect live `/tmp` VFS mount flags and auto-relock timer state:
+
+`kikko-tmp status`
+
+- Open a 15-minute `/tmp` `exec` window that automatically snaps back to `noexec`:
+
+`<% .privCmd %> kikko-tmp window 15m`
+
+- Open a custom-duration `/tmp` `exec` window:
+
+`<% .privCmd %> kikko-tmp up --ttl 30m`
+
+- Immediately restore `/tmp` `nodev,nosuid,noexec` and cancel any active timer:
+
+`<% .privCmd %> kikko-tmp down`

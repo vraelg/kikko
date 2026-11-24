@@ -1,0 +1,30 @@
+vmfind(1) "Kikko Workstation (<% .hostName %>)" "Kikko User Commands"
+
+# NAME
+
+vmfind, vmf - interactive fuzzy finder and lifecycle dashboard for Kikko Guest VMs
+
+# SYNOPSIS
+
+```
+vmfind [--gui]
+vmf    [--gui]
+```
+
+# DESCRIPTION
+
+*vmfind* (aliased as *vmf*) presents a monochrome *fzf*(1) (or *fuzzel*(1) when invoked with *--gui*) dashboard over all <% .totalVmCount %> configured Guest VMs (*<% .vmRangeLabel %>*) on *<% .hostName %>*, showing live systemd state, CID/vsock addressing, workspace path, and profile metadata.
+
+# KEYBINDINGS (TUI MODE)
+
+- *Enter*: Open the *A..K* lifecycle action menu for the selected VM (attach, start, stop, snapshot, reset ephemeral disk, inspect quota, tail logs, or open Host workspace)
+- *Ctrl-D*: Attach *<% .devUser %>* shell (*vmshell <id> --auto-start -r*)
+- *Ctrl-A*: Attach *<% .adminUser %>* shell (*vmshell <id> --admin --auto-start -r*)
+- *Ctrl-G*: Launch Host *waypipe* GUI listener (*vmgui <id>*)
+- *Ctrl-S*: Create instant *bcachefs* CoW snapshot in */.snapshots/*
+- *Ctrl-R*: Restart VM (*ai-vm-ctl restart <id>*)
+- *Ctrl-X*: Stop VM (*ai-vm-ctl stop <id>*)
+
+# SEE ALSO
+
+*vmshell*(1), *kikko*(7), *ai-vm-ctl*(8)

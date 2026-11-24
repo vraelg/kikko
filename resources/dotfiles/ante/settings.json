@@ -1,0 +1,9 @@
+{
+  "has_completed_onboarding": true,
+  "tips": false,
+  "ambient_thinking_phrase": false,
+  "ambient_prompt_suggestion": false,
+  "auto_memory": true,
+  "skills": true,
+  "session_save": true
+}

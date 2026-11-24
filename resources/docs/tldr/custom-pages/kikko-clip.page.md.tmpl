@@ -1,0 +1,19 @@
+# kikko-clip
+
+> Explicit cross-realm clipboard transfer over `AF_VSOCK` between the Kikko Host Wayland session and Sandbox / App Guest VMs (zero ambient clipboard snooping when `vmLib.mixins.explicitClipboard` is active).
+
+- Push the Host Wayland clipboard into an active Sandbox or App VM selected via Fuzzel (`Super + Alt + V`):
+
+`kikko-clip push --gui`
+
+- Pull a Sandbox or App VM's clipboard into the Host Wayland clipboard (`Super + Alt + Shift + V`):
+
+`kikko-clip pull --gui`
+
+- Push or pull directly for a named Sandbox VM (`<% .defaultVmId %>`) or App VM (`firefox`):
+
+`kikko-clip push <% .defaultVmId %>`
+
+- Inside a Guest VM, stage stdin into the Guest clipboard buffer for `kikko-clip pull` on the Host:
+
+`cat patch.diff | kikko-clip copy`

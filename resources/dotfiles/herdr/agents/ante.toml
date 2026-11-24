@@ -1,0 +1,8 @@
+# Custom Herdr agent state authority manifest for AntigmaLabs/ante
+name = "ante"
+process_names = ["ante", "ante-bin"]
+
+[rules]
+working = ["Thinking", "Running", "Executing", "⠋", "⠙", "⠹", "⠸"]
+blocked = ["Approve", "[y/n]", "Permission required", "waiting for input"]
+idle    = ["ante>", "/term"]

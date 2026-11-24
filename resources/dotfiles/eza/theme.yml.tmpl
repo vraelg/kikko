@@ -1,0 +1,102 @@
+# Orthodox vim-preto grayscale eza theme ($EZA_CONFIG_DIR/theme.yml)
+colourful: false
+
+filekinds:
+  normal: {foreground: "<% .palette.gray20 %>"}
+  directory: {foreground: "<% .palette.white %>", is_bold: true}
+  symlink: {foreground: "<% .palette.gray18 %>", is_italic: true}
+  pipe: {foreground: "<% .palette.gray14 %>"}
+  block_device: {foreground: "<% .palette.gray22 %>", is_bold: true}
+  char_device: {foreground: "<% .palette.gray22 %>", is_bold: true}
+  socket: {foreground: "<% .palette.gray16 %>"}
+  special: {foreground: "<% .palette.gray16 %>"}
+  executable: {foreground: "<% .palette.gray23 %>", is_bold: true}
+  mount_point: {foreground: "<% .palette.white %>", is_bold: true, is_underline: true}
+
+perms:
+  user_read: {foreground: "<% .palette.gray18 %>"}
+  user_write: {foreground: "<% .palette.gray22 %>"}
+  user_execute_file: {foreground: "<% .palette.white %>", is_bold: true}
+  user_execute_other: {foreground: "<% .palette.white %>"}
+  group_read: {foreground: "<% .palette.gray13 %>"}
+  group_write: {foreground: "<% .palette.gray16 %>"}
+  group_execute: {foreground: "<% .palette.gray19 %>"}
+  other_read: {foreground: "<% .palette.gray09 %>"}
+  other_write: {foreground: "<% .palette.gray12 %>"}
+  other_execute: {foreground: "<% .palette.gray15 %>"}
+  special_user_file: {foreground: "<% .palette.white %>", is_bold: true}
+  special_other: {foreground: "<% .palette.gray20 %>"}
+  attribute: {foreground: "<% .palette.gray11 %>"}
+
+size:
+  major: {foreground: "<% .palette.gray18 %>"}
+  minor: {foreground: "<% .palette.gray14 %>"}
+  number_byte: {foreground: "<% .palette.gray15 %>"}
+  number_kilo: {foreground: "<% .palette.gray18 %>"}
+  number_mega: {foreground: "<% .palette.gray21 %>"}
+  number_giga: {foreground: "<% .palette.white %>", is_bold: true}
+  number_huge: {foreground: "<% .palette.white %>", is_bold: true}
+  unit_byte: {foreground: "<% .palette.gray11 %>"}
+  unit_kilo: {foreground: "<% .palette.gray12 %>"}
+  unit_mega: {foreground: "<% .palette.gray14 %>"}
+  unit_giga: {foreground: "<% .palette.gray16 %>"}
+  unit_huge: {foreground: "<% .palette.gray18 %>"}
+
+users:
+  user_you: {foreground: "<% .palette.gray19 %>"}
+  user_root: {foreground: "<% .palette.white %>", is_bold: true}
+  user_other: {foreground: "<% .palette.gray14 %>"}
+  group_yours: {foreground: "<% .palette.gray15 %>"}
+  group_other: {foreground: "<% .palette.gray11 %>"}
+  group_root: {foreground: "<% .palette.gray21 %>"}
+
+links:
+  normal: {foreground: "<% .palette.gray16 %>"}
+  multi_link_file: {foreground: "<% .palette.white %>", is_bold: true}
+
+git:
+  new: {foreground: "<% .palette.white %>", is_bold: true}
+  modified: {foreground: "<% .palette.gray21 %>"}
+  deleted: {foreground: "<% .palette.gray11 %>"}
+  renamed: {foreground: "<% .palette.gray18 %>"}
+  typechange: {foreground: "<% .palette.gray17 %>"}
+  ignored: {foreground: "<% .palette.gray08 %>"}
+  conflicted: {foreground: "<% .palette.white %>", is_bold: true, is_underline: true}
+
+git_repo:
+  branch_main: {foreground: "<% .palette.gray18 %>"}
+  branch_other: {foreground: "<% .palette.gray22 %>", is_bold: true}
+  git_clean: {foreground: "<% .palette.gray13 %>"}
+  git_dirty: {foreground: "<% .palette.white %>", is_bold: true}
+
+security_context:
+  colon: {foreground: "<% .palette.gray09 %>"}
+  user: {foreground: "<% .palette.gray15 %>"}
+  role: {foreground: "<% .palette.gray17 %>"}
+  typ: {foreground: "<% .palette.gray13 %>"}
+  range: {foreground: "<% .palette.gray11 %>"}
+
+file_type:
+  image: {foreground: "<% .palette.gray19 %>"}
+  video: {foreground: "<% .palette.gray19 %>"}
+  music: {foreground: "<% .palette.gray17 %>"}
+  lossless: {foreground: "<% .palette.gray18 %>"}
+  crypto: {foreground: "<% .palette.white %>", is_bold: true}
+  document: {foreground: "<% .palette.gray21 %>"}
+  compressed: {foreground: "<% .palette.gray16 %>"}
+  temp: {foreground: "<% .palette.gray09 %>"}
+  compiled: {foreground: "<% .palette.gray12 %>"}
+  build: {foreground: "<% .palette.gray22 %>", is_bold: true}
+  source: {foreground: "<% .palette.gray21 %>"}
+
+punctuation: {foreground: "<% .palette.gray09 %>"}
+date: {foreground: "<% .palette.gray14 %>"}
+inode: {foreground: "<% .palette.gray11 %>"}
+blocks: {foreground: "<% .palette.gray12 %>"}
+header: {foreground: "<% .palette.white %>", is_bold: true, is_underline: true}
+octal: {foreground: "<% .palette.gray15 %>"}
+flags: {foreground: "<% .palette.gray17 %>"}
+symlink_path: {foreground: "<% .palette.gray16 %>"}
+control_char: {foreground: "<% .palette.white %>", is_bold: true}
+broken_symlink: {foreground: "<% .palette.white %>", background: "<% .palette.gray04 %>", is_bold: true}
+broken_path_overlay: {foreground: "<% .palette.gray12 %>", is_underline: true}

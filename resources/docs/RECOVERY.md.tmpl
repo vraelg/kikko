@@ -1,0 +1,205 @@
+# Kikko Emergency Recovery Runbook — `<% .hostName %>`
+
+> **CONFIDENTIAL (`0600 root:root`)**: Generated automatically from `/etc/nixos/kikko.nix` for **`<% .hostName %>`**. Keep this reference handy when booting from a NixOS 26.05 LiveUSB for offline maintenance, bootloader repair, or filesystem rollback.
+
+---
+
+## 1. Exact Disk, Partition & Encryption Geometry
+
+| Layer | Active Configuration |
+| :--- | :--- |
+| **Target Disk** | `<% .targetDisk %>` |
+| **BIOS Boot (`p1`)** | GPT `<% .bootDiskLabelPrefix %>-bios` (`EF02`, `2M`) |
+| **UEFI ESP (`p2`)** | `<% .espPartExample %>` (`/dev/disk/by-partlabel/<% .bootDiskLabelPrefix %>-esp`, `vfat` + `flush`, mounts at `<% .efiMountPoint %>`; mirrored at `/var/backups/kikko-boot-meta`) |
+| **Separate `/boot` (`p3`)** | `<% .luksBootPartExample %>` (`<% .storageSummary.bootLoader %>`, `<% .storageSummary.bootLayout %>` / `<% .storageSummary.bootEncryption %>`) |
+| **Filesystem & Topology** | `<% .storageSummary.filesystem %>` (LVM: `<% .storageSummary.lvm %>`, encryption: `<% .storageSummary.encryptionMode %>`/`<% .storageSummary.luksVersion %>`, bootloader: `<% .storageSummary.bootLoader %>`, `/boot` layout: `<% .storageSummary.bootLayout %>`/`<% .storageSummary.bootEncryption %>`, detached header: `<% .storageSummary.detachedHeader %>`) |
+| **Root Volume** | `<% .luksRootPartExample %>` (`<% .luksRootSectorSize %>B` sectors, payload offset `<% .luksRootPayloadOffset %>` 512B-sectors / `<% .luksRootPayloadOffsetBytes %>B`) |
+| **Initrd Keyfile & Unlock** | `<% .bootPassphrasePrompts %>` boot prompt(s) (`storage.unlock.policy = "<% .storageSummary.unlockPolicy %>"`, systemd Stage-1 initrd) |
+
+---
+
+## 2. Unlocking & Mounting from a NixOS LiveUSB
+
+Boot a NixOS `x86_64-linux` LiveUSB, elevate to `root` (`sudo -i`), and mount the active storage stack:
+
+```bash
+# 1. Load filesystem & volume modules (or run ./bootstrap-liveusb.sh from a cloned Kikko repo if out-of-tree)
+modprobe <% .storageSummary.filesystem %>
+<% if or .hasLuks .storageSummary.lvm -%>
+modprobe dm-mod dm-crypt 2>/dev/null || true
+<% end -%>
+
+# 2. Unlock encrypted volumes (when active)
+<% if and (eq .storageSummary.bootLayout "split") (ne .storageSummary.bootEncryption "none") -%>
+cryptsetup open /dev/disk/by-partlabel/<% .bootDiskLabelPrefix %>-luks_boot crypted-boot
+<% end -%>
+<% if .hasLuks -%>
+<% if .storageSummary.detachedHeader -%>
+mkdir -p /run/kikko-boot-hdr
+<% if eq .storageSummary.bootLoader "limine" -%>
+mount -t vfat -o ro,nodev,nosuid,noexec,fmask=0077,dmask=0077 /dev/disk/by-partlabel/<% .bootDiskLabelPrefix %>-esp /run/kikko-boot-hdr
+<% else if ne .storageSummary.bootEncryption "none" -%>
+mount -t ext4 -o ro,nodev,nosuid,noexec /dev/mapper/crypted-boot /run/kikko-boot-hdr
+<% else -%>
+mount -t ext4 -o ro,nodev,nosuid,noexec /dev/disk/by-partlabel/<% .bootDiskLabelPrefix %>-boot /run/kikko-boot-hdr
+<% end -%>
+cryptsetup open --header /run/kikko-boot-hdr/kikko-root-luks.hdr <% .targetDisk %> crypted-root
+umount /run/kikko-boot-hdr
+<% else -%>
+cryptsetup open /dev/disk/by-partlabel/disk-main-luks_root crypted-root
+<% end -%>
+<% end -%>
+
+# 3. Mount root / LVM / ZFS hierarchy at /mnt
+mkdir -p /mnt
+<% if eq .storageSummary.filesystem "zfs" -%>
+zpool import -N -R /mnt <% .zfsPoolName %>
+<% if .hasNativeEncryption -%>
+zfs load-key -a
+<% end -%>
+zfs mount <% .zfsPoolName %>/root
+zfs mount -a
+<% else if .storageSummary.lvm -%>
+vgchange -ay <% .lvmVgName %>
+mount /dev/<% .lvmVgName %>/root /mnt
+for spec in \
+  nix:/nix opt:/opt srv:/srv var:/var var-log:/var/log var-opt:/var/opt \
+  var-spool:/var/spool var-tmp:/var/tmp var-sftp:<% .sftpChrootDir %> \
+  ai-vms:<% .vmBaseStateDir %> home:/home
+do
+  lv="${spec%%:*}"
+  mp="${spec#*:}"
+  mkdir -p "/mnt${mp}"
+  mount "/dev/<% .lvmVgName %>/${lv}" "/mnt${mp}"
+done
+<% else -%>
+<% if and (eq .storageSummary.filesystem "bcachefs") .hasNativeEncryption -%>
+bcachefs unlock -k session <% if .hasLuks %>/dev/mapper/crypted-root<% else %>/dev/disk/by-partlabel/disk-main-root<% end %>
+keyctl link @u @s 2>/dev/null || true
+<% end -%>
+mount -t <% .storageSummary.filesystem %> -o noatime <% if .hasLuks %>/dev/mapper/crypted-root<% else %>/dev/disk/by-partlabel/disk-main-root<% end %> /mnt
+<% end -%>
+
+# 4. Mount /boot and/or UEFI ESP
+<% if eq .storageSummary.bootLoader "limine" -%>
+mkdir -p /mnt/boot
+mount -o nodev,nosuid,noexec,fmask=0077,dmask=0077,flush /dev/disk/by-partlabel/<% .bootDiskLabelPrefix %>-esp /mnt/boot
+<% else -%>
+<% if eq .storageSummary.bootLayout "split" -%>
+mkdir -p /mnt/boot
+<% if ne .storageSummary.bootEncryption "none" -%>
+mount /dev/mapper/crypted-boot /mnt/boot
+<% else -%>
+mount /dev/disk/by-partlabel/<% .bootDiskLabelPrefix %>-boot /mnt/boot
+<% end -%>
+<% end -%>
+mkdir -p /mnt/boot/efi
+mount -o nodev,nosuid,noexec,fmask=0077,dmask=0077,flush /dev/disk/by-partlabel/<% .bootDiskLabelPrefix %>-esp /mnt/boot/efi
+<% end -%>
+```
+
+*(Fallback device nodes if `/dev/disk/by-partlabel/*` is unavailable: `<% .luksRootPartExample %>` for root<% if ne .luksBootPartExample "n/a" %>, `<% .luksBootPartExample %>` for `/boot`<% end %>, and `<% .espPartExample %>` for `<% .efiMountPoint %>`.)*
+
+---
+
+## 3. Entering the Installed System & Rebuilding Bootloader / Initrd
+
+Once `/mnt` and `<% .efiMountPoint %>` are mounted under `/mnt`:
+
+```bash
+# Optional fast FAT32 ESP metadata restore from the root-mirrored backup before chrooting:
+# rsync -rlptD /mnt/var/backups/kikko-boot-meta/ /mnt/boot/
+
+# Enter the installed Kikko workstation chroot
+nixos-enter --root /mnt
+
+# Inside nixos-enter: verify flake & rebuild <% .storageSummary.bootLoader %> + system generation
+janet /etc/nixos/scripts/verify.janet
+NIXOS_INSTALL_BOOTLOADER=1 nixos-rebuild boot --flake /etc/nixos#workstation
+```
+
+<% if ne .storageSummary.bootEncryption "none" -%>
+Verify that `/mnt/etc/secrets/initrd/luks.key` exists with mode `0400` (`root:root`) before rebuilding initrd so Stage-1 automatic unlock stays intact.
+<% end -%>
+
+### Resuming an Interrupted Initial LiveUSB Install (`--resume`)
+
+If an initial `nix run .#install` was interrupted *after* Step `[3/9]` (Disko partitioning + LUKS/`<% .storageSummary.filesystem %>` formatting) — for example, due to a transient Wi-Fi drop during Step `[7/9]` (`nixos-install`) — **do not re-wipe `<% .targetDisk %>`**. Instead, unlock and mount `/mnt` + `/mnt<% .efiMountPoint %>` as shown in Section 2 above (if not still mounted from the same LiveUSB session) and resume from your cloned Kikko repository with `--resume` (`--skip-disko`):
+
+```bash
+cd /tmp/kikko
+# Standard resume (or add `--flaky-net`, `--retries infinite`, or `--cache /mnt/usb-cache`):
+sudo nix --experimental-features "nix-command flakes" run .#install -- --resume
+```
+
+`--resume` still runs Step `[0/9]` preflight Nix evaluation, skips Steps `[1–3/9]` (preserving your formatted LUKS volumes, `bcachefs` subvolumes, and `/mnt/etc/secrets/initrd/luks.key`), syncs missing `/mnt/nix/store` paths in Step `[7a/9]` under the link-aware retry supervisor, and runs `nixos-install --option substitute false --system` 100% offline in Step `[7b/9]`.
+
+---
+
+## 4. Offline Filesystem Repair & Baseline Snapshot Inspection
+
+Run offline filesystem checks **only while `/mnt` is unmounted**:
+
+```bash
+umount -R /mnt
+<% if eq .storageSummary.filesystem "bcachefs" -%>
+bcachefs fsck -y <% if .hasLuks %>/dev/mapper/crypted-root<% else %>/dev/disk/by-partlabel/disk-main-root<% end %>
+bcachefs show-super <% if .hasLuks %>/dev/mapper/crypted-root<% else %>/dev/disk/by-partlabel/disk-main-root<% end %>
+<% else if eq .storageSummary.filesystem "zfs" -%>
+zpool status -v <% .zfsPoolName %>
+zpool scrub <% .zfsPoolName %>
+zfs list -t snapshot -r <% .zfsPoolName %>
+<% else if eq .storageSummary.filesystem "xfs" -%>
+<% if .storageSummary.lvm -%>
+xfs_repair /dev/<% .lvmVgName %>/root
+xfs_repair /dev/<% .lvmVgName %>/ai-vms
+<% else -%>
+xfs_repair <% if .hasLuks %>/dev/mapper/crypted-root<% else %>/dev/disk/by-partlabel/disk-main-root<% end %>
+<% end -%>
+<% else -%>
+<% if .storageSummary.lvm -%>
+e2fsck -fy /dev/<% .lvmVgName %>/root
+e2fsck -fy /dev/<% .lvmVgName %>/ai-vms
+<% else -%>
+e2fsck -fy <% if .hasLuks %>/dev/mapper/crypted-root<% else %>/dev/disk/by-partlabel/disk-main-root<% end %>
+<% end -%>
+<% end -%>
+```
+
+### Factory Baseline Snapshots & Install Provenance
+
+<% if eq .storageSummary.filesystem "bcachefs" -%>
+- **`/.snapshots/install-baseline`**: Factory-fresh `bcachefs` snapshot captured immediately after `nixos-install`.
+<% else if eq .storageSummary.filesystem "zfs" -%>
+- **`<% .zfsPoolName %>/root@install-baseline`**: Factory-fresh ZFS snapshot captured immediately after `nixos-install`.
+<% end -%>
+- **`/var/backups/etc-nixos-install-baseline`**: Exact copy of `/etc/nixos` from initial bootstrap. Diff current config against factory state with:
+  ```bash
+  diff -ruN /var/backups/etc-nixos-install-baseline /etc/nixos
+  ```
+- **`/var/log/kikko-install/`**: Contains `latest.log`, `install-manifest.json`, and `storage-audit.txt` from initial provisioning.
+- **Per-VM State Checkpoints**: Before risky Guest upgrades on a booted Host, checkpoint any VM state (`<% .vmBaseStateDir %>/.checkpoints/`) via:
+  ```bash
+  ai-vm-ctl checkpoint <% .defaultVmId %> pre-upgrade
+  ```
+
+---
+
+## 5. Clean Teardown Before Reboot
+
+```bash
+umount -R /mnt
+<% if eq .storageSummary.filesystem "zfs" -%>
+zpool export <% .zfsPoolName %>
+<% end -%>
+<% if .storageSummary.lvm -%>
+vgchange -an <% .lvmVgName %>
+<% end -%>
+<% if and (eq .storageSummary.bootLayout "split") (ne .storageSummary.bootEncryption "none") -%>
+cryptsetup close crypted-boot
+<% end -%>
+<% if .hasLuks -%>
+cryptsetup close crypted-root
+<% end -%>
+reboot
+```

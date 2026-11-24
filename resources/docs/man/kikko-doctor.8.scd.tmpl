@@ -1,0 +1,39 @@
+kikko-doctor(8) "Kikko Workstation (<% .hostName %>)" "Kikko System Administration"
+
+# NAME
+
+kikko-doctor - read-only runtime security, storage alignment, and flake health audit
+
+# SYNOPSIS
+
+```
+kikko-doctor [--quick] [--json]
+<% .privCmd %> kikko-doctor
+```
+
+# DESCRIPTION
+
+*kikko-doctor* performs a non-destructive post-boot audit of Kikko's security, storage, and hypervisor invariants on *<% .hostName %>*:
+
+. Kernel lockdown mode (*[confidentiality]* in */sys/kernel/security/lockdown*)
+. Absence of Polkit (*polkit.service* disabled/absent and no *pkexec* on PATH)
+. IPv6 stack disabled (when *system.disableIpv6 = true*)
+. *nftables.service* active firewall ruleset
+. *vhost\_vsock* (*/dev/vhost-vsock*) availability for Guest GUI/console transport
+. 4096-byte storage stack alignment (root filesystem 4096B block size, plus full 4-layer *alignment-validator* check when run as *root*)
+. Permissions (*0700*) and provenance artifacts on */.snapshots* and */var/log/kikko-install* (plus */root/RECOVERY.md* mode *0600* when run as *root*)
+. Offline handbook installation (*/usr/share/doc/kikko*) and per-VM workspace directories (*<% .devWorkspacesDir %>/<id>*)
+. Repository verification suite (*janet /etc/nixos/scripts/verify.janet --quiet --no-stamp* unless *--quick* is passed)
+
+# OPTIONS
+
+- *--quick*, *-q*: Skip running *janet /etc/nixos/scripts/verify.janet* on */etc/nixos* and execute only kernel/runtime/storage checks.
+- *--json*, *-j*: Emit a machine-readable JSON audit summary (*hostName*, *ok*, *failures*, *warnings*, *checks*).
+
+# EXIT STATUS
+
+Returns *0* if all required runtime invariants pass, or *1* if one or more invariants fail.
+
+# SEE ALSO
+
+*kikko*(7), *ai-vm-ctl*(8), *kikko-docs*(1)

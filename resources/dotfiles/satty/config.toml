@@ -1,0 +1,24 @@
+# Satty Wayland screenshot annotation configuration (Host)
+[general]
+fullscreen = false
+early-exit = true
+initial-tool = "arrow"
+copy-command = "wl-copy"
+annotation-size-factor = 1.5
+output-filename = "~/Pictures/Screenshots/screenshot-%Y%m%d-%H%M%S.png"
+save-after-copy = false
+default-hide-toolbars = false
+
+[font]
+family = "JetBrainsMono Nerd Font"
+style = "Regular"
+
+[color-palette]
+palette = [
+  "#ffffff",
+  "#d0d0d0",
+  "#9e9e9e",
+  "#626262",
+  "#262626",
+  "#000000"
+]

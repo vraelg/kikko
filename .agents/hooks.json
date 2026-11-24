@@ -1,0 +1,34 @@
+{
+  "kikko-session-context": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "janet ./hooks/session-start.janet",
+        "timeout": 5
+      }
+    ]
+  },
+  "kikko-shadow-pre-tool-gate": {
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "janet ./hooks/pre-tool-gate.janet",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  },
+  "kikko-stop-verify-gate": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "janet ./hooks/stop-verify.janet",
+        "timeout": 15
+      }
+    ]
+  }
+}

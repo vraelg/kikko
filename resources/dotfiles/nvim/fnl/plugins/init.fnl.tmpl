@@ -1,0 +1,81 @@
+(local pack-path "<% .pluginPackPath %>")
+(local lazy (require :lazy))
+
+;; Safely register a Nix-built plugin from `pack-path` only if present in the closure
+(local specs [])
+(fn plug [name opts]
+  (local dir (.. pack-path "/" name))
+  (when (= (vim.fn.isdirectory dir) 1)
+    (local spec (vim.tbl_extend "force" {:name name :dir dir :lazy false} (or opts {})))
+    (table.insert specs spec)))
+
+;; Core, Fennel Compiler, Interactive REPL (Olical/conjure) & Shared Dependencies
+(plug "nfnl"         {})
+(plug "conjure"      {:init (fn [] (require :plugins.conjure))})
+(plug "plenary.nvim" {})
+(plug "vim-preto"    {})
+
+;; Autocompletion, Snippets, Pairs & Indent Guides
+(plug "friendly-snippets"  {})
+(plug "colorful-menu.nvim" {})
+(plug "blink.pairs"        {})
+(plug "blink.indent"       {})
+(plug "blink.cmp"          {:config (fn [] (require :plugins.completion))})
+
+;; Structural Treesitter, Breadcrumbs, Smart-Splits v3, Cutlass, Quickfix, Stickybuf, Refactoring & Git
+<%- if .lsp.treesitter %>
+(set vim.g.kikko_treesitter_enabled true)
+(plug "nvim-treesitter"               {})
+(plug "nvim-treesitter-context"       {})
+<%- else %>
+(set vim.g.kikko_treesitter_enabled false)
+<%- end %>
+(plug "smart-splits-backend-tmux"     {})
+(plug "smart-splits-backend-zellij-lua" {})
+(plug "smart-splits.nvim"             {})
+(plug "dropbar.nvim"                  {})
+(plug "cutlass.nvim"            {})
+(plug "nvim-bqf"                {:ft ["qf"]})
+(plug "stickybuf.nvim"          {})
+(plug "debugprint.nvim"         {})
+(plug "textobj-diagnostic.nvim" {})
+(plug "marks.nvim"              {})
+(plug "refactoring.nvim"        {})
+(plug "trouble.nvim"            {})
+(plug "which-key.nvim"          {})
+(plug "diffview.nvim"           {:cmd ["DiffviewOpen" "DiffviewClose" "DiffviewFileHistory"]})
+(plug "gitsigns.nvim"           {:config (fn [] (require :plugins.editor))})
+(plug "neogit"                  {:cmd ["Neogit"]
+                                 :config (fn [] (require :plugins.neogit))})
+
+;; LSP, CodeLens, Symbol Navigation & Diagnostics UI
+(plug "fidget.nvim"                 {})
+(plug "symbol-usage.nvim"           {})
+(plug "namu.nvim"                   {})
+(plug "goto-preview"                {})
+(plug "nvim-lightbulb"              {})
+(plug "tiny-inline-diagnostic.nvim" {})
+(plug "actions-preview.nvim"        {})
+(plug "inc-rename.nvim"             {})
+(plug "nvim-lspconfig"              {:config (fn []
+                                               (require :plugins.lsp)
+                                               (require :plugins.ante)
+                                               (require :plugins.zellij))})
+
+(lazy.setup specs
+  {:root (.. (vim.fn.stdpath "data") "/lazy")
+   :install {:missing false :colorscheme ["preto"]}
+   :ui {:border "single"
+        :backdrop 100
+        :icons {:cmd "[cmd]" :config "[cfg]" :event "[evt]" :ft "[ft]"
+                :init "[ini]" :import "[imp]" :keys "[key]" :lazy "[lzy]"
+                :loaded "●" :not_loaded "○" :plugin "[plg]" :runtime "[rt]"
+                :require "[req]" :source "[src]" :start "[str]" :task "[tsk]"}}})
+
+;; Ensure editor/AI/Zellij modules still run even if an optional plugin is omitted
+;; (invoked after lazy.setup so all Nix-packaged plugins are already on runtimepath)
+(when (= (vim.fn.isdirectory (.. pack-path "/gitsigns.nvim")) 0)
+  (require :plugins.editor))
+(when (= (vim.fn.isdirectory (.. pack-path "/nvim-lspconfig")) 0)
+  (require :plugins.ante)
+  (require :plugins.zellij))

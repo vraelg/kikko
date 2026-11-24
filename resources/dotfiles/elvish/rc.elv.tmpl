@@ -1,0 +1,135 @@
+# ==============================================================================
+# ELVISH RC — KIKKO XDG & VIM-PRETO MONOCHROME SHELL (<% if .isHost %>Host<% else %>Guest VM<% end %>)
+# ==============================================================================
+
+use str
+use path
+use platform
+
+# 1. Canonical XDG Base Directory & Legacy Utility Environment
+if (eq $E:XDG_CONFIG_HOME '') { set E:XDG_CONFIG_HOME = ~/.config }
+if (eq $E:XDG_DATA_HOME   '') { set E:XDG_DATA_HOME   = ~/.local/share }
+if (eq $E:XDG_STATE_HOME  '') { set E:XDG_STATE_HOME  = ~/.local/state }
+if (eq $E:XDG_CACHE_HOME  '') { set E:XDG_CACHE_HOME  = ~/.cache }
+
+if (not (eq $E:XDG_RUNTIME_DIR '')) {
+  set E:TMUX_TMPDIR = $E:XDG_RUNTIME_DIR
+}
+
+set E:BAT_CONFIG_PATH       = $E:XDG_CONFIG_HOME/bat/config
+set E:BAT_THEME             = ansi
+set E:EZA_CONFIG_DIR        = $E:XDG_CONFIG_HOME/eza
+set E:FZF_DEFAULT_OPTS_FILE = $E:XDG_CONFIG_HOME/fzf/fzfrc
+set E:FZF_DEFAULT_COMMAND   = 'fd --type f --hidden --follow --exclude .git'
+set E:GLOW_STYLE            = $E:XDG_CONFIG_HOME/glow/preto.json
+set E:RIPGREP_CONFIG_PATH   = $E:XDG_CONFIG_HOME/ripgrep/ripgreprc
+set E:ZELLIJ_CONFIG_DIR     = $E:XDG_CONFIG_HOME/zellij
+set E:LESSHISTFILE          = $E:XDG_STATE_HOME/less/history
+set E:INPUTRC               = $E:XDG_CONFIG_HOME/readline/inputrc
+set E:WGETRC                = $E:XDG_CONFIG_HOME/wget/wgetrc
+set E:SQLITE_HISTORY        = $E:XDG_STATE_HOME/sqlite/history
+set E:EDITOR                = <% if .isHost %>vim<% else %>nvim<% end %>
+set E:VISUAL                = <% if .isHost %>vim<% else %>nvim<% end %>
+
+var extra-bins = [ ~/.local/bin ]
+<%- if not .isHost %>
+set E:ANTE_HOME             = $E:XDG_CONFIG_HOME/ante
+<%- if .helix.enable %>
+set E:STEEL_HOME            = $E:XDG_DATA_HOME/steel
+<%- end %>
+set E:CARGO_HOME            = $E:XDG_DATA_HOME/cargo
+set E:RUSTUP_HOME           = $E:XDG_DATA_HOME/rustup
+set E:GOPATH                = $E:XDG_DATA_HOME/go
+set E:GOMODCACHE            = $E:XDG_CACHE_HOME/go/mod
+set E:PYTHON_HISTORY        = $E:XDG_STATE_HOME/python/history
+set E:NODE_REPL_HISTORY     = $E:XDG_STATE_HOME/node/repl_history
+set E:NPM_CONFIG_USERCONFIG = $E:XDG_CONFIG_HOME/npm/npmrc
+set E:NPM_CONFIG_CACHE      = $E:XDG_CACHE_HOME/npm
+set extra-bins = [ ~/.local/bin $E:CARGO_HOME/bin $E:GOPATH/bin ]
+<%- end %>
+
+each {|b|
+  if (not (has-value $paths $b)) {
+    set paths = [$b $@paths]
+  }
+} $extra-bins
+
+# 2. Monochrome `vim-preto` Role-Aware Prompt
+set edit:prompt = {
+  var host = (try { e:hostname | one } catch _ { platform:hostname })
+  put (styled '[' fg-bright-black)
+  put (styled '<% if .isHost %>host<% else %>vm<% end %>' bold fg-white)
+  put (styled ' // ' fg-bright-black)
+  put (styled $E:USER fg-white)
+  put (styled '@' fg-bright-black)
+  put (styled $host bold fg-bright-white)
+  put (styled '] ' fg-bright-black)
+  put (styled (tilde-abbr $pwd) bold fg-white)
+  put (styled ' ▸ ' bold fg-bright-white)
+}
+set edit:rprompt = { }
+
+# 3. Modern Sysadmin CLI Wrappers & XDG Enforcement Functions
+fn ls   {|@a| e:eza --group-directories-first --color=auto $@a }
+fn ll   {|@a| e:eza -lh --git --group-directories-first $@a }
+fn la   {|@a| e:eza -lah --git --group-directories-first $@a }
+fn lt   {|@a| e:eza --tree --level=2 --group-directories-first $@a }
+fn tree {|@a| e:eza --tree --group-directories-first $@a }
+fn catp {|@a| e:bat --style=plain --paging=never $@a }
+fn top  {|@a| e:btm $@a }
+fn psg  {|@a| e:procs $@a }
+fn wget {|@a| e:wget --hsts-file=$E:XDG_CACHE_HOME/wget/hsts $@a }
+fn md   {|@a| e:glow -s $E:XDG_CONFIG_HOME/glow/preto.json $@a }
+fn v    {|@a| e:<% if .isHost %>vim<% else %>nvim<% end %> $@a }
+fn zj   {|@a| e:zellij $@a }
+fn docs {|@a| e:kikko-docs $@a }
+
+<%- if .isHost %>
+fn vms   {|@a| e:vmshell $@a }
+fn vmf   {|@a| e:vmfind $@a }
+fn vmg   {|@a| e:vmgui $@a }
+fn vmc   {|@a| e:ai-vm-ctl $@a }
+fn kctl  {|@a| e:kikko-ctl $@a }
+fn kssh  {|@a| e:kikko-ssh $@a }
+fn ksftp {|@a| e:kikko-sftp $@a }
+fn kclip {|@a| e:kikko-clip $@a }
+fn kdoc  {|@a| e:kikko-doctor $@a }
+<%- else %>
+fn nv {|@a| e:nvim $@a }
+fn a  {|@a| e:ante $@a }
+fn kw {|@a| e:kwt $@a }
+fn hr {|@a| e:herdr $@a }
+fn gr {|@a| e:gui-run $@a }
+fn kclip {|@a| e:kikko-clip $@a }
+fn kopen {|@a| e:kikko-open $@a }
+<%- end %>
+
+# 4. `Ctrl+R` `fzf` History Binding
+if (has-external fzf) {
+  set edit:insert:binding[Ctrl-R] = {
+    try {
+      var cmd = (
+        edit:command-history &dedup &newest-first &cmd-only |
+        to-lines |
+        e:fzf --scheme=history --query=$edit:current-command |
+        slurp
+      )
+      set edit:current-command = (str:trim-space $cmd)
+    } catch _ { }
+  }
+}
+
+# 5. Kikko CLI Argument Completers
+set edit:completion:arg-completer[kikko-docs] = {|@args|
+  put --html --browser --list --help index README AGENTS vm-profiles languages-and-editor nix-and-hjem cross-compilation agentic-workflow lib guests modules
+}
+<%- if .isHost %>
+set edit:completion:arg-completer[kikko-doctor] = {|@args| put --quick --json --help }
+set edit:completion:arg-completer[kikko-ssh]    = {|@args| put status up down toggle window reload --ttl 15m 30m 1h 2h --help }
+set edit:completion:arg-completer[kikko-sftp]   = {|@args| put status up down toggle window reload --ttl 15m 30m 1h 2h --help }
+set edit:completion:arg-completer[ai-vm-ctl]    = {|@args| put list start stop restart restart-updated status logs checkpoint checkpoints rollback checkpoint-rm all }
+set edit:completion:arg-completer[kikko-ctl]    = {|@args| put tui status ssh sftp lan tmp wifi vm app snapshot doctor docs --help }
+set edit:completion:arg-completer[kikko-clip]   = {|@args| put push pull --gui --help }
+<%- else %>
+set edit:completion:arg-completer[kikko-clip]   = {|@args| put copy paste clear --help }
+<%- end %>

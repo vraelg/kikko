@@ -1,0 +1,57 @@
+* {
+  font-family: "Spleen 16x32", "JetBrainsMono Nerd Font", "Sarasa Mono SC", "Noto Sans", monospace;
+  font-size: 12px;
+  border: none;
+  border-radius: 0;
+  min-height: 0;
+}
+
+window#waybar {
+  background-color: <% .palette.gray01 %>;
+  color: <% .palette.gray21 %>;
+  border-bottom: 1px solid <% .palette.gray04 %>;
+}
+
+#workspaces button {
+  padding: 0 8px;
+  background-color: <% .palette.gray01 %>;
+  color: <% .palette.gray10 %>;
+}
+
+#workspaces button.active {
+  background-color: <% .palette.white %>;
+  color: <% .palette.black %>;
+  font-weight: bold;
+}
+
+#custom-vms {
+  padding: 0 14px;
+  background-color: <% .palette.gray03 %>;
+  color: <% .palette.white %>;
+  font-weight: bold;
+  border-left: 1px solid <% .palette.gray06 %>;
+  border-right: 1px solid <% .palette.gray06 %>;
+}
+
+#custom-desktop {
+  padding: 0 10px;
+  background-color: <% .palette.gray02 %>;
+  color: <% .palette.white %>;
+  font-weight: bold;
+  border-right: 1px solid <% .palette.gray06 %>;
+}
+
+#custom-desktop.empty {
+  padding: 0;
+  border: none;
+}
+
+#window, #wireplumber, #backlight, #cpu, #memory, #network, #battery, #clock {
+  padding: 0 10px;
+  color: <% .palette.gray20 %>;
+  border-left: 1px solid <% .palette.gray03 %>;
+}
+
+#wireplumber.muted {
+  color: <% .palette.gray10 %>;
+}

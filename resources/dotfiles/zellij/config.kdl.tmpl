@@ -1,0 +1,60 @@
+// Orthodox vim-preto grayscale Zellij 0.44+ configuration with smart-splits.nvim v3 & native zellij-send-keys
+// Starts in "locked" mode by default so Ctrl+q/n/p/t/s/b/f and Ctrl+h/j/k/l pass cleanly to Neovim;
+// when at a Neovim edge, smart-splits-backend-zellij-lua invokes `zellij action move-focus / resize`.
+theme "preto"
+default_layout "compact"
+default_mode "locked"
+pane_frames false
+simplified_ui true
+copy_clipboard "system"
+copy_on_select true
+scrollback_editor "<% if .isHost %>vim<% else %>nvim<% end %>"
+
+themes {
+    preto {
+        fg "<% .palette.gray21 %>"
+        bg "<% .palette.gray01 %>"
+        black "<% .palette.black %>"
+        red "<% .palette.white %>"
+        green "<% .palette.gray20 %>"
+        yellow "<% .palette.gray18 %>"
+        blue "<% .palette.gray15 %>"
+        magenta "<% .palette.gray17 %>"
+        cyan "<% .palette.gray22 %>"
+        white "<% .palette.white %>"
+        orange "<% .palette.gray23 %>"
+    }
+}
+
+keybinds {
+    locked {
+        bind "Ctrl g" { SwitchToMode "Normal"; }
+        // Conflict-free directional fallback from non-Neovim panes (e.g. ante/kwt/shell) while locked
+        bind "Alt Left"  { MoveFocusOrTab "Left"; }
+        bind "Alt Down"  { MoveFocus "Down"; }
+        bind "Alt Up"    { MoveFocus "Up"; }
+        bind "Alt Right" { MoveFocusOrTab "Right"; }
+    }
+    shared_except "locked" {
+        bind "Ctrl g" { SwitchToMode "Locked"; }
+        bind "Ctrl h" { MoveFocusOrTab "Left"; }
+        bind "Ctrl j" { MoveFocus "Down"; }
+        bind "Ctrl k" { MoveFocus "Up"; }
+        bind "Ctrl l" { MoveFocusOrTab "Right"; }
+        bind "Alt h"  { Resize "Increase Left"; }
+        bind "Alt j"  { Resize "Increase Down"; }
+        bind "Alt k"  { Resize "Increase Up"; }
+        bind "Alt l"  { Resize "Increase Right"; }
+        bind "Alt S" {
+            Run "zellij-send-keys" "pick" {
+                floating true
+                close_on_exit true
+                x "16%"
+                y "20%"
+                width "68%"
+                height "55%"
+            }
+            SwitchToMode "Locked"
+        }
+    }
+}

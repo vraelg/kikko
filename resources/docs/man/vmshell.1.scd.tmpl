@@ -1,0 +1,38 @@
+vmshell(1) "Kikko Workstation (<% .hostName %>)" "Kikko User Commands"
+
+# NAME
+
+vmshell - attach an interactive serial console to a Kikko Sandbox Guest VM
+
+# SYNOPSIS
+
+```
+vmshell [vm-id] [-a|--admin] [-s|--auto-start] [-r|--resize] [-n|--nth <1..N>]
+```
+
+# DESCRIPTION
+
+*vmshell* connects to a running Guest VM's *virtio-console* UNIX socket (*hvc0* for unprivileged developer *<% .devUser %>*, or *hvc1* with *-a*/*--admin* for *<% .adminUser %>*).
+
+If *vm-id* is omitted on a TTY and multiple VMs are configured, *vmshell* opens an interactive *fzf*(1) selector across *<% .vmRangeLabel %>* (default fallback: *<% .defaultVmId %>*). Dotted group shorthands (e.g. *sandbox* or *alpha*) resolve automatically when unambiguous.
+
+Press *Ctrl+]* to detach cleanly from the Guest console and return to the Host terminal.
+
+# OPTIONS
+
+- *--admin*, *-a*: Attach to *hvc1* as Guest administrator (*<% .adminUser %>*) instead of *hvc0* (*<% .devUser %>*).
+- *--auto-start*, *-s*: Automatically start *ai-vm@<vm-id>.service* (prompting via *<% .privCmd %>* if inactive) and wait for console readiness before attaching.
+- *--resize*, *-r*: Propagate Host terminal *rows* and *columns* (*stty rows R cols C*) on attach.
+- *--nth <N>*, *-n <N>*: Select the *N*th VM in *kikko.nix* fleet order (used by *Super + Ctrl + 1..0* Hyprland hotkeys).
+
+# EXAMPLES
+
+```
+vmshell <% .defaultVmId %> -s -r
+vmshell -a <% .defaultVmId %>
+vmshell --nth 1 -s -r
+```
+
+# SEE ALSO
+
+*vmfind*(1), *kikko*(7), *ai-vm-ctl*(8)

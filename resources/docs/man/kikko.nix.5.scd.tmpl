@@ -1,0 +1,46 @@
+kikko.nix(5) "Kikko Workstation (<% .hostName %>)" "Kikko File Formats"
+
+# NAME
+
+kikko.nix - single source of truth for Kikko Host, storage, App VMs, and Sandbox Guest VMs
+
+# SYNOPSIS
+
+*/etc/nixos/kikko.nix*
+
+# DESCRIPTION
+
+*/etc/nixos/kikko.nix* declares every user-facing setting for the *<% .hostName %>* workstation. Editing *kikko.nix* and running *<% .privCmd %> nixos-rebuild switch --flake /etc/nixos#workstation* atomically updates the Host hypervisor, compartmentalized App VMs, deduplicated Guest VM SquashFS profiles, and customized system manuals.
+
+# TOP-LEVEL ATTRIBUTES
+
+- *storage*: 5-axis storage topology & encryption schema (*targetDisk* = *<% .targetDisk %>*, *bootDisk*, *filesystem* = *<% .storageSummary.filesystem %>* [*bcachefs* | *zfs* | *xfs* | *ext4*], *lvm* = <% .storageSummary.lvm %>, *encryption.mode* = *<% .storageSummary.encryptionMode %>* [*none* | *luks* | *native* | *luks+native*], *encryption.luksVersion* = *<% .storageSummary.luksVersion %>*, *boot.loader* = *<% .storageSummary.bootLoader %>* [*grub* | *limine*], *boot.layout* = *<% .storageSummary.bootLayout %>* [*split* | *unified*], *boot.encryption* = *<% .storageSummary.bootEncryption %>*, *boot.maxGenerations*, *boot.limine*, *unlock.policy* = *<% .storageSummary.unlockPolicy %>* [*none* | *two-prompts* | *single-prompt* | *cryptenroll*], *detachedHeader* = <% .storageSummary.detachedHeader %>, and *enableWorkspaceQuota* = <% .enableWorkspaceQuota %>).
+- *bootstrap*: LiveUSB network-outage resilience and custom ISO defaults (*maxRetries* = <% .bootstrap.maxRetries %>, *stalledDownloadTimeout* = <% .bootstrap.stalledDownloadTimeout %>s, *fileTransferRetries* = <% .bootstrap.fileTransferRetries %>, *flakyNet* = <% .bootstrap.flakyNet %>, *extraSubstituters*, *disableWifiPowerSave* = <% .bootstrap.disableWifiPowerSave %>, *pauseOnExhaustion* = <% .bootstrap.pauseOnExhaustion %>, and *bakeIsoWorkstationStore* = <% .bootstrap.bakeIsoWorkstationStore %>).
+- *system*: Hostname (*<% .hostName %>*), *cpuVendor* (*<% .cpuVendor %>*), *grubPasswordHash* (required GRUB2 PBKDF2 superuser hash when *boot.loader = "grub"*), *timeZone*, *locale*, *gitPager* (*<% .gitPager %>*: *delta* | *comview* | *difftastic* | *diffr* | *diff-so-fancy* | *less*), Stage-1/VT + Wayland keymap (*<% .consoleKeyMapDisplay %>*; *consoleKeyMap = null* enables *console.useXkbConfig*), *inetInterface* (*<% .inetInterface %>*), *sshPort* (*<% .sshPort %>*), *sshAutoStart* (*<% .sshAutoStart %>*), *useDoas* (*<% .useDoas %>*), *isolateVmUids* (opt-in static per-VM Host UIDs *10000..19999* / *20000..20699* with *0700* state dirs and *2770* + POSIX ACL workspaces; recommended to enable early before creating VM state), and hardware radio/IPv6 toggles.
+- *i18n*: Multilingual desktop and Guest VM language support (*enable*, Host Wayland *fcitx5* *inputMethod*, 7 modular *packs* covering Asian CJK/Southeast Asian/Tibetan/South Asian, Hebrew, Arabic, and Russian fonts, UTF-8 locales, fontconfig fallbacks & Hunspell dicts, plus *extraInputMethods*).
+- *host*: Extra Host packages (*extraPackages*), *packagePatches*, and *provision* directives (*installFile*, *installConf*, *installMan*, etc.).
+- *rootfs*: Declarative root filesystem staging routes from *./rootfs* onto Host and/or selected Guest VMs.
+- *vmTemplate* / *defaultVm*: Base Guest VM template inherited by Sandbox VMs unless overridden.
+- *appVms*: Compartmentalized Wayland GUI App VMs (*guests.app-firefox*, *guests.app-libreoffice*) launched via *kikko-app*(1).
+- *vms*: Attribute set or preset of Sandbox Guest VMs (currently <% .totalVmCount %> VMs: *<% .vmRangeLabel %>*).
+
+# VALIDATING CHANGES & RESUMING BOOTSTRAP
+
+Before switching generations on an installed system, run the offline verification suite:
+
+```
+janet /etc/nixos/scripts/verify.janet
+<% .privCmd %> nixos-rebuild switch --flake /etc/nixos#workstation
+ai-vm-ctl restart-updated
+```
+
+During initial LiveUSB installation, *nix run .#install* preflight-evaluates *nixosConfigurations.workstation.config.system.build.toplevel.drvPath* in Step *[0/9]* (and again in Step *[2/9]* after hardware probing), realizes the pinned *inputs.disko* script in Step *[3a/9]* before Disko touches *storage.targetDisk*, syncs */mnt/nix/store* under a link-aware retry supervisor in Step *[7a/9]* (*--retries*, *--flaky-net*, *--cache*), and activates GRUB2/initrd 100% offline in Step *[7b/9]*. Interrupted installs resume without re-wiping *<% .targetDisk %>* (and air-gapped USB installers build via *install-iso-offline*):
+
+```
+sudo nix --experimental-features "nix-command flakes" run .#install -- --resume --flaky-net
+nix --experimental-features "nix-command flakes" build .#install-iso-offline
+```
+
+# SEE ALSO
+
+*kikko-docs*(1), *kikko*(7), *kikko-ctl*(8), *ai-vm-ctl*(8), *kikko-doctor*(8)

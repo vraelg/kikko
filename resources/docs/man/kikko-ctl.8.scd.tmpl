@@ -1,0 +1,53 @@
+kikko-ctl(8) "Kikko Workstation (<% .hostName %>)" "Kikko System Administration"
+
+# NAME
+
+kikko-ctl, kikko-ssh, kikko-sftp, kikko-lan, kikko-tmp - Kikko Workstation TUI/CLI Control Center, SSH/SFTP/LAN/tmp airlocks, and Wi-Fi controller
+
+# SYNOPSIS
+
+```
+kikko-ctl  [tui | status | ssh ... | sftp ... | lan ... | tmp ... | wg ... | wifi ... | vm ... | app ... | snapshot ... | doctor | docs]
+kikko-ssh  [status | up [--ttl <dur>] | window [<dur>] | down | toggle | reload]
+kikko-sftp [status | up [--ttl <dur>] | window [<dur>] | down | toggle | reload]
+kikko-lan  [status | window [localsend|syncthing|tcp/<port>|udp/<port>|port/<port>] [<dur>] | up <target> [--ttl <dur>] | down [target|all] | toggle [target]]
+kikko-tmp  [status | window [<dur>] | up [--ttl <dur>] | exec | down | noexec | toggle]
+```
+
+# DESCRIPTION
+
+*kikko-ctl* is Kikko's unified Janet system administration utility and monochrome *vim-preto* Terminal Control Center on *<% .hostName %>*. When invoked without arguments on an interactive TTY, *kikko-ctl* opens a keyboard-driven *fzf* dashboard displaying live *sshd.service* posture (*SSH+SFTP* vs. *SFTP-ONLY*), *nftables* *@ssh\_allowed\_ports*, chrooted SFTP dropbox (*<% .sftpChrootDir %>/upload*), Sandbox Guest VMs (*ai-vm@<name>.service*), isolated App VMs (*kikko-app-vm@<name>.service*), and *bcachefs* root snapshots (*\/.snapshots*).
+
+*kikko-ssh* (*kikko-ctl ssh*) and *kikko-sftp* (*kikko-ctl sftp*) operate Kikko's default-closed OpenSSH + *nftables* airlock via two mutually-exclusive declarative systemd units (*sshd.service* vs. *sshd-sftp.service*):
+
+. By default (*system.sshAutoStart = false* in *kikko.nix*), both *sshd.service* and *sshd-sftp.service* are stopped at boot and the *nftables* *inet filter ssh\_allowed\_ports* set is empty.
+. *kikko-ssh* (*sshd.service*, */etc/ssh/sshd\_config*) launches *sshd* permitting both *<% .adminUser %>* (interactive TTY login and non-interactive remote administration) and chrooted write-only *<% .sftpUser %>* (*internal-sftp -d /upload -P symlink,hardlink,rmdir,remove,rename,posix-rename*).
+. *kikko-sftp* (*sshd-sftp.service*, */etc/ssh/sshd\_config\_sftp*) launches *sshd* in *strict dropbox-only* mode: *AllowUsers <% .sftpUser %>* exclusively (*<% .adminUser %>* and all other accounts are rejected at OpenSSH authentication), *PermitTTY no*, *PermitUserRC no*, all forwarding disabled, and global *ChrootDirectory <% .sftpChrootDir %>* + *ForceCommand internal-sftp*.
+. Switching between *kikko-ssh* and *kikko-sftp* while active stops the conflicting unit, validates the target configuration via *sshd -t -f*, and starts the target unit (*Conflicts=sshd.service* / *Conflicts=sshd-sftp.service*).
+. *down* flushes *@ssh\_allowed\_ports* and stops both *sshd.service* and *sshd-sftp.service* immediately.
+
+# COMMANDS
+
+- *kikko-ctl* / *kikko-ctl tui*: Launch the interactive monochrome Control Center TUI.
+- *kikko-ctl status*: Print the non-interactive workstation status dashboard.
+- *kikko-ssh up [--ttl <dur>]*: Start *sshd.service* with */etc/ssh/sshd\_config* (*SSH+SFTP*) and open TCP port *<% .sshPort %>* in *@ssh\_allowed\_ports* (optionally expiring after *<dur>*, e.g. *15m*, *1h*, *300s*).
+- *kikko-sftp up [--ttl <dur>]*: Start *sshd-sftp.service* with */etc/ssh/sshd\_config\_sftp* (*SFTP-ONLY* strict dropbox; *<% .adminUser %>* SSH disabled) and open TCP port *<% .sshPort %>* in *@ssh\_allowed\_ports*.
+- *kikko-ssh window [<dur>]* / *kikko-sftp window [<dur>]*: Open a bounded *SSH+SFTP* or strict *SFTP-ONLY* window (defaults to *30m*).
+- *kikko-ssh down* / *kikko-sftp down*: Flush *@ssh\_allowed\_ports* and stop *sshd.service* and *sshd-sftp.service*.
+- *kikko-ssh toggle* / *kikko-sftp toggle*: Close the airlock if already active in that posture, or open/switch to that posture.
+- *kikko-ssh reload* / *kikko-sftp reload*: Reload */etc/nftables.conf* while preserving any active airlock posture and TTL.
+- *kikko-lan window [localsend|syncthing|tcp/<port>|udp/<port>|port/<port>] [<dur>]* / *up* / *down* / *toggle* / *status*: Open or close bidirectional LAN app ports in *@app\_tcp\_allowed\_ports* and *@app\_udp\_allowed\_ports* over *NETLINK\_NETFILTER*.
+- *kikko-tmp window [<dur>]* / *up [--ttl <dur>]* / *exec* / *down* / *noexec* / *toggle* / *status*: Temporarily remount */tmp* from *nodev,nosuid,noexec* to *nodev,nosuid,exec* via *mount*(2) (with automatic systemd timer relock when *window* / *--ttl* is supplied).
+- *kikko-ctl wg [status | up [<dns-addr>] | down]* (*kikko-wg-server-up*, *kikko-wg-server-down*): Manage Host WireGuard server NAT includes (*/etc/nftables/includes/**), direct */proc/sys/net/* forwarding sysctls, airlock-preserving *nftables* reload, and ephemeral *dnscrypt-proxy* listener drop-in.
+- *kikko-ctl wifi [status | scan | list | connect <ssid> | cli]*: Manage Host *wpa\_supplicant* wireless networks without leaking passphrases into */proc/\*/cmdline*.
+- *kikko-ctl vm <subcommand> [<vm>]*: Inspect, attach, live-checkpoint (*checkpoint*, *checkpoints*, *rollback*, *checkpoint-rm*), or control Sandbox Guest VMs (*status*, *list*, *shell*, *gui*, *start*, *stop*, *restart*).
+- *kikko-ctl app <subcommand> [<alias>]*: Inspect, launch, restart, or live-checkpoint isolated App VMs (*status*, *list*, *launch*, *shell*, *stop*, *restart*, *restart-updated*, *checkpoint*, *checkpoints*, *rollback*, *checkpoint-rm*).
+- *kikko-ctl snapshot [list | create [label] | delete <name>]*: List, create, or destroy read-only *bcachefs* snapshots in *\/.snapshots* via *BCH\_IOCTL\_SUBVOLUME\_CREATE* / *DESTROY*.
+
+# FILES
+
+- */etc/kikko/ctl.jdn*: Root-owned (*0644*) declarative JDN (Janet Data Notation) manifest verified via *fstat*(2) and parsed directly via *libjanet*'s C parser by the static-PIE *musl* *kikko-sys-cli* multicall binary.
+
+# SEE ALSO
+
+*kikko*(7), *kikko.nix*(5), *ai-vm-ctl*(8), *kikko-doctor*(8), *kikko-docs*(1)

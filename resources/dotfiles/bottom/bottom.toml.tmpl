@@ -1,0 +1,41 @@
+# Orthodox vim-preto grayscale bottom (`btm`) system monitor configuration ($XDG_CONFIG_HOME/bottom/bottom.toml)
+[flags]
+basic = false
+dot_marker = false
+group_processes = true
+mem_as_value = true
+tree = false
+enable_gpu = true
+
+[styles.cpu]
+all_entry_color = "<% .palette.white %>"
+avg_entry_color = "<% .palette.gray18 %>"
+cpu_core_colors = ["<% .palette.white %>", "<% .palette.gray21 %>", "<% .palette.gray18 %>", "<% .palette.gray15 %>", "<% .palette.gray12 %>", "<% .palette.gray09 %>"]
+
+[styles.memory]
+ram_color = "<% .palette.white %>"
+cache_color = "<% .palette.gray15 %>"
+swap_color = "<% .palette.gray11 %>"
+arc_color = "<% .palette.gray18 %>"
+gpu_colors = ["<% .palette.gray22 %>", "<% .palette.gray17 %>"]
+
+[styles.network]
+rx_color = "<% .palette.white %>"
+tx_color = "<% .palette.gray15 %>"
+rx_total_color = "<% .palette.gray21 %>"
+tx_total_color = "<% .palette.gray12 %>"
+
+[styles.tables]
+headers = { color = "<% .palette.white %>", bold = true }
+
+[styles.graphs]
+graph_color = "<% .palette.gray16 %>"
+legend_text = { color = "<% .palette.gray20 %>" }
+
+[styles.widgets]
+border_color = "<% .palette.gray06 %>"
+selected_border_color = "<% .palette.white %>"
+widget_title = { color = "<% .palette.white %>", bold = true }
+text = { color = "<% .palette.gray20 %>" }
+selected_text = { color = "<% .palette.black %>", bg_color = "<% .palette.white %>" }
+disabled_text = { color = "<% .palette.gray08 %>" }

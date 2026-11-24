@@ -1,0 +1,19 @@
+# kikko-sftp
+
+> Open or close Kikko's strict dropbox-only chrooted SFTP airlock (`/etc/ssh/sshd_config_sftp`: `AllowUsers <% .sftpUser %>` only, `PermitTTY no`, admin SSH logins/exec rejected).
+
+- Show current `sshd.service` airlock posture (`SFTP-ONLY` vs `SSH+SFTP`), `@ssh_allowed_ports`, and dropbox status:
+
+`kikko-sftp status`
+
+- Open strict chrooted write-only SFTP dropbox (`<% .sftpChrootDir %>/upload`) on TCP port `<% .sshPort %>` until manually closed:
+
+`kikko-sftp up`
+
+- Open a timed 30-minute strict SFTP-only dropbox window (auto-expires in `nftables` and stops `sshd`):
+
+`kikko-sftp window 30m`
+
+- Immediately close TCP port `<% .sshPort %>` in `nftables` and stop `sshd.service`:
+
+`kikko-sftp down`

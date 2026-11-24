@@ -1,0 +1,273 @@
+# modules/iso/default.nix
+/**
+  Self-contained Kikko LiveUSB / LiveISO NixOS module (`packages.x86_64-linux.install-iso`
+  and `packages.x86_64-linux.install-iso-offline`).
+
+  Builds a bootable BIOS + UEFI NixOS installer image pre-loaded with `bcachefs` kernel
+  and userspace tools, locked `disko`, `grub2` (`grub-mkpasswd-pbkdf2`), `kikko-install`,
+  universal `caps:backspace` XKB console keymap, all locked `flake.lock` input trees, a
+  staged `/root/kikko` + `/home/nixos/kikko` working copy of this repository, and—when
+  `kikkoIsoArgs.bakeWorkstationStore` is `true`—the complete Host + Guest VM SquashFS
+  workstation `/nix/store` closure for 100% air-gapped field installation.
+
+  # Type
+
+  ```nix
+  NixOSModule
+  ```
+
+  # Inputs
+
+  `kikkoVars`
+  : Normalized Single Source of Truth configuration set from `flake.nix`.
+
+  `kikkoIsoArgs`
+  : Attribute set providing `repoSrc`, `diskoPkg`, `kikkoInstaller`,
+    `flakeInputStorePaths`, `bakeWorkstationStore`, and `workstationSystem`.
+*/
+{ lib, pkgs, modulesPath, kikkoVars, kikkoIsoArgs, ... }:
+let
+  /**
+    Whether this ISO embeds the full pre-built Kikko Host + Guest VM workstation
+    store closure (`true` for `install-iso-offline` or when
+    `bootstrap.bakeIsoWorkstationStore = true` in `kikko.nix`).
+
+    # Type
+
+    ```nix
+    Bool
+    ```
+  */
+  bakeWorkstationStore = kikkoIsoArgs.bakeWorkstationStore or false;
+
+  /**
+    Clean Kikko repository source tree staged onto `/etc/kikko-src` and copied
+    into writable `/root/kikko` and `/home/nixos/kikko` directories at boot.
+
+    # Type
+
+    ```nix
+    Path | Derivation
+    ```
+  */
+  repoSrc = kikkoIsoArgs.repoSrc;
+
+  /**
+    Pinned `disko` CLI package from `flake.lock` (`inputs.disko.packages.${system}.disko`).
+
+    # Type
+
+    ```nix
+    Derivation
+    ```
+  */
+  diskoPkg = kikkoIsoArgs.diskoPkg;
+
+  /**
+    Pre-built `kikko-install` CLI derivation (`nix run .#install` equivalent on `$PATH`).
+
+    # Type
+
+    ```nix
+    Derivation
+    ```
+  */
+  kikkoInstaller = kikkoIsoArgs.kikkoInstaller;
+
+  /**
+    Store paths for every locked flake input in `flake.lock`, embedded into the ISO
+    SquashFS so `nix eval --offline` and `nix build --offline` never touch GitHub.
+
+    # Type
+
+    ```nix
+    [Path | Derivation]
+    ```
+  */
+  flakeInputStorePaths = kikkoIsoArgs.flakeInputStorePaths or [];
+
+  /**
+    Evaluated NixOS workstation configuration whose `toplevel` and `diskoScript`
+    closures are baked into `isoImage.storeContents` when `bakeWorkstationStore` is `true`.
+
+    # Type
+
+    ```nix
+    AttrSet | null
+    ```
+  */
+  workstationSystem = kikkoIsoArgs.workstationSystem or null;
+
+  /**
+    Lightweight top-level NixOS assembly tools included alongside the pre-baked
+    workstation closure so editing `kikko.nix` (`grubPasswordHash`, `targetDisk`,
+    `hostName`) or probing `hardware-configuration.nix` on an air-gapped target
+    re-links `initrd`, `etc`, and `toplevel` completely offline.
+
+    # Type
+
+    ```nix
+    [Derivation]
+    ```
+  */
+  offlineRebuildTools =
+    [
+      pkgs.stdenv
+      pkgs.stdenvNoCC
+      pkgs.perl
+      pkgs.cpio
+      pkgs.zstd
+      pkgs.gzip
+      pkgs.xz
+      pkgs.kmod
+      pkgs.jq
+      pkgs.gomplate
+      pkgs.squashfsTools
+      pkgs.erofs-utils
+      pkgs.scdoc
+      pkgs.lowdown
+      pkgs.janet
+      pkgs.luaPackages.fennel
+      pkgs.limine
+      pkgs.microcode-intel
+      pkgs.microcode-amd
+    ]
+    ++ lib.optional (pkgs ? sbctl) pkgs.sbctl
+    ++ lib.optional (pkgs ? makeInitrdNGTool) pkgs.makeInitrdNGTool
+    ++ lib.optional (pkgs ? switch-to-configuration-ng) pkgs.switch-to-configuration-ng;
+
+  /**
+    Additional Nix store closures embedded into the LiveISO SquashFS (`isoImage.storeContents`).
+
+    # Type
+
+    ```nix
+    [Path | Derivation]
+    ```
+  */
+  extraIsoStoreContents =
+    flakeInputStorePaths
+    ++ [
+      diskoPkg
+      kikkoInstaller
+    ]
+    ++ lib.optionals (bakeWorkstationStore && workstationSystem != null) (
+      [
+        workstationSystem.config.system.build.toplevel
+        workstationSystem.config.system.build.diskoScript
+      ]
+      ++ offlineRebuildTools
+    );
+  isoZfsHostId = ((kikkoVars.storage or {}).zfs or {}).hostId or "8425e349";
+in
+{
+  imports = [
+    "${modulesPath}/installer/cd-dvd/installation-cd-minimal.nix"
+  ];
+
+  networking = {
+    hostName = "kikko-installer";
+    hostId   = if isoZfsHostId != null && isoZfsHostId != "" then isoZfsHostId else "8425e349";
+  };
+
+  image.baseName = lib.mkForce (
+    if bakeWorkstationStore
+    then "kikko-installer-offline"
+    else "kikko-installer"
+  );
+
+  isoImage = {
+    volumeID =
+      if bakeWorkstationStore
+      then "KIKKO_OFFLINE_X86_64"
+      else "KIKKO_INSTALL_X86_64";
+    squashfsCompression = "zstd -Xcompression-level 6";
+    storeContents = extraIsoStoreContents;
+  };
+
+  # Pin LiveISO kernel to Linux 6.18 LTS (supports both out-of-tree bcachefs and OpenZFS 2.4)
+  boot.kernelPackages = pkgs.linuxPackages_6_18 or pkgs.linuxPackages_6_12;
+  boot.supportedFilesystems = {
+    bcachefs = true;
+    xfs      = true;
+    vfat     = true;
+    ext4     = true;
+    zfs      = lib.mkForce true;
+  };
+  boot.zfs.forceImportRoot = false;
+  boot.kernelModules = [ "bcachefs" ];
+
+  # Enable flakes & nix-command natively on the LiveISO
+  nix.settings.experimental-features = [ "nix-command" "flakes" ];
+
+  # Mirror Kikko's universal Spleen + CapsLock->Backspace keymap right on the LiveISO
+  time.timeZone = kikkoVars.timeZone or "America/New_York";
+  i18n.defaultLocale = kikkoVars.locale or "en_US.UTF-8";
+  services.xserver.xkb = {
+    layout  = kikkoVars.xkbLayout or "us";
+    variant = kikkoVars.xkbVariant or "";
+    options = kikkoVars.xkbOptions or "caps:backspace";
+  };
+  console = {
+    earlySetup = true;
+    useXkbConfig = (kikkoVars.consoleKeyMap or null) == null;
+    packages = [ pkgs.spleen ];
+    font = "spleen-16x32";
+  } // lib.optionalAttrs ((kikkoVars.consoleKeyMap or null) != null) {
+    keyMap = kikkoVars.consoleKeyMap;
+  };
+
+  environment.systemPackages = with pkgs; [
+    kikkoInstaller
+    diskoPkg
+    bcachefs-tools
+    grub2
+    limine
+    cryptsetup
+    nvme-cli
+    parted
+    gptfdisk
+    dosfstools
+    e2fsprogs
+    xfsprogs
+    lvm2
+    thin-provisioning-tools
+    keyutils
+    linuxquota
+    iw
+    curl
+    tmux
+    git
+    vim
+    janet
+    jq
+    rsync
+  ]
+  ++ lib.optional ((pkgs ? sbctl) && (builtins.tryEval pkgs.sbctl).success) pkgs.sbctl
+  ++ lib.optional ((pkgs ? zfs) && (builtins.tryEval pkgs.zfs).success) pkgs.zfs;
+
+  # Pristine read-only reference tree at /etc/kikko-src + writable working copies on boot
+  environment.etc."kikko-src".source = repoSrc;
+
+  system.activationScripts.kikkoStageLiveRepo = lib.stringAfter [ "users" ] ''
+    for dest in /root/kikko /home/nixos/kikko; do
+      parent="$(dirname "$dest")"
+      if [ -d "$parent" ] && [ ! -e "$dest" ]; then
+        cp -r "${repoSrc}" "$dest"
+        chmod -R u+w "$dest"
+        if [ "$dest" = "/home/nixos/kikko" ] && id -u nixos >/dev/null 2>&1; then
+          chown -R nixos:users "$dest" || true
+        fi
+      fi
+    done
+  '';
+
+  services.getty.helpLine = ''
+
+    Kikko LiveUSB Installer (${if bakeWorkstationStore then "AIR-GAPPED OFFLINE CLOSURE PRE-BAKED" else "NETWORK-RESILIENT + BCACHEFS/ZFS/XFS/EXT4 READY"}):
+      cd ~/kikko
+      grub-mkpasswd-pbkdf2   # paste hash into system.grubPasswordHash in kikko.nix (when boot.loader = "grub")
+      vim kikko.nix          # verify storage.targetDisk & system.cpuVendor${if bakeWorkstationStore then " (note: changing filesystem/loader/Kconfig requires rebuilding install-iso-offline)" else ""}
+      sudo kikko-install${if bakeWorkstationStore then " --offline" else ""}
+  '';
+}

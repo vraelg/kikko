@@ -1,0 +1,10 @@
+(local pack-path "<% .pluginPackPath %>")
+
+;; Add Nix-built lazy.nvim and nfnl to runtimepath
+(vim.opt.rtp:prepend (.. pack-path "/lazy.nvim"))
+(vim.opt.rtp:prepend (.. pack-path "/nfnl"))
+
+(require :core.options)
+(require :core.preto)
+(require :core.keymaps)
+(require :plugins.init)

@@ -1,0 +1,642 @@
+;; Minimalist diagnostic chrome (no gutter clutter, sharp single-line floating borders)
+(local (ok-tid tid) (pcall require :tiny-inline-diagnostic))
+(vim.diagnostic.config
+  {:virtual_text (if ok-tid false {:prefix "■" :spacing 2})
+   :signs {:text {vim.diagnostic.severity.ERROR "E"
+                  vim.diagnostic.severity.WARN  "W"
+                  vim.diagnostic.severity.INFO  "I"
+                  vim.diagnostic.severity.HINT  "H"}}
+   :underline true
+   :update_in_insert false
+   :severity_sort true
+   :float {:border "single" :source true}})
+
+(when ok-tid
+  (tid.setup
+    {:preset "simple"
+     :hi {:error "DiagnosticError"
+          :warn  "DiagnosticWarn"
+          :info  "DiagnosticInfo"
+          :hint  "DiagnosticHint"
+          :arrow "NonText"
+          :background "Normal"}
+     :options {:show_source true
+               :multilines {:enabled true :always_show false}}}))
+
+;; Fidget.nvim: Unobtrusive bottom-right LSP progress & notification UI
+(local (ok-fidget fidget) (pcall require :fidget))
+(when ok-fidget
+  (fidget.setup
+    {:progress {:display {:done_icon "[ok]"
+                          :progress_icon {:pattern ["-" "\\" "|" "/"] :period 1}}}
+     :notification {:window {:winblend 0
+                             :border "single"
+                             :normal_hl "NormalFloat"}}}))
+
+;; Goto-Preview: Stackable single-border floating LSP preview windows
+(local (ok-gp goto-preview) (pcall require :goto-preview))
+(when ok-gp
+  (goto-preview.setup
+    {:width 100
+     :height 20
+     :border ["┌" "─" "┐" "│" "┘" "─" "└" "│"]
+     :default_mappings false
+     :resizing_mappings false
+     :stack_floating_preview_windows true
+     :preview_window_title {:enable true :position "left"}}))
+
+;; Nvim-Lightbulb: Strict monochrome ASCII [!] code-action indicator
+(local (ok-lb lightbulb) (pcall require :nvim-lightbulb))
+(when ok-lb
+  (lightbulb.setup
+    {:autocmd {:enabled true :updatetime 150}
+     :sign {:enabled true :text "[!]" :hl "LightBulbSign"}
+     :virtual_text {:enabled false}}))
+
+;; Actions-Preview.nvim: Live unified diff preview for LSP code actions
+(local (ok-ap actions-preview) (pcall require :actions-preview))
+(when ok-ap
+  (actions-preview.setup
+    {:diff {:ctxlen 3}
+     :backend ["nui" "builtin"]}))
+
+;; Inc-Rename.nvim: Live incremental multi-occurrence LSP symbol renaming
+(local (ok-ir inc-rename) (pcall require :inc_rename))
+(when ok-ir
+  (inc-rename.setup {:cmd_name "IncRename"}))
+
+;; Symbol-Usage.nvim: Virtual-text CodeLens-style reference, definition & implementation counts
+(local (ok-su symbol-usage) (pcall require :symbol-usage))
+(when ok-su
+  (local SymbolKind vim.lsp.protocol.SymbolKind)
+  (symbol-usage.setup
+    {:hl {:link "SymbolUsageText"}
+     :kinds [SymbolKind.Function
+             SymbolKind.Method
+             SymbolKind.Struct
+             SymbolKind.Class
+             SymbolKind.Interface
+             SymbolKind.Enum
+             SymbolKind.Constant]
+     :vt_position "end_of_line"
+     :request_pending_text "..."
+     :references {:enabled true :include_declaration false}
+     :definition {:enabled true}
+     :implementation {:enabled true}
+     :text_format (fn [symbol]
+                    (local parts {})
+                    (when symbol.references
+                      (local n symbol.references)
+                      (table.insert parts (.. (tostring n) (if (= n 1) " ref" " refs"))))
+                    (when (and symbol.definition (> symbol.definition 0))
+                      (table.insert parts (.. (tostring symbol.definition) " def")))
+                    (when (and symbol.implementation (> symbol.implementation 0))
+                      (local n symbol.implementation)
+                      (table.insert parts (.. (tostring n) (if (= n 1) " impl" " impls"))))
+                    (if (> (length parts) 0)
+                        (.. "{" (table.concat parts " | ") "}")
+                        ""))}))
+
+;; Namu.nvim: Fuzzy LSP/Treesitter symbol navigator with live buffer preview
+(local (ok-namu namu) (pcall require :namu))
+(when ok-namu
+  (namu.setup
+    {:namu_symbols {:enable true
+                    :options {:movement {:next ["<C-n>" "<Down>"]
+                                         :previous ["<C-p>" "<Up>"]
+                                         :close ["<Esc>" "<C-c>"]}
+                              :display {:mode "icon" :format "tree_guides"}
+                              :kindIcons {:File "[fl]" :Module "[md]" :Namespace "[ns]"
+                                          :Package "[pk]" :Class "[cl]" :Method "[mt]"
+                                          :Property "[pr]" :Field "[fd]" :Constructor "[ct]"
+                                          :Enum "[en]" :Interface "[if]" :Function "[fn]"
+                                          :Variable "[vr]" :Constant "[cn]" :String "[st]"
+                                          :Number "[nm]" :Boolean "[bl]" :Array "[ar]"
+                                          :Object "[ob]" :Key "[ky]" :Null "[nl]"
+                                          :EnumMember "[em]" :Struct "[st]" :Event "[ev]"
+                                          :Operator "[op]" :TypeParameter "[tp]"}}}
+     :ui_select {:enable true}}))
+
+<%- if .lsp.enable %>
+(local (ok-blink blink) (pcall require :blink.cmp))
+(local capabilities (if ok-blink
+                        (blink.get_lsp_capabilities)
+                        (vim.lsp.protocol.make_client_capabilities)))
+
+(local codelens-augroup (vim.api.nvim_create_augroup "KikkoLspCodeLens" {:clear true}))
+
+(vim.api.nvim_create_autocmd "LspAttach"
+  {:callback (fn [ev]
+               (local opts {:buffer ev.buf :silent true})
+               (local client (vim.lsp.get_client_by_id ev.data.client_id))
+
+               ;; Core LSP navigation & hover
+               (vim.keymap.set :n "gd" vim.lsp.buf.definition opts)
+               (vim.keymap.set :n "gD" vim.lsp.buf.declaration opts)
+               (vim.keymap.set :n "gr" vim.lsp.buf.references opts)
+               (vim.keymap.set :n "gi" vim.lsp.buf.implementation opts)
+               (vim.keymap.set :n "gy" vim.lsp.buf.type_definition opts)
+               (vim.keymap.set :n "K"  (fn [] (vim.lsp.buf.hover {:border "single"})) opts)
+               (vim.keymap.set :n "<leader>lf" (fn [] (vim.lsp.buf.format {:async true})) opts)
+               (vim.keymap.set :n "[d" (fn [] (vim.diagnostic.jump {:count -1 :float true})) opts)
+               (vim.keymap.set :n "]d" (fn [] (vim.diagnostic.jump {:count 1 :float true})) opts)
+
+               ;; Rename: prefer inc-rename.nvim live preview when available
+               (if ok-ir
+                   (vim.keymap.set :n "<leader>rn"
+                     (fn [] (.. ":IncRename " (vim.fn.expand "<cword>")))
+                     {:buffer ev.buf :expr true :desc "LSP: Incremental rename"})
+                   (vim.keymap.set :n "<leader>rn" vim.lsp.buf.rename opts))
+
+               ;; Code Action: prefer actions-preview.nvim diff preview when available
+               (if ok-ap
+                   (vim.keymap.set [:n :v] "<leader>ca" actions-preview.code_actions opts)
+                   (vim.keymap.set [:n :v] "<leader>ca" vim.lsp.buf.code_action opts))
+
+               ;; Native LSP CodeLens auto-refresh & execution (<leader>cl / <leader>cL)
+               (when (and client (client:supports_method "textDocument/codeLens"))
+                 (pcall vim.lsp.codelens.refresh {:bufnr ev.buf})
+                 (vim.api.nvim_create_autocmd ["BufEnter" "CursorHold" "InsertLeave"]
+                   {:group codelens-augroup
+                    :buffer ev.buf
+                    :callback (fn [] (pcall vim.lsp.codelens.refresh {:bufnr ev.buf}))})
+                 (vim.keymap.set :n "<leader>cl" vim.lsp.codelens.run
+                   {:buffer ev.buf :silent true :desc "LSP: Run CodeLens action"})
+                 (vim.keymap.set :n "<leader>cL" (fn [] (vim.lsp.codelens.refresh {:bufnr ev.buf}))
+                   {:buffer ev.buf :silent true :desc "LSP: Refresh CodeLens"}))
+
+               ;; Native LSP Inlay Hints (<leader>ih to toggle)
+               (when (and client vim.lsp.inlay_hint (client:supports_method "textDocument/inlayHint"))
+                 (pcall vim.lsp.inlay_hint.enable true {:bufnr ev.buf})
+                 (vim.keymap.set :n "<leader>ih"
+                   (fn []
+                     (local enabled (vim.lsp.inlay_hint.is_enabled {:bufnr ev.buf}))
+                     (vim.lsp.inlay_hint.enable (not enabled) {:bufnr ev.buf}))
+                   {:buffer ev.buf :silent true :desc "LSP: Toggle inlay hints"})))})
+
+(fn server-cmd-available? [name merged]
+  (if vim.g.kikko_lsp_force_register
+      true
+      (let [explicit-cmd (. merged :cmd)
+            resolved-cmd (if (and (= (type explicit-cmd) "table") (> (length explicit-cmd) 0))
+                             explicit-cmd
+                             (if (and vim.lsp vim.lsp.config (. vim.lsp.config name))
+                                 (. (. vim.lsp.config name) :cmd)
+                                 nil))]
+        (if (and (= (type resolved-cmd) "table")
+                 (= (type (. resolved-cmd 1)) "string"))
+            (= (vim.fn.executable (. resolved-cmd 1)) 1)
+            true))))
+
+(fn setup-server [name cfg]
+  (local merged (vim.tbl_deep_extend "force" {:capabilities capabilities} (or cfg {})))
+  (when (server-cmd-available? name merged)
+    (tset vim.lsp.config name merged)
+    (vim.lsp.enable [name])))
+
+<%- if and .languages.ada .lsp.servers.ada %>
+;; Ada / SPARK (ada_language_server)
+(setup-server :als {:cmd ["ada_language_server"] :filetypes ["ada"]})
+<%- end %>
+
+<%- if and .languages.asm .lsp.servers.asm %>
+;; Assembly: NASM / YASM / GAS / Go-ASM (asm-lsp)
+(setup-server :asm_lsp
+  {:cmd ["asm-lsp"]
+   :filetypes ["asm" "nasm" "vasm" "s" "S"]})
+<%- end %>
+
+<%- if or (and .languages.c .lsp.servers.c (eq .lsp.providers.c "clangd")) (and .languages.cpp .lsp.servers.cpp (eq .lsp.providers.cpp "clangd")) (and .languages.objc .lsp.servers.objc (eq .lsp.providers.c "clangd")) (and .languages.carp .lsp.servers.carp (eq .lsp.providers.c "clangd")) (and .languages.jank .lsp.servers.jank (eq .lsp.providers.cpp "clangd")) %>
+;; 0a. C / C++ / Objective-C / Objective-C++ / Carp & Jank C/C++ FFI (clangd)
+(setup-server :clangd
+  {:cmd ["clangd" "--background-index" "--clang-tidy" "--header-insertion=iwyu"]
+   :filetypes [<%- if or (and .languages.c .lsp.servers.c (eq .lsp.providers.c "clangd")) (and .languages.carp .lsp.servers.carp (eq .lsp.providers.c "clangd")) %> "c"<%- end %><%- if or (and .languages.cpp .lsp.servers.cpp (eq .lsp.providers.cpp "clangd")) (and .languages.jank .lsp.servers.jank (eq .lsp.providers.cpp "clangd")) %> "cpp" "cuda" "proto"<%- end %><%- if and .languages.objc .lsp.servers.objc (eq .lsp.providers.c "clangd") %> "objc" "objcpp"<%- end %>]})
+<%- end %>
+
+<%- if or (and .languages.c .lsp.servers.c (eq .lsp.providers.c "ccls")) (and .languages.cpp .lsp.servers.cpp (eq .lsp.providers.cpp "ccls")) (and .languages.objc .lsp.servers.objc (eq .lsp.providers.c "ccls")) (and .languages.carp .lsp.servers.carp (eq .lsp.providers.c "ccls")) (and .languages.jank .lsp.servers.jank (eq .lsp.providers.cpp "ccls")) %>
+;; 0b. C / C++ / Objective-C (ccls)
+(setup-server :ccls
+  {:cmd ["ccls"]
+   :filetypes [<%- if or (and .languages.c .lsp.servers.c (eq .lsp.providers.c "ccls")) (and .languages.carp .lsp.servers.carp (eq .lsp.providers.c "ccls")) %> "c"<%- end %><%- if or (and .languages.cpp .lsp.servers.cpp (eq .lsp.providers.cpp "ccls")) (and .languages.jank .lsp.servers.jank (eq .lsp.providers.cpp "ccls")) %> "cpp" "cuda"<%- end %><%- if and .languages.objc .lsp.servers.objc (eq .lsp.providers.c "ccls") %> "objc" "objcpp"<%- end %>]})
+<%- end %>
+
+<%- if and .languages.chicken .lsp.servers.chicken %>
+;; 1. Chicken Scheme (scheme-langserver or chicken-lsp-server when installed; Conjure REPL otherwise)
+(if (= (vim.fn.executable "chicken-lsp-server") 1)
+    (setup-server :scheme_langserver
+      {:cmd ["chicken-lsp-server"]
+       :filetypes ["scheme" "chicken"]})
+    (setup-server :scheme_langserver
+      {:cmd ["scheme-langserver"]
+       :filetypes ["scheme" "chicken"]}))
+<%- end %>
+
+<%- if or (and .languages.clojure .lsp.servers.clojure) (and .languages.clojurescript .lsp.servers.clojurescript) (and .languages.carp .lsp.servers.carp) (and .languages.clojuredart .lsp.servers.clojuredart) (and .languages.jank .lsp.servers.jank) (and .languages.jolt .lsp.servers.jolt) (and .languages.letgo .lsp.servers.letgo) %>
+<%- if eq .lsp.providers.clojure "clojure-lsp" %>
+;; 2. Clojure, ClojureScript & Clojure Dialects (clojure-lsp)
+(setup-server :clojure_lsp
+  {:cmd ["clojure-lsp"]
+   :filetypes ["clojure" "edn" "clojurescript"]})
+<%- else %>
+;; 2. Clojure, ClojureScript & Clojure Dialects including let-go (abogoyavlensky/clj-pulse)
+(setup-server :clj_pulse
+  {:cmd ["clj-pulse"]
+   :filetypes ["clojure" "edn" "clojurescript"]
+   :root_markers ["deps.edn" "project.clj" "shadow-cljs.edn" "bb.edn" "lgx.edn" ".git"]})
+(vim.api.nvim_create_autocmd "BufReadCmd"
+  {:pattern ["jar:*" "*/jar:*"]
+   :callback (fn [args]
+               (local uri (args.file:match "jar:.*"))
+               (local client (. (vim.lsp.get_clients {:name "clj_pulse"}) 1))
+               (when (and uri client)
+                 (local res (client:request_sync "clojure/dependencyContents" {:uri uri} 5000))
+                 (when (and res (not res.err) (= (type res.result) "string"))
+                   (tset (. vim.bo args.buf) :modifiable true)
+                   (vim.api.nvim_buf_set_lines args.buf 0 -1 false (vim.split res.result "\n"))
+                   (tset (. vim.bo args.buf) :filetype "clojure")
+                   (tset (. vim.bo args.buf) :buftype "nofile")
+                   (tset (. vim.bo args.buf) :modifiable false)
+                   (tset (. vim.bo args.buf) :modified false))))})
+<%- end %>
+<%- end %>
+
+<%- if and .languages.csharp .lsp.servers.csharp %>
+<%- if eq .lsp.providers.csharp "omnisharp" %>
+;; C# (OmniSharp)
+(setup-server :omnisharp {:cmd ["OmniSharp" "-lsp"] :filetypes ["cs"]})
+<%- else if eq .lsp.providers.csharp "roslyn" %>
+;; C# (Roslyn Language Server — sends `solution/open` / `project/open` on init)
+(let [roslyn-log-dir (vim.fs.joinpath (vim.fn.stdpath "cache") "roslyn-ls")]
+  (pcall vim.fn.mkdir roslyn-log-dir "p")
+  (setup-server :roslyn_ls
+    {:cmd ["Microsoft.CodeAnalysis.LanguageServer" "--stdio" "--logLevel" "Warning" "--extensionLogDirectory" roslyn-log-dir]
+     :filetypes ["cs"]
+     :root_markers [".sln" ".slnx" ".csproj" ".git"]
+     :on_init (fn [client]
+                (local dir (or client.root_dir (vim.fn.getcwd)))
+                (local sln (. (vim.fs.find (fn [n] (or (not= (n:match "%.sln$") nil) (not= (n:match "%.slnx$") nil))) {:path dir :upward true :limit 1}) 1))
+                (if sln
+                    (client:notify "solution/open" {:solution (vim.uri_from_fname sln)})
+                    (let [proj (. (vim.fs.find (fn [n] (not= (n:match "%.csproj$") nil)) {:path dir :upward true :limit 1}) 1)]
+                      (when proj
+                        (client:notify "project/open" {:projects [(vim.uri_from_fname proj)]})))))}))
+<%- else %>
+;; C# (csharp-ls)
+(setup-server :csharp_ls {:cmd ["csharp-ls"] :filetypes ["cs"]})
+<%- end %>
+<%- end %>
+
+<%- if and (or .languages.javascript .languages.html) .lsp.servers.css %>
+;; 3. CSS
+(setup-server :cssls {})
+<%- end %>
+
+<%- if and .languages.d .lsp.servers.d %>
+;; D (serve-d + DCD)
+(setup-server :serve_d {:cmd ["serve-d"] :filetypes ["d"]})
+<%- end %>
+
+<%- if or (and .languages.dart .lsp.servers.dart) (and .languages.clojuredart .lsp.servers.clojuredart) %>
+;; Dart + Flutter + ClojureDart (dart language-server)
+(setup-server :dartls
+  {:cmd ["dart" "language-server" "--protocol=lsp"]
+   :filetypes ["dart"]
+   :init_options {:closingLabels true
+                  :flutterOutline true
+                  :onlyAnalyzeProjectsWithOpenFiles true
+                  :outline true
+                  :suggestFromUnimportedLibraries true}
+   :settings {:dart {:completeFunctionCalls true
+                     :showTodos true}}})
+<%- end %>
+
+<%- if and .languages.elixir .lsp.servers.elixir %>
+<%- if eq .lsp.providers.elixir "expert" %>
+;; 4. Elixir (Official Expert LSP)
+(setup-server :expert
+  {:cmd ["expert" "--stdio"]
+   :filetypes ["elixir" "eelixir" "heex" "surface"]
+   :root_markers ["mix.exs" ".git"]})
+<%- else %>
+;; 4. Elixir (elixir-ls)
+(setup-server :elixirls {:cmd ["elixir-ls"] :filetypes ["elixir" "eelixir" "heex" "surface"]})
+<%- end %>
+<%- end %>
+
+<%- if and .languages.elm .lsp.servers.elm %>
+;; 5. Elm
+(setup-server :elmls {})
+<%- end %>
+
+<%- if and .languages.erlang .lsp.servers.erlang %>
+;; 6. Erlang (Erlang Language Platform — `elp`)
+(setup-server :elp
+  {:cmd ["elp" "server"]
+   :filetypes ["erlang"]
+   :root_markers ["rebar.config" "erlang.mk" ".git"]})
+<%- end %>
+
+<%- if and .languages.fennel .lsp.servers.fennel %>
+;; 7. Fennel
+(setup-server :fennel_ls {:cmd ["fennel-ls"] :filetypes ["fennel"]})
+<%- end %>
+
+<%- if and .languages.fsharp .lsp.servers.fsharp %>
+;; F# + Fable (FsAutoComplete)
+(setup-server :fsautocomplete
+  {:cmd ["fsautocomplete" "--adaptive-lsp-server-enabled"]
+   :filetypes ["fsharp"]})
+<%- end %>
+
+<%- if and .languages.gleam .lsp.servers.gleam %>
+;; 8. Gleam
+(setup-server :gleam {:cmd ["gleam" "lsp"] :filetypes ["gleam"]})
+<%- end %>
+
+<%- if and .languages.go .lsp.servers.go %>
+;; 9. Go
+(setup-server :gopls
+  {:settings {:gopls {:staticcheck true
+                      :gofumpt true
+                      :codelenses {:generate true
+                                   :gc_details true
+                                   :regenerate_cgo true
+                                   :run_govulncheck true
+                                   :test true
+                                   :tidy true
+                                   :upgrade_dependency true}
+                      :hints {:assignVariableTypes true
+                              :compositeLiteralFields true
+                              :compositeLiteralTypes true
+                              :constantValues true
+                              :functionTypeParameters true
+                              :parameterNames true
+                              :rangeVariableTypes true}}}})
+<%- end %>
+
+<%- if and .languages.guile .lsp.servers.guile %>
+;; GNU Guile Scheme (guile-lsp-server)
+(setup-server :guile_ls
+  {:cmd ["guile-lsp-server"]
+   :filetypes ["scheme.guile" "guile" "scheme"]})
+<%- end %>
+
+<%- if and .languages.haskell .lsp.servers.haskell %>
+;; 10. Haskell
+(setup-server :hls {:filetypes ["haskell" "lhaskell" "cabal"]})
+<%- end %>
+
+<%- if and .languages.haxe .lsp.servers.haxe %>
+;; Haxe (haxe-language-server)
+(setup-server :haxe_language_server
+  {:cmd ["haxe-language-server"]
+   :filetypes ["haxe"]
+   :root_markers ["build.hxml" "haxe_libraries" ".git"]
+   :init_options {:displayArguments ["build.hxml"]}})
+<%- end %>
+
+<%- if and .languages.html .lsp.servers.html %>
+<%- if eq .lsp.providers.html "superhtml" %>
+;; HTML5 (SuperHTML) / Tailwind CSS / Emmet
+(setup-server :superhtml {:cmd ["superhtml" "lsp"] :filetypes ["html" "superhtml"]})
+<%- else %>
+;; HTML5 (vscode-html-language-server) / Tailwind CSS / Emmet
+(setup-server :html {:cmd ["vscode-html-language-server" "--stdio"]})
+<%- end %>
+(setup-server :tailwindcss {:cmd ["tailwindcss-language-server" "--stdio"]})
+(setup-server :emmet_language_server {:cmd ["emmet-language-server" "--stdio"]})
+<%- end %>
+
+<%- if and .languages.hyprland .lsp.servers.hyprland %>
+;; Hyprland Config (hyprls) & QuickShell / Qt6 QML (qmlls)
+(setup-server :hyprls
+  {:cmd ["hyprls"]
+   :filetypes ["hyprlang"]})
+(setup-server :qmlls
+  {:cmd ["qmlls" "-E"]
+   :filetypes ["qml" "qmljs"]})
+<%- end %>
+
+<%- if and .languages.janet .lsp.servers.janet %>
+;; Janet (janet-lsp)
+(setup-server :janet_lsp
+  {:cmd ["janet-lsp" "--stdio"]
+   :filetypes ["janet"]
+   :root_markers ["project.janet" ".git"]})
+<%- end %>
+
+<%- if or (and .languages.java .lsp.servers.java) (and .languages.mandrel .lsp.servers.mandrel) %>
+;; 11. Java & Mandrel GraalVM (jdtls)
+(setup-server :jdtls {:cmd ["jdtls"] :filetypes ["java"]})
+<%- end %>
+
+<%- if or (and .languages.javascript .lsp.servers.javascript) (and .languages.clojurescript .lsp.servers.clojurescript) (and .languages.fsharp .lsp.servers.fsharp) (and .languages.rescript .lsp.servers.rescript) %>
+<%- if eq .lsp.providers.javascript "vtsls" %>
+;; 12. JavaScript / TypeScript (vtsls + Biome)
+(setup-server :vtsls
+  {:cmd ["vtsls" "--stdio"]
+   :filetypes ["javascript" "javascriptreact" "typescript" "typescriptreact"]
+   :root_markers ["tsconfig.json" "jsconfig.json" "package.json" ".git"]})
+<%- else if eq .lsp.providers.javascript "tsgo" %>
+;; 12. JavaScript / TypeScript (Microsoft TypeScript-Go `tsgo` + Biome)
+(setup-server :tsgo
+  {:cmd ["tsgo" "--lsp" "--stdio"]
+   :filetypes ["javascript" "javascriptreact" "typescript" "typescriptreact"]
+   :root_markers ["tsconfig.json" "jsconfig.json" "package.json" ".git"]})
+<%- else %>
+;; 12. JavaScript / TypeScript (typescript-language-server + Biome)
+(setup-server :ts_ls
+  {:settings {:typescript {:inlayHints {:includeInlayParameterNameHints "literals"
+                                        :includeInlayFunctionLikeReturnTypeHints true
+                                        :includeInlayVariableTypeHints true}}
+              :javascript {:inlayHints {:includeInlayParameterNameHints "literals"
+                                        :includeInlayFunctionLikeReturnTypeHints true}}}})
+<%- end %>
+(setup-server :biome {})
+<%- end %>
+
+<%- if and .languages.julia .lsp.servers.julia %>
+;; Julia (LanguageServer.jl — enabled once installed in ~/.julia or JULIA_LSP_ENABLE=1)
+(when (or vim.g.kikko_lsp_force_register
+          (= vim.env.JULIA_LSP_ENABLE "1")
+          (= (vim.fn.isdirectory (vim.fn.expand "~/.julia/environments/nvim-lspconfig")) 1)
+          (not= (vim.fn.glob (vim.fn.expand "~/.julia/packages/LanguageServer/*")) ""))
+  (setup-server :julials {:filetypes ["julia"]}))
+<%- end %>
+
+<%- if and .languages.lua .lsp.servers.lua %>
+<%- if eq .lsp.providers.lua "emmylua-ls" %>
+;; 13. Lua (EmmyLua Rust LSP)
+(setup-server :emmylua_ls
+  {:cmd ["emmylua_ls"]
+   :filetypes ["lua"]
+   :root_markers [".luarc.json" ".emmyrc.json" ".git"]})
+<%- else %>
+;; 13. Lua (lua-language-server; Supports Lua 5.5 and LuaJIT)
+(setup-server :lua_ls
+  {:settings {:Lua {:runtime {:version "Lua 5.5"
+                              :special {:include "require"}}
+                    :codeLens {:enable true}
+                    :hint {:enable true :setType true}
+                    :diagnostics {:globals ["vim" "jit"]}
+                    :workspace {:checkThirdParty false}
+                    :telemetry {:enable false}}}})
+<%- end %>
+<%- end %>
+
+<%- if and .languages.nim .lsp.servers.nim %>
+<%- if eq .lsp.providers.nim "nimlsp" %>
+;; Nim (nimlsp)
+(setup-server :nimls {:cmd ["nimlsp"] :filetypes ["nim"]})
+<%- else %>
+;; Nim (nimlangserver)
+(setup-server :nim_langserver {:cmd ["nimlangserver"] :filetypes ["nim"]})
+<%- end %>
+<%- end %>
+
+<%- if or (and .languages.ocaml .lsp.servers.ocaml) (and .languages.reason .lsp.servers.reason) %>
+;; 14 & 17. OCaml & ReasonML
+(setup-server :ocamllsp
+  {:cmd ["ocamllsp"]
+   :filetypes [<%- if and .languages.ocaml .lsp.servers.ocaml %>"ocaml" "ocaml.menhir" "ocaml.interface" "ocaml.ocamllex" "dune"<%- end %><%- if and .languages.reason .lsp.servers.reason %> "reason"<%- end %>]})
+<%- end %>
+
+<%- if and .languages.perl .lsp.servers.perl %>
+<%- if eq .lsp.providers.perl "perlnavigator" %>
+;; 15. Perl (PerlNavigator)
+(setup-server :perlnavigator {:cmd ["perlnavigator" "--stdio"] :filetypes ["perl"]})
+<%- else if eq .lsp.providers.perl "perl-languageserver" %>
+;; 15. Perl (Perl::LanguageServer)
+(setup-server :perlls
+  {:cmd ["perlls"]
+   :filetypes ["perl"]
+   :root_markers ["cpanfile" "Makefile.PL" "Build.PL" ".git"]})
+<%- else %>
+;; 15. Perl (PLS)
+(setup-server :perlpls {:cmd ["pls"] :filetypes ["perl"]})
+<%- end %>
+<%- end %>
+
+<%- if and .languages.php .lsp.servers.php %>
+<%- if eq .lsp.providers.php "intelephense" %>
+;; PHP 8.4 (Intelephense)
+(setup-server :intelephense {:cmd ["intelephense" "--stdio"] :filetypes ["php"]})
+<%- else %>
+;; PHP 8.4 (Phpactor)
+(setup-server :phpactor {:cmd ["phpactor" "language-server"] :filetypes ["php"]})
+<%- end %>
+<%- end %>
+
+<%- if and .languages.python .lsp.servers.python %>
+<%- if eq .lsp.providers.python "basedpyright" %>
+;; 16. Python (BasedPyright + Ruff)
+(setup-server :basedpyright {:cmd ["basedpyright-langserver" "--stdio"] :filetypes ["python"]})
+<%- else if eq .lsp.providers.python "ty" %>
+;; 16. Python (Astral ty + Ruff)
+(setup-server :ty {:cmd ["ty" "server"] :filetypes ["python"] :root_markers ["pyproject.toml" "uv.lock" ".git"]})
+<%- else if eq .lsp.providers.python "pyrefly" %>
+;; 16. Python (Meta Pyrefly + Ruff)
+(setup-server :pyrefly {:cmd ["pyrefly" "lsp"] :filetypes ["python"] :root_markers ["pyproject.toml" "pyrefly.toml" ".git"]})
+<%- else if eq .lsp.providers.python "zuban" %>
+;; 16. Python (Zuban + Ruff)
+(setup-server :zuban {:cmd ["zuban" "server"] :filetypes ["python"] :root_markers ["pyproject.toml" "mypy.ini" ".git"]})
+<%- else if eq .lsp.providers.python "pylsp" %>
+;; 16. Python (python-lsp-server + Ruff)
+(setup-server :pylsp {:cmd ["pylsp"] :filetypes ["python"]})
+<%- else if eq .lsp.providers.python "jedi" %>
+;; 16. Python (jedi-language-server + Ruff)
+(setup-server :jedi_language_server {:cmd ["jedi-language-server"] :filetypes ["python"]})
+<%- else %>
+;; 16. Python (Pyright + Ruff)
+(setup-server :pyright {})
+<%- end %>
+(setup-server :ruff {})
+<%- end %>
+
+<%- if and .languages.rescript .lsp.servers.rescript %>
+;; ReScript (rescript-language-server)
+(setup-server :rescriptls
+  {:cmd ["rescript-language-server" "--stdio"]
+   :filetypes ["rescript"]
+   :root_markers ["rescript.json" "bsconfig.json" ".git"]})
+<%- end %>
+
+<%- if and .languages.ruby .lsp.servers.ruby %>
+<%- if eq .lsp.providers.ruby "solargraph" %>
+;; 18. Ruby (Solargraph)
+(setup-server :solargraph {:cmd ["solargraph" "stdio"] :filetypes ["ruby" "eruby"]})
+<%- else %>
+;; 18. Ruby (ruby-lsp)
+(setup-server :ruby_lsp {:cmd ["ruby-lsp"] :filetypes ["ruby" "eruby"]})
+<%- end %>
+<%- end %>
+
+<%- if and .languages.rust .lsp.servers.rust %>
+;; 19. Rust
+(setup-server :rust_analyzer
+  {:settings {:rust-analyzer {:check {:command "clippy"}
+                              :lens {:enable true
+                                     :references {:adt {:enable true}
+                                                  :enumVariant {:enable true}
+                                                  :method {:enable true}
+                                                  :trait {:enable true}}
+                                     :implementations {:enable true}
+                                     :run {:enable true}}
+                              :inlayHints {:bindingModeHints {:enable true}
+                                           :closureReturnTypeHints {:enable "with_block"}
+                                           :lifetimeElisionHints {:enable "skip_trivial"}}}}})
+<%- end %>
+
+<%- if and .languages.sbcl .lsp.servers.sbcl %>
+;; 20. SBCL / Common Lisp (cl-lsp via Nix or `ros install cxxxr/cl-lsp`; Conjure REPL otherwise)
+(setup-server :cl_lsp
+  {:cmd ["cl-lsp"]
+   :filetypes ["lisp"]
+   :root_markers [".git"]})
+<%- end %>
+
+<%- if and .languages.scala .lsp.servers.scala %>
+;; Scala 3 (Metals)
+(setup-server :metals
+  {:cmd ["metals"]
+   :filetypes ["scala" "sbt"]
+   :settings {:metals {:showImplicitArguments true
+                       :showImplicitConversionsAndClasses true
+                       :showInferredType true
+                       :superMethodLensesEnabled true}}})
+<%- end %>
+
+<%- if and .languages.sml .lsp.servers.sml %>
+;; 21. Standard ML (smlnj, polyml, lunarml, mlton via Millet + compiler wrappers)
+(setup-server :millet
+  {:cmd ["millet-ls"]
+   :filetypes ["sml" "mlb"]})
+<%- end %>
+
+<%- if or (and .languages.swift .lsp.servers.swift) (and .languages.objc .lsp.servers.objc) %>
+;; Swift & Objective-C / Objective-C++ (sourcekit-lsp)
+(setup-server :sourcekit
+  {:cmd ["sourcekit-lsp"]
+   :filetypes [<%- if and .languages.swift .lsp.servers.swift %>"swift"<%- end %><%- if and .languages.objc .lsp.servers.objc %> "objc" "objcpp"<%- end %>]})
+<%- end %>
+
+<%- if and .languages.v .lsp.servers.v %>
+;; V (v-analyzer)
+(setup-server :v_analyzer
+  {:cmd ["v-analyzer"]
+   :filetypes ["v" "vsh" "vv"]})
+<%- end %>
+
+<%- if and .languages.zig .lsp.servers.zig %>
+;; 22. Zig
+(setup-server :zls
+  {:settings {:zls {:enable_inlay_hints true
+                    :inlay_hints_show_builtin true
+                    :inlay_hints_exclude_single_argument true}}})
+<%- end %>
+
+;; Typst (tinymist — unconditionally installed alongside typst on Sandbox Guest VMs)
+(setup-server :tinymist
+  {:cmd ["tinymist"]
+   :filetypes ["typst"]})
+<%- end %>

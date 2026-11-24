@@ -1,0 +1,690 @@
+{
+  description = "Kikko NixOS Workstation: bcachefs on LUKS2, Hjem + Gomplate + nfnl Fennel Neovim + Steel Helix, Ante/Herdr/kwt AI Workflows, and vim-preto Grayscale Hyprland Desktop";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    disko = {
+      url = "github:nix-community/disko";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    hjem = {
+      url = "github:feel-co/hjem";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    herdr-src = {
+      url = "github:herdrdev/herdr";
+      flake = false;
+    };
+    ante-dist = {
+      url = "https://github.com/AntigmaLabs/ante/releases/download/v0.3.5/ante-v0.3.5-linux-x86_64-musl.tar.gz";
+      flake = false;
+    };
+    kwt-dist = {
+      url = "https://github.com/kenn-io/kwt/releases/download/v0.7.0/kwt_0.7.0_linux_amd64.tar.gz";
+      flake = false;
+    };
+    smart-splits-backend-tmux = {
+      url = "github:smart-splits-nvim/backend-tmux";
+      flake = false;
+    };
+    smart-splits-backend-zellij-lua = {
+      url = "github:smart-splits-nvim/backend-zellij-lua";
+      flake = false;
+    };
+    # Helix (Steel Scheme branch), Steel runtime, plugins & Janet nREPL/LSP tooling
+    helix-steel-src = {
+      url = "github:mattwparas/helix/steel-event-system";
+      flake = false;
+    };
+    steel-src = {
+      # Pinned to the exact `steel-core` commit in `helix-steel-src/Cargo.lock` & `scooter.hx/Cargo.lock`
+      # so `hx` and all Rust cdylib plugins (`steel_nrepl`, `helix_file_watcher`, `scooter_hx`) share an identical ABI.
+      url = "github:mattwparas/steel/24cd21598c091fb88bc10a6375a1ded25e677c37";
+      flake = false;
+    };
+    hx-plugin-nrepl = {
+      url = "github:waddie/nrepl.hx";
+      flake = false;
+    };
+    hx-plugin-paredit = {
+      url = "github:waddie/paredit.hx";
+      flake = false;
+    };
+    nrepl-janet-src = {
+      url = "github:waddie/nrepl-janet";
+      flake = false;
+    };
+    janet-spork-src = {
+      url = "github:janet-lang/spork";
+      flake = false;
+    };
+    janet-cmd-src = {
+      url = "github:CFiggers/cmd/b0a34d6e854578bd672d43303e80b9777af08b42";
+      flake = false;
+    };
+    janet-lsp-src = {
+      url = "github:CFiggers/janet-lsp";
+      flake = false;
+    };
+    hx-plugin-smith = {
+      url = "github:kn66/smith.hx";
+      flake = false;
+    };
+    hx-plugin-vim = {
+      url = "github:mattwparas/vim.hx";
+      flake = false;
+    };
+    hx-plugin-file-watcher = {
+      url = "github:mattwparas/helix-file-watcher";
+      flake = false;
+    };
+    hx-plugin-grove = {
+      url = "github:ivoronin/grove.hx";
+      flake = false;
+    };
+    hx-plugin-codesnap = {
+      url = "github:Vyrnexis/codesnap.hx";
+      flake = false;
+    };
+    hx-plugin-tmux-navigator = {
+      url = "github:piotrkwarcinski/hx-tmux-navigator";
+      flake = false;
+    };
+    hx-plugin-context = {
+      url = "https://codeberg.org/gwid/context.hx/archive/186a7f2062d45eba901f87e7151d0e4eece0603f.tar.gz";
+      flake = false;
+    };
+    hx-plugin-breadcrumbs = {
+      url = "https://codeberg.org/gwid/breadcrumbs.hx/archive/989886b1ab0485c3501ac3a716475a64a4191d9c.tar.gz";
+      flake = false;
+    };
+    hx-plugin-scooter = {
+      url = "github:thomasschafer/scooter.hx";
+      flake = false;
+    };
+    hx-plugin-smooth-scroll = {
+      url = "github:thomasschafer/smooth-scroll.hx";
+      flake = false;
+    };
+    hx-plugin-matte = {
+      url = "github:waddie/matte.hx";
+      flake = false;
+    };
+    hx-plugin-extend-sibling = {
+      url = "github:waddie/extend-sibling.hx";
+      flake = false;
+    };
+    hx-plugin-flash = {
+      url = "github:shybovycha/flash.hx";
+      flake = false;
+    };
+    hx-dep-ui-utils = {
+      url = "github:waddie/ui-utils.hx/b76558ddff6cd74a68148268c31c71ad4f8f5c75";
+      flake = false;
+    };
+    hx-dep-run-command = {
+      url = "github:waddie/run-command.scm/ed42a376c4761e10530981c34797e7dde8e5abef";
+      flake = false;
+    };
+    hx-dep-repl-ui = {
+      url = "github:waddie/repl-ui.hx/f274c26b23424929a38949c8e47fb2826e9eb2cb";
+      flake = false;
+    };
+    hx-dep-ts-utils = {
+      url = "github:waddie/ts-utils.hx/ea38be16925c0024ed9f3ca2340e0fee291b5439";
+      flake = false;
+    };
+    hx-dep-devicons = {
+      url = "github:ivoronin/devicons.hx/6e847c1e00850d98d69aca07e63cc81417a6959c";
+      flake = false;
+    };
+    # Clojure dialects: Carp, ClojureDart, Jank, Jolt & let-go
+    carp-src = {
+      url = "github:carp-lang/Carp";
+      flake = false;
+    };
+    clojuredart-src = {
+      url = "github:Tensegritics/ClojureDart";
+      flake = false;
+    };
+    jank-src = {
+      url = "github:jank-lang/jank";
+      flake = false;
+    };
+    jolt-src = {
+      url = "github:jolt-lang/jolt";
+      flake = false;
+    };
+    let-go-src = {
+      url = "github:nooga/let-go";
+      flake = false;
+    };
+    let-go-dist = {
+      url = "https://github.com/nooga/let-go/releases/download/v1.13.0/let-go_1.13.0_linux_amd64.tar.gz";
+      flake = false;
+    };
+    rescript-dist = {
+      url = "https://registry.npmjs.org/rescript/-/rescript-11.1.4.tgz";
+      flake = false;
+    };
+  };
+
+  outputs =
+    inputs@{ self
+    , nixpkgs
+    , disko
+    , hjem
+    , ...
+    }:
+    let
+      kikkoPackagesOverlay = import ./pkgs {
+        inherit inputs;
+        repoRoot = ./.;
+      };
+
+      lib = nixpkgs.lib;
+      pkgs = import nixpkgs {
+        system = "x86_64-linux";
+        config.allowUnfree = true;
+        overlays = [ kikkoPackagesOverlay ];
+      };
+      vmLib  = import ./lib { inherit lib pkgs; };
+      guests = vmLib.guests;
+
+      hasPkg = set: attr:
+        builtins.isAttrs set && (set ? ${attr}) && (builtins.tryEval set.${attr}).success;
+
+      userConfig = import ./kikko.nix {
+        inherit lib pkgs vmLib guests;
+      };
+
+      tuiBootstrapOverrides =
+        if builtins.pathExists ./kikko-bootstrap.json then
+          let
+            parsed = builtins.fromJSON (builtins.readFile ./kikko-bootstrap.json);
+          in
+          if builtins.isAttrs parsed then
+            parsed
+          else
+            throw "kikko-bootstrap.json must contain a top-level JSON object ({ ... })."
+        else
+          {};
+
+      mergeUserConfig = lhs: rhs:
+        lib.recursiveUpdateUntil (
+          path: l: r:
+            !(builtins.isAttrs l && builtins.isAttrs r)
+            || lib.isDerivation l
+            || lib.isDerivation r
+            || (l ? __functor)
+            || (r ? __functor)
+            || builtins.elem path [
+              [ "vms" ]
+              [ "appVms" ]
+              [ "sandboxes" ]
+              [ "fleet" "vms" ]
+              [ "fleet" "appVms" ]
+            ]
+        ) lhs rhs;
+
+      baseEffectiveUserConfig = mergeUserConfig userConfig tuiBootstrapOverrides;
+
+      # Unified `kikkoVars` normalizer recomputing `storagePlan`, `normalizedVms`,
+      # `normalizedAppVms`, and `vmIds` consistently across `mkWorkstation` overrides.
+      mkKikkoVars = rawCfgInput:
+        let
+          storageOverrides = rawCfgInput.storage or {};
+          systemOverrides  = rawCfgInput.system  or {};
+          fleetOverrides   = rawCfgInput.fleet   or {};
+          flatOverrides    = removeAttrs rawCfgInput [ "storage" "system" "fleet" ];
+          mergedUserConfig = storageOverrides // systemOverrides // fleetOverrides // flatOverrides // (
+            lib.optionalAttrs ((rawCfgInput ? sandboxes) && !(rawCfgInput ? vms)) {
+              vms = rawCfgInput.sandboxes;
+            }
+          );
+
+          adminUser = mergedUserConfig.adminUser or "admin";
+          devUser   = mergedUserConfig.devUser   or "dev";
+          sftpUser  = mergedUserConfig.sftpUser  or "sftp";
+          grubUser  = mergedUserConfig.grubUser  or "grub";
+
+          baseDefaults = {
+            inherit adminUser devUser sftpUser grubUser vmLib guests;
+            targetDisk            = "/dev/nvme0n1";
+            espPartitionSize      = "550M";
+            bootPartitionSize     = "2G";
+            rootPartitionSize     = "100%";
+            luksBoot              = vmLib.defaultLuksBootDict;
+            luksRoot              = vmLib.defaultLuksRootDict;
+            luksBootType          = "luks1";
+            luksRootSectorSize    = 4096;
+            luksRootPayloadOffset = 32768;
+            avoidDoublePassword   = false;
+            tmpNoexec             = true;
+            bootstrap = {
+              maxRetries              = 8;
+              retryInitialDelaySec    = 3;
+              retryMaxDelaySec        = 60;
+              netProbeTimeoutSec      = 90;
+              netProbeUrl             = "https://cache.nixos.org/nix-cache-info";
+              fileTransferRetries     = 6;
+              stalledDownloadTimeout  = 20;
+              connectTimeout          = 5;
+              flakyNet                = false;
+              extraSubstituters       = [];
+              extraTrustedPublicKeys  = [];
+              disableWifiPowerSave    = true;
+              pauseOnExhaustion       = true;
+              bakeIsoWorkstationStore = false;
+            };
+            hostName              = "kikko";
+            cpuVendor             = "intel";
+            grubPasswordHash      = "";
+            adminPasswordHash     = null;
+            devPasswordHash       = null;
+            sftpPasswordHash      = null;
+            rootPasswordHash      = null;
+            sshAuthorizedKeys = {
+              admin = [];
+              sftp  = [];
+            };
+            pam                   = vmLib.defaultPamDict;
+            serialConsole         = vmLib.defaultSerialConsoleDict;
+            i18n                  = vmLib.defaultI18nDict;
+            timeZone              = "America/New_York";
+            locale                = "en_US.UTF-8";
+            gitPager              = "delta";
+            consoleKeyMap         = null;
+            xkbLayout             = "us";
+            xkbVariant            = "";
+            xkbOptions            = "caps:backspace";
+            inetInterface         = "wlan0";
+            sshPort               = 22;
+            sshAutoStart          = false;
+            sshPasswordAuth       = false;
+            useDoas               = false;
+            enableDoasSudoShim    = true;
+            disableIpv6           = true;
+            disableThunderbolt    = true;
+            disableBluetooth      = true;
+            enableClassicIfnames  = true;
+            enableNftIncludes     = false;
+            strictOvercommit      = false;
+            isolateVmUids         = false;
+            fileMax               = 2097152;
+            sysrqMask             = 0;
+            swappiness            = 100;
+            vmBaseStateDir        = "/var/lib/ai-vms";
+            devWorkspacesDir      = "/home/${devUser}/workspaces";
+            sftpChrootDir         = "/var/lib/sftp";
+            vmCgroupCpuWeight     = 90;
+            vmCgroupMemoryHigh    = "70%";
+            vmCgroupMemoryMax     = "75%";
+            vmCgroupMemorySwapMax = "4G";
+            vmCgroupTasksMax      = 16384;
+            vmSliceMemoryHigh     = "75%";
+            vmSliceMemoryMax      = "80%";
+            enableWorkspaceQuota  = true;
+
+            host = vmLib.defineHost {
+              kernel            = "hardened-lts";
+              windowsKvm        = false;
+              kernelPatches     = [];
+              extraKernelParams = [];
+              extraSysctl       = {};
+              extraPackages     = [];
+              packagePatches    = {};
+              provision         = [];
+              env               = {};
+              shellAliases      = {};
+              bootScript        = "";
+              userInitScript    = "";
+            };
+
+            rootfs = {
+              enable       = true;
+              source       = ./rootfs;
+              targets      = [ "host" ];
+              rsyncFlags   = [ "-rlptDc" ];
+              autoPatchelf = false;
+              compileScdoc = true;
+              build        = null;
+              routes       = {};
+            };
+
+            vmTemplate = {};
+            defaultVm  = guests.sandbox;
+            appVms = {
+              firefox     = guests.app-firefox;
+              libreoffice = guests.app-libreoffice;
+            };
+            vms = guests.presets.classic;
+
+            palette = {
+              black  = "#000000"; gray01 = "#080808"; gray02 = "#121212"; gray03 = "#1c1c1c";
+              gray04 = "#262626"; gray05 = "#303030"; gray06 = "#3a3a3a"; gray07 = "#444444";
+              gray08 = "#4e4e4e"; gray09 = "#585858"; gray10 = "#626262"; gray11 = "#6c6c6c";
+              gray12 = "#767676"; gray13 = "#808080"; gray14 = "#8a8a8a"; gray15 = "#949494";
+              gray16 = "#9e9e9e"; gray17 = "#a8a8a8"; gray18 = "#b2b2b2"; gray19 = "#bcbcbc";
+              gray20 = "#c6c6c6"; gray21 = "#d0d0d0"; gray22 = "#dadada"; gray23 = "#e4e4e4";
+              white  = "#ffffff";
+            };
+          };
+
+          flatStorageFallbacks = lib.filterAttrs (
+            k: _: (vmLib.storage.defaultStorageSpec ? ${k}) || k == "avoidDoublePassword"
+          ) flatOverrides;
+          effectiveStorageSpec = storageOverrides // flatStorageFallbacks;
+
+          compiledStoragePlan = vmLib.storage.compileStoragePlan {
+            storage          = effectiveStorageSpec;
+            sftpChrootDir    = mergedUserConfig.sftpChrootDir    or baseDefaults.sftpChrootDir;
+            vmBaseStateDir   = mergedUserConfig.vmBaseStateDir   or baseDefaults.vmBaseStateDir;
+            devWorkspacesDir = mergedUserConfig.devWorkspacesDir or baseDefaults.devWorkspacesDir;
+          };
+
+          mergedSerialConsole =
+            if builtins.isBool (mergedUserConfig.serialConsole or null) then
+              baseDefaults.serialConsole // { host = mergedUserConfig.serialConsole; guests = mergedUserConfig.serialConsole; }
+            else
+              baseDefaults.serialConsole // (mergedUserConfig.serialConsole or {});
+
+          rawKikkoVars = baseDefaults // mergedUserConfig // {
+            _rawUserConfig        = rawCfgInput;
+            storage               = effectiveStorageSpec;
+            storagePlan           = compiledStoragePlan;
+            host                  = vmLib.defineHost (mergedUserConfig.host or baseDefaults.host);
+            bootstrap             = baseDefaults.bootstrap         // (mergedUserConfig.bootstrap or {});
+            targetDisk            = compiledStoragePlan.targetDisk;
+            bootDisk              = compiledStoragePlan.bootDisk;
+            espPartitionSize      = compiledStoragePlan.espPartitionSize;
+            bootPartitionSize     = compiledStoragePlan.bootPartitionSize;
+            rootPartitionSize     = compiledStoragePlan.rootPartitionSize;
+            tmpNoexec             = compiledStoragePlan.tmpNoexec;
+            enableWorkspaceQuota  = compiledStoragePlan.enableWorkspaceQuota;
+            filesystem            = compiledStoragePlan.filesystem;
+            luksBoot              = compiledStoragePlan.luksBoot;
+            luksRoot              = compiledStoragePlan.luksRoot;
+            luksBootType          = compiledStoragePlan.luksBootType;
+            luksRootSectorSize    = compiledStoragePlan.luksRootSectorSize;
+            luksRootPayloadOffset = compiledStoragePlan.luksRootPayloadOffset;
+            avoidDoublePassword   = compiledStoragePlan.avoidDoublePassword;
+            pam                   = baseDefaults.pam               // (mergedUserConfig.pam or {});
+            serialConsole         = mergedSerialConsole;
+            i18n                  = vmLib.normalizeI18nConfig (mergedUserConfig.i18n or baseDefaults.i18n);
+            gitPager              = mergedUserConfig.gitPager or baseDefaults.gitPager;
+            sshAuthorizedKeys     = baseDefaults.sshAuthorizedKeys // (mergedUserConfig.sshAuthorizedKeys or {});
+            rootfs                = baseDefaults.rootfs            // (mergedUserConfig.rootfs or {});
+            palette               = baseDefaults.palette           // (mergedUserConfig.palette or {});
+          };
+
+          normalizedVms = vmLib.normalizeFleet {
+            vmsInput             = rawKikkoVars.vms;
+            baseVmDict           = rawKikkoVars.defaultVm;
+            defaultSerialConsole = rawKikkoVars.serialConsole.guests;
+            defaultGitPager      = rawKikkoVars.gitPager;
+            inherit (rawKikkoVars) rootfs;
+          };
+          normalizedAppVms = vmLib.normalizeAppVms {
+            appVmsInput          = rawKikkoVars.appVms or {};
+            baseVmDict           = rawKikkoVars.defaultVm;
+            defaultSerialConsole = rawKikkoVars.serialConsole.guests;
+            defaultGitPager      = rawKikkoVars.gitPager;
+            inherit (rawKikkoVars) rootfs;
+          };
+          vmIds     = map (v: v.id) normalizedVms;
+          primaryVm = builtins.head normalizedVms;
+        in
+        rawKikkoVars // {
+          inherit normalizedVms normalizedAppVms vmIds primaryVm;
+          vmDiskSizeGiB       = primaryVm.diskSizeGiB;
+          vmSwapFileGiB       = primaryVm.swapFileGiB;
+          vmWorkspaceQuotaGiB = primaryVm.workspaceQuotaGiB;
+          vmMaxCpuPercent     = primaryVm.maxCpuPercent;
+          vmMaxRamPercent     = primaryVm.maxRamPercent;
+          gui                 = primaryVm.gui;
+          languages           = primaryVm.languages;
+          domains             = primaryVm.domains;
+          lsp                 = primaryVm.lsp;
+          helix               = primaryVm.helix;
+          cross               = primaryVm.cross;
+        };
+
+      kikkoVars = mkKikkoVars baseEffectiveUserConfig;
+
+      mkWorkstation = extraVars: nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        specialArgs = {
+          kikkoVars =
+            if extraVars == {} then kikkoVars
+            else mkKikkoVars (mergeUserConfig baseEffectiveUserConfig extraVars);
+          inherit hjem;
+        };
+        modules = [
+          { nixpkgs.overlays = [ kikkoPackagesOverlay ]; }
+          disko.nixosModules.disko
+          hjem.nixosModules.default
+          ./disko-config.nix
+          ./hardware-configuration.nix
+          ./configuration.nix
+        ];
+      };
+
+      diskoPkg = disko.packages.x86_64-linux.disko;
+
+      flakeInputStorePaths =
+        (map (inp: inp.outPath) (
+          builtins.filter (inp: builtins.isAttrs inp && (inp ? outPath))
+            (builtins.attrValues (removeAttrs inputs [ "self" ]))
+        ))
+        ++ ((pkgs.jank.passthru or {}).extraFodSrcs or [])
+        ++ ((pkgs.jolt.passthru or {}).extraFodSrcs or [])
+        ++ ((pkgs.clj-pulse.passthru or {}).extraFodSrcs or [])
+        ++ ((pkgs.comview.passthru or {}).extraFodSrcs or [])
+        ++ ((pkgs.zigdoc.passthru or {}).extraFodSrcs or []);
+
+      installerRuntimePath = lib.makeBinPath (
+        [
+          diskoPkg
+          pkgs.curl
+          pkgs.iw
+          pkgs.iproute2
+          pkgs.jq
+          pkgs.coreutils
+          pkgs.gnugrep
+          pkgs.gnused
+          pkgs.gawk
+          pkgs.util-linux
+          pkgs.systemd
+          pkgs.keyutils
+          pkgs.cryptsetup
+          pkgs.bcachefs-tools
+          pkgs.dosfstools
+          pkgs.e2fsprogs
+          pkgs.xfsprogs
+          pkgs.lvm2
+          pkgs.thin-provisioning-tools
+          pkgs.linuxquota
+          pkgs.parted
+          pkgs.gptfdisk
+          pkgs.limine
+          pkgs.nvme-cli
+          pkgs.nixos-install-tools
+          pkgs.git
+        ]
+        ++ lib.optional (hasPkg pkgs "zfs") pkgs.zfs
+        ++ lib.optional (hasPkg pkgs "sbctl") pkgs.sbctl
+      );
+
+      kikkoInstaller = pkgs.writeShellScriptBin "kikko-install" ''
+        export PATH="${installerRuntimePath}:$PATH"
+        export KIKKO_DISKO_BIN="${diskoPkg}/bin/disko"
+        export KIKKO_DEFAULT_TARGET_DISK=${lib.escapeShellArg kikkoVars.targetDisk}
+        export KIKKO_DEFAULT_MAX_RETRIES="${toString kikkoVars.bootstrap.maxRetries}"
+        export KIKKO_DEFAULT_RETRY_INITIAL_DELAY="${toString kikkoVars.bootstrap.retryInitialDelaySec}"
+        export KIKKO_DEFAULT_RETRY_MAX_DELAY="${toString kikkoVars.bootstrap.retryMaxDelaySec}"
+        export KIKKO_DEFAULT_NET_PROBE_TIMEOUT_SEC="${toString kikkoVars.bootstrap.netProbeTimeoutSec}"
+        export KIKKO_DEFAULT_NET_PROBE_URL=${lib.escapeShellArg kikkoVars.bootstrap.netProbeUrl}
+        export KIKKO_DEFAULT_FILETRANSFER_RETRIES="${toString kikkoVars.bootstrap.fileTransferRetries}"
+        export KIKKO_DEFAULT_STALLED_TIMEOUT="${toString kikkoVars.bootstrap.stalledDownloadTimeout}"
+        export KIKKO_DEFAULT_CONNECT_TIMEOUT="${toString kikkoVars.bootstrap.connectTimeout}"
+        export KIKKO_DEFAULT_FLAKY_NET="${if kikkoVars.bootstrap.flakyNet then "1" else "0"}"
+        export KIKKO_DEFAULT_DISABLE_WIFI_POWERSAVE="${if kikkoVars.bootstrap.disableWifiPowerSave then "1" else "0"}"
+        export KIKKO_DEFAULT_PAUSE_ON_EXHAUSTION="${if kikkoVars.bootstrap.pauseOnExhaustion then "1" else "0"}"
+        export KIKKO_DEFAULT_EXTRA_CACHES=${lib.escapeShellArg (lib.concatStringsSep " " (kikkoVars.bootstrap.extraSubstituters or []))}
+        export KIKKO_DEFAULT_EXTRA_TRUSTED_KEYS=${lib.escapeShellArg (lib.concatStringsSep " " (kikkoVars.bootstrap.extraTrustedPublicKeys or []))}
+        exec ${pkgs.bash}/bin/bash ${./resources/bin/kikko-install.sh} "$@"
+      '';
+
+      checkWorkstation = mkWorkstation {
+        grubPasswordHash =
+          if (kikkoVars.grubPasswordHash or "") != "" then kikkoVars.grubPasswordHash
+          else "grub.pbkdf2.sha512.10000.00.00";
+      };
+
+      mkInstallIso = { bakeWorkstationStore ? false }:
+        (nixpkgs.lib.nixosSystem {
+          system = "x86_64-linux";
+          specialArgs = {
+            inherit kikkoVars;
+            kikkoIsoArgs = {
+              repoSrc = self;
+              inherit diskoPkg kikkoInstaller flakeInputStorePaths bakeWorkstationStore;
+              workstationSystem = checkWorkstation;
+            };
+          };
+          modules = [
+            { nixpkgs.overlays = [ kikkoPackagesOverlay ]; }
+            ./modules/iso
+          ];
+        }).config.system.build.isoImage;
+
+      nvimConfigCheck =
+        let
+          kikkoGuest   = checkWorkstation.config.kikko.guest;
+          sandboxSpecs = vmLib.normalizeFleet { vmsInput = { sandbox = guests.sandbox; }; };
+          omniSpecs    = vmLib.normalizeFleet { vmsInput = { omni = guests.omni; }; };
+          altLspSpecs  = vmLib.normalizeFleet {
+            vmsInput = {
+              alt = guests.omni {
+                lsp.providers = {
+                  c          = "ccls";
+                  cpp        = "ccls";
+                  clojure    = "clojure-lsp";
+                  csharp     = "roslyn";
+                  elixir     = "expert";
+                  html       = "superhtml";
+                  javascript = "tsgo";
+                  lua        = "emmylua-ls";
+                  nim        = "nimlsp";
+                  perl       = "perl-languageserver";
+                  php        = "intelephense";
+                  python     = "ty";
+                  ruby       = "solargraph";
+                };
+              };
+            };
+          };
+          sandboxNvim  = kikkoGuest.mkCompiledNvimConfigForVm (builtins.head sandboxSpecs);
+          omniNvim     = kikkoGuest.mkCompiledNvimConfigForVm (builtins.head omniSpecs);
+          altLspNvim   = kikkoGuest.mkCompiledNvimConfigForVm (builtins.head altLspSpecs);
+        in
+        pkgs.runCommand "kikko-nvim-config-check" {
+          nativeBuildInputs = [ pkgs.neovim-unwrapped ];
+        } ''
+          export HOME="$TMPDIR/home"
+          export XDG_CONFIG_HOME="$TMPDIR/config"
+          export XDG_DATA_HOME="$TMPDIR/data"
+          export XDG_STATE_HOME="$TMPDIR/state"
+          export XDG_CACHE_HOME="$TMPDIR/cache"
+
+          for profile_pair in "sandbox:${sandboxNvim}" "omni:${omniNvim}" "alt-lsp:${altLspNvim}"; do
+            profile_name="''${profile_pair%%:*}"
+            profile_dir="''${profile_pair#*:}"
+            rm -rf "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
+            mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
+            ln -s "$profile_dir" "$XDG_CONFIG_HOME/nvim"
+
+            NVIM_LOG_FILE=/dev/null nvim --headless --listen "" -i NONE \
+              -c 'lua local ok, err = xpcall(function() assert(vim.v.errmsg == "", "errmsg: " .. tostring(vim.v.errmsg)); assert(vim.g.colors_name == "preto", "expected preto colorscheme, got " .. tostring(vim.g.colors_name)); assert(package.loaded["lazy"] ~= nil, "expected lazy.nvim loaded"); assert(type(vim.lsp.config) == "table" or type(vim.lsp.enable) == "function", "expected native vim.lsp API") end, debug.traceback); if ok then vim.cmd("qall!") else io.stderr:write(tostring(err) .. "\n"); vim.cmd("cquit 1") end'
+            echo "[PASS] Headless Neovim startup & vim-preto verification succeeded for profile: $profile_name"
+          done
+
+          touch "$out"
+        '';
+
+      helixConfigCheck =
+        let
+          kikkoGuest   = checkWorkstation.config.kikko.guest;
+          sandboxSpecs = vmLib.normalizeFleet { vmsInput = { sandbox = guests.sandbox; }; };
+          omniSpecs    = vmLib.normalizeFleet { vmsInput = { omni = guests.omni; }; };
+          lispSpecs    = vmLib.normalizeFleet { vmsInput = { lisp = guests.lisp [ vmLib.mixins.helixVimMode vmLib.mixins.clojureLsp ]; }; };
+          sandboxHx    = kikkoGuest.mkRenderedHelixConfigForVm (builtins.head sandboxSpecs);
+          omniHx       = kikkoGuest.mkRenderedHelixConfigForVm (builtins.head omniSpecs);
+          lispHx       = kikkoGuest.mkRenderedHelixConfigForVm (builtins.head lispSpecs);
+        in
+        pkgs.runCommand "kikko-helix-config-check" {
+          nativeBuildInputs = [ pkgs.python3 ];
+        } ''
+          for profile_pair in "sandbox:${sandboxHx}" "omni:${omniHx}" "lisp:${lispHx}"; do
+            profile_name="''${profile_pair%%:*}"
+            profile_dir="''${profile_pair#*:}"
+            python3 - "$profile_name" "$profile_dir" <<'PYEOF'
+          import pathlib, sys, tomllib
+
+          name, root = sys.argv[1], pathlib.Path(sys.argv[2])
+          for rel in ("config.toml", "languages.toml", "themes/preto.toml"):
+              p = root / rel
+              assert p.is_file() and p.stat().st_size > 0, f"{name}: missing {rel}"
+              data = tomllib.loads(p.read_text())
+              assert isinstance(data, dict), f"{name}: invalid TOML root in {rel}"
+          for rel in ("helix.scm", "init.scm"):
+              p = root / rel
+              assert p.is_file() and p.stat().st_size > 0, f"{name}: missing {rel}"
+          PYEOF
+            echo "[PASS] Rendered Helix TOML & Steel Scheme verification succeeded for profile: $profile_name"
+          done
+          touch "$out"
+        '';
+    in
+    {
+      /**
+        Exported Kikko Guest VM combinator library, mixins, templates, `./guests` catalog (`import ./lib`), and workstation NixOS builder.
+      */
+      lib.vms           = vmLib;
+      lib.storage       = vmLib.storage;
+      lib.mkWorkstation = mkWorkstation;
+
+      overlays.default = kikkoPackagesOverlay;
+
+      packages.x86_64-linux = {
+        install             = kikkoInstaller;
+        default             = kikkoInstaller;
+        disko               = diskoPkg;
+        install-iso         = mkInstallIso { bakeWorkstationStore = kikkoVars.bootstrap.bakeIsoWorkstationStore or false; };
+        install-iso-offline = mkInstallIso { bakeWorkstationStore = true; };
+      };
+
+      checks.x86_64-linux = {
+        nvim-config  = nvimConfigCheck;
+        helix-config = helixConfigCheck;
+      };
+
+      apps.x86_64-linux = {
+        install = {
+          type = "app";
+          program = "${kikkoInstaller}/bin/kikko-install";
+        };
+        default = {
+          type = "app";
+          program = "${kikkoInstaller}/bin/kikko-install";
+        };
+        disko = {
+          type = "app";
+          program = "${diskoPkg}/bin/disko";
+        };
+      };
+
+      nixosConfigurations.workstation = mkWorkstation {};
+    };
+}

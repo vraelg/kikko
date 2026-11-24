@@ -1,0 +1,240 @@
+# ==============================================================================
+# FISH SHELL — KIKKO VIM-PRETO MONOCHROME CONFIGURATION (<% if .isHost %>Host<% else %>Guest VM<% end %>)
+# ==============================================================================
+# Fish is Kikko's Tier-1 interactive shell across Host & Sandbox Guest VMs.
+
+set -g fish_greeting ""
+
+# 1. Canonical XDG Base Directory & Legacy Utility State Redirections
+set -q XDG_CONFIG_HOME; or set -gx XDG_CONFIG_HOME "$HOME/.config"
+set -q XDG_DATA_HOME;   or set -gx XDG_DATA_HOME   "$HOME/.local/share"
+set -q XDG_STATE_HOME;  or set -gx XDG_STATE_HOME  "$HOME/.local/state"
+set -q XDG_CACHE_HOME;  or set -gx XDG_CACHE_HOME  "$HOME/.cache"
+
+if test -n "$XDG_RUNTIME_DIR"; and test -w "$XDG_RUNTIME_DIR"
+    set -gx TMUX_TMPDIR "$XDG_RUNTIME_DIR"
+end
+
+set -gx BAT_CONFIG_PATH       "$XDG_CONFIG_HOME/bat/config"
+set -gx BAT_THEME             "ansi"
+set -gx EZA_CONFIG_DIR        "$XDG_CONFIG_HOME/eza"
+set -gx FZF_DEFAULT_OPTS_FILE "$XDG_CONFIG_HOME/fzf/fzfrc"
+set -gx FZF_DEFAULT_COMMAND   "fd --type f --hidden --follow --exclude .git"
+set -gx GLOW_STYLE            "$XDG_CONFIG_HOME/glow/preto.json"
+set -gx RIPGREP_CONFIG_PATH   "$XDG_CONFIG_HOME/ripgrep/ripgreprc"
+set -gx ZELLIJ_CONFIG_DIR     "$XDG_CONFIG_HOME/zellij"
+set -gx LESSHISTFILE          "$XDG_STATE_HOME/less/history"
+set -gx INPUTRC               "$XDG_CONFIG_HOME/readline/inputrc"
+set -gx WGETRC                "$XDG_CONFIG_HOME/wget/wgetrc"
+set -gx SQLITE_HISTORY        "$XDG_STATE_HOME/sqlite/history"
+set -gx EDITOR                "<% if .isHost %>vim<% else %>nvim<% end %>"
+set -gx VISUAL                "<% if .isHost %>vim<% else %>nvim<% end %>"
+
+fish_add_path -gm "$HOME/.local/bin"
+<%- if not .isHost %>
+set -gx ANTE_HOME             "$XDG_CONFIG_HOME/ante"
+<%- if .helix.enable %>
+set -gx STEEL_HOME            "$XDG_DATA_HOME/steel"
+<%- end %>
+set -gx CARGO_HOME            "$XDG_DATA_HOME/cargo"
+set -gx RUSTUP_HOME           "$XDG_DATA_HOME/rustup"
+set -gx GOPATH                "$XDG_DATA_HOME/go"
+set -gx GOMODCACHE            "$XDG_CACHE_HOME/go/mod"
+set -gx PYTHON_HISTORY        "$XDG_STATE_HOME/python/history"
+set -gx NODE_REPL_HISTORY     "$XDG_STATE_HOME/node/repl_history"
+set -gx NPM_CONFIG_USERCONFIG "$XDG_CONFIG_HOME/npm/npmrc"
+set -gx NPM_CONFIG_CACHE      "$XDG_CACHE_HOME/npm"
+fish_add_path -gm "$CARGO_HOME/bin" "$GOPATH/bin"
+<%- end %>
+
+if not status is-interactive
+    return
+end
+
+# 2. Orthodox 24-Step Grayscale `vim-preto` Syntax & Pager Palette (Zero Chromatic ANSI)
+set -g fish_color_normal            d0d0d0
+set -g fish_color_command           ffffff --bold
+set -g fish_color_keyword           ffffff --bold
+set -g fish_color_quote             b2b2b2
+set -g fish_color_redirection       dadada --bold
+set -g fish_color_end               8a8a8a
+set -g fish_color_error             ffffff --bold --background=3a3a3a
+set -g fish_color_param             c6c6c6
+set -g fish_color_valid_path        e4e4e4 --underline
+set -g fish_color_option            bcbcbc
+set -g fish_color_comment           6c6c6c --italics
+set -g fish_color_selection         ffffff --bold --background=262626
+set -g fish_color_operator          e4e4e4 --bold
+set -g fish_color_escape            ffffff --bold
+set -g fish_color_autosuggestion    585858
+set -g fish_color_cwd               ffffff --bold
+set -g fish_color_cwd_root          ffffff --bold --underline
+set -g fish_color_user              bcbcbc
+set -g fish_color_host              e4e4e4 --bold
+set -g fish_color_host_remote       ffffff --bold
+set -g fish_color_status            ffffff --bold
+set -g fish_color_cancel            767676 --reverse
+set -g fish_color_search_match      ffffff --bold --background=303030
+
+set -g fish_pager_color_progress                ffffff --background=1c1c1c
+set -g fish_pager_color_background
+set -g fish_pager_color_prefix                  ffffff --bold --underline
+set -g fish_pager_color_completion              c6c6c6
+set -g fish_pager_color_description             808080
+set -g fish_pager_color_selected_background     --background=262626
+set -g fish_pager_color_selected_prefix         ffffff --bold --underline
+set -g fish_pager_color_selected_completion     ffffff --bold
+set -g fish_pager_color_selected_description    d0d0d0
+set -g fish_pager_color_secondary_background
+set -g fish_pager_color_secondary_prefix        ffffff --bold
+set -g fish_pager_color_secondary_completion    bcbcbc
+set -g fish_pager_color_secondary_description   767676
+
+# 3. Role-Aware Monochrome Prompt (`[host]` vs `[vm]`, full dotted VM hostname, Git state & duration)
+function fish_prompt --description "Kikko vim-preto monochrome prompt"
+    set -l last_status $status
+    set -l full_host (command hostname 2>/dev/null; or prompt_hostname)
+    set -l role_badge "<% if .isHost %>host<% else %>vm<% end %>"
+
+    set_color 6c6c6c
+    printf "["
+    set_color --bold e4e4e4
+    printf "%s" "$role_badge"
+    set_color 6c6c6c
+    printf " // "
+    set_color bcbcbc
+    printf "%s" "$USER"
+    set_color 6c6c6c
+    printf "@"
+    set_color --bold ffffff
+    printf "%s" "$full_host"
+    set_color 6c6c6c
+    printf "] "
+
+    set_color --bold d0d0d0
+    printf "%s" (prompt_pwd --full-length-dirs 2)
+
+    if command -sq git
+        set -l branch (command git symbolic-ref --quiet --short HEAD 2>/dev/null; or command git rev-parse --short HEAD 2>/dev/null)
+        if test -n "$branch"
+            set -l dirty ""
+            if not command git diff --no-ext-diff --quiet --exit-code 2>/dev/null
+                set dirty "*"
+            end
+            set_color 767676
+            printf " ("
+            set_color e4e4e4
+            printf "%s%s" "$branch" "$dirty"
+            set_color 767676
+            printf ")"
+        end
+    end
+
+    if test $last_status -ne 0
+        set_color --bold ffffff
+        printf " [!%d]" $last_status
+    end
+
+    set_color --bold ffffff
+    if fish_is_root_user
+        printf " # "
+    else
+        printf " ▸ "
+    end
+    set_color normal
+end
+
+function fish_right_prompt --description "Kikko monochrome command duration right prompt"
+    if set -q CMD_DURATION; and test -n "$CMD_DURATION"; and test "$CMD_DURATION" -ge 500
+        set -l secs (math --scale=1 "$CMD_DURATION / 1000")
+        set_color 767676
+        printf "%ss" "$secs"
+        set_color normal
+    end
+end
+
+# 4. Modern Sysadmin CLI & XDG Wrapper Functions (preserving `--wraps` tab-completion)
+if command -sq eza
+    function ls --wraps=eza --description "eza monochrome directory listing"
+        command eza --group-directories-first --color=auto $argv
+    end
+    function ll --wraps=eza --description "eza long listing with Git status"
+        command eza -lh --git --group-directories-first $argv
+    end
+    function la --wraps=eza --description "eza long listing including hidden dotfiles"
+        command eza -lah --git --group-directories-first $argv
+    end
+    function lt --wraps=eza --description "eza 2-level directory tree"
+        command eza --tree --level=2 --group-directories-first $argv
+    end
+    function tree --wraps=eza --description "eza full directory tree"
+        command eza --tree --group-directories-first $argv
+    end
+end
+
+if command -sq bat
+    function catp --wraps=bat --description "Plain unpaged bat syntax viewer"
+        command bat --style=plain --paging=never $argv
+    end
+end
+
+if command -sq glow
+    function md --wraps=glow --description "Render Markdown with vim-preto Glow stylesheet"
+        if test -f "$XDG_CONFIG_HOME/glow/preto.json"
+            command glow -s "$XDG_CONFIG_HOME/glow/preto.json" $argv
+        else
+            command glow $argv
+        end
+    end
+end
+
+if command -sq wget
+    function wget --wraps=wget --description "wget with XDG HSTS cache file"
+        command wget --hsts-file="$XDG_CACHE_HOME/wget/hsts" $argv
+    end
+end
+
+function v --wraps=<% if .isHost %>vim<% else %>nvim<% end %> --description "Open primary modal editor"
+    command <% if .isHost %>vim<% else %>nvim<% end %> $argv
+end
+
+# 5. Inline Fish Abbreviations (expand visibly in command buffer & history)
+abbr -a -- g     git
+abbr -a -- gs    'git status -sb'
+abbr -a -- gd    'git diff'
+abbr -a -- gds   'git diff --staged'
+abbr -a -- gl    'git log --oneline --graph -n 25'
+abbr -a -- top   btm
+abbr -a -- psg   procs
+abbr -a -- zj    zellij
+abbr -a -- tm    'tmux new-session -A -s main'
+abbr -a -- docs  kikko-docs
+abbr -a -- kclip kikko-clip
+<%- if .isHost %>
+abbr -a -- vms   vmshell
+abbr -a -- vmf   vmfind
+abbr -a -- vmg   vmgui
+abbr -a -- vmc   ai-vm-ctl
+abbr -a -- kctl  kikko-ctl
+abbr -a -- kssh  kikko-ssh
+abbr -a -- ksftp kikko-sftp
+abbr -a -- kdoc  kikko-doctor
+<%- else %>
+abbr -a -- nv    nvim
+abbr -a -- a     ante
+abbr -a -- kw    kwt
+abbr -a -- hr    herdr
+abbr -a -- gr    gui-run
+abbr -a -- kopen kikko-open
+<%- end %>
+
+# 6. Interactive Fuzzy Finder (`fzf`)
+if command -sq fzf
+    fzf --fish | source
+end
+
+<%- if not .isHost %>
+if test -d "$HOME/workspace"; and test "$PWD" = "$HOME"
+    cd "$HOME/workspace"
+end
+<%- end %>

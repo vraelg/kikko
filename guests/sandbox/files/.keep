@@ -1,0 +1,1 @@
+# Co-locate files for the `sandbox` VM definition here and reference them via `./files/<name>` in `default.nix`.

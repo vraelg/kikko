@@ -1,0 +1,404 @@
+# kikko.nix — Single Source of Truth for your Kikko Workstation
+/**
+  User-facing Single Source of Truth configuration function for the Kikko NixOS
+  Workstation (`storage`, `bootstrap`, `system`, `pam`, `serialConsole`, `host`,
+  `rootfs`, `appVms`, and `vms`).
+
+  Imported by `flake.nix` with `{ lib, pkgs, vmLib, guests }`.
+
+  # Type
+
+  ```nix
+  { lib :: AttrSet, pkgs :: AttrSet, vmLib :: AttrSet, guests :: AttrSet, ... } -> AttrSet
+  ```
+*/
+{ lib, pkgs, vmLib, guests, ... }:
+let
+  inherit (vmLib)
+    installFile
+    installFiles
+    installDir
+    installBin
+    installLib
+    installMan
+    installDoc
+    installConf
+    installLicense
+    installFont
+    installLink
+    installCompletion
+    installService
+    installTmpfiles
+    installSysusers
+    patchPkg;
+
+  # Optional shared template applied to VMs via `(guests.sandbox vmTemplate)`
+  # Inspired by Chimera Linux's `cbuild` (`install_file`, `install_files`, `install_dir`,
+  # `install_bin`, `install_lib`, `install_man`, `install_license`, `install_link`,
+  # `install_completion`, `install_service`, `install_tmpfiles`, `install_sysusers`)
+  # and Void Linux's `void-mklive -I`:
+  #
+  # Example:
+  #   vmTemplate = {
+  #     extraPackages = with pkgs; [
+  #       pkg-config
+  #       scdoc
+  #       openssl
+  #       zlib
+  #       htop
+  #       ripgrep
+  #     ];
+  #     provision = [
+  #       (installFile       ./etc/myapp.conf       { mode = 644; })
+  #       (installBin        ./scripts/my-helper.sh)
+  #       (installLib        ./vendor/libfoo.so     { autoPatchelf = true; })
+  #       (installMan        ./docs/my-helper.1.scd)
+  #       (installDoc        ./docs/README.md)
+  #       (installLicense    ./LICENSE)
+  #       (installCompletion ./completions/my-helper.zsh "zsh")
+  #       (installService    ./services/my-daemon.service { enable = true; })
+  #       (installFont       ./fonts/BerkeleyMono.zip { family = "Berkeley Mono"; })
+  #       (installDir        "/var/cache/custom-sdk" { mode = 750; user = "dev"; group = "users"; })
+  #       (installLink       "/usr/local/bin/vi" "/run/current-system/sw/bin/nvim")
+  #     ];
+  #     userInitScript = ''
+  #       echo "Initialized custom SDK"
+  #     '';
+  #   };
+  vmTemplate = {};
+in
+{
+  # 1. Storage Topology, Encryption, Bootloader Unlock & Filesystem (`lib/storage.nix`)
+  #    Compiled into a single validated `storagePlan` IR before Disko, NixOS modules,
+  #    `/etc/kikko/ctl.jdn`, or `nix run .#install` (Step [0/9]) ever touch `targetDisk`.
+  #    An optional pure-data `./kikko-bootstrap.json` override file (for TUI wizards) is
+  #    merged automatically over this file when present (`flake.lib.storage.tuiSchema`).
+  storage = {
+    targetDisk           = "/dev/nvme0n1"; # Primary root/pool block device
+    bootDisk             = null;           # Optional distinct block device for `/boot` + optional detached LUKS root header
+    espPartitionSize     = "550M";         # UEFI System Partition (`/boot/efi` VFAT on GRUB; auto-promoted to `bootPartitionSize` at `/boot` on Limine)
+    bootPartitionSize    = "2G";           # `/boot` partition (`ext4` on GRUB split, or unified FAT32 `/boot` ESP size on Limine)
+    rootPartitionSize    = "100%";         # Root/pool partition (`"100%"` or fixed size like `"500G"`)
+    tmpNoexec            = true;           # Mount Host `/tmp` tmpfs `nodev,nosuid,noexec` (toggle live via `kikko-tmp window 15m` for `mise`/`cpanm`/`zef`)
+    enableWorkspaceQuota = true;           # Enforce 64 GiB per-VM workspace project/dataset quotas
+
+    # 1a. Filesystem & Optional LVM Volume Topology:
+    #     - `filesystem`: "bcachefs" (default) | "zfs" | "xfs" | "ext4"
+    #     - `lvm`: supported on "ext4" and "xfs" (provisions NixOS-adapted Voidvault LVs:
+    #       `root` 4G, `nix` 80G, `opt` 512M, `srv` 512M, `var` 4G, `var-log` 2G, `var-opt` 256M,
+    #       `var-spool` 256M, `var-tmp` 2G, `var-sftp` 4G, `ai-vms` 128G, `home` 100%FREE)
+    filesystem = "bcachefs";
+    lvm = {
+      enable   = false;
+      vgName   = "vg0";
+      thinPool = false; # Optional dm-thin pool (`kikko_thinpool`) for `ai-vms` thin provisioning & `lvcreate -s` pool snapshots (pair with `filesystem = "xfs"` for live per-VM `FICLONE` checkpoints)
+      volumes  = {};    # Optional per-LV size overrides, e.g. `{ nix = "120G"; ai-vms = "256G"; }`
+    };
+
+    # 1b. Disk Encryption Layering:
+    #     - `mode`: "none" | "luks" (default) | "native" (`bcachefs`/`zfs`; warned no-op on `ext4`/`xfs`) | "luks+native"
+    #     - `luksVersion`: "luks2" (default) | "luks1"
+    encryption = {
+      mode                   = "luks";
+      luksVersion            = "luks2";
+      allowUnencryptedNative = false; # Must be `true` to acknowledge no-op if `mode = "native"` on `ext4`/`xfs`
+    };
+
+    # 1c. Bootloader (`grub` | `limine`), `/boot` Layout & Early-Boot Encryption:
+    #     - `loader`: "grub" (default; required for `grub-luks1`/`grub-luks2` or `layout = "unified"`)
+    #               | "limine" (~30k LoC KISS alternative when `layout = "split"` & `encryption = "none"`;
+    #                 mounts a `2G` `flush`-backed FAT32 ESP directly at `/boot`, omits `system.grubPasswordHash`,
+    #                 locks interactive editing via `enableEditor = false`, and embeds BLAKE2b config/kernel hashes)
+    #     - `layout`: "split" (separate `/boot`) | "unified" (`/boot` inside root LUKS; `ext4`/`xfs` [+LVM] with `"grub"` only —
+    #       simplest single-password setup; prefer `luks1` over `luks2` for unified GRUB2 `cryptodisk`)
+    #     - `encryption`: "none" | "grub-luks1" (default) | "grub-luks2"
+    #     - `maxGenerations`: caps boot menu entries (`limine.maxGenerations` / `grub.configurationLimit`)
+    #     - Note on Limine superuser passwords: upstream Limine (`limine-bootloader/limine`) intentionally has
+    #       ZERO user/superuser password-hash directives (no `grub-mkpasswd-pbkdf2` equivalent exists); setting
+    #       `limine.enableEditor = true` permits unauthenticated console cmdline editing and disables `enrollConfig`.
+    boot = {
+      loader         = "grub";
+      layout         = "split";
+      encryption     = "grub-luks1";
+      maxGenerations = 10;
+      limine = {
+        biosSupport             = false; # Dual UEFI + Legacy BIOS stage (`limine bios-install`)
+        enableEditor            = false; # Interactive boot cmdline editor (default locked; unauthenticated if `true`)
+        secureBoot              = false; # Sign Limine + kernels via `sbctl` (`sudo sbctl create-keys && sudo sbctl enroll-keys --microsoft`)
+        panicOnChecksumMismatch = true;  # Halt boot immediately on BLAKE2b kernel/initrd hash mismatch
+      };
+    };
+
+    # 1d. Boot-Time Unlock & Passphrase-Prompt Policy:
+    #     - `policy`: "none" | "two-prompts" (triple-pw avoidance: GRUB PBKDF2 + Stage-1 Argon2id)
+    #               | "single-prompt" (double-pw avoidance: 1 prompt) | "cryptenroll" (systemd Stage-1 TPM2/FIDO2 on LUKS2)
+    unlock = {
+      policy = "two-prompts";
+      cryptenroll = {
+        method   = "tpm2+pin"; # "tpm2" | "tpm2+pin" | "fido2"
+        tpm2Pcrs = "0+7";      # Firmware + Secure Boot policy (re-enroll "0+2+4+7" after first NVMe boot if binding PCR 4)
+      };
+    };
+
+    # 1e. Detached Root LUKS Header (`true` stores `/boot/kikko-root-luks.hdr` on `bootDisk`
+    #     and formats `targetDisk` as partitionless headerless ciphertext):
+    detachedHeader = false;
+
+    # Encrypted `/boot` (`crypted-boot`) — unlocked by GRUB2 `cryptodisk` (`PBKDF2` only):
+    luksBoot = {
+      cipher        = "aes-xts-plain64";   # GRUB-compatible XTS/CBC cipher ("aes-xts-plain64", "serpent-xts-plain64", "twofish-xts-plain64", "aes-cbc-essiv:sha256")
+      keySize       = 512;                 # 512-bit XTS = AES-256 + 256-bit tweak (or 256 for AES-128-XTS)
+      hash          = "sha512";            # "sha256", "sha512", "ripemd160", or "whirlpool"
+      iterTimeMs    = 2000;                # PBKDF2 iteration time in milliseconds (`--iter-time`)
+      payloadOffset = 0;                   # 0 = cryptsetup aligned default, or multiple of 8 (512B sectors)
+      # HERE BE DRAGONS — `sectorSize` on `/boot` is intentionally locked to 512 bytes:
+      # GRUB2's early-boot `cryptodisk` driver assumes 512-byte sector addressing on LUKS1
+      # and cannot reliably unlock 4096-byte LUKS2 headers on 512e NVMe namespaces.
+      # sectorSize  = 512;
+    };
+
+    # Encrypted `/` (`crypted-root`) — unlocked by systemd Stage-1 initrd `cryptsetup`:
+    luksRoot = {
+      cipher         = "aes-xts-plain64";  # XTS/CBC cipher ("aes-xts-plain64", "serpent-xts-plain64", "twofish-xts-plain64", ...)
+      keySize        = 512;                # 512-bit XTS = AES-256 + 256-bit tweak
+      pbkdf          = "argon2id";         # "argon2id" (default), "argon2i", or "pbkdf2" (forced to "pbkdf2" when `boot.layout = "unified"`)
+      hash           = "sha512";           # Keyslot/AF digest ("sha256", "sha512", "blake2b-512", "blake2s-256", "whirlpool", "ripemd160")
+      iterTimeMs     = 3000;               # KDF iteration time in milliseconds (`--iter-time`)
+      pbkdfMemoryKiB = 1048576;            # 1 GiB Argon2 memory cost (`--pbkdf-memory`, ignored for `pbkdf2`)
+      pbkdfParallel  = 4;                  # Argon2 thread count (`--pbkdf-parallel`, 1..64)
+      payloadOffset  = 32768;              # `--offset` in 512B sectors: 32768 * 512B = 16 MiB (>= 16 MiB for dual LUKS2 headers & divisible by 8)
+      # HERE BE DRAGONS — `sectorSize` on `/` is intentionally locked to 4096 bytes in `split` mode:
+      # Kikko's entire storage stack (NVMe physical pages -> 16 MiB-aligned GPT -> `dm-crypt`
+      # `--sector-size 4096` -> 4K filesystem blocks, audited by `alignment-validator`
+      # and `kikko-doctor`) relies on 4096B crypto sectors to eliminate 512B read-modify-write
+      # amplification, AES-XTS narrow-block IV reuse, and torn-sector write penalties.
+      # sectorSize   = 4096;
+    };
+
+    # ZFS pool settings (active when `filesystem = "zfs"`):
+    zfs = {
+      poolName = "rpool";
+      hostId   = null; # Required 8-hex-char ID when `filesystem = "zfs"` (`head -c4 /dev/urandom | od -A none -t x4 | tr -d ' '`)
+      ashift   = 12;   # 2^12 = 4096-byte sectors
+    };
+  };
+
+  # 1b. LiveUSB Bootstrap, Network-Outage Resilience & Custom LiveISO (`nix run .#install` / `nix build .#install-iso`)
+  bootstrap = {
+    maxRetries              = 8;     # Outer supervisor retries per network step (integer >= 0, or "infinite")
+    retryInitialDelaySec    = 3;     # Initial exponential-backoff delay in seconds
+    retryMaxDelaySec        = 60;    # Maximum backoff cap in seconds
+    netProbeTimeoutSec      = 90;    # Max seconds to wait for L3/DNS/TLS reachability before each retry
+    netProbeUrl             = "https://cache.nixos.org/nix-cache-info"; # Connectivity health-gate URL
+    fileTransferRetries     = 6;     # Native Nix libcurl `filetransfer-retry-attempts` per NAR/narinfo
+    stalledDownloadTimeout  = 20;    # Reset hung TCP streams after 20s (Nix default: 300s)
+    connectTimeout          = 5;     # TCP/TLS connect timeout in seconds
+    flakyNet                = false; # Throttle to 4 connections / 4 jobs / HTTP/1.1 (auto-enabled after retry #2)
+    extraSubstituters       = [];    # Prepend USB/LAN caches (e.g. [ "file:///mnt/usb-cache" "http://192.168.1.10:5000" ])
+    extraTrustedPublicKeys  = [];    # Public keys for signed LAN caches (local `file://` caches are trusted automatically)
+    disableWifiPowerSave    = true;  # Run `iw dev <iface> set power_save off` during install to prevent TLS drops
+    pauseOnExhaustion       = true;  # Interactive `[r]etry / [f]laky-net / [o]ffline / [s]hell / [a]bort` on TTY
+    bakeIsoWorkstationStore = false; # Embed full workstation `/nix/store` closure in `nix build .#install-iso`
+  };
+
+  # 2. System Identity, CPU Vendor, Bootloader & Account Hashes, Keymap & Hardened Networking
+  system = {
+    hostName             = "kikko";
+    cpuVendor            = "intel";            # "intel" or "amd" — gates CPU microcode & kvm-intel/kvm-amd
+    # GRUB2 bootloader superuser username & PBKDF2-SHA512 hash (REQUIRED when `storage.boot.loader = "grub"`;
+    # unused when `storage.boot.loader = "limine"` since Limine locks editing via `limine.enableEditor = false`):
+    #   Generate locally without trusting Kikko with your cleartext passphrase:
+    #     nix --extra-experimental-features "nix-command flakes" shell nixpkgs#grub2 -c grub-mkpasswd-pbkdf2
+    #   Paste the resulting `grub.pbkdf2.sha512.10000...` token into `grubPasswordHash` below:
+    grubUser             = "grub";
+    grubPasswordHash     = "";
+
+    # User account names & optional pre-computed `crypt(3)` password hashes:
+    #   Generate locally without exposing cleartext passwords in shell history or Kikko scripts:
+    #     nix --extra-experimental-features "nix-command flakes" shell nixpkgs#mkpasswd -c mkpasswd -m yescrypt
+    #     # (or `openssl passwd -6` for SHA-512 `$6$...`)
+    #   - `null` (default): leaves `root` locked (`!`) and prompts interactively via `passwd`
+    #     for `admin`, `dev`, and `sftp` at Step [9/9] of `nix run .#install`.
+    #   - `"$y$..."` / `"$6$..."`: sets `users.users.<name>.hashedPassword` declaratively and
+    #     automatically skips that account's interactive Step [9/9] `passwd` prompt during install.
+    #   - `"*"`: disables password login while keeping the account unlocked for SSH/SFTP
+    #     public-key authentication under OpenSSH `UsePAM no` (whereas `"!"` fully locks the
+    #     account in `/etc/shadow` and blocks even Ed25519 keys when `UsePAM no` is active).
+    adminUser            = "admin";
+    adminPasswordHash    = null;
+    devUser              = "dev";
+    devPasswordHash      = null;
+    sftpUser             = "sftp";
+    sftpPasswordHash     = null;
+    rootPasswordHash     = null;
+    sshAuthorizedKeys = {
+      admin = []; # e.g. [ "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI..." ]
+      sftp  = [];
+    };
+
+    timeZone             = "America/New_York"; # `void-mklive` locale/tz equivalent
+    locale               = "en_US.UTF-8";      # `void-mklive -l`
+    gitPager             = "delta";            # CLI Git pager / diff renderer: "delta" | "comview" | "difftastic" | "diffr" | "diff-so-fancy" | "less"
+    consoleKeyMap        = null;               # null = console.useXkbConfig (compiles xkb* via ckbcomp for Stage-1 initrd & VTs); or set a kbd keymap (e.g. "us")
+    xkbLayout            = "us";               # XKB keyboard layout (shared by Stage-1 LUKS initrd, Linux VTs, Guest VMs & Hyprland)
+    xkbVariant           = "";                 # Optional XKB variant (e.g. "dvorak", "colemak")
+    xkbOptions           = "caps:backspace";   # XKB options (binds CapsLock -> Backspace everywhere from Stage-1 initrd/VTs to Hyprland)
+    inetInterface        = "wlan0";            # Primary network interface for nftables
+    sshPort              = 22;
+    sshAutoStart         = false;              # Default-closed airlock; open full SSH+SFTP (`kikko-ssh up`), strict SFTP-only dropbox (`kikko-sftp up`), or via `kikko-ctl`
+    sshPasswordAuth      = false;
+    useDoas              = false;              # Set true for OpenDoas instead of sudo
+    enableDoasSudoShim   = true;               # Provide 'sudo' -> 'doas' wrapper when useDoas = true
+    disableIpv6          = true;
+    disableThunderbolt   = true;
+    disableBluetooth     = true;
+    enableClassicIfnames = true;
+    enableNftIncludes    = false;
+    strictOvercommit     = false;
+    # Static per-VM hypervisor UIDs (`kikko-vm-<uid>`: 10000..19999 Sandbox, 20000..20699 App VMs).
+    # Global fleet setting: recommended to enable early before creating persistent VM state/workspaces
+    # whenever running untrusted multi-tenant VMs; toggling later requires migrating ownership/ACLs
+    # on existing `/var/lib/ai-vms/*` and `/home/dev/workspaces/*` directories.
+    isolateVmUids        = false;
+    fileMax              = 2097152;
+    sysrqMask            = 0;
+    swappiness           = 100;
+  };
+
+  # 2b. Host PAM Stack & OpenSSH `UsePAM` Policy
+  #     (`sshd-sftp.service` always runs `UsePAM no`; set `sshUsePam = true` only when you need
+  #      headless `pam_systemd.so` `/run/user/<uid>` session activation, `pam_faillock`, or `pam_u2f` over SSH.)
+  pam = {
+    sshUsePam           = false;   # false = Voidvault `UsePAM no` in `/etc/ssh/sshd_config` (+ automatic NixOS `SetEnv PATH`); true = `UsePAM yes`
+    denyRootConsole     = true;    # Enforce `/etc/securetty` (`pam_securetty.so noconsole`) + `/etc/security/access.conf` (`pam_access.so`)
+    wheelOnlySu         = true;    # Restrict `su` strictly to `:wheel` (`pam_wheel.so`)
+    faillockEnable      = true;    # Lock out consecutive failed logins via `pam_faillock.so` (`/etc/security/faillock.conf`)
+    faillockDeny        = 5;       # Lock account after 5 failed attempts within `faillockIntervalSec`
+    faillockIntervalSec = 900;     # 15-minute failure counting window
+    faillockUnlockSec   = 900;     # 15-minute automatic unlock (set `0` to require `sudo faillock --user <u > --reset`)
+    failDelayMicros     = 2000000; # 2-second delay after failed password authentication (`pam_faildelay.so`)
+    umask               = "0027";  # Default session file-creation mask (`pam_umask.so`)
+    u2fEnable           = false;   # Enable hardware FIDO2/U2F token PAM auth (`pam_u2f.so`) on Host `login` / `sudo` / `hyprlock`
+    u2fControl          = "required"; # "required" (2FA: password + FIDO2 touch) or "sufficient" (touch-only)
+  };
+
+  # 2c. Physical / Emulated UART Serial Console Policy (Host and/or Guest VMs, or Neither)
+  #     - `host = true`   : Enables GRUB2 `serial`, Host kernel `console=ttyS0,115200n8`, and `serial-getty@ttyS0`
+  #     - `guests = true` : Enables emulated `ttyS0` UART (`ai-vm-ctl logs` + `serial-getty@ttyS0`) across Guest/App VMs
+  #                         (overridable per-VM via `serialConsole = false` or `vmLib.mixins.{serialConsole,noSerialConsole}`;
+  #                          VirtIO `hvc0`/`hvc1` `vmshell` consoles remain available even when `guests = false`.)
+  serialConsole = {
+    host     = false;
+    guests   = true;
+    hostPort = "ttyS0";
+    hostBaud = 115200;
+    hostUnit = 0;
+  };
+
+  # 2d. Multilingual Desktop & Guest VM Language Support (Fonts, UTF-8 Locales, Wayland Fcitx5 IME & Spellcheck)
+  #     Covers Asian scripts (CJK, Thai, Burmese, Lao, Vietnamese, Tibetan, Bahasa Indonesia,
+  #     Hindi, Bengali/Bangla, Marathi, Sinhala, Tamil, Gujarati, Urdu, Kannada, Malayalam,
+  #     Punjabi, Kashmiri, Nepali), Hebrew (RTL), Arabic (RTL), and Russian (Cyrillic).
+  i18n = {
+    enable      = true;  # Install multilingual fonts, fontconfig fallbacks, glibc UTF-8 locales & Office Hunspell dicts
+    inputMethod = true;  # Run Host Hyprland Wayland `fcitx5` (`waylandFrontend = true`, `Ctrl+Space` toggle, proxied to Guest `waypipe` apps)
+    packs = {
+      cjk            = true; # Chinese (Simplified & Traditional), Japanese, Korean (Noto CJK, Sarasa Mono, Pinyin/Rime/Chewing, Mozc, Hangul)
+      southeastAsian = true; # Thai, Burmese (Myanmar), Lao, Vietnamese, Bahasa Indonesia (Noto, Padauk, Unikey/Bamboo, m17n)
+      tibetan        = true; # Tibetan (Noto Serif Tibetan, Tibetan Machine Uni, m17n Wylie/EWTS)
+      southAsian     = true; # Hindi, Bengali/Bangla, Marathi, Sinhala, Tamil, Gujarati, Urdu, Kannada, Malayalam, Punjabi, Kashmiri, Nepali (Noto, Lohit, LKLUG, OpenBangla, m17n)
+      hebrew         = true; # Hebrew RTL (Noto Hebrew, Culmus, XKB `il`, m17n, Hunspell `he_IL`)
+      arabic         = true; # Arabic RTL (Noto Arabic/Nastaliq, Amiri, Scheherazade New, Vazir, XKB `ara`, m17n)
+      russian        = true; # Russian Cyrillic (JetBrains Mono, IBM Plex, Noto, DejaVu, XKB `ru`, m17n, Hunspell `ru_RU`)
+    };
+    # Optional extra Fcitx5 input methods pre-populated in the default profile alongside `keyboard-<xkbLayout>`:
+    # e.g. [ "mozc" "pinyin" "hangul" "bamboo" "openbangla" "keyboard-ru" "keyboard-il" "keyboard-ara" ]
+    extraInputMethods = [];
+  };
+
+  # 3. Host Hypervisor Customization (Minimal Hyprland Desktop, Zero Host GUI Bloat)
+  host = vmLib.defineHost {
+    kernel            = "hardened-lts"; # Linux 6.18 LTS + linux-hardened + PlagueOS-style whittled Host Kconfig
+    windowsKvm        = false;          # Set `true` to enable `kikko-win-vm` (licensed Windows 10/11 KVM + OVMF SecureBoot + swtpm TPM 2.0 + virtio-win.iso + loopback FreeRDP)
+    kernelPatches     = [];
+    extraKernelParams = [];
+    extraSysctl       = {};
+    extraPackages     = [];
+    packagePatches    = {};
+    provision         = [];
+    env               = {};
+    shellAliases      = {};
+    bootScript        = "";
+    userInitScript    = "";
+  };
+
+  # 4. `./rootfs` Rootfs Overlay Tree (`rsync -rlptDc` into `/` during NixOS activation)
+  rootfs = {
+    enable       = true;
+    source       = ./rootfs;
+    targets      = [ "host" ]; # Set `[ "host" "all-vms" ]`, `[ "sandbox.alpha" ]`, or `[ "systems" ]`
+    rsyncFlags   = [ "-rlptDc" ];
+    autoPatchelf = false;
+    compileScdoc = true;
+    build        = null;
+    routes       = {};
+  };
+
+  inherit vmTemplate;
+
+  # 5. Compartmentalized Desktop GUI App VMs (Wayland-Forwarded to Host Hyprland)
+  #    Launch from Host via `kikko-app firefox`, `kikko-app libreoffice`, or Fuzzel (`Super+Space`).
+  #    Optional Omarchy / media / sync App VMs (uncomment as needed):
+  #      obs       = guests.app-obs;       # OBS Studio + wlrobs/websocket + mediated audioMic
+  #      kdenlive  = guests.app-kdenlive;  # Offline Kdenlive non-linear video editor + audio
+  #      localsend = guests.app-localsend; # Isolated LAN LocalSend file drop (port 53317)
+  #      syncthing = guests.app-syncthing; # Isolated P2P Syncthing daemon (127.0.0.1:8384)
+  #      filen     = guests.app-filen;     # Isolated Filen E2EE cloud drive client
+  #      obsidian  = guests.app-obsidian;  # Offline Obsidian Markdown vault
+  #      pinta     = guests.app-pinta;     # Offline Pinta raster editor
+  #      signal    = guests.app-signal;    # Signal Desktop messenger (explicit clipboard)
+  appVms = {
+    firefox     = guests.app-firefox;
+    libreoffice = guests.app-libreoffice;
+  };
+
+  # 6. Polyglot Development & AI Coding Agent Sandbox VMs (`vms = { <name> = <spec>; }`)
+  #    - `./guests/` provides self-contained Guest VM definitions (`guests.<name>`) and
+  #      ready-made fleet presets (`guests.presets.<name>`).
+  #    - Modeling `vms` as an unordered Nix attribute set (`attrsOf`) pins each VM's
+  #      persistent disk (`/var/lib/ai-vms/<name>`), workspace (`/home/dev/workspaces/<name>`),
+  #      systemd unit (`ai-vm@<name>.service`), guest hostname, and CLI target (`vmshell <name>`)
+  #      directly to its explicit name.
+  #    - Passing a list of sub-names (e.g. `sandbox = guests.sandbox [ "work" "agent" ];`) or
+  #      nested attributes (`sandbox.work = ...; sandbox.agent = ...;`) expands under that key's
+  #      dotted namespace (`sandbox.work`, `sandbox.agent`), so adding, removing, or customizing
+  #      VMs never shifts another VM's disk or workspace.
+  #
+  #    Examples:
+  #      vms = guests.presets.classic;             # { sandbox = guests.sandbox [ "alpha" .. "juliet" ]; }
+  #      vms = guests.presets.lazy;                # { sandbox = guests.windows-gui [ "work" "agent" "scratch" ]; }
+  #      vms = guests.presets.solo;                # { main = guests.sandbox; }
+  #      vms = guests.presets.specialist;          # { systems = guests.systems [ "alpha" "bravo" ]; ... }
+  #      vms = {
+  #        sandbox = guests.sandbox vmTemplate [ "work" "agent" ]; # -> sandbox.work, sandbox.agent (1 SquashFS)
+  #        clj     = guests.clojure;                               # -> Carp, ClojureDart, Jank, Jolt, let-go, Clojure, CLJS
+  #        web     = guests.webdev;                                # -> 23 vendored templates in /usr/share/kikko/templates/webdev
+  #        sec     = guests.pentest;                               # -> VM-isolated DefCon pentesting & RE lab
+  #        ai      = guests.ai;                                    # -> PyTorch, OpenCV, Gymnasium, ONNX, Ollama, llama.cpp
+  #        robo    = guests.robotics;                              # -> MuJoCo, PyBullet, Eigen, PCL, URDF, Zenoh, MAVLink
+  #        embed   = guests.embedded;                              # -> OpenOCD, probe-rs, esptool, picotool, Zephyr west, AVR/ARM/RISC-V
+  #        dba     = guests.dba;                                   # -> PostgreSQL, MariaDB, Valkey, DuckDB, ClickHouse, usql, dbmate
+  #        wine    = guests.wine-app;                              # -> Win32/.NET bottle (`wine-install`, ClearType, Audio)
+  #        ux      = guests.ux-wine;                               # -> `guests.wine-app` + `domains.ux` (Lighthouse, Inkscape, FreeRDP)
+  #        remote  = guests.remote;                                # -> Userspace Tailscale, Syncthing, LocalSend, Filen
+  #        win     = guests.windows-dev;                           # -> MinGW + MSVC cargo-xwin + Wine Wayland
+  #      };
+  defaultVm = guests.sandbox;
+
+  vms = {
+    sandbox = guests.sandbox [
+      "alpha" "bravo" "charlie" "delta" "echo"
+      "foxtrot" "golf" "hotel" "india" "juliet"
+    ];
+  };
+}

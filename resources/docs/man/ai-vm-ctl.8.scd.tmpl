@@ -1,0 +1,41 @@
+ai-vm-ctl(8) "Kikko Workstation (<% .hostName %>)" "Kikko System Administration"
+
+# NAME
+
+ai-vm-ctl - manage Kikko QEMU/KVM Sandbox Guest VM systemd units
+
+# SYNOPSIS
+
+```
+ai-vm-ctl <list|start|stop|restart|restart-updated|status|logs|checkpoint|checkpoints|rollback|checkpoint-rm> [vm-id|all] [label]
+```
+
+# DESCRIPTION
+
+*ai-vm-ctl* orchestrates *ai-vm@<id>.service* instances across the <% .totalVmCount %> configured Guest VMs (*<% .vmRangeLabel %>*) on *<% .hostName %>*. Mutating subcommands (*start*, *stop*, *restart*, *restart-updated*) escalate via *<% .privCmd %>* when invoked by a non-root user.
+
+# SUBCOMMANDS
+
+- *list*: Display a status table of all configured Guest VMs, SquashFS profile keys, CIDs, vsock ports, and *booted* vs. *desired* store paths.
+- *start [vm-id|all]*: Start one VM (default: *<% .defaultVmId %>*) or every configured VM.
+- *stop [vm-id|all]*: Gracefully stop one VM or all running VMs.
+- *restart [vm-id|all]*: Restart one VM or all configured VMs.
+- *restart-updated*: Restart only running VMs whose booted SquashFS profile differs from the current */etc/nixos* system generation after *nixos-rebuild switch*.
+- *status [vm-id]*: Show *systemctl status* for *ai-vm@<vm-id>.service*.
+- *logs [vm-id]*: Tail *journalctl* logs for *ai-vm@<vm-id>.service*.
+- *checkpoint <vm-id> [label]*: Capture an instant CoW snapshot of the VM OS state volume (quiesced via QEMU QMP when running, or cold when stopped).
+- *checkpoints [vm-id]*: List saved OS checkpoints for a Sandbox VM.
+- *rollback <vm-id> <label>*: Restore a stopped Sandbox VM's OS state volume to a saved checkpoint.
+- *checkpoint-rm <vm-id> <label>*: Remove a saved VM OS checkpoint.
+
+# EXAMPLES
+
+```
+ai-vm-ctl list
+ai-vm-ctl start <% .defaultVmId %>
+<% .privCmd %> nixos-rebuild switch --flake /etc/nixos#workstation && ai-vm-ctl restart-updated
+```
+
+# SEE ALSO
+
+*vmshell*(1), *vmfind*(1), *kikko*(7), *kikko-doctor*(8)

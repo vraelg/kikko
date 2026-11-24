@@ -1,0 +1,627 @@
+# ~/.config/helix/languages.toml
+# Rendered by Gomplate from Kikko's per-VM `languages`, `lsp.servers`, and `helix` dictionary.
+# Mirrors Neovim's 51-language / 50-LSP gating + `steel-language-server` and Lisp quote-safe auto-pairs.
+<%- if .lsp.enable %>
+
+# =============================================================================
+# LANGUAGE SERVER DEFINITIONS
+# =============================================================================
+<%- if .helix.enable %>
+[language-server.steel-language-server]
+command = "steel-language-server"
+<%- end %>
+<%- if and .languages.ada .lsp.servers.ada %>
+[language-server.ada-language-server]
+command = "ada_language_server"
+<%- end %>
+<%- if and .languages.asm .lsp.servers.asm %>
+[language-server.asm-lsp]
+command = "asm-lsp"
+<%- end %>
+<%- if or (and .languages.c .lsp.servers.c (eq .lsp.providers.c "clangd")) (and .languages.cpp .lsp.servers.cpp (eq .lsp.providers.cpp "clangd")) (and .languages.objc .lsp.servers.objc (eq .lsp.providers.c "clangd")) (and .languages.carp .lsp.servers.carp (eq .lsp.providers.c "clangd")) (and .languages.jank .lsp.servers.jank (eq .lsp.providers.cpp "clangd")) %>
+[language-server.clangd]
+command = "clangd"
+args = ["--background-index", "--clang-tidy", "--header-insertion=iwyu"]
+<%- end %>
+<%- if or (and .languages.c .lsp.servers.c (eq .lsp.providers.c "ccls")) (and .languages.cpp .lsp.servers.cpp (eq .lsp.providers.cpp "ccls")) (and .languages.objc .lsp.servers.objc (eq .lsp.providers.c "ccls")) (and .languages.carp .lsp.servers.carp (eq .lsp.providers.c "ccls")) (and .languages.jank .lsp.servers.jank (eq .lsp.providers.cpp "ccls")) %>
+[language-server.ccls]
+command = "ccls"
+<%- end %>
+<%- if and .languages.chicken .lsp.servers.chicken %>
+[language-server.chicken-lsp-server]
+command = "chicken-lsp-server"
+
+[language-server.scheme-langserver]
+command = "scheme-langserver"
+<%- end %>
+<%- if or (and .languages.clojure .lsp.servers.clojure) (and .languages.clojurescript .lsp.servers.clojurescript) (and .languages.carp .lsp.servers.carp) (and .languages.clojuredart .lsp.servers.clojuredart) (and .languages.jank .lsp.servers.jank) (and .languages.jolt .lsp.servers.jolt) (and .languages.letgo .lsp.servers.letgo) %>
+<%- if eq .lsp.providers.clojure "clojure-lsp" %>
+[language-server.clojure-lsp]
+command = "clojure-lsp"
+<%- else %>
+[language-server.clj-pulse]
+command = "clj-pulse"
+<%- end %>
+<%- end %>
+<%- if and .languages.csharp .lsp.servers.csharp %>
+<%- if eq .lsp.providers.csharp "omnisharp" %>
+[language-server.omnisharp]
+command = "OmniSharp"
+args = ["-lsp"]
+<%- else if eq .lsp.providers.csharp "roslyn" %>
+[language-server.roslyn-ls]
+command = "Microsoft.CodeAnalysis.LanguageServer"
+args = ["--stdio", "--logLevel", "Warning", "--extensionLogDirectory", "/tmp/roslyn-ls"]
+<%- else %>
+[language-server.csharp-ls]
+command = "csharp-ls"
+<%- end %>
+<%- end %>
+<%- if and (or .languages.javascript .languages.html) .lsp.servers.css %>
+[language-server.vscode-css-language-server]
+command = "vscode-css-language-server"
+args = ["--stdio"]
+<%- end %>
+<%- if and .languages.d .lsp.servers.d %>
+[language-server.serve-d]
+command = "serve-d"
+<%- end %>
+<%- if or (and .languages.dart .lsp.servers.dart) (and .languages.clojuredart .lsp.servers.clojuredart) %>
+[language-server.dart]
+command = "dart"
+args = ["language-server", "--protocol=lsp"]
+<%- end %>
+<%- if and .languages.elixir .lsp.servers.elixir %>
+<%- if eq .lsp.providers.elixir "expert" %>
+[language-server.expert]
+command = "expert"
+args = ["--stdio"]
+<%- else %>
+[language-server.elixir-ls]
+command = "elixir-ls"
+<%- end %>
+<%- end %>
+<%- if and .languages.elm .lsp.servers.elm %>
+[language-server.elm-language-server]
+command = "elm-language-server"
+<%- end %>
+<%- if and .languages.erlang .lsp.servers.erlang %>
+[language-server.elp]
+command = "elp"
+args = ["server"]
+<%- end %>
+<%- if and .languages.fennel .lsp.servers.fennel %>
+[language-server.fennel-ls]
+command = "fennel-ls"
+<%- end %>
+<%- if and .languages.fsharp .lsp.servers.fsharp %>
+[language-server.fsautocomplete]
+command = "fsautocomplete"
+args = ["--adaptive-lsp-server-enabled"]
+<%- end %>
+<%- if and .languages.gleam .lsp.servers.gleam %>
+[language-server.gleam]
+command = "gleam"
+args = ["lsp"]
+<%- end %>
+<%- if and .languages.go .lsp.servers.go %>
+[language-server.gopls]
+command = "gopls"
+
+[language-server.gopls.config]
+staticcheck = true
+gofumpt = true
+hints = { assignVariableTypes = true, compositeLiteralFields = true, compositeLiteralTypes = true, constantValues = true, functionTypeParameters = true, parameterNames = true, rangeVariableTypes = true }
+<%- end %>
+<%- if and .languages.guile .lsp.servers.guile %>
+[language-server.guile-lsp-server]
+command = "guile-lsp-server"
+<%- end %>
+<%- if and .languages.haskell .lsp.servers.haskell %>
+[language-server.haskell-language-server]
+command = "haskell-language-server-wrapper"
+args = ["--lsp"]
+<%- end %>
+<%- if and .languages.haxe .lsp.servers.haxe %>
+[language-server.haxe-language-server]
+command = "haxe-language-server"
+<%- end %>
+<%- if and .languages.html .lsp.servers.html %>
+<%- if eq .lsp.providers.html "superhtml" %>
+[language-server.superhtml]
+command = "superhtml"
+args = ["lsp"]
+<%- else %>
+[language-server.vscode-html-language-server]
+command = "vscode-html-language-server"
+args = ["--stdio"]
+<%- end %>
+
+[language-server.tailwindcss-ls]
+command = "tailwindcss-language-server"
+args = ["--stdio"]
+
+[language-server.emmet-lsp]
+command = "emmet-language-server"
+args = ["--stdio"]
+<%- end %>
+<%- if and .languages.hyprland .lsp.servers.hyprland %>
+[language-server.hyprls]
+command = "hyprls"
+
+[language-server.qmlls]
+command = "qmlls"
+args = ["-E"]
+<%- end %>
+<%- if and .languages.janet .lsp.servers.janet %>
+[language-server.janet-lsp]
+command = "janet-lsp"
+args = ["--stdio"]
+<%- end %>
+<%- if or (and .languages.java .lsp.servers.java) (and .languages.mandrel .lsp.servers.mandrel) %>
+[language-server.jdtls]
+command = "jdtls"
+<%- end %>
+<%- if or (and .languages.javascript .lsp.servers.javascript) (and .languages.clojurescript .lsp.servers.clojurescript) (and .languages.fsharp .lsp.servers.fsharp) (and .languages.rescript .lsp.servers.rescript) %>
+<%- if eq .lsp.providers.javascript "vtsls" %>
+[language-server.vtsls]
+command = "vtsls"
+args = ["--stdio"]
+<%- else if eq .lsp.providers.javascript "tsgo" %>
+[language-server.tsgo]
+command = "tsgo"
+args = ["--lsp", "--stdio"]
+<%- else %>
+[language-server.typescript-language-server]
+command = "typescript-language-server"
+args = ["--stdio"]
+<%- end %>
+
+[language-server.biome]
+command = "biome"
+args = ["lsp-proxy"]
+<%- end %>
+<%- if and .languages.lua .lsp.servers.lua %>
+<%- if eq .lsp.providers.lua "emmylua-ls" %>
+[language-server.emmylua-ls]
+command = "emmylua_ls"
+<%- else %>
+[language-server.lua-language-server]
+command = "lua-language-server"
+
+[language-server.lua-language-server.config.Lua]
+runtime = { version = "Lua 5.5" }
+diagnostics = { globals = ["vim", "jit"] }
+hint = { enable = true, setType = true }
+workspace = { checkThirdParty = false }
+telemetry = { enable = false }
+<%- end %>
+<%- end %>
+<%- if and .languages.nim .lsp.servers.nim %>
+<%- if eq .lsp.providers.nim "nimlsp" %>
+[language-server.nimlsp]
+command = "nimlsp"
+<%- else %>
+[language-server.nimlangserver]
+command = "nimlangserver"
+<%- end %>
+<%- end %>
+<%- if or (and .languages.ocaml .lsp.servers.ocaml) (and .languages.reason .lsp.servers.reason) %>
+[language-server.ocamllsp]
+command = "ocamllsp"
+<%- end %>
+<%- if and .languages.perl .lsp.servers.perl %>
+<%- if eq .lsp.providers.perl "perlnavigator" %>
+[language-server.perlnavigator]
+command = "perlnavigator"
+args = ["--stdio"]
+<%- else if eq .lsp.providers.perl "perl-languageserver" %>
+[language-server.perlls]
+command = "perlls"
+<%- else %>
+[language-server.pls]
+command = "pls"
+<%- end %>
+<%- end %>
+<%- if and .languages.php .lsp.servers.php %>
+<%- if eq .lsp.providers.php "intelephense" %>
+[language-server.intelephense]
+command = "intelephense"
+args = ["--stdio"]
+<%- else %>
+[language-server.phpactor]
+command = "phpactor"
+args = ["language-server"]
+<%- end %>
+<%- end %>
+<%- if and .languages.python .lsp.servers.python %>
+<%- if eq .lsp.providers.python "basedpyright" %>
+[language-server.basedpyright]
+command = "basedpyright-langserver"
+args = ["--stdio"]
+<%- else if eq .lsp.providers.python "ty" %>
+[language-server.ty]
+command = "ty"
+args = ["server"]
+<%- else if eq .lsp.providers.python "pyrefly" %>
+[language-server.pyrefly]
+command = "pyrefly"
+args = ["lsp"]
+<%- else if eq .lsp.providers.python "zuban" %>
+[language-server.zuban]
+command = "zuban"
+args = ["server"]
+<%- else if eq .lsp.providers.python "pylsp" %>
+[language-server.pylsp]
+command = "pylsp"
+<%- else if eq .lsp.providers.python "jedi" %>
+[language-server.jedi-language-server]
+command = "jedi-language-server"
+<%- else %>
+[language-server.pyright]
+command = "pyright-langserver"
+args = ["--stdio"]
+<%- end %>
+
+[language-server.ruff]
+command = "ruff"
+args = ["server"]
+<%- end %>
+<%- if and .languages.rescript .lsp.servers.rescript %>
+[language-server.rescript-language-server]
+command = "rescript-language-server"
+args = ["--stdio"]
+<%- end %>
+<%- if and .languages.ruby .lsp.servers.ruby %>
+<%- if eq .lsp.providers.ruby "solargraph" %>
+[language-server.solargraph]
+command = "solargraph"
+args = ["stdio"]
+<%- else %>
+[language-server.ruby-lsp]
+command = "ruby-lsp"
+<%- end %>
+<%- end %>
+<%- if and .languages.rust .lsp.servers.rust %>
+[language-server.rust-analyzer]
+command = "rust-analyzer"
+
+[language-server.rust-analyzer.config]
+check = { command = "clippy" }
+inlayHints = { bindingModeHints = { enable = true }, closureReturnTypeHints = { enable = "with_block" }, lifetimeElisionHints = { enable = "skip_trivial" } }
+<%- end %>
+<%- if and .languages.sbcl .lsp.servers.sbcl %>
+[language-server.cl-lsp]
+command = "cl-lsp"
+<%- end %>
+<%- if and .languages.scala .lsp.servers.scala %>
+[language-server.metals]
+command = "metals"
+<%- end %>
+<%- if and .languages.sml .lsp.servers.sml %>
+[language-server.millet]
+command = "millet-ls"
+<%- end %>
+<%- if or (and .languages.swift .lsp.servers.swift) (and .languages.objc .lsp.servers.objc) %>
+[language-server.sourcekit-lsp]
+command = "sourcekit-lsp"
+<%- end %>
+<%- if and .languages.v .lsp.servers.v %>
+[language-server.v-analyzer]
+command = "v-analyzer"
+<%- end %>
+<%- if and .languages.zig .lsp.servers.zig %>
+[language-server.zls]
+command = "zls"
+<%- end %>
+[language-server.tinymist]
+command = "tinymist"
+<%- end %>
+
+# =============================================================================
+# FIRST-CLASS LISP & SCHEME LANGUAGES (Clojure, Janet, Fennel, Scheme, CL)
+# Quote-safe `auto-pairs` omit `'` so Lisp quoted symbols (`'foo`) never double-quote.
+# =============================================================================
+
+[[language]]
+name = "clojure"
+roots = ["deps.edn", "project.clj", "shadow-cljs.edn", "bb.edn", "build.boot", "lgx.edn", ".git"]
+file-types = ["clj", "cljs", "cljc", "cljd", "clje", "cljr", "cljx", "carp", "jank", "jolt", "lg", "edn", "boot"]
+comment-token = ";"
+indent = { tab-width = 2, unit = "  " }
+auto-pairs = { '(' = ')', '[' = ']', '{' = '}', '"' = '"' }
+language-servers = [<%- if and .lsp.enable (or (and .languages.clojure .lsp.servers.clojure) (and .languages.clojurescript .lsp.servers.clojurescript) (and .languages.carp .lsp.servers.carp) (and .languages.clojuredart .lsp.servers.clojuredart) (and .languages.jank .lsp.servers.jank) (and .languages.jolt .lsp.servers.jolt) (and .languages.letgo .lsp.servers.letgo)) %><%- if eq .lsp.providers.clojure "clojure-lsp" %>"clojure-lsp"<%- else %>"clj-pulse"<%- end %><%- end %>]
+
+[[language]]
+name = "janet"
+grammar = "janet-simple"
+roots = ["project.janet", ".git"]
+file-types = ["janet", "jdn", "cgen"]
+comment-token = "#"
+indent = { tab-width = 2, unit = "  " }
+formatter = { command = "janet-format" }
+auto-pairs = { '(' = ')', '[' = ']', '{' = '}', '"' = '"', '`' = '`' }
+language-servers = [<%- if and .lsp.enable .languages.janet .lsp.servers.janet %>"janet-lsp"<%- end %>]
+
+[[language]]
+name = "fennel"
+roots = ["fnl", "flake.nix", ".git"]
+file-types = ["fnl", "fnlm"]
+comment-token = ";"
+indent = { tab-width = 2, unit = "  " }
+formatter = { command = "fnlfmt", args = ["-"] }
+auto-pairs = { '(' = ')', '[' = ']', '{' = '}', '"' = '"' }
+language-servers = [<%- if and .lsp.enable .languages.fennel .lsp.servers.fennel %>"fennel-ls"<%- end %>]
+
+[[language]]
+name = "steel"
+scope = "source.steel"
+grammar = "scheme"
+roots = ["cog.scm", "helix.scm", "init.scm"]
+file-types = [
+  "steel",
+  { glob = "cog.scm" },
+  { glob = "helix.scm" },
+  { glob = "init.scm" },
+  { glob = "*/helix/*.scm" },
+  { glob = "*/helix/**/*.scm" },
+  { glob = "*/steel/*.scm" },
+  { glob = "*/steel/**/*.scm" },
+]
+shebangs = ["steel"]
+comment-token = ";"
+block-comment-tokens = { start = "#|", end = "|#" }
+indent = { tab-width = 2, unit = "  " }
+auto-pairs = { '(' = ')', '[' = ']', '{' = '}', '"' = '"' }
+language-servers = [<%- if and .lsp.enable .helix.enable %>"steel-language-server"<%- end %>]
+
+[[language]]
+name = "scheme"
+roots = ["guix.scm", "hall.scm", ".git"]
+file-types = ["scm", "ss", "sld", "sls"]
+comment-token = ";"
+block-comment-tokens = { start = "#|", end = "|#" }
+indent = { tab-width = 2, unit = "  " }
+auto-pairs = { '(' = ')', '[' = ']', '{' = '}', '"' = '"' }
+language-servers = [
+<%- if and .lsp.enable .languages.guile .lsp.servers.guile %>
+  "guile-lsp-server",
+<%- end %>
+<%- if and .lsp.enable .languages.chicken .lsp.servers.chicken %>
+  "chicken-lsp-server",
+  "scheme-langserver",
+<%- end %>
+]
+
+[[language]]
+name = "common-lisp"
+file-types = ["lisp", "asd", "cl", "l", "lsp", "ros"]
+comment-token = ";"
+indent = { tab-width = 2, unit = "  " }
+auto-pairs = { '(' = ')', '[' = ']', '{' = '}', '"' = '"' }
+language-servers = [<%- if and .lsp.enable .languages.sbcl .lsp.servers.sbcl %>"cl-lsp"<%- end %>]
+
+# =============================================================================
+# POLYGLOT GUEST LANGUAGE MATRIX
+# =============================================================================
+<%- if .lsp.enable %>
+<%- if and .languages.ada .lsp.servers.ada %>
+[[language]]
+name = "ada"
+language-servers = ["ada-language-server"]
+<%- end %>
+<%- if and .languages.asm .lsp.servers.asm %>
+[[language]]
+name = "gas"
+language-servers = ["asm-lsp"]
+
+[[language]]
+name = "nasm"
+language-servers = ["asm-lsp"]
+<%- end %>
+<%- if or (and .languages.c .lsp.servers.c) (and .languages.carp .lsp.servers.carp) %>
+[[language]]
+name = "c"
+language-servers = [<%- if eq .lsp.providers.c "ccls" %>"ccls"<%- else %>"clangd"<%- end %>]
+<%- end %>
+<%- if or (and .languages.cpp .lsp.servers.cpp) (and .languages.jank .lsp.servers.jank) %>
+[[language]]
+name = "cpp"
+language-servers = [<%- if eq .lsp.providers.cpp "ccls" %>"ccls"<%- else %>"clangd"<%- end %>]
+<%- end %>
+<%- if and .languages.csharp .lsp.servers.csharp %>
+[[language]]
+name = "c-sharp"
+language-servers = [<%- if eq .lsp.providers.csharp "omnisharp" %>"omnisharp"<%- else if eq .lsp.providers.csharp "roslyn" %>"roslyn-ls"<%- else %>"csharp-ls"<%- end %>]
+<%- end %>
+<%- if and (or .languages.javascript .languages.html) .lsp.servers.css %>
+[[language]]
+name = "css"
+language-servers = ["vscode-css-language-server"]
+<%- end %>
+<%- if and .languages.d .lsp.servers.d %>
+[[language]]
+name = "d"
+language-servers = ["serve-d"]
+<%- end %>
+<%- if or (and .languages.dart .lsp.servers.dart) (and .languages.clojuredart .lsp.servers.clojuredart) %>
+[[language]]
+name = "dart"
+language-servers = ["dart"]
+<%- end %>
+<%- if and .languages.elixir .lsp.servers.elixir %>
+[[language]]
+name = "elixir"
+language-servers = [<%- if eq .lsp.providers.elixir "expert" %>"expert"<%- else %>"elixir-ls"<%- end %>]
+<%- end %>
+<%- if and .languages.elm .lsp.servers.elm %>
+[[language]]
+name = "elm"
+language-servers = ["elm-language-server"]
+<%- end %>
+<%- if and .languages.erlang .lsp.servers.erlang %>
+[[language]]
+name = "erlang"
+language-servers = ["elp"]
+<%- end %>
+<%- if and .languages.fsharp .lsp.servers.fsharp %>
+[[language]]
+name = "fsharp"
+language-servers = ["fsautocomplete"]
+<%- end %>
+<%- if and .languages.gleam .lsp.servers.gleam %>
+[[language]]
+name = "gleam"
+language-servers = ["gleam"]
+<%- end %>
+<%- if and .languages.go .lsp.servers.go %>
+[[language]]
+name = "go"
+language-servers = ["gopls"]
+<%- end %>
+<%- if .languages.hare %>
+[[language]]
+name = "hare"
+language-servers = []
+<%- end %>
+<%- if and .languages.haskell .lsp.servers.haskell %>
+[[language]]
+name = "haskell"
+language-servers = ["haskell-language-server"]
+<%- end %>
+<%- if and .languages.haxe .lsp.servers.haxe %>
+[[language]]
+name = "haxe"
+language-servers = ["haxe-language-server"]
+<%- end %>
+<%- if and .languages.html .lsp.servers.html %>
+[[language]]
+name = "html"
+language-servers = [<%- if eq .lsp.providers.html "superhtml" %>"superhtml"<%- else %>"vscode-html-language-server"<%- end %>, "tailwindcss-ls", "emmet-lsp"]
+<%- end %>
+<%- if and .languages.hyprland .lsp.servers.hyprland %>
+[[language]]
+name = "hyprlang"
+language-servers = ["hyprls"]
+
+[[language]]
+name = "qml"
+language-servers = ["qmlls"]
+<%- end %>
+<%- if or (and .languages.java .lsp.servers.java) (and .languages.mandrel .lsp.servers.mandrel) %>
+[[language]]
+name = "java"
+language-servers = ["jdtls"]
+<%- end %>
+<%- if or (and .languages.javascript .lsp.servers.javascript) (and .languages.clojurescript .lsp.servers.clojurescript) (and .languages.fsharp .lsp.servers.fsharp) (and .languages.rescript .lsp.servers.rescript) %>
+[[language]]
+name = "javascript"
+language-servers = [<%- if eq .lsp.providers.javascript "vtsls" %>"vtsls"<%- else if eq .lsp.providers.javascript "tsgo" %>"tsgo"<%- else %>"typescript-language-server"<%- end %>, "biome"]
+
+[[language]]
+name = "typescript"
+language-servers = [<%- if eq .lsp.providers.javascript "vtsls" %>"vtsls"<%- else if eq .lsp.providers.javascript "tsgo" %>"tsgo"<%- else %>"typescript-language-server"<%- end %>, "biome"]
+
+[[language]]
+name = "tsx"
+language-servers = [<%- if eq .lsp.providers.javascript "vtsls" %>"vtsls"<%- else if eq .lsp.providers.javascript "tsgo" %>"tsgo"<%- else %>"typescript-language-server"<%- end %>, "biome"]
+
+[[language]]
+name = "jsx"
+language-servers = [<%- if eq .lsp.providers.javascript "vtsls" %>"vtsls"<%- else if eq .lsp.providers.javascript "tsgo" %>"tsgo"<%- else %>"typescript-language-server"<%- end %>, "biome"]
+<%- end %>
+<%- if and .languages.lua .lsp.servers.lua %>
+[[language]]
+name = "lua"
+language-servers = [<%- if eq .lsp.providers.lua "emmylua-ls" %>"emmylua-ls"<%- else %>"lua-language-server"<%- end %>]
+<%- end %>
+<%- if and .languages.nim .lsp.servers.nim %>
+[[language]]
+name = "nim"
+language-servers = [<%- if eq .lsp.providers.nim "nimlsp" %>"nimlsp"<%- else %>"nimlangserver"<%- end %>]
+<%- end %>
+<%- if and .languages.objc .lsp.servers.objc %>
+[[language]]
+name = "objc"
+scope = "source.objc"
+grammar = "c"
+file-types = ["m", "mm"]
+comment-token = "//"
+language-servers = [<%- if eq .lsp.providers.c "ccls" %>"ccls"<%- else %>"clangd"<%- end %>, "sourcekit-lsp"]
+<%- end %>
+<%- if and .languages.ocaml .lsp.servers.ocaml %>
+[[language]]
+name = "ocaml"
+language-servers = ["ocamllsp"]
+<%- end %>
+<%- if and .languages.reason .lsp.servers.reason %>
+[[language]]
+name = "reason"
+scope = "source.reason"
+grammar = "ocaml"
+file-types = ["re", "rei"]
+comment-token = "//"
+language-servers = ["ocamllsp"]
+<%- end %>
+<%- if and .languages.perl .lsp.servers.perl %>
+[[language]]
+name = "perl"
+language-servers = [<%- if eq .lsp.providers.perl "perlnavigator" %>"perlnavigator"<%- else if eq .lsp.providers.perl "perl-languageserver" %>"perlls"<%- else %>"pls"<%- end %>]
+<%- end %>
+<%- if and .languages.php .lsp.servers.php %>
+[[language]]
+name = "php"
+language-servers = [<%- if eq .lsp.providers.php "intelephense" %>"intelephense"<%- else %>"phpactor"<%- end %>]
+<%- end %>
+<%- if and .languages.python .lsp.servers.python %>
+[[language]]
+name = "python"
+language-servers = [<%- if eq .lsp.providers.python "basedpyright" %>"basedpyright"<%- else if eq .lsp.providers.python "ty" %>"ty"<%- else if eq .lsp.providers.python "pyrefly" %>"pyrefly"<%- else if eq .lsp.providers.python "zuban" %>"zuban"<%- else if eq .lsp.providers.python "pylsp" %>"pylsp"<%- else if eq .lsp.providers.python "jedi" %>"jedi-language-server"<%- else %>"pyright"<%- end %>, "ruff"]
+<%- end %>
+<%- if and .languages.rescript .lsp.servers.rescript %>
+[[language]]
+name = "rescript"
+roots = ["rescript.json", "bsconfig.json", ".git"]
+file-types = ["res", "resi"]
+comment-token = "//"
+language-servers = ["rescript-language-server"]
+<%- end %>
+<%- if and .languages.ruby .lsp.servers.ruby %>
+[[language]]
+name = "ruby"
+language-servers = [<%- if eq .lsp.providers.ruby "solargraph" %>"solargraph"<%- else %>"ruby-lsp"<%- end %>]
+<%- end %>
+<%- if and .languages.rust .lsp.servers.rust %>
+[[language]]
+name = "rust"
+language-servers = ["rust-analyzer"]
+<%- end %>
+<%- if and .languages.scala .lsp.servers.scala %>
+[[language]]
+name = "scala"
+language-servers = ["metals"]
+<%- end %>
+<%- if and .languages.sml .lsp.servers.sml %>
+[[language]]
+name = "sml"
+language-servers = ["millet"]
+<%- end %>
+<%- if and .languages.swift .lsp.servers.swift %>
+[[language]]
+name = "swift"
+language-servers = ["sourcekit-lsp"]
+<%- end %>
+<%- if and .languages.v .lsp.servers.v %>
+[[language]]
+name = "v"
+language-servers = ["v-analyzer"]
+<%- end %>
+<%- if and .languages.zig .lsp.servers.zig %>
+[[language]]
+name = "zig"
+language-servers = ["zls"]
+<%- end %>
+[[language]]
+name = "typst"
+language-servers = ["tinymist"]
+<%- end %>

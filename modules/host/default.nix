@@ -1,0 +1,1275 @@
+# modules/host/default.nix
+# =============================================================================
+# Kikko Host Hypervisor, Hardened Networking, bcachefs Quotas & Hyprland Desktop
+# =============================================================================
+/**
+  Kikko Host hypervisor orchestrator composing `./gomplate.nix`, `./docs.nix`,
+  `./rootfs.nix`, `./i18n.nix`, `./desktop.nix`, `./networking.nix`, and
+  `./vms.nix` into a single NixOS module while exporting shared Host/Guest
+  builder helpers under `config.kikko.host` (`options.kikko.host`).
+
+  # Type
+
+  ```nix
+  NixOSModule
+  ```
+*/
+{ config, pkgs, lib, kikkoVars, ... }:
+
+let
+  repoRoot = ../..;
+  kikkoCli = config.kikko.cli;
+
+  inherit (kikkoVars)
+    adminUser
+    devUser
+    sftpUser
+    hostName
+    useDoas
+    enableDoasSudoShim
+    vmIds
+    vmBaseStateDir
+    devWorkspacesDir
+    sftpChrootDir
+    vmCgroupCpuWeight
+    vmCgroupMemoryHigh
+    vmCgroupMemoryMax
+    vmCgroupMemorySwapMax
+    vmCgroupTasksMax
+    vmSliceMemoryHigh
+    vmSliceMemoryMax
+    enableWorkspaceQuota
+    languages
+    lsp
+    gui
+    cross
+    palette;
+
+  helix = kikkoVars.helix or {
+    enable  = true;
+    vimMode = false;
+  };
+
+  vmLib      = kikkoVars.vmLib or (import (repoRoot + "/lib") { inherit lib pkgs; });
+  storageLib = vmLib.storage or (import (repoRoot + "/lib/storage.nix") { inherit lib; });
+
+  storagePlan = storageLib.resolveStoragePlan kikkoVars;
+  pamCfg      = vmLib.defaultPamDict // (kikkoVars.pam or {});
+  serialConsoleCfg =
+    if builtins.isBool (kikkoVars.serialConsole or null) then
+      vmLib.defaultSerialConsoleDict // {
+        host   = kikkoVars.serialConsole;
+        guests = kikkoVars.serialConsole;
+      }
+    else
+      vmLib.defaultSerialConsoleDict // (kikkoVars.serialConsole or {});
+
+  tmpNoexec          = storagePlan.tmpNoexec;
+  grubUser           = kikkoVars.grubUser          or "grub";
+  adminPasswordHash  = kikkoVars.adminPasswordHash or null;
+  devPasswordHash    = kikkoVars.devPasswordHash   or null;
+  sftpPasswordHash   = kikkoVars.sftpPasswordHash  or null;
+  rootPasswordHash   = kikkoVars.rootPasswordHash  or null;
+  sshAuthorizedKeys  = kikkoVars.sshAuthorizedKeys or { admin = []; sftp = []; };
+  pamPkg             = config.security.pam.package or pkgs.pam;
+  cpuVendor          = kikkoVars.cpuVendor         or "intel";
+  sshAutoStart       = kikkoVars.sshAutoStart      or false;
+  sshPort            = kikkoVars.sshPort           or 22;
+  disableIpv6        = kikkoVars.disableIpv6       or true;
+  isolateVmUids      = kikkoVars.isolateVmUids     or false;
+  targetDisk         = storagePlan.targetDisk;
+  luksRootSectorSize = storagePlan.luksRootSectorSize;
+  hostConfig         = kikkoVars.host              or {};
+
+  normalizedVms = kikkoVars.normalizedVms or (vmLib.normalizeFleet {
+    vmsInput        = kikkoVars.vms or vmLib.presets.classic;
+    baseVmDict      = kikkoVars.defaultVm or vmLib.defaultVmDict;
+    defaultGitPager = kikkoVars.gitPager or "delta";
+  });
+
+  normalizedAppVms = kikkoVars.normalizedAppVms or (vmLib.normalizeAppVms {
+    appVmsInput     = kikkoVars.appVms or {};
+    baseVmDict      = kikkoVars.defaultVm or vmLib.defaultVmDict;
+    defaultGitPager = kikkoVars.gitPager or "delta";
+    inherit (kikkoVars) rootfs;
+  });
+
+  totalVmCount = builtins.length normalizedVms;
+  defaultVmId  = builtins.head vmIds;
+  vmRangeLabel =
+    if totalVmCount == 1 then defaultVmId
+    else if totalVmCount <= 4 then lib.concatStringsSep "|" vmIds
+    else "${defaultVmId}|...|${lib.last vmIds}";
+  nftFamily = "inet";
+
+  hostEnableGuiForwarding =
+    (gui.enable or (cross.guiForwarding or true))
+    || (lib.any (v: v.gui.enable or false) normalizedVms);
+
+  privCmd = if useDoas then "doas" else "sudo";
+
+  gomplateLib = import ./gomplate.nix {
+    inherit
+      pkgs
+      lib
+      repoRoot
+      kikkoVars
+      storagePlan
+      pamCfg
+      serialConsoleCfg
+      privCmd
+      grubUser
+      tmpNoexec
+      languages
+      lsp
+      helix
+      gui
+      cross;
+  };
+
+  docsLib = import ./docs.nix {
+    inherit
+      pkgs
+      lib
+      repoRoot
+      kikkoVars
+      storagePlan
+      normalizedVms
+      normalizedAppVms
+      vmLib
+      privCmd
+      defaultVmId
+      vmRangeLabel
+      totalVmCount
+      hostEnableGuiForwarding
+      hostName
+      palette;
+    inherit (gomplateLib) gomplateBaseContext renderGomplateTree;
+  };
+
+  rootfsLib = import ./rootfs.nix {
+    inherit
+      config
+      pkgs
+      lib
+      repoRoot
+      kikkoVars
+      vmLib
+      hostConfig
+      devUser
+      adminUser
+      useDoas
+      enableDoasSudoShim
+      languages;
+    inherit (docsLib) mkKikkoDocsCli;
+  };
+
+  i18nLib = import ./i18n.nix {
+    inherit pkgs lib kikkoVars vmLib;
+  };
+
+  desktopLib = import ./desktop.nix {
+    inherit
+      pkgs
+      lib
+      kikkoCli
+      languages
+      lsp
+      helix
+      gui
+      cross
+      palette;
+    inherit (gomplateLib) mkRenderedDotfilesDir;
+    inherit (docsLib) tealdeerOfflineCache;
+    inherit (i18nLib) enableInputMethod hostFcitx5Pkg;
+  };
+
+  netLib = import ./networking.nix {
+    inherit
+      pkgs
+      lib
+      kikkoVars
+      pamCfg
+      hostName
+      sshAutoStart;
+    inherit (gomplateLib) renderedEtcDir;
+  };
+
+  vmsLib = import ./vms.nix {
+    inherit
+      pkgs
+      lib
+      kikkoCli
+      storagePlan
+      normalizedVms
+      normalizedAppVms
+      hostConfig
+      adminUser
+      devUser
+      isolateVmUids
+      vmBaseStateDir
+      devWorkspacesDir
+      vmCgroupCpuWeight
+      vmCgroupMemoryHigh
+      vmCgroupMemoryMax
+      vmCgroupMemorySwapMax
+      vmCgroupTasksMax
+      vmSliceMemoryHigh
+      vmSliceMemoryMax;
+  };
+
+  inherit (gomplateLib)
+    gomplateBaseContext
+    etcGomplateContext
+    mkDotfilesGomplateContext
+    mkRenderedDotfilesDir;
+
+  inherit (docsLib)
+    nixdocApiBundle
+    tealdeerOfflineCache
+    mkDocsGomplateContext
+    mkKikkoDocsBundle
+    hostDocsBundle
+    kikkoDocsCli;
+
+  inherit (rootfsLib)
+    resolvePackageListFor
+    mkRootfsSyncBundle
+    hostRootfsBundle
+    hostResolvedExtraPackages
+    mkCommonPackages
+    commonPackages
+    hostFhsBinFarm
+    hostFhsActivationScript;
+
+  inherit (i18nLib)
+    i18nCfg
+    i18nLocales
+    i18nFontconfigDefaults
+    mkI18nFonts
+    hostI18nFonts
+    fcitx5InputMethodConfig
+    mkI18nHunspellDicts;
+
+  inherit (desktopLib)
+    commonMonochromeCliEnv
+    commonUserXdgTmpfilesRules
+    mkHjemUserConfig;
+
+  inherit (netLib)
+    kikkoNftSyncCmd
+    dnscryptBaseToml;
+
+  inherit (vmsLib)
+    prepareVmClosureStore
+    gcVmClosureStoresScript
+    syncAndMirrorBootMetaScript;
+in
+{
+  kikko.vars = kikkoVars;
+
+  kikko.host = {
+    inherit
+      storagePlan
+      normalizedVms
+      normalizedAppVms
+      totalVmCount
+      defaultVmId
+      vmRangeLabel
+      hostEnableGuiForwarding
+      privCmd
+      gomplateBaseContext
+      etcGomplateContext
+      mkDotfilesGomplateContext
+      mkDocsGomplateContext
+      syncAndMirrorBootMetaScript
+      mkRenderedDotfilesDir
+      nixdocApiBundle
+      tealdeerOfflineCache
+      mkKikkoDocsBundle
+      hostDocsBundle
+      kikkoDocsCli
+      mkHjemUserConfig
+      prepareVmClosureStore
+      kikkoNftSyncCmd
+      dnscryptBaseToml
+      commonUserXdgTmpfilesRules
+      resolvePackageListFor
+      mkRootfsSyncBundle
+      mkCommonPackages
+      commonPackages
+      hostFhsBinFarm
+      commonMonochromeCliEnv
+      i18nCfg
+      i18nLocales
+      i18nFontconfigDefaults
+      mkI18nFonts
+      mkI18nHunspellDicts;
+  };
+
+  # 0. Build-time invariants (No Polkit; LVM gated by `storagePlan.lvm.enable`)
+  security.polkit.enable = lib.mkForce false;
+  services.lvm = {
+    enable           = lib.mkForce storagePlan.lvm.enable;
+    boot.thin.enable = storagePlan.lvm.enable && storagePlan.lvm.thinPool;
+    dmeventd.enable  = storagePlan.lvm.enable && storagePlan.lvm.thinPool;
+  };
+
+  assertions = [
+    {
+      assertion = !config.security.polkit.enable;
+      message = "Polkit is strictly forbidden on this system (security.polkit.enable must be false).";
+    }
+  ];
+
+  # 1. Firmware, microcode, PAM hardening, locale & Spleen TTY console
+  nixpkgs.config.allowUnfree = true;
+  nixpkgs.overlays = lib.optional ((hostConfig.packagePatches or {}) != {}) (vmLib.mkPackagePatchesOverlay hostConfig.packagePatches);
+
+  hardware.enableAllFirmware = true;
+  hardware.enableRedistributableFirmware = true;
+  hardware.cpu.intel.updateMicrocode = cpuVendor == "intel";
+  hardware.cpu.amd.updateMicrocode = cpuVendor == "amd";
+  hardware.graphics.enable = true;
+  hardware.bluetooth.enable = !(kikkoVars.disableBluetooth or true);
+
+  systemd.coredump.enable = false;
+
+  security.pam = {
+    loginLimits = [
+      { domain = "*"; type = "hard"; item = "core";   value = "0"; }
+      { domain = "*"; type = "soft"; item = "core";   value = "0"; }
+      { domain = "*"; type = "hard"; item = "nofile"; value = "524288"; }
+    ];
+    u2f = {
+      enable   = pamCfg.u2fEnable;
+      control  = pamCfg.u2fControl;
+      settings = { cue = true; };
+    };
+    services = {
+      su = {
+        requireWheel = pamCfg.wheelOnlySu;
+        logFailures  = pamCfg.faillockEnable;
+        failDelay = {
+          enable = pamCfg.failDelayMicros > 0;
+          delay  = pamCfg.failDelayMicros;
+        };
+        enableUMask = true;
+        rules.session.umask.settings.umask = pamCfg.umask;
+      };
+      sudo = {
+        logFailures = pamCfg.faillockEnable;
+        failDelay = {
+          enable = pamCfg.failDelayMicros > 0;
+          delay  = pamCfg.failDelayMicros;
+        };
+        enableUMask = true;
+        rules.session.umask.settings.umask = pamCfg.umask;
+      };
+      hyprlock = {
+        logFailures = pamCfg.faillockEnable;
+        failDelay = {
+          enable = pamCfg.failDelayMicros > 0;
+          delay  = pamCfg.failDelayMicros;
+        };
+      };
+      login = {
+        logFailures = pamCfg.faillockEnable;
+        failDelay = {
+          enable = pamCfg.failDelayMicros > 0;
+          delay  = pamCfg.failDelayMicros;
+        };
+        enableUMask = true;
+        rules = {
+          auth.securetty = {
+            enable     = pamCfg.denyRootConsole;
+            order      = ((config.security.pam.services.login.rules.auth.unix.order or 11500) - 500);
+            control    = "required";
+            modulePath = "${pamPkg}/lib/security/pam_securetty.so";
+            args       = [ "noconsole" ];
+          };
+          account.access = {
+            enable     = true;
+            order      = ((config.security.pam.services.login.rules.account.unix.order or 10900) - 500);
+            control    = "required";
+            modulePath = "${pamPkg}/lib/security/pam_access.so";
+          };
+          session.umask.settings.umask = pamCfg.umask;
+        };
+      };
+    } // lib.optionalAttrs useDoas {
+      doas = {
+        allowNullPassword = lib.mkForce false;
+        sshAgentAuth      = lib.mkForce false;
+        logFailures       = pamCfg.faillockEnable;
+        failDelay = {
+          enable = pamCfg.failDelayMicros > 0;
+          delay  = pamCfg.failDelayMicros;
+        };
+        enableUMask = true;
+        rules.session.umask.settings.umask = pamCfg.umask;
+      };
+    } // lib.optionalAttrs pamCfg.sshUsePam {
+      sshd = {
+        startSession = true;
+        unixAuth     = lib.mkForce (kikkoVars.sshPasswordAuth or false);
+        logFailures  = pamCfg.faillockEnable;
+        failDelay = {
+          enable = pamCfg.failDelayMicros > 0;
+          delay  = pamCfg.failDelayMicros;
+        };
+        enableUMask = true;
+        rules = {
+          account.access = {
+            enable     = true;
+            order      = ((config.security.pam.services.sshd.rules.account.unix.order or 10900) - 500);
+            control    = "required";
+            modulePath = "${pamPkg}/lib/security/pam_access.so";
+            args       = [ "nodns" ];
+          };
+          session.umask.settings.umask = pamCfg.umask;
+        };
+      };
+    };
+  };
+
+  time.timeZone = kikkoVars.timeZone or "America/New_York";
+  i18n = {
+    defaultLocale = kikkoVars.locale or "en_US.UTF-8";
+    extraLocales  = i18nLocales;
+    inputMethod   = fcitx5InputMethodConfig;
+  };
+  services.xserver.xkb = {
+    layout  = kikkoVars.xkbLayout or "us";
+    variant = kikkoVars.xkbVariant or "";
+    options = kikkoVars.xkbOptions or "caps:backspace";
+  };
+  console = {
+    earlySetup = true;
+    useXkbConfig = (kikkoVars.consoleKeyMap or null) == null;
+    packages = [ pkgs.spleen ];
+    font = "spleen-16x32";
+  } // lib.optionalAttrs ((kikkoVars.consoleKeyMap or null) != null) {
+    keyMap = kikkoVars.consoleKeyMap;
+  };
+
+  # 2. ZRAM swap & earlyoom
+  zramSwap = {
+    enable = true;
+    algorithm = "zstd";
+    memoryPercent = 50;
+    priority = 100;
+  };
+
+  services.earlyoom = {
+    enable = true;
+    freeMemThreshold = 4;
+    freeSwapThreshold = 10;
+    enableNotifications = false;
+    extraArgs = [
+      "-g"
+      "--avoid" "(^|/)(systemd|Hyprland|hyprlock|seatd|waybar|foot|tmux|zellij|vim|bcachefs|dnscrypt-proxy|chronyd|wpa_supplicant|dhcpcd)$"
+      "--prefer" "(^|/)(qemu-system-x86_64|cc1plus|cc1|clang\\+\\+|lld|ld\\.lld|rustc|rust-analyzer|java|node)$"
+    ];
+  };
+
+  # 3. Softpanorama & NixOS protective mount regimen
+  users.groups =
+    {
+      proc.gid = 300;
+      vmconsole = {};
+      fido = {};
+      ${sftpUser} = {};
+    }
+    // lib.optionalAttrs isolateVmUids (
+      { kikko-vm-ws = {}; }
+      // builtins.listToAttrs (map (vm: {
+        name = vm.vmUser;
+        value = { gid = vm.vmUid; };
+      }) (normalizedVms ++ normalizedAppVms))
+    );
+
+  boot.specialFileSystems."/proc" = {
+    device = "proc";
+    options = [
+      "nosuid"
+      "nodev"
+      "noexec"
+      "relatime"
+      "hidepid=2"
+      "gid=300"
+    ];
+  };
+
+  boot.specialFileSystems."/dev/shm" = {
+    options = [ "nosuid" "nodev" "noexec" ];
+  };
+
+  fileSystems =
+    {
+      "/tmp" = {
+        device = "tmpfs";
+        fsType = "tmpfs";
+        options =
+          [ "nodev" "nosuid" ]
+          ++ lib.optional tmpNoexec "noexec"
+          ++ [ "mode=1777" "size=50%" ];
+      };
+    }
+    // (storageLib.mkHostProtectiveFileSystems storagePlan);
+
+  # 4. Hardened networking, Chrony, DNSCrypt-Proxy & Two-Unit SSH/SFTP Airlock
+  inherit (netLib) networking;
+  services.timesyncd.enable = false;
+  services.chrony           = netLib.chronyConfig;
+  services.dnscrypt-proxy   = netLib.dnscryptProxyConfig;
+  services.openssh          = netLib.opensshConfig;
+
+  # 5. KVM/VSOCK/FIDO2 udev, Polkit-free seatd, PipeWire playback-only VM socket & Hyprland
+  boot.kernelModules = [
+    (if cpuVendor == "amd" then "kvm-amd" else "kvm-intel")
+    "vhost-vsock"
+    "tcp_bbr"
+  ];
+  services.udev.extraRules = ''
+    KERNEL=="vhost-vsock", GROUP="kvm", MODE="0660"
+    SUBSYSTEM=="hidraw", KERNEL=="hidraw*", PROGRAM="${pkgs.kikko-ipc-helpers}/bin/kikko-fido2-broker --match-hidraw-rd /sys%p/device/report_descriptor", GROUP="fido", MODE="0660"
+  '';
+
+  services.seatd.enable = true;
+  security.rtkit.enable = false;
+  services.pipewire = {
+    enable = true;
+    audio.enable = true;
+    pulse.enable = true;
+    alsa.enable = true;
+    wireplumber = {
+      enable = true;
+      extraScripts."client/find-kikko-vm-access.lua" = ''
+        local cutils = require ("common-utils")
+        local lutils = require ("linking-utils")
+        local log = Log.open_topic ("s-client")
+
+        local kikko_vm_pm = PermissionManager ()
+        -- Least-privilege read/execute default (no global write/metadata mutation across Host streams)
+        kikko_vm_pm:set_default_permissions (Perm.RX)
+
+        -- Deny microphone / audio capture, duplex streams, monitor taps, devices,
+        -- metadata, and camera nodes for playback-only VM sockets
+        kikko_vm_pm:add_interest_match_simple (Perm.NONE,
+          Interest {
+            type = "node",
+            Constraint { "media.class", "matches", "Audio/Source*" },
+          }
+        )
+        kikko_vm_pm:add_interest_match_simple (Perm.NONE,
+          Interest {
+            type = "node",
+            Constraint { "media.class", "matches", "Audio/Duplex*" },
+          }
+        )
+        kikko_vm_pm:add_interest_match_simple (Perm.NONE,
+          Interest {
+            type = "node",
+            Constraint { "media.class", "matches", "Stream/Input/Audio*" },
+          }
+        )
+        kikko_vm_pm:add_interest_match_simple (Perm.NONE,
+          Interest {
+            type = "node",
+            Constraint { "media.class", "matches", "Video/Source*" },
+          }
+        )
+        kikko_vm_pm:add_interest_match_simple (Perm.NONE,
+          Interest {
+            type = "node",
+            Constraint { "stream.capture.sink", "=", "true" },
+          }
+        )
+        kikko_vm_pm:add_interest_match_simple (Perm.NONE,
+          Interest {
+            type = "port",
+            Constraint { "port.monitor", "=", "true" },
+          }
+        )
+        kikko_vm_pm:add_interest_match_simple (Perm.NONE,
+          Interest {
+            type = "device",
+          }
+        )
+        kikko_vm_pm:add_interest_match_simple (Perm.NONE,
+          Interest {
+            type = "metadata",
+          }
+        )
+        -- Isolate cross-VM / Host audio stream metadata and mute/kill control:
+        -- playback-only VMs may control only their own Stream/Output/Audio* nodes.
+        kikko_vm_pm:add_interest_match (
+          function (_, client, obj)
+            local cid = tostring (client ["bound-id"])
+            local owner = obj:get_property ("client.id")
+            if owner ~= nil and tostring (owner) == cid then
+              return Perm.ALL
+            end
+            return Perm.NONE
+          end,
+          Interest {
+            type = "node",
+            Constraint { "media.class", "matches", "Stream/Output/Audio*" },
+          }
+        )
+        -- Hide peer clients while allowing each VM client to see its own bound client object
+        kikko_vm_pm:add_interest_match (
+          function (_, client, obj)
+            if tostring (obj ["bound-id"]) == tostring (client ["bound-id"]) then
+              return Perm.ALL
+            end
+            return Perm.NONE
+          end,
+          Interest {
+            type = "client",
+          }
+        )
+        -- Allow playback routing into Host Audio/Sink nodes without exposing write/metadata control
+        kikko_vm_pm:add_interest_match_simple (Perm.R | Perm.X,
+          Interest {
+            type = "node",
+            Constraint { "media.class", "matches", "Audio/Sink*" },
+          }
+        )
+
+        -- Synchronous policy barrier: reject any capture / monitor-tap link originating from
+        -- a playback-only VM client before linking/prepare-link creates the PipeWire link.
+        SimpleEventHook {
+          name = "linking/block-kikko-vm-capture",
+          before = "linking/prepare-link",
+          after = "linking/find-default-target",
+          interests = {
+            EventInterest {
+              Constraint { "event.type", "=", "select-target" },
+            },
+          },
+          execute = function (event)
+            local _, om, si, si_props, _, target = lutils:unwrap_select_target_event (event)
+            if target == nil or si_props == nil then
+              return
+            end
+            if si_props ["item.node.direction"] ~= "input" then
+              return
+            end
+            local node = si:get_associated_proxy ("node")
+            if node == nil then
+              return
+            end
+            local cid = node.properties ["client.id"]
+            if cid == nil then
+              return
+            end
+            local client = om:lookup {
+              type = "client",
+              Constraint { "object.id", "=", tostring (cid) },
+            }
+            if client ~= nil and cutils.get_client_access (client.properties) == "kikko-vm-playback" then
+              log:notice (si, "blocking capture/monitor link for playback-only VM client " .. tostring (cid))
+              event:set_data ("target", nil)
+            end
+          end,
+        }:register ()
+
+        SimpleEventHook {
+          name = "client/find-kikko-vm-access",
+          before = "client/find-default-access",
+          after = "client/find-config-access",
+          interests = {
+            EventInterest {
+              Constraint { "event.type", "=", "select-access" },
+            },
+          },
+          execute = function (event)
+            if event:get_data ("permission-manager") ~= nil then
+              return
+            end
+            local client = event:get_subject ()
+            local access = cutils.get_client_access (client.properties)
+            if access == "kikko-vm-playback" then
+              log:info (client, "Attaching Kikko playback-only PermissionManager (Audio/Source* = Perm.NONE)")
+              event:set_data ("effective-access", "kikko-vm-playback")
+              event:set_data ("permission-manager", kikko_vm_pm)
+            end
+          end
+        }:register ()
+
+        kikko_vm_pm:activate (Features.ALL, function (_, e)
+          if e then
+            log:warning ("failed to activate kikko_vm_pm: " .. tostring (e))
+          end
+        end)
+      '';
+      extraConfig."20-kikko-vm-playback" = {
+        "wireplumber.components" = [
+          {
+            name = "client/find-kikko-vm-access.lua";
+            type = "script/lua";
+            provides = "kikko.vm-playback-access";
+          }
+        ];
+        "wireplumber.profiles" = {
+          main = {
+            "kikko.vm-playback-access" = "required";
+          };
+        };
+      };
+    };
+    extraConfig.pipewire-pulse."20-kikko-vm-audio" = {
+      "pulse.properties" = {
+        "server.address" = [
+          "unix:native"
+          {
+            address = "unix:kikko-vm-playback";
+            "max-clients" = 32;
+            "listen-backlog" = 16;
+            "client.access" = "kikko-vm-playback";
+          }
+        ];
+        "pulse.allow-module-loading" = false;
+      };
+    };
+  };
+
+  xdg.portal = {
+    enable = true;
+    extraPortals = [ pkgs.xdg-desktop-portal-hyprland ];
+    config.common.default = [ "hyprland" ];
+  };
+  programs.hyprland = {
+    enable = true;
+    withUWSM = false;
+    xwayland.enable = true;
+  };
+
+  fonts.packages = (with pkgs; [
+    spleen
+    jetbrains-mono
+    nerd-fonts.jetbrains-mono
+    ibm-plex
+  ]) ++ hostI18nFonts;
+  fonts.fontconfig = {
+    defaultFonts = i18nFontconfigDefaults;
+    localConf = ''
+      <?xml version="1.0"?>
+      <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+      <fontconfig>
+        <dir>/usr/local/share/fonts</dir>
+        <dir>/usr/share/fonts</dir>
+      </fontconfig>
+    '';
+  };
+
+  users.defaultUserShell = pkgs.bashInteractive;
+  programs.zsh.enable = false;
+  programs.fish.enable = true;
+  documentation.man.cache.enable = false;
+  environment.shells = [ pkgs.fish pkgs.nushell pkgs.elvish ];
+  programs.bash.interactiveShellInit = ''
+    if [ -r "''${XDG_CONFIG_HOME:-$HOME/.config}/bash/bashrc" ]; then
+      . "''${XDG_CONFIG_HOME:-$HOME/.config}/bash/bashrc"
+    fi
+  '';
+
+  # 6. Declarative `/etc` entries (merging `hostRootfsBundle.etcEntries`, `netLib.etcEntries`, PAM, quotas & `ctl.jdn`)
+  environment.etc = lib.mkMerge [
+    hostRootfsBundle.etcEntries
+    netLib.etcEntries
+    {
+      "securetty".text =
+        if pamCfg.denyRootConsole then ''
+          # Direct root console & UART login disabled per Kikko PAM policy (`pam.denyRootConsole = true`).
+          # Enforced via `pam_securetty.so noconsole` + `pam_access.so` (`/etc/security/access.conf`).
+          # Log in as '${adminUser}' and escalate via `${privCmd}`.
+        '' else ''
+          tty1
+          tty2
+          tty3
+          tty4
+          tty5
+          tty6
+          ${lib.optionalString (serialConsoleCfg.host or false) (serialConsoleCfg.hostPort or "ttyS0")}
+        '';
+
+      "security/access.conf".text = ''
+        # Linux-PAM `pam_access.so` Login Access Control
+        # Never allow the chrooted SFTP-only dropbox account to open local/TTY sessions
+        - : ${sftpUser} : LOCAL
+      '' + lib.optionalString pamCfg.denyRootConsole ''
+        # Deny direct `root` login across all consoles, TTYs, and remote origins
+        - : root : ALL
+      '';
+
+      "security/faillock.conf".text = ''
+        # Linux-PAM `pam_faillock.so` Brute-Force Lockout Policy
+        dir = /run/faillock
+        deny = ${toString pamCfg.faillockDeny}
+        fail_interval = ${toString pamCfg.faillockIntervalSec}
+        unlock_time = ${toString pamCfg.faillockUnlockSec}
+        silent
+        nodelay
+      '';
+
+      "kikko/ctl.jdn" = {
+        mode = "0644";
+        text = vmLib.toJdn {
+          schemaVersion = 1;
+          inherit
+            hostName
+            privCmd
+            sshPort
+            disableIpv6
+            isolateVmUids
+            nftFamily
+            tmpNoexec
+            enableWorkspaceQuota
+            targetDisk
+            luksRootSectorSize
+            vmBaseStateDir
+            devWorkspacesDir
+            defaultVmId
+            vmRangeLabel;
+          dnscryptBaseToml = toString dnscryptBaseToml;
+          sshUsePam     = pamCfg.sshUsePam;
+          storage       = storagePlan.ctlSummary;
+          sftpUploadDir = "${sftpChrootDir}/upload";
+          etcKikkoDir   = "/etc/kikko";
+          runDir        = "/run";
+          vms = map (vm: {
+            inherit (vm) id name description profileKey;
+          }) normalizedVms;
+          appAliases = map (v: v.shortAlias) normalizedAppVms;
+          bins = {
+            kikkoCtl   = "/run/current-system/sw/bin/kikko-ctl";
+            kikkoDoc   = "/run/current-system/sw/bin/kikko-doctor";
+            kikkoDocs  = "/run/current-system/sw/bin/kikko-docs";
+            vmshell    = "/run/current-system/sw/bin/vmshell";
+            vmfind     = "/run/current-system/sw/bin/vmfind";
+            vmgui      = "/run/current-system/sw/bin/vmgui";
+            kikkoApp   = "/run/current-system/sw/bin/kikko-app";
+            systemctl  = "${pkgs.systemd}/bin/systemctl";
+            systemdRun = "${pkgs.systemd}/bin/systemd-run";
+            journalctl = "${pkgs.systemd}/bin/journalctl";
+            fzf        = "${pkgs.fzf}/bin/fzf";
+            nvme       = "${pkgs.nvme-cli}/bin/nvme";
+            janet      = "${pkgs.janet}/bin/janet";
+            install    = "${pkgs.coreutils}/bin/install";
+            stty       = "${pkgs.coreutils}/bin/stty";
+            wpaCli     = "${pkgs.wpa_supplicant}/bin/wpa_cli";
+            modprobe   = "${pkgs.kmod}/bin/modprobe";
+            dnscryptProxy = "${pkgs.dnscrypt-proxy}/bin/dnscrypt-proxy";
+          } // lib.optionalAttrs (storagePlan.filesystem == "zfs") {
+            zfs        = "${pkgs.zfs}/bin/zfs";
+            zpool      = "${pkgs.zfs}/bin/zpool";
+          } // lib.optionalAttrs (storagePlan.filesystem != "zfs") {
+            quotaon    = "${pkgs.linuxquota}/bin/quotaon";
+          } // lib.optionalAttrs (
+            lib.any (v: (v.hypervisor or "qemu-kvm") == "crosvm") normalizedAppVms
+            && (pkgs ? crosvm)
+            && pkgs.stdenv.hostPlatform.isLinux
+          ) {
+            crosvm = "${pkgs.crosvm}/bin/crosvm";
+          };
+        };
+      };
+
+      "kikko/vm-runtime.jdn" =
+        let
+          allFleetVms = normalizedVms ++ normalizedAppVms;
+          hasChVm     = lib.any (v: (v.hypervisor or "qemu-kvm") == "cloud-hypervisor") normalizedAppVms;
+          hasCrosvmVm = lib.any (v: (v.hypervisor or "qemu-kvm") == "crosvm") normalizedAppVms;
+          hasVfsVm    = hasChVm || hasCrosvmVm || lib.any (v: (v.storeBackend or "squashfs") == "hardlink-virtiofs") allFleetVms;
+          hasPasstVm  = hasChVm || hasCrosvmVm || lib.any (v: (v.network.mode or "slirp") == "passt") allFleetVms;
+          appAliasMap = builtins.listToAttrs (lib.concatMap (vm: [
+            { name = vm.shortAlias; value = vm.appKey; }
+            { name = vm.appKey;     value = vm.appKey; }
+          ]) normalizedAppVms);
+        in
+        {
+          mode = "0644";
+          text = vmLib.toJdn {
+            schemaVersion = 1;
+            inherit
+              adminUser
+              devUser
+              privCmd
+              disableIpv6
+              isolateVmUids
+              vmBaseStateDir
+              devWorkspacesDir
+              defaultVmId
+              vmRangeLabel
+              vmIds;
+            brokerVsockPort         = vmLib.brokerVsockPort;
+            hasCloudHypervisorAppVm = hasChVm;
+            filesystem              = storagePlan.filesystem;
+            zfsPoolName             = storagePlan.zfs.poolName or "rpool";
+            workspaceQuotaMount     = storagePlan.capabilities.workspaceQuotaMount;
+            appKeys                 = map (v: v.appKey) normalizedAppVms;
+            inherit appAliasMap;
+            activeProfileKeys       = lib.unique (map (v: v.profileKey) allFleetVms);
+            bins = {
+              qemu              = "${pkgs.qemu_kvm}/bin/qemu-system-x86_64";
+              cloudHypervisor   = if hasChVm then "${pkgs.cloud-hypervisor}/bin/cloud-hypervisor" else "";
+              crosvm            = if hasCrosvmVm then "${pkgs.crosvm}/bin/crosvm" else "";
+              virtiofsd         = if hasVfsVm then "${pkgs.virtiofsd}/bin/virtiofsd" else "";
+              passt             = if hasPasstVm then "${pkgs.passt}/bin/passt" else "";
+              waypipe           = "${pkgs.waypipe}/bin/waypipe";
+              kikkoWaylandRelay = "${pkgs.kikko-ipc-helpers}/bin/kikko-wayland-relay";
+              kikkoSerialHub    = "${pkgs.kikko-ipc-helpers}/bin/kikko-serial-hub";
+              kikkoVsockGate    = "${pkgs.kikko-ipc-helpers}/bin/kikko-vsock-gate";
+              kikkoMcastJoin    = "${pkgs.kikko-ipc-helpers}/bin/kikko-mcast-join";
+              kikkoFido2Broker  = "${pkgs.kikko-ipc-helpers}/bin/kikko-fido2-broker";
+              kikkoSysCli       = "${pkgs.kikko-ipc-helpers}/bin/kikko-sys-cli";
+              kikkoVmCli        = "${pkgs.kikko-ipc-helpers}/bin/kikko-vm-cli";
+              truncate          = "${pkgs.coreutils}/bin/truncate";
+              mkfsExt4          = "${pkgs.e2fsprogs}/bin/mkfs.ext4";
+              debugfs           = "${pkgs.e2fsprogs}/bin/debugfs";
+              cp                = "${pkgs.coreutils}/bin/cp";
+              du                = "${pkgs.coreutils}/bin/du";
+              systemctl         = "${pkgs.systemd}/bin/systemctl";
+              foot              = "${pkgs.foot}/bin/foot";
+              fuzzel            = "${pkgs.fuzzel}/bin/fuzzel";
+              fzf               = "${pkgs.fzf}/bin/fzf";
+              git               = "${pkgs.git}/bin/git";
+              notifySend        = "${pkgs.libnotify}/bin/notify-send";
+              wlCopy            = "${pkgs.wl-clipboard}/bin/wl-copy";
+              wlPaste           = "${pkgs.wl-clipboard}/bin/wl-paste";
+              repquota          = if storagePlan.filesystem == "zfs" then "" else "${pkgs.linuxquota}/bin/repquota";
+              zfs               = if storagePlan.filesystem == "zfs" then "${pkgs.zfs}/bin/zfs" else "";
+              bash              = "${pkgs.bashInteractive}/bin/bash";
+            };
+          };
+        };
+
+      "projid".text =
+        "root:0\n"
+        + lib.concatMapStringsSep "\n" (
+          vm: "${vm.id}:${toString vm.projId}"
+        ) normalizedVms
+        + lib.optionalString (normalizedAppVms != []) (
+          "\n" + lib.concatMapStringsSep "\n" (
+            vm: "${vm.appKey}:${toString vm.appProjId}"
+          ) normalizedAppVms
+        ) + "\n";
+
+      "projects".text =
+        lib.concatMapStringsSep "\n" (
+          vm: "${toString vm.projId}:${devWorkspacesDir}/${vm.id}"
+        ) normalizedVms
+        + lib.optionalString (normalizedAppVms != []) (
+          "\n" + lib.concatMapStringsSep "\n" (
+            vm: "${toString vm.appProjId}:${devWorkspacesDir}/${vm.appKey}"
+          ) normalizedAppVms
+        ) + "\n";
+    }
+  ];
+
+  users.users =
+    {
+      root = {
+        shell = pkgs.bashInteractive;
+      } // lib.optionalAttrs (rootPasswordHash != null) {
+        hashedPassword = rootPasswordHash;
+      };
+
+      ${adminUser} = {
+        isNormalUser = true;
+        uid = 1000;
+        description = "System Administrator";
+        extraGroups =
+          [ "wheel" "wpa_supplicant" "kvm" "vmconsole" "fido" "proc" "seat" "video" "audio" "input" "render" ]
+          ++ lib.optionals isolateVmUids (map (vm: vm.vmUser) (normalizedVms ++ normalizedAppVms));
+        shell = pkgs.bashInteractive;
+        openssh.authorizedKeys.keys = sshAuthorizedKeys.admin or [];
+      } // lib.optionalAttrs (adminPasswordHash != null) {
+        hashedPassword = adminPasswordHash;
+      };
+
+      ${devUser} = {
+        isNormalUser = true;
+        uid = 1001;
+        description = "Unprivileged Developer Account";
+        extraGroups =
+          [ "vmconsole" "fido" "seat" "video" "audio" "input" "render" ]
+          ++ lib.optionals isolateVmUids (map (vm: vm.vmUser) (normalizedVms ++ normalizedAppVms));
+        shell = pkgs.bashInteractive;
+      } // lib.optionalAttrs (devPasswordHash != null) {
+        hashedPassword = devPasswordHash;
+      };
+
+      ${sftpUser} = {
+        isNormalUser = true;
+        uid = 1002;
+        group = sftpUser;
+        home = "/upload";
+        createHome = false;
+        description = "Chrooted SFTP-Only Account";
+        shell = "${pkgs.shadow}/bin/nologin";
+        openssh.authorizedKeys.keys = sshAuthorizedKeys.sftp or [];
+      } // lib.optionalAttrs (sftpPasswordHash != null) {
+        hashedPassword = sftpPasswordHash;
+      };
+    }
+    // lib.optionalAttrs isolateVmUids (
+      builtins.listToAttrs (map (vm: {
+        name = vm.vmUser;
+        value = {
+          isSystemUser = true;
+          uid = vm.vmUid;
+          group = vm.vmUser;
+          extraGroups =
+            [ "kvm" "kikko-vm-ws" ]
+            ++ lib.optionals ((vm.gui.accel or "waypipe") == "crosvm-gpu") [ "video" "render" ];
+          description = "Isolated Kikko hypervisor account for VM ${vm.appKey or vm.id}";
+        };
+      }) (normalizedVms ++ normalizedAppVms))
+    );
+
+  hjem = {
+    clobberByDefault = true;
+    users = {
+      root         = mkHjemUserConfig { isHost = true; isDesktopUser = false; };
+      ${adminUser} = mkHjemUserConfig { isHost = true; isDesktopUser = true; };
+      ${devUser}   = mkHjemUserConfig { isHost = true; isDesktopUser = true; };
+    };
+  };
+
+  systemd.user.tmpfiles.rules = commonUserXdgTmpfilesRules ++ [
+    "d %h/.local/share/cliphist 0700 - - -"
+    "d %h/.local/state/kikko 0700 - - -"
+    "d %h/.local/state/kikko/current 0700 - - -"
+    "d %h/.local/state/kikko/workspace-layouts 0700 - - -"
+    "d %h/.cache/kikko 0700 - - -"
+    "d %h/.cache/kikko/wallpapers 0700 - - -"
+    "d %h/Downloads 0750 - - -"
+    "d %h/Documents 0750 - - -"
+    "d %h/Pictures 0750 - - -"
+    "d %h/Pictures/Screenshots 0750 - - -"
+    "d %h/Videos 0750 - - -"
+    "d %h/Videos/Screencasts 0750 - - -"
+  ];
+
+  security.sudo = {
+    enable = !useDoas;
+    wheelNeedsPassword = true;
+    extraConfig = ''
+      Defaults timestamp_timeout=0
+      Defaults passwd_tries=3
+      Defaults use_pty
+    '';
+    extraRules = [
+      {
+        groups = [ "wheel" ];
+        commands = [
+          { command = "/run/current-system/sw/bin/reboot"; options = [ "NOPASSWD" ]; }
+          { command = "/run/current-system/sw/bin/shutdown"; options = [ "NOPASSWD" ]; }
+          { command = "/run/current-system/sw/bin/poweroff"; options = [ "NOPASSWD" ]; }
+          { command = "/run/current-system/sw/bin/halt"; options = [ "NOPASSWD" ]; }
+          { command = "/run/current-system/sw/bin/systemctl suspend"; options = [ "NOPASSWD" ]; }
+        ];
+      }
+    ];
+  };
+
+  security.doas = {
+    enable = useDoas;
+    wheelNeedsPassword = true;
+    extraRules = [
+      { groups = [ "wheel" ]; noPass = true; cmd = "reboot";   args = []; }
+      { groups = [ "wheel" ]; noPass = true; cmd = "/run/current-system/sw/bin/reboot";   args = []; }
+      { groups = [ "wheel" ]; noPass = true; cmd = "shutdown"; }
+      { groups = [ "wheel" ]; noPass = true; cmd = "/run/current-system/sw/bin/shutdown"; }
+      { groups = [ "wheel" ]; noPass = true; cmd = "poweroff"; args = []; }
+      { groups = [ "wheel" ]; noPass = true; cmd = "/run/current-system/sw/bin/poweroff"; args = []; }
+      { groups = [ "wheel" ]; noPass = true; cmd = "halt";     args = []; }
+      { groups = [ "wheel" ]; noPass = true; cmd = "/run/current-system/sw/bin/halt";     args = []; }
+      { groups = [ "wheel" ]; noPass = true; cmd = "systemctl"; args = [ "suspend" ]; }
+      { groups = [ "wheel" ]; noPass = true; cmd = "/run/current-system/sw/bin/systemctl"; args = [ "suspend" ]; }
+    ];
+  };
+
+  environment.extraInit = ''
+    for i in /etc/profile.d/*.sh; do
+      if [ -r "$i" ]; then
+        . "$i"
+      fi
+    done
+  '';
+
+  # 7. Storage auto-scrub, systemd units (`netLib` + `vmsLib`), tmpfiles & activation scripts
+  services.bcachefs.autoScrub = {
+    enable =
+      storagePlan.filesystem == "bcachefs"
+      && lib.versionAtLeast config.boot.kernelPackages.kernel.version "6.14";
+    interval = "weekly";
+    fileSystems = [ "/" ];
+  };
+
+  services.zfs = lib.optionalAttrs (storagePlan.filesystem == "zfs") {
+    autoScrub = {
+      enable   = true;
+      interval = "weekly";
+    };
+    trim.enable = false;
+  };
+
+  systemd.slices   = vmsLib.systemdSlices;
+  systemd.services =
+    netLib.systemdServices
+    // vmsLib.systemdServices
+    // {
+      "serial-getty@${serialConsoleCfg.hostPort}".enable = serialConsoleCfg.host;
+      # Ensure non-root system daemons that inspect `/proc/<pid>` work cleanly under `hidepid=2,gid=300`
+      earlyoom.serviceConfig.SupplementaryGroups       = [ "proc" ];
+      systemd-logind.serviceConfig.SupplementaryGroups = [ "proc" ];
+      dbus.serviceConfig.SupplementaryGroups           = [ "proc" ];
+    };
+
+  systemd.tmpfiles.rules = [
+    "d /.snapshots 0700 root root -"
+    "d /root 0700 root root -"
+    "d /mnt 0755 root root -"
+    "d /srv 0755 root root -"
+    "d /run/faillock 0755 root root -"
+    "d /var/backups 0700 root root -"
+    "d /var/log/kikko-install 0700 root root -"
+    "d ${sftpChrootDir} 0755 root root -"
+    "d ${sftpChrootDir}/upload 0770 ${sftpUser} ${sftpUser} -"
+    "d /nix/.kikko-vm-closures 0755 root root -"
+    "d /etc/wireguard 0700 root root -"
+    "d /etc/wpa_supplicant 0750 wpa_supplicant wpa_supplicant -"
+    "f /etc/wpa_supplicant/imperative.conf 0660 wpa_supplicant wpa_supplicant -"
+    "z /etc/wpa_supplicant 0750 wpa_supplicant wpa_supplicant -"
+    "z /etc/wpa_supplicant/imperative.conf 0660 wpa_supplicant wpa_supplicant -"
+    "d ${vmBaseStateDir} ${if isolateVmUids then "0711" else "0751"} root kvm -"
+    "z ${vmBaseStateDir} ${if isolateVmUids then "0711" else "0751"} root kvm -"
+    "d ${devWorkspacesDir} 0750 ${devUser} users -"
+    "L+ /usr/share/doc/kikko - - - - /run/current-system/sw/share/doc/kikko"
+  ]
+  ++ lib.optionals isolateVmUids [
+    "a+ /home/${devUser} - - - - g:kikko-vm-ws:x"
+    "a+ ${devWorkspacesDir} - - - - g:kikko-vm-ws:x"
+  ]
+  ++ lib.optionals kikkoVars.enableNftIncludes [
+    "d /etc/nftables/includes/constants 0750 root root -"
+    "d /etc/nftables/includes/table 0750 root root -"
+    "d /etc/nftables/includes/table/${nftFamily}/filter/input 0750 root root -"
+    "d /etc/nftables/includes/table/${nftFamily}/filter/forward 0750 root root -"
+    "d /etc/nftables/includes/table/${nftFamily}/filter/output 0750 root root -"
+  ]
+  ++ hostRootfsBundle.tmpfilesRules;
+
+  # Syncs immutable `/bin` & `/usr/bin` symlink farm (`hostFhsBinFarm`) on the FUSE-free Host
+  system.activationScripts.kikkoHostFhsBin = lib.stringAfter [ "binsh" "usrbinenv" ] hostFhsActivationScript;
+
+  # Syncs mutable `./rootfs` / `host.provision` state paths (`/var`, `/srv`, `/opt`, `/home`, `/root`)
+  system.activationScripts.kikkoRootfs = lib.stringAfter [ "users" "groups" "etc" "usrbinenv" "kikkoHostFhsBin" ] hostRootfsBundle.syncScript;
+
+  system.activationScripts.kikkoRecoveryDoc = lib.stringAfter [ "users" "groups" "etc" ] ''
+    ${pkgs.coreutils}/bin/install -d -m 0700 -o root -g root /root
+    ${pkgs.coreutils}/bin/install -m 0600 -o root -g root "${hostDocsBundle}/share/kikko-recovery/RECOVERY.md" /root/RECOVERY.md
+  '';
+
+  system.activationScripts.kikkoSyncAndMirrorBootMeta = lib.stringAfter [ "users" "groups" "etc" ] ''
+    ${syncAndMirrorBootMetaScript} || true
+  '';
+
+  # Prune obsolete `/nix/.kikko-vm-closures/<oldProfileKey>` directories after generation switches
+  system.activationScripts.kikkoGcVmClosureStores = lib.stringAfter [ "users" "groups" "etc" ] ''
+    ${gcVmClosureStoresScript} || true
+  '';
+
+  # 8. Host session environment, GnuPG & neutered package base (with QuickShell/Qt6 for Hyprland UX)
+  programs.bash.completion.enable = true;
+  environment.localBinInPath = true;
+  environment.pathsToLink = [ "/share/doc/kikko" ];
+
+  environment.sessionVariables = commonMonochromeCliEnv // {
+    EDITOR = "vim";
+    VISUAL = "vim";
+    NIXOS_OZONE_WL = "1";
+    LIBSEAT_BACKEND = "seatd";
+    XKB_DEFAULT_LAYOUT = kikkoVars.xkbLayout or "us";
+    XKB_DEFAULT_VARIANT = kikkoVars.xkbVariant or "";
+    XKB_DEFAULT_OPTIONS = kikkoVars.xkbOptions or "caps:backspace";
+  } // (hostConfig.env or {});
+
+  environment.shellAliases = hostConfig.shellAliases or {};
+
+  programs.gnupg.agent = {
+    enable = true;
+    enableSSHSupport = true;
+    pinentryPackage = pkgs.pinentry-tty;
+  };
+
+  environment.systemPackages =
+    commonPackages
+    ++ [
+      hostDocsBundle
+      (if cpuVendor == "amd" then pkgs.microcode-amd else pkgs.microcode-intel)
+    ]
+    ++ (with pkgs; [
+      acpi
+      bootiso
+      brightnessctl
+      cliphist
+      dhcpcd
+      dosfstools
+      e2fsprogs
+      efibootmgr
+      ethtool
+      fnott
+      foot
+      fuzzel
+      grim
+      hypridle
+      hyprlock
+      hyprpicker
+      hyprsunset
+      imagemagick
+      imv
+      iw
+      libnotify
+      lm_sensors
+      nvtopPackages.full
+      pamixer
+      parted
+      playerctl
+      powertop
+      qemu_kvm
+      qt6.qtbase
+      qt6.qtdeclarative
+      qt6.qtsvg
+      qt6.qtwayland
+      satty
+      seatd
+      slurp
+      smartmontools
+      swaybg
+      waybar
+      wf-recorder
+      wl-clipboard
+      wlr-randr
+      wob
+      wpa_supplicant
+      zathura
+    ])
+    ++ lib.optional (storagePlan.filesystem == "bcachefs") pkgs.bcachefs-tools
+    ++ lib.optional (storagePlan.filesystem == "xfs") pkgs.xfsprogs
+    ++ lib.optional (storagePlan.filesystem == "zfs") pkgs.zfs
+    ++ lib.optional storagePlan.lvm.enable pkgs.lvm2
+    ++ lib.optional (storagePlan.lvm.enable && storagePlan.lvm.thinPool) pkgs.thin-provisioning-tools
+    ++ lib.optional storagePlan.boot.isLimine pkgs.limine
+    ++ lib.optional (storagePlan.boot.isLimine && storagePlan.boot.limine.secureBoot) pkgs.sbctl
+    ++ lib.optional (pamCfg.u2fEnable or false) pkgs.pam_u2f
+    ++ lib.optional ((pkgs ? quickshell) && (builtins.tryEval pkgs.quickshell).success) pkgs.quickshell
+    ++ hostResolvedExtraPackages;
+
+  system.stateVersion = "26.05";
+}

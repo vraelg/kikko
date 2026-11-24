@@ -1,0 +1,188 @@
+(vim.cmd "highlight clear")
+(when (= (vim.fn.exists "syntax_on") 1)
+  (vim.cmd "syntax reset"))
+
+(set vim.o.background "dark")
+(set vim.g.colors_name "preto")
+
+(local p {:black  "<% .palette.black %>"
+          :gray01 "<% .palette.gray01 %>"
+          :gray02 "<% .palette.gray02 %>"
+          :gray03 "<% .palette.gray03 %>"
+          :gray04 "<% .palette.gray04 %>"
+          :gray05 "<% .palette.gray05 %>"
+          :gray06 "<% .palette.gray06 %>"
+          :gray07 "<% .palette.gray07 %>"
+          :gray08 "<% .palette.gray08 %>"
+          :gray09 "<% .palette.gray09 %>"
+          :gray10 "<% .palette.gray10 %>"
+          :gray11 "<% .palette.gray11 %>"
+          :gray12 "<% .palette.gray12 %>"
+          :gray13 "<% .palette.gray13 %>"
+          :gray14 "<% .palette.gray14 %>"
+          :gray15 "<% .palette.gray15 %>"
+          :gray16 "<% .palette.gray16 %>"
+          :gray17 "<% .palette.gray17 %>"
+          :gray18 "<% .palette.gray18 %>"
+          :gray19 "<% .palette.gray19 %>"
+          :gray20 "<% .palette.gray20 %>"
+          :gray21 "<% .palette.gray21 %>"
+          :gray22 "<% .palette.gray22 %>"
+          :gray23 "<% .palette.gray23 %>"
+          :white  "<% .palette.white %>"})
+
+(local groups
+  {;; Core Editor Surfaces (vim-preto tone)
+   :Normal            {:fg p.gray21 :bg p.gray01}
+   :NormalNC          {:fg p.gray16 :bg p.gray01}
+   :NormalFloat       {:fg p.gray21 :bg p.gray02}
+   :FloatBorder       {:fg p.gray06 :bg p.gray02}
+   :FloatTitle        {:fg p.white  :bg p.gray02 :bold true}
+   :Cursor            {:fg p.black  :bg p.white}
+   :CursorLine        {:bg p.gray02}
+   :CursorColumn      {:bg p.gray02}
+   :ColorColumn       {:bg p.gray02}
+   :LineNr            {:fg p.gray07 :bg p.gray01}
+   :CursorLineNr      {:fg p.white  :bg p.gray02 :bold true}
+   :SignColumn        {:fg p.gray08 :bg p.gray01}
+   :VertSplit         {:fg p.gray04 :bg p.gray01}
+   :WinSeparator      {:fg p.gray04 :bg p.gray01}
+   :StatusLine        {:fg p.gray22 :bg p.gray03 :bold true}
+   :StatusLineNC      {:fg p.gray10 :bg p.gray02}
+   :Pmenu             {:fg p.gray19 :bg p.gray02}
+   :PmenuSel          {:fg p.black  :bg p.gray22 :bold true}
+   :PmenuSbar         {:bg p.gray03}
+   :PmenuThumb        {:bg p.gray09}
+   :Visual            {:fg p.white  :bg p.gray05}
+   :Search            {:fg p.black  :bg p.gray20 :bold true}
+   :IncSearch         {:fg p.black  :bg p.white  :bold true}
+   :MatchParen        {:fg p.white  :bg p.gray06 :bold true}
+   :NonText           {:fg p.gray05}
+   :SpecialKey        {:fg p.gray06}
+   :Directory         {:fg p.gray22 :bold true}
+   :Title             {:fg p.white  :bold true}
+
+   ;; Syntax Typography (Strictly Monochromatic Hierarchy)
+   :Comment           {:fg p.gray09 :italic true}
+   :Constant          {:fg p.gray22}
+   :String            {:fg p.gray17}
+   :Character         {:fg p.gray17}
+   :Number            {:fg p.gray23}
+   :Boolean           {:fg p.white  :bold true}
+   :Identifier        {:fg p.gray20}
+   :Function          {:fg p.white  :bold true}
+   :Statement         {:fg p.gray23 :bold true}
+   :Conditional       {:fg p.gray23 :bold true}
+   :Repeat            {:fg p.gray23 :bold true}
+   :Operator          {:fg p.gray16}
+   :Keyword           {:fg p.white  :bold true}
+   :PreProc           {:fg p.gray18}
+   :Type              {:fg p.gray22 :underline false}
+   :Special           {:fg p.gray23}
+   :Underlined        {:fg p.gray20 :underline true}
+   :Error             {:fg p.black  :bg p.white  :bold true}
+   :Todo              {:fg p.black  :bg p.gray21 :bold true}
+
+   ;; Minimalist Monochrome LSP & Diagnostics
+   :DiagnosticError            {:fg p.white  :bold true}
+   :DiagnosticWarn             {:fg p.gray19}
+   :DiagnosticInfo             {:fg p.gray14}
+   :DiagnosticHint             {:fg p.gray10}
+   :DiagnosticUnderlineError   {:sp p.white  :underline true}
+   :DiagnosticUnderlineWarn    {:sp p.gray16 :underline true}
+   :DiagnosticUnderlineInfo    {:sp p.gray10 :underline true}
+   :DiagnosticUnderlineHint    {:sp p.gray07 :underline true}
+   :LspReferenceText           {:bg p.gray03}
+   :LspReferenceRead           {:bg p.gray03}
+   :LspReferenceWrite          {:bg p.gray04 :bold true}
+   :LspInlayHint               {:fg p.gray08 :bg p.gray01 :italic true}
+   :LspCodeLens                {:fg p.gray09 :bg p.gray01 :italic true}
+   :LspCodeLensSeparator       {:fg p.gray06 :bg p.gray01}
+   :WinBar                     {:fg p.gray19 :bg p.gray01 :bold true}
+   :WinBarNC                   {:fg p.gray10 :bg p.gray01}
+
+   ;; Wansmer/symbol-usage.nvim (Virtual-Text Reference/Definition/Implementation Counts)
+   :SymbolUsageText            {:fg p.gray09 :bg p.gray01 :italic true}
+   :SymbolUsageRef             {:fg p.gray11 :bg p.gray01 :italic true}
+   :SymbolUsageDef             {:fg p.gray13 :bg p.gray01 :italic true}
+   :SymbolUsageImpl            {:fg p.gray11 :bg p.gray01 :italic true}
+   :SymbolUsageRounding        {:fg p.gray05 :bg p.gray01}
+
+   ;; j-hui/fidget.nvim, kosayoda/nvim-lightbulb, rmagatti/goto-preview & bassamsdata/namu.nvim
+   :FidgetTitle                {:fg p.white  :bg p.gray01 :bold true}
+   :FidgetTask                 {:fg p.gray12 :bg p.gray01}
+   :LightBulbSign              {:fg p.white  :bg p.gray01 :bold true}
+   :LightBulbVirtText          {:fg p.gray18 :bg p.gray01 :bold true}
+   :GotoPreviewBorder          {:fg p.gray08 :bg p.gray02}
+   :GotoPreviewTitle           {:fg p.white  :bg p.gray02 :bold true}
+   :NamuBorder                 {:fg p.gray08 :bg p.gray02}
+   :NamuCursorLine             {:fg p.black  :bg p.gray22 :bold true}
+   :NamuMatch                  {:fg p.white  :bold true}
+
+   ;; Bekaboo/dropbar.nvim, nvim-treesitter-context & kevinhwang91/nvim-bqf
+   :DropBarIconUISeparator     {:fg p.gray08 :bg p.gray01}
+   :DropBarMenuNormalFloat     {:fg p.gray20 :bg p.gray02}
+   :DropBarMenuFloatBorder     {:fg p.gray06 :bg p.gray02}
+   :DropBarMenuHoverEntry      {:fg p.black  :bg p.gray21 :bold true}
+   :DropBarMenuCurrentContext  {:fg p.white  :bg p.gray04 :bold true}
+   :TreesitterContext          {:fg p.gray18 :bg p.gray02}
+   :TreesitterContextLineNumber {:fg p.gray10 :bg p.gray02}
+   :TreesitterContextSeparator {:fg p.gray05 :bg p.gray01}
+   :TreesitterContextBottom    {:sp p.gray05 :underline true}
+   :BqfPreviewFloat            {:fg p.gray20 :bg p.gray02}
+   :BqfPreviewBorder           {:fg p.gray06 :bg p.gray02}
+   :BqfPreviewTitle            {:fg p.white  :bg p.gray02 :bold true}
+   :BqfPreviewCursor           {:fg p.black  :bg p.white}
+   :BqfSign                    {:fg p.white  :bold true}
+
+   ;; folke/trouble.nvim, folke/which-key.nvim & chentoast/marks.nvim
+   :TroubleNormal              {:fg p.gray20 :bg p.gray01}
+   :TroubleNormalNC            {:fg p.gray14 :bg p.gray01}
+   :TroubleCount               {:fg p.black  :bg p.gray20 :bold true}
+   :TroubleText                {:fg p.gray20}
+   :TroubleIndent              {:fg p.gray06}
+   :WhichKey                   {:fg p.white  :bold true}
+   :WhichKeyGroup              {:fg p.gray18 :bold true}
+   :WhichKeyDesc               {:fg p.gray20}
+   :WhichKeySeparator          {:fg p.gray08}
+   :WhichKeyFloat              {:fg p.gray20 :bg p.gray02}
+   :WhichKeyBorder             {:fg p.gray06 :bg p.gray02}
+   :WhichKeyValue              {:fg p.gray12}
+   :MarkSignHL                 {:fg p.white  :bg p.gray01 :bold true}
+   :MarkSignNumHL              {:fg p.gray22 :bg p.gray01 :bold true}
+   :MarkVirtTextHL             {:fg p.gray10 :bg p.gray01 :italic true}
+
+   ;; blink.cmp, blink.pairs & blink.indent Minimalist Monochrome Aesthetics
+   :BlinkCmpMenu               {:fg p.gray19 :bg p.gray02}
+   :BlinkCmpMenuBorder         {:fg p.gray06 :bg p.gray02}
+   :BlinkCmpMenuSelection      {:fg p.black  :bg p.gray22 :bold true}
+   :BlinkCmpLabel              {:fg p.gray20}
+   :BlinkCmpLabelMatch         {:fg p.white  :bold true}
+   :BlinkCmpLabelDeprecated    {:fg p.gray09 :strikethrough true}
+   :BlinkCmpKind               {:fg p.gray12}
+   :BlinkCmpDoc                {:fg p.gray20 :bg p.gray02}
+   :BlinkCmpDocBorder          {:fg p.gray06 :bg p.gray02}
+   :BlinkCmpGhostText          {:fg p.gray08 :italic true}
+   :BlinkIndent                {:fg p.gray03}
+   :BlinkIndentScope           {:fg p.gray08}
+   :BlinkPairsOrange           {:fg p.gray22}
+   :BlinkPairsPurple           {:fg p.gray18}
+   :BlinkPairsBlue             {:fg p.gray14}
+
+   ;; Neogit, Diffview & Gitsigns Monochrome Diffs
+   :GitSignsAdd                {:fg p.white  :bg p.gray01 :bold true}
+   :GitSignsChange             {:fg p.gray16 :bg p.gray01}
+   :GitSignsDelete             {:fg p.gray09 :bg p.gray01}
+   :GitSignsCurrentLineBlame   {:fg p.gray08 :bg p.gray01 :italic true}
+   :DiffAdd                    {:fg p.white  :bg p.gray03 :bold true}
+   :DiffChange                 {:fg p.gray20 :bg p.gray02}
+   :DiffDelete                 {:fg p.gray08 :bg p.gray02 :strikethrough true}
+   :DiffText                   {:fg p.black  :bg p.gray20 :bold true}
+   :NeogitDiffAddHighlight     {:fg p.white  :bg p.gray03 :bold true}
+   :NeogitDiffDeleteHighlight  {:fg p.gray09 :bg p.gray02}
+   :NeogitDiffContextHighlight {:fg p.gray16 :bg p.gray01}
+   :NeogitHunkHeader           {:fg p.gray21 :bg p.gray03 :bold true}
+   :NeogitHunkHeaderHighlight  {:fg p.black  :bg p.gray21 :bold true}})
+
+(each [group spec (pairs groups)]
+  (vim.api.nvim_set_hl 0 group spec))

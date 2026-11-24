@@ -1,0 +1,11 @@
+# vmgui
+
+> Start a Host `waypipe` AF_VSOCK listener to display Wayland/X11/Wine windows from a Guest VM.
+
+- Listen for GUI windows forwarded from `<% .defaultVmId %>`:
+
+`vmgui <% .defaultVmId %>`
+
+- Interactively pick a VM and start its Host Wayland listener:
+
+`vmgui`

@@ -1,0 +1,8 @@
+# Orthodox vim-preto grayscale imv Wayland image viewer configuration
+[options]
+background = 080808
+overlay_font = JetBrainsMono Nerd Font:11
+overlay_text_color = e4e4e4
+overlay_background_color = 121212
+overlay_background_alpha = dd
+upscaling_method = linear

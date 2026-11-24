@@ -1,0 +1,206 @@
+" ==============================================================================
+" VIMRC — ORTHODOX VIM-PRETO GRAYSCALE CONFIGURATION (<% if .isHost %>Host<% else %>Guest VM<% end %>)
+" ==============================================================================
+set nocompatible
+filetype plugin indent on
+syntax on
+
+let g:mapleader = " "
+let g:maplocalleader = ","
+
+set number
+set relativenumber
+set signcolumn=yes
+set cursorline
+if has('termguicolors')
+  set termguicolors
+endif
+
+set expandtab
+set shiftwidth=2
+set tabstop=2
+set softtabstop=2
+set smartindent
+set ignorecase
+set smartcase
+set updatetime=150
+set timeoutlen=300
+set splitright
+set splitbelow
+set scrolloff=6
+set sidescrolloff=8
+set noswapfile
+set nobackup
+set nowritebackup
+
+let s:xdg_state = empty($XDG_STATE_HOME) ? expand('~/.local/state') : $XDG_STATE_HOME
+let s:vim_state = s:xdg_state . '/vim'
+for s:sub in ['undo', 'swap', 'backup', 'view']
+  let s:dir = s:vim_state . '/' . s:sub
+  if !isdirectory(s:dir)
+    call mkdir(s:dir, 'p', 0700)
+  endif
+endfor
+let &directory = s:vim_state . '/swap//'
+let &backupdir = s:vim_state . '/backup//'
+let &viewdir = s:vim_state . '/view//'
+let &viminfofile = s:vim_state . '/viminfo'
+
+if has('persistent_undo')
+  let &undodir = s:vim_state . '/undo//'
+  set undofile
+endif
+
+set clipboard^=unnamed,unnamedplus
+set completeopt=menu,menuone,noselect
+set shortmess+=filnxtToOFc
+set fillchars=vert:│,fold:─,diff:╱
+if exists('+fillchars')
+  silent! set fillchars+=eob:\ 
+endif
+set list
+set listchars=tab:▸\ ,trail:·,nbsp:␣
+set laststatus=2
+set noshowmode
+set statusline=\ %f\ %m%r%h%w%=%y\ [%l:%c]\ [%p%%]\ 
+
+silent! colorscheme preto
+<%- if .isHost %>
+let s:kikko_theme_vim = s:xdg_state . '/kikko/current/theme/vim.vim'
+if filereadable(s:kikko_theme_vim)
+  execute 'source ' . fnameescape(s:kikko_theme_vim)
+endif
+<%- end %>
+
+" Clear search highlight
+nnoremap <silent> <Esc> :nohlsearch<CR>
+
+" Reselect visual block after indent/outdent
+vnoremap <silent> < <gv
+vnoremap <silent> > >gv
+
+" Cutlass-style blackhole delete/change (`d`/`c`/`x` do not clobber yank register; `m` cuts)
+nnoremap d "_d
+xnoremap d "_d
+nnoremap dd "_dd
+nnoremap D "_D
+nnoremap c "_c
+xnoremap c "_c
+nnoremap cc "_cc
+nnoremap C "_C
+nnoremap x "_x
+xnoremap x "_x
+nnoremap m d
+xnoremap m d
+nnoremap mm dd
+nnoremap M D
+
+" Ripgrep integration for :grep
+if executable('rg')
+  set grepprg=rg\ --vimgrep\ --smart-case
+  set grepformat=%f:%l:%c:%m
+endif
+
+" Restore last cursor position on BufReadPost
+augroup KikkoLastPlace
+  autocmd!
+  autocmd BufReadPost * if &ft !~# 'commit\|rebase' && line("'\"") > 1 && line("'\"") <= line("$") | exe "normal! g'\"" | endif
+augroup END
+
+" Split window & resize navigation (matches Guest smart-splits.nvim bindings)
+nnoremap <C-h> <C-w>h
+nnoremap <C-j> <C-w>j
+nnoremap <C-k> <C-w>k
+nnoremap <C-l> <C-w>l
+nnoremap <C-\> <C-w>p
+nnoremap <silent> <M-h> :vertical resize -3<CR>
+nnoremap <silent> <M-j> :resize +3<CR>
+nnoremap <silent> <M-k> :resize -3<CR>
+nnoremap <silent> <M-l> :vertical resize +3<CR>
+
+" ==============================================================================
+" ZELLIJ-SEND-KEYS INTEGRATION (Native Zellij 0.44+ CLI + Floating fzf Picker)
+" ==============================================================================
+function! s:ZellijSendPayload(text, send_enter) abort
+  if !executable('zellij-send-keys')
+    echohl ErrorMsg | echom 'zellij-send-keys executable not found in PATH' | echohl None
+    return
+  endif
+  let l:cmd = 'zellij-send-keys send --stdin ' . (a:send_enter ? '--enter' : '--no-enter')
+  let l:out = system(l:cmd, a:text)
+  if v:shell_error != 0
+    echohl ErrorMsg | echom substitute(l:out, '[\r\n]\+$', '', '') | echohl None
+  endif
+endfunction
+
+function! s:ZellijVisualText() abort
+  let [l:lnum1, l:col1] = getpos("'<")[1:2]
+  let [l:lnum2, l:col2] = getpos("'>")[1:2]
+  if l:lnum1 == 0 || l:lnum2 == 0
+    return ''
+  endif
+  let l:lines = getline(l:lnum1, l:lnum2)
+  if empty(l:lines)
+    return ''
+  endif
+  let l:mode = visualmode()
+  if l:mode ==# 'v'
+    let l:lines[-1] = strpart(l:lines[-1], 0, l:col2 - (&selection ==# 'inclusive' ? 0 : 1))
+    let l:lines[0] = strpart(l:lines[0], l:col1 - 1)
+  elseif l:mode ==# "\<C-v>"
+    let l:end_off = l:col2 - (&selection ==# 'inclusive' ? 0 : 1)
+    call map(l:lines, {_, val -> strpart(val, l:col1 - 1, l:end_off - l:col1 + 1)})
+  endif
+  return join(l:lines, "\n")
+endfunction
+
+function! s:ZellijSendVisual() abort
+  let l:text = s:ZellijVisualText()
+  if !empty(l:text)
+    call s:ZellijSendPayload(l:text, 1)
+  endif
+endfunction
+
+function! s:ZellijSendCommand(arg) abort
+  let l:cmd_text = empty(a:arg) ? input('zellij send // ') : a:arg
+  if !empty(l:cmd_text)
+    call s:ZellijSendPayload(l:cmd_text, 1)
+  endif
+endfunction
+
+function! s:ZellijTargetPane(arg) abort
+  let l:spec = empty(a:arg) ? input('zellij target pane (id/name, or --clear) // ') : a:arg
+  let l:cmd = empty(l:spec) ? 'zellij-send-keys target' : ('zellij-send-keys target ' . shellescape(l:spec))
+  let l:out = substitute(system(l:cmd), '[\r\n]\+$', '', '')
+  if v:shell_error != 0
+    echohl ErrorMsg | echom l:out | echohl None
+  else
+    echom 'zellij-send-keys: ' . l:out
+  endif
+endfunction
+
+function! s:ZellijListPanes() abort
+  let l:out = substitute(system('zellij-send-keys list --plain'), '[\r\n]\+$', '', '')
+  if v:shell_error != 0
+    echohl ErrorMsg | echom l:out | echohl None
+  else
+    echo l:out
+  endif
+endfunction
+
+command! ZellijSendLine call s:ZellijSendPayload(getline('.'), 1)
+command! -range ZellijSendSelection call s:ZellijSendPayload(join(getline(<line1>, <line2>), "\n"), 1)
+command! ZellijSendBuffer call s:ZellijSendPayload(join(getline(1, '$'), "\n"), 1)
+command! -nargs=* ZellijSendCommand call s:ZellijSendCommand(<q-args>)
+command! -nargs=? ZellijTargetPane call s:ZellijTargetPane(<q-args>)
+command! ZellijListPanes call s:ZellijListPanes()
+command! ZellijPickPane call system('zellij-send-keys pick --floating')
+
+nnoremap <silent> <Leader>zl :ZellijSendLine<CR>
+nnoremap <silent> <Leader>zs :ZellijSendLine<CR>
+xnoremap <silent> <Leader>zs :<C-u>call <SID>ZellijSendVisual()<CR>
+nnoremap <silent> <Leader>zb :ZellijSendBuffer<CR>
+nnoremap <silent> <Leader>zp :ZellijSendCommand<CR>
+nnoremap <silent> <Leader>zt :ZellijTargetPane<CR>
+nnoremap <silent> <Leader>zL :ZellijListPanes<CR>
+nnoremap <silent> <Leader>zf :ZellijPickPane<CR>

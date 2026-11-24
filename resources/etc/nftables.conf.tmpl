@@ -1,0 +1,195 @@
+#!/usr/bin/nft -f
+
+flush ruleset
+
+# ==============================================================================
+# constants {{{
+
+# pings to accept (IPv4)
+define ICMP_TYPES = {
+  destination-unreachable,
+  echo-reply,
+  echo-request,
+  parameter-problem,
+  router-advertisement,
+  router-solicitation,
+  time-exceeded
+}
+<%- if not .disableIpv6 %>
+
+# pings to accept (IPv6)
+define ICMPV6_TYPES = {
+  destination-unreachable,
+  echo-reply,
+  echo-request,
+  mld-listener-query,
+  mld-listener-reduction,
+  mld-listener-report,
+  mld2-listener-report,
+  packet-too-big,
+  parameter-problem,
+  time-exceeded
+}
+
+# pings to accept with hop limits (IPv6)
+# see: https://www.ietf.org/rfc/rfc4890.txt
+define ICMPV6_TYPES_LIMIT = {
+  ind-neighbor-advert,
+  ind-neighbor-solicit,
+  nd-neighbor-advert,
+  nd-neighbor-solicit,
+  nd-redirect,
+  nd-router-advert,
+  nd-router-solicit
+}
+<%- end %>
+
+# primary internet-connected interface
+define INET_INTERFACE = "<% .inetInterface %>"
+<%- if .enableNftIncludes %>
+
+# everything else
+include "/etc/nftables/includes/constants/*.nft"
+<%- end %>
+
+# end constants }}}
+# ==============================================================================
+
+table inet filter {
+  # Dynamic on-demand SSH/SFTP airlock set managed by `kikko-ctl` / `kikko-ssh`
+  # (default empty at boot when `system.sshAutoStart = false`)
+  set ssh_allowed_ports {
+    type inet_service
+    flags timeout
+    <%- if .sshAutoStart %>
+    elements = { <% .sshPort %> }
+    <%- end %>
+  }
+
+  # Dynamic on-demand LAN app airlock sets managed by `kikko-lan` / `kikko-ctl lan`
+  # (e.g. LocalSend 53317/tcp+udp, direct LAN Syncthing 22000/tcp+udp + 21027/udp; empty at boot)
+  set app_tcp_allowed_ports {
+    type inet_service
+    flags timeout
+  }
+
+  set app_udp_allowed_ports {
+    type inet_service
+    flags timeout
+  }
+
+  chain base-checks {
+    # drop invalid connections early (rate-limited log to prevent journald/NVMe ring-buffer flood)
+    ct state invalid limit rate 10/minute burst 5 packets log level info prefix "nft#inet#filter#base-checks (drop invalid packets): "
+    ct state invalid counter drop
+
+    # allow established/related connections without per-packet printk overhead
+    ct state {established, related} counter accept
+  }
+
+  chain input {
+    type filter hook input priority 0; policy drop;
+    <%- if .disableIpv6 %>
+
+    # defense-in-depth IPv6 drop (alongside runtime `ipv6.disable=1` + sysctls)
+    meta nfproto ipv6 counter drop
+    <%- end %>
+
+    # use jump to continue processing after the base checks
+    jump base-checks
+
+    # allow from loopback without per-packet logging
+    iifname lo accept
+    iifname != lo ip daddr 127.0.0.1/8 limit rate 10/minute burst 5 packets log level info prefix "nft#inet#filter#input (drop connections to loopback not coming from loopback): "
+    iifname != lo ip daddr 127.0.0.1/8 counter drop
+    <%- if not .disableIpv6 %>
+    iifname != lo ip6 daddr ::1/128 limit rate 10/minute burst 5 packets log level info prefix "nft#inet#filter#input (drop connections to loopback not coming from loopback): "
+    iifname != lo ip6 daddr ::1/128 counter drop
+    <%- end %>
+
+    # mitigate ping floods
+    ip protocol icmp icmp type {echo-reply, echo-request} limit rate over 7/second burst 4 packets drop
+    <%- if not .disableIpv6 %>
+    ip6 nexthdr icmpv6 icmpv6 type {echo-reply, echo-request} limit rate over 7/second burst 4 packets drop
+    <%- end %>
+
+    # allow ICMP and IGMP
+    ip protocol icmp icmp type $ICMP_TYPES counter accept
+    <%- if not .disableIpv6 %>
+    ip6 nexthdr icmpv6 icmpv6 type $ICMPV6_TYPES counter accept
+    ip6 nexthdr icmpv6 ip6 hoplimit 1 icmpv6 type $ICMPV6_TYPES_LIMIT counter accept
+    ip6 nexthdr icmpv6 ip6 hoplimit 255 icmpv6 type $ICMPV6_TYPES_LIMIT counter accept
+    <%- end %>
+    ip protocol igmp counter accept
+
+    # allow SSH/SFTP when port is present in @ssh_allowed_ports, mitigate brute force login attempts
+    tcp dport @ssh_allowed_ports ct state new limit rate 7/minute counter log level info prefix "nft#inet#filter#input (accept ssh): " accept
+
+    # allow compartmentalized LAN app ports explicitly opened via `kikko-lan` (`@app_{tcp,udp}_allowed_ports`)
+    tcp dport @app_tcp_allowed_ports ct state new counter accept
+    udp dport @app_udp_allowed_ports counter accept
+    <%- if .enableNftIncludes %>
+
+    # everything else
+    include "/etc/nftables/includes/table/inet/filter/input/*.nft"
+    <%- end %>
+
+    counter comment "count dropped packets"
+    limit rate 10/minute burst 5 packets log level info prefix "nft#inet#filter#input: "
+    meta l4proto tcp reject with tcp reset
+    meta l4proto udp reject
+    reject with icmpx type port-unreachable
+  }
+
+  chain forward {
+    type filter hook forward priority 0; policy drop;
+    <%- if .disableIpv6 %>
+    meta nfproto ipv6 counter drop
+    <%- end %>
+    jump base-checks
+    <%- if .enableNftIncludes %>
+    include "/etc/nftables/includes/table/inet/filter/forward/*.nft"
+    <%- end %>
+    counter comment "count dropped packets"
+    limit rate 10/minute burst 5 packets log level info prefix "nft#inet#filter#forward: "
+  }
+
+  chain output {
+    type filter hook output priority 0; policy accept;
+
+    # unrestricted Host <-> Guest loopback & kernel IGMP group management
+    oifname "lo" accept
+    ip protocol igmp accept
+
+    # symmetric egress allow for LAN app ports explicitly opened via `kikko-lan`
+    tcp dport @app_tcp_allowed_ports accept
+    udp dport @app_udp_allowed_ports accept
+    ct direction reply tcp sport @app_tcp_allowed_ports accept
+    ct direction reply udp sport @app_udp_allowed_ports accept
+
+    # bidirectional LAN radio silence when `kikko-lan` is closed (evaluated BEFORE `ct state established`
+    # so `kikko-lan down` or TTL expiry immediately severs active LAN peer flows too):
+    # suppress outbound LocalSend (224.0.0.167 / 53317) and Syncthing LAN discovery/peer beacons
+    ip daddr 224.0.0.167 counter drop
+    udp dport { 21027, 53317 } counter drop
+    tcp dport 53317 reject with tcp reset
+    ct direction reply tcp sport 53317 reject with tcp reset
+    ct direction reply udp sport { 21027, 53317 } drop
+    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 255.255.255.255 } tcp dport 22000 reject with tcp reset
+    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 255.255.255.255 } udp dport 22000 drop
+    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } ct direction reply tcp sport 22000 reject with tcp reset
+    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } ct direction reply udp sport 22000 drop
+
+    ct state {established, related} accept
+    <%- if .enableNftIncludes %>
+    include "/etc/nftables/includes/table/inet/filter/output/*.nft"
+    <%- end %>
+    counter comment "count accepted packets"
+  }
+}
+<%- if .enableNftIncludes %>
+
+include "/etc/nftables/includes/table/*.nft"
+<%- end %>
+
+# vim: set filetype=conf foldmethod=marker foldlevel=0 nowrap:

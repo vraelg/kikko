@@ -1,0 +1,7 @@
+# Orthodox vim-preto grayscale Glow Markdown viewer configuration ($XDG_CONFIG_HOME/glow/glow.yml)
+# Full grayscale stylesheet is selected via GLOW_STYLE="$XDG_CONFIG_HOME/glow/preto.json" in session env.
+style: "dark"
+mouse: false
+pager: false
+width: 100
+all: false

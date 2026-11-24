@@ -1,0 +1,92 @@
+# ==============================================================================
+# BASHRC — KIKKO XDG & VIM-PRETO MONOCHROME CONFIGURATION (<% if .isHost %>Host<% else %>Guest VM<% end %>)
+# ==============================================================================
+
+case $- in
+  *i*) ;;
+  *) return ;;
+esac
+
+# 1. XDG Base Directory & State History Redirection
+export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+export XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+export XDG_STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
+
+if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -w "${XDG_RUNTIME_DIR}" ]; then
+  export TMUX_TMPDIR="${XDG_RUNTIME_DIR}"
+fi
+
+export HISTFILE="${XDG_STATE_HOME}/bash/history"
+export HISTSIZE=50000
+export HISTFILESIZE=100000
+export HISTCONTROL="ignoreboth:erasedups"
+export HISTTIMEFORMAT="%F %T "
+
+export BAT_CONFIG_PATH="${XDG_CONFIG_HOME}/bat/config"
+export BAT_THEME="ansi"
+export EZA_CONFIG_DIR="${XDG_CONFIG_HOME}/eza"
+export FZF_DEFAULT_OPTS_FILE="${XDG_CONFIG_HOME}/fzf/fzfrc"
+export FZF_DEFAULT_COMMAND="fd --type f --hidden --follow --exclude .git"
+export GLOW_STYLE="${XDG_CONFIG_HOME}/glow/preto.json"
+export RIPGREP_CONFIG_PATH="${XDG_CONFIG_HOME}/ripgrep/ripgreprc"
+export ZELLIJ_CONFIG_DIR="${XDG_CONFIG_HOME}/zellij"
+export LESSHISTFILE="${XDG_STATE_HOME}/less/history"
+export INPUTRC="${XDG_CONFIG_HOME}/readline/inputrc"
+export WGETRC="${XDG_CONFIG_HOME}/wget/wgetrc"
+export SQLITE_HISTORY="${XDG_STATE_HOME}/sqlite/history"
+<%- if not .isHost %>
+export ANTE_HOME="${XDG_CONFIG_HOME}/ante"
+<%- if .helix.enable %>
+export STEEL_HOME="${XDG_DATA_HOME}/steel"
+<%- end %>
+export CARGO_HOME="${XDG_DATA_HOME}/cargo"
+export RUSTUP_HOME="${XDG_DATA_HOME}/rustup"
+export GOPATH="${XDG_DATA_HOME}/go"
+export GOMODCACHE="${XDG_CACHE_HOME}/go/mod"
+export PYTHON_HISTORY="${XDG_STATE_HOME}/python/history"
+export NODE_REPL_HISTORY="${XDG_STATE_HOME}/node/repl_history"
+export NPM_CONFIG_USERCONFIG="${XDG_CONFIG_HOME}/npm/npmrc"
+export NPM_CONFIG_CACHE="${XDG_CACHE_HOME}/npm"
+case ":$PATH:" in
+  *":$CARGO_HOME/bin:"*) ;;
+  *) export PATH="$CARGO_HOME/bin:$GOPATH/bin:$PATH" ;;
+esac
+<%- end %>
+
+mkdir -p "${XDG_STATE_HOME}/bash" "${XDG_STATE_HOME}/less" "${XDG_CACHE_HOME}/wget" 2>/dev/null || true
+
+# 2. Interactive Shell Ergonomics
+shopt -s histappend
+shopt -s checkwinsize
+shopt -s autocd
+shopt -s cdspell
+shopt -s dirspell
+shopt -s globstar
+shopt -s cmdhist
+
+# 3. Role-Aware Monochrome `vim-preto` Prompt (full `\H` hostname for dotted Guest VMs)
+__kikko_git_branch() {
+  command -v git >/dev/null 2>&1 || return 0
+  local br
+  br="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || git rev-parse --short HEAD 2>/dev/null)" || return 0
+  [ -n "$br" ] && printf ' (%s)' "$br"
+}
+
+PS1='\[\e[38;2;108;108;108m\][\[\e[1;38;2;228;228;228m\]<% if .isHost %>host<% else %>vm<% end %>\[\e[0;38;2;108;108;108m\] // \[\e[38;2;188;188;188m\]\u\[\e[38;2;108;108;108m\]@\[\e[1;38;2;255;255;255m\]\H\[\e[0;38;2;108;108;108m\]] \[\e[1;38;2;208;208;208m\]\w\[\e[0;38;2;158;158;158m\]$(__kikko_git_branch) \[\e[1;38;2;255;255;255m\]▸\[\e[0m\] '
+
+# 4. Source XDG & Modern CLI Aliases
+if [ -r "${XDG_CONFIG_HOME}/bash/aliases.sh" ]; then
+  . "${XDG_CONFIG_HOME}/bash/aliases.sh"
+fi
+
+# 5. Interactive `fzf` Integration
+if command -v fzf >/dev/null 2>&1; then
+  eval "$(fzf --bash 2>/dev/null)" || true
+fi
+
+<%- if not .isHost %>
+if [ -d "$HOME/workspace" ] && [ "$PWD" = "$HOME" ]; then
+  cd "$HOME/workspace" || true
+fi
+<%- end %>

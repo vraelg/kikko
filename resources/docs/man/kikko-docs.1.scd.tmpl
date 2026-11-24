@@ -1,0 +1,39 @@
+kikko-docs(1) "Kikko Workstation (<% .hostName %>)" "Kikko User Commands"
+
+# NAME
+
+kikko-docs - offline Markdown, Nix API, and static HTML handbook viewer for Kikko
+
+# SYNOPSIS
+
+```
+kikko-docs [query]
+kikko-docs --html
+kikko-docs --browser
+kikko-docs --list
+```
+
+# DESCRIPTION
+
+*kikko-docs* searches and renders the offline Kikko documentation bundle installed at */usr/share/doc/kikko/* on both the Host hypervisor (*<% .hostName %>*) and every Guest VM (including *network.mode = "airgap"* VMs).
+
+The bundle includes a live installation overview tailored to *kikko.nix*, all architectural guides (*./docs/\*.md*), and build-time RFC 145 Nix API reference manuals (*api/lib.md*, *api/guests.md*, *api/modules.md*) alongside a zero-JavaScript *vim-preto* grayscale HTML edition.
+
+# OPTIONS
+
+- *(no arguments)*: Launch an interactive *fzf*(1) fuzzy picker with *glow*(1) / *bat*(1) preview across all installed Markdown manuals and API docs.
+- *<query>*: Open the first matching manual directly (or filter the *fzf* picker when multiple manuals match).
+- *--html*: Open */usr/share/doc/kikko/html/index.html* in the terminal HTML browser *cha* (*chawan*(1)).
+- *--browser*: On the Host, open */usr/share/doc/kikko/html/index.html* in the compartmentalized Firefox App VM (*kikko-app firefox*) if available, falling back to *cha*.
+- *--list*: Print all installed offline documentation paths to stdout.
+
+# FILES
+
+- */usr/share/doc/kikko/index.md*: Tailored workstation & fleet overview
+- */usr/share/doc/kikko/guides/\*.md*: Kikko architecture, VM profiles, language/editor, cross-compilation, and workflow guides
+- */usr/share/doc/kikko/api/{lib,guests,modules}.md*: Generated RFC 145 Nix API reference
+- */usr/share/doc/kikko/html/index.html*: Static monochrome HTML5 handbook
+
+# SEE ALSO
+
+*kikko*(7), *kikko-vm*(7), *kikko.nix*(5), *kikko-doctor*(8)

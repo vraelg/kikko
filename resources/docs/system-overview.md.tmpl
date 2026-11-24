@@ -1,0 +1,103 @@
+# Kikko Workstation Handbook — `<% .hostName %>`
+
+This offline handbook was synthesized at NixOS build time from `/etc/nixos/kikko.nix` for **`<% .hostName %>`** (`<% .profileTag %>`). Every command example, block device path, privilege wrapper, and VM inventory entry below reflects the options active in this system generation.
+
+---
+
+## 1. Active Workstation Profile
+
+| Parameter | Active Value |
+| :--- | :--- |
+| **Hostname & CPU** | `<% .hostName %>` (`<% .cpuVendor %>` microcode/KVM · `<% .timeZone %>`, `<% .locale %>`) |
+| **Privilege Wrapper** | `<% .privCmd %>` (`system.useDoas = <% .useDoas %>`; password required per command) |
+| **Network & SSH/SFTP Airlock** | `<% .inetInterface %>` · IPv6 disabled: `<% .disableIpv6 %>` · SSH port `<% .sshPort %>` (`sshAutoStart = <% .sshAutoStart %>`; `kikko-ssh` full SSH+SFTP vs. `kikko-sftp` strict SFTP-only dropbox) |
+| **Target Block Device** | `<% .targetDisk %>` (fs=`<% .storageSummary.filesystem %>`, lvm=`<% .storageSummary.lvm %>`, enc=`<% .storageSummary.encryptionMode %>`/`<% .storageSummary.luksVersion %>`, boot=`<% .storageSummary.bootLoader %>`/`<% .storageSummary.bootLayout %>`/`<% .storageSummary.bootEncryption %>`, root sector=`<% .luksRootSectorSize %>B`, offset=`<% .luksRootPayloadOffset %>` / `<% .luksRootPayloadOffsetBytes %>B`) |
+| **Boot Unlock Policy** | `<% .bootPassphrasePrompts %>` prompt(s) (`storage.unlock.policy = "<% .storageSummary.unlockPolicy %>"`, systemd Stage-1 initrd) |
+| **Default Sandbox VM** | `<% .defaultVmId %>` (`<% .totalVmCount %>` total Sandbox VMs: `<% .vmRangeLabel %>`) |
+
+<% if not .isHost -%>
+### Current Guest VM SquashFS Profile (`<% .guestProfile.profileKey %>`)
+
+- **Role**: `<% .guestProfile.roleName %>` (shared by: `<% .guestProfile.matchingVmIdsCsv %>`)
+- **Guest Kernel**: `<% .guestProfile.kernel %>` · **Network Modes**: `<% .guestProfile.networkModesCsv %>`
+- **Enabled Languages**: `<% .guestProfile.enabledLanguagesCsv %>`
+- **Enabled Domains**: `<% .guestProfile.enabledDomainsCsv %>`
+- **Enabled Neovim LSPs**: `<% .guestProfile.enabledLspServersCsv %>`
+- **Enabled Cross Targets**: `<% .guestProfile.enabledCrossTargetsCsv %>`
+<% end %>
+
+---
+
+## 2. Configured Sandbox Guest VM Fleet (`kikko.nix` -> `vms`)
+
+| # | VM ID | Role | CID | Vsock | ProjID | Disk / Swap / Quota | Net | Languages |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+<% range .vms -%>
+| `<% .index %>` | **`<% .id %>`** | `<% .name %>` | `<% .guestCid %>` | `<% .vsockPort %>` | `<% .projId %>` | `<% .diskSizeGiB %>G` / `<% .swapFileGiB %>G` / `<% .workspaceQuotaGiB %>G` | `<% .networkMode %>` | `<% .enabledLanguagesCsv %>` |
+<% end %>
+
+### Common Day-2 Commands
+
+```bash
+# Attach developer console (`hvc0`) to default VM (Ctrl+] to detach)
+vmshell <% .defaultVmId %> --auto-start -r
+
+# Fuzzy-switch across all <% .totalVmCount %> configured Guest VMs
+vmfind
+
+# Inspect fleet status & restart running VMs whose SquashFS changed after rebuild
+ai-vm-ctl list
+<% .privCmd %> nixos-rebuild switch --flake /etc/nixos#workstation && ai-vm-ctl restart-updated
+
+# Launch Kikko Control Center TUI, strict SFTP-only dropbox, or full SSH+SFTP airlock
+kikko-ctl
+kikko-sftp window 30m
+kikko-ssh window 30m
+
+# Run read-only Host security, 4K alignment & flake health audit
+<% .privCmd %> kikko-doctor
+
+# Inspect offline manuals & Zellij cross-pane editor dispatch (`vim`, Guest `nvim` & `hx`)
+kikko-docs languages-and-editor
+tldr zellij-send-keys
+```
+
+---
+
+## 3. Compartmentalized Desktop App VMs (`kikko.nix` -> `appVms`)
+
+<% if gt (len .appVms) 0 -%>
+| Launcher Command | Systemd Unit | Network | Description |
+| :--- | :--- | :--- | :--- |
+<% range .appVms -%>
+| `kikko-app <% .shortAlias %>` | `kikko-app-vm@<% .appKey %>.service` | `<% .networkMode %>` | <% .description %> |
+<% end -%>
+<% else -%>
+No compartmentalized desktop App VMs are currently enabled in `kikko.nix`.
+<% end %>
+
+---
+
+## 4. Offline Guides & Generated RFC 145 Nix API Reference
+
+### Workstation & Guest Architecture Guides
+- [Repository Overview (`README.md`)](./guides/README.md)
+- [Engineering & Verification Constitution (`AGENTS.md`)](./guides/AGENTS.md)
+- [Guest VM Profiles, Mixins & Fleet Combinators](./guides/vm-profiles.md)
+- [Polyglot Languages, Fennel Neovim, Steel Helix & AI Agents](./guides/languages-and-editor.md)
+- [NixOS & Hjem Separation of Concerns, XDG & Desktop Services](./guides/nix-and-hjem.md)
+- [Cross-Compilation, Wine & GUI Forwarding](./guides/cross-compilation.md)
+- [WireGuard VPN & Modular Firewall Architecture](./guides/wireguard.md)
+- [Agentic Verification & Human Review Workflow](./guides/agentic-workflow.md)
+
+### Build-Time RFC 145 Nix API Reference
+- [`./lib/` — Combinator Engine, Mixins, Templates & Presets](./api/lib.md)
+- [`./guests/` — Auto-Discovered Guest & App VM Blueprints](./api/guests.md)
+- [`./kikko.nix` & `./modules/` — Host, Guest, Kernel, CLI & MicroVM Modules](./api/modules.md)
+
+### On-Disk Bootstrap Provenance & Recovery Artifacts (Host `root` Only)
+- `/root/RECOVERY.md` (`0600`): Tailored LUKS + `bcachefs` LiveUSB emergency unlock, `fsck`, snapshot rollback, and `nixos-enter` runbook.
+- `/var/log/kikko-install/latest.log` (`0600`): Sanitized verbose log of the initial LiveUSB bootstrap & `nixos-install`.
+- `/var/log/kikko-install/install-manifest.json` (`0600`): Hardware, kernel, `bcachefs` module provenance, Git SHA, and initial system store closure.
+- `/var/log/kikko-install/storage-audit.txt` (`0600`): Pre-first-boot 4096-byte partition/LUKS/`bcachefs` superblock audit.
+- `/.snapshots/install-baseline` & `/var/backups/etc-nixos-install-baseline` (`0700`): Factory-fresh root snapshot and baseline `/etc/nixos` copy captured immediately after installation.

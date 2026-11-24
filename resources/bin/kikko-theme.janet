@@ -1,0 +1,1138 @@
+#!/usr/bin/env janet
+# resources/bin/kikko-theme.janet
+# =============================================================================
+# Kikko Cross-Application Color Theme & Wallpaper Switcher (`kikko-theme`)
+# =============================================================================
+# Omarchy-compatible (`colors.toml`) live theme engine for Kikko's Host desktop:
+#   - Default theme: `preto` (orthodox 24-step grayscale `vim-preto`)
+#   - Discovers stock themes (`$KIKKO_THEMES_DIR`) overlaid with user themes in
+#     `~/.config/kikko/themes/<slug>/` and `~/.config/omarchy/themes/<slug>/`
+#   - Atomically synthesizes `~/.local/state/kikko/current/theme/*` across:
+#     Hyprland (`hyprland.lua`), Hyprlock (`hyprlock.conf`), Waybar (`waybar.css`),
+#     Foot (`foot.ini` + live PTY OSC 10/11/12/17/19 & 4;0..15), Fuzzel (`fuzzel.ini`),
+#     Fnott (`fnott.ini`), Wob (`wob.ini`), Tmux (`tmux.conf` + live client reload),
+#     and Host standalone Vim (`vim.vim`)
+#   - Cycles or generates theme-matched wallpapers (`swaybg.service`)
+# =============================================================================
+
+(defn- getenv-nonempty
+  [k &opt fallback]
+  (def v (os/getenv k))
+  (if (and v (not= v "")) v fallback))
+
+(defn- path-join
+  [& parts]
+  (string/join parts "/"))
+
+(defn- stat-mode
+  [p]
+  (when-let [st (os/stat p)]
+    (get st :mode)))
+
+(defn- file-exists?
+  [p]
+  (= (stat-mode p) :file))
+
+(defn- dir-exists?
+  [p]
+  (= (stat-mode p) :directory))
+
+(defn- executable-file?
+  [p]
+  (when-let [st (os/stat p)]
+    (and (= (get st :mode) :file)
+         (string/find "x" (or (get st :permissions) "")))))
+
+(defn- ensure-dir
+  [p]
+  (def segs (string/split "/" p))
+  (var cur (if (string/has-prefix? "/" p) "" "."))
+  (each s segs
+    (when (not= s "")
+      (set cur (if (or (= cur "") (= cur "/")) (string "/" s) (string cur "/" s)))
+      (when (not (dir-exists? cur))
+        (try (os/mkdir cur) ([_] nil))))))
+
+(defn- run-capture
+  [argv]
+  (try
+    (do
+      (def proc (os/spawn argv :p {:out :pipe :err :pipe}))
+      (var out-s "")
+      (var err-s "")
+      (ev/gather
+        (set out-s (or (:read (get proc :out) :all) ""))
+        (set err-s (or (:read (get proc :err) :all) "")))
+      (:close (get proc :out))
+      (:close (get proc :err))
+      (def code (os/proc-wait proc))
+      {:exit-code code :stdout (string out-s) :stderr (string err-s)})
+    ([err]
+      {:exit-code 127 :stdout "" :stderr (string err)})))
+
+(defn slugify-theme-name
+  "Normalize `'Tokyo Night'` or `'tokyo_night'` into `'tokyo-night'`."
+  [raw]
+  (when (not (bytes? raw)) (break ""))
+  (def low (string/ascii-lower (string/trim (string raw))))
+  (def buf @"")
+  (var prev-dash false)
+  (each b low
+    (cond
+      (or (and (>= b (chr "a")) (<= b (chr "z")))
+          (and (>= b (chr "0")) (<= b (chr "9"))))
+      (do (buffer/push-byte buf b) (set prev-dash false))
+
+      (or (= b (chr "-")) (= b (chr "_")) (= b (chr " ")))
+      (when (and (> (length buf) 0) (not prev-dash))
+        (buffer/push-byte buf (chr "-"))
+        (set prev-dash true))))
+  (var res (string buf))
+  (while (string/has-suffix? "-" res)
+    (set res (string/slice res 0 (- (length res) 1))))
+  res)
+
+(defn valid-theme-slug?
+  [slug]
+  (and (string? slug)
+       (> (length slug) 0)
+       (nil? (string/find ".." slug))
+       (nil? (string/find "/" slug))
+       (not (string/has-prefix? "." slug))
+       (truthy? (peg/match '(* (range "az" "09") (any (+ (range "az" "09") "-")) -1) slug))))
+
+(defn humanize-theme-slug
+  [slug]
+  (if (= slug "preto")
+    "Preto (Monochrome)"
+    (string/join
+      (map (fn [w]
+             (if (= (length w) 0)
+               ""
+               (string (string/ascii-upper (string/slice w 0 1)) (string/slice w 1))))
+           (string/split "-" slug))
+      " ")))
+
+(defn normalize-hex-color
+  "Normalize `#RRGGBB`, `RRGGBB`, or `#RGB` into lowercase `#rrggbb` (or `nil` if invalid)."
+  [raw]
+  (when (not (string? raw)) (break nil))
+  (def s0 (string/ascii-lower (string/trim raw)))
+  (def s (if (string/has-prefix? "#" s0) (string/slice s0 1) s0))
+  (cond
+    (and (= (length s) 6) (peg/match '(* (repeat 6 (range "09" "af")) -1) s))
+    (string "#" s)
+
+    (and (= (length s) 3) (peg/match '(* (repeat 3 (range "09" "af")) -1) s))
+    (let [c0 (string/slice s 0 1)
+          c1 (string/slice s 1 2)
+          c2 (string/slice s 2 3)]
+      (string "#" c0 c0 c1 c1 c2 c2))
+
+    nil))
+
+(defn strip-hex
+  [hex-str]
+  (if (string/has-prefix? "#" hex-str)
+    (string/slice hex-str 1)
+    hex-str))
+
+(defn- hex-byte
+  [hex-no-hash off]
+  (or (scan-number (string "0x" (string/slice hex-no-hash off (+ off 2)))) 0))
+
+(defn- color-luminance
+  [hex-color]
+  (def h (strip-hex hex-color))
+  (def r (hex-byte h 0))
+  (def g (hex-byte h 2))
+  (def b (hex-byte h 4))
+  (+ (* 0.2126 r) (* 0.7152 g) (* 0.0722 b)))
+
+(defn parse-colors-toml
+  "Parse flat `key = \"value\"` lines from an Omarchy/Kikko `colors.toml` string or buffer."
+  [toml-src]
+  (def out @{})
+  (when (not (bytes? toml-src)) (break out))
+  (each raw-line (string/split "\n" (string toml-src))
+    (def trimmed (string/trim raw-line))
+    (when (and (not= trimmed "") (not (string/has-prefix? "#" trimmed)))
+      (when-let [eq (string/find "=" trimmed)]
+        (def k (string/trim (string/slice trimmed 0 eq)))
+        (var v (string/trim (string/slice trimmed (+ eq 1))))
+        # Strip inline `#` comment ONLY outside quotes
+        (when (or (string/has-prefix? "\"" v) (string/has-prefix? "'" v))
+          (def qch (get v 0))
+          (var close-idx nil)
+          (for i 1 (length v)
+            (when (= (get v i) qch)
+              (set close-idx i)
+              (break)))
+          (when close-idx
+            (set v (string/slice v 1 close-idx))))
+        (when (not= k "")
+          (put out k v)))))
+  out)
+
+(defn resolve-palette
+  "Resolve full semantic + 16-color ANSI palette from raw `colors.toml` key-value map."
+  [raw]
+  (defn col [keys fallback]
+    (var found nil)
+    (each k keys
+      (when (nil? found)
+        (when-let [v (normalize-hex-color (get raw k))]
+          (set found v))))
+    (or found fallback))
+
+  (def bg (col ["background"] "#080808"))
+  (def fg (col ["foreground"] "#d0d0d0"))
+  (def mode
+    (let [m (string/ascii-lower (or (get raw "mode") (get raw "theme_type") ""))]
+      (cond
+        (or (= m "light") (= m "dark")) m
+        (> (color-luminance bg) 140) "light"
+        "dark")))
+
+  (def dark-bg    (col ["dark_background"] bg))
+  (def darker-bg  (col ["darker_background"] dark-bg))
+  (def lighter-bg (col ["lighter_background"] bg))
+  (def dark-fg    (col ["dark_foreground"] "#626262"))
+  (def light-fg   (col ["light_foreground"] fg))
+  (def bright-fg  (col ["bright_foreground"] fg))
+  (def accent     (col ["accent" "blue"] fg))
+  (def selection  (col ["selection" "selection_background"] lighter-bg))
+  (def sel-fg     (col ["selection_foreground"] (if (= mode "light") "#000000" bright-fg)))
+  (def muted      (col ["muted"] dark-fg))
+  (def cursor     (col ["cursor"] bright-fg))
+
+  (def red     (col ["red" "color1"] "#e4e4e4"))
+  (def green   (col ["green" "color2"] "#bcbcbc"))
+  (def yellow  (col ["yellow" "color3"] "#d0d0d0"))
+  (def blue    (col ["blue" "color4"] accent))
+  (def magenta (col ["magenta" "purple" "color5"] "#a8a8a8"))
+  (def cyan    (col ["cyan" "color6"] "#c6c6c6"))
+  (def orange  (col ["orange"] yellow))
+  (def brown   (col ["brown"] muted))
+
+  (def bred     (col ["bright_red" "color9"] red))
+  (def bgreen   (col ["bright_green" "color10"] green))
+  (def byellow  (col ["bright_yellow" "color11"] yellow))
+  (def bblue    (col ["bright_blue" "color12"] blue))
+  (def bmagenta (col ["bright_magenta" "color13"] magenta))
+  (def bcyan    (col ["bright_cyan" "color14"] cyan))
+
+  {:mode mode
+   :accent accent
+   :selection selection
+   :selection_background selection
+   :selection_foreground sel-fg
+   :muted muted
+   :cursor cursor
+   :background bg
+   :dark_background dark-bg
+   :darker_background darker-bg
+   :lighter_background lighter-bg
+   :foreground fg
+   :dark_foreground dark-fg
+   :light_foreground light-fg
+   :bright_foreground bright-fg
+   :red red
+   :green green
+   :yellow yellow
+   :orange orange
+   :blue blue
+   :magenta magenta
+   :cyan cyan
+   :brown brown
+   :bright_red bred
+   :bright_green bgreen
+   :bright_yellow byellow
+   :bright_blue bblue
+   :bright_magenta bmagenta
+   :bright_cyan bcyan
+   :color0 bg
+   :color1 red
+   :color2 green
+   :color3 yellow
+   :color4 blue
+   :color5 magenta
+   :color6 cyan
+   :color7 fg
+   :color8 muted
+   :color9 bred
+   :color10 bgreen
+   :color11 byellow
+   :color12 bblue
+   :color13 bmagenta
+   :color14 bcyan
+   :color15 bright-fg})
+
+(defn render-osc-sequences
+  "Build terminal OSC 10/11/12/17/19 + OSC 4;0..15 dynamic palette escape sequences."
+  [pal]
+  (def b @"")
+  (defn osc [code hex-val]
+    (buffer/push-string b "\x1b]" (string code) ";" hex-val "\x07"))
+  (osc 10 (get pal :foreground))
+  (osc 11 (get pal :background))
+  (osc 12 (get pal :cursor))
+  (osc 17 (get pal :selection_background))
+  (osc 19 (get pal :selection_foreground))
+  (for i 0 16
+    (def c (get pal (keyword (string "color" i))))
+    (when c
+      (buffer/push-string b "\x1b]4;" (string i) ";" c "\x07")))
+  (string b))
+
+(defn render-theme-bundle
+  "Render all cross-application config files for `slug` and resolved `pal`."
+  [slug pal]
+  (def bg   (strip-hex (get pal :background)))
+  (def dbg  (strip-hex (get pal :dark_background)))
+  (def dkbg (strip-hex (get pal :darker_background)))
+  (def lbg  (strip-hex (get pal :lighter_background)))
+  (def fg   (strip-hex (get pal :foreground)))
+  (def dfg  (strip-hex (get pal :dark_foreground)))
+  (def bfg  (strip-hex (get pal :bright_foreground)))
+  (def acc  (strip-hex (get pal :accent)))
+  (def sel  (strip-hex (get pal :selection_background)))
+  (def mut  (strip-hex (get pal :muted)))
+  (def cur  (strip-hex (get pal :cursor)))
+  (def red  (strip-hex (get pal :red)))
+  (def light? (= (get pal :mode) "light"))
+  (def inv-fg (if light? "ffffff" "000000"))
+
+  (def colors-toml
+    (string/format
+      ```
+      # Generated by kikko-theme for '%s'
+      mode = "%s"
+      accent = "#%s"
+      selection = "#%s"
+      muted = "#%s"
+      background = "#%s"
+      dark_background = "#%s"
+      darker_background = "#%s"
+      lighter_background = "#%s"
+      foreground = "#%s"
+      dark_foreground = "#%s"
+      light_foreground = "%s"
+      bright_foreground = "#%s"
+      red = "%s"
+      green = "%s"
+      yellow = "%s"
+      orange = "%s"
+      blue = "%s"
+      magenta = "%s"
+      cyan = "%s"
+      brown = "%s"
+      bright_red = "%s"
+      bright_green = "%s"
+      bright_yellow = "%s"
+      bright_blue = "%s"
+      bright_magenta = "%s"
+      bright_cyan = "%s"
+      ```
+      slug (get pal :mode) acc sel mut bg dbg dkbg lbg fg dfg
+      (get pal :light_foreground) bfg
+      (get pal :red) (get pal :green) (get pal :yellow) (get pal :orange)
+      (get pal :blue) (get pal :magenta) (get pal :cyan) (get pal :brown)
+      (get pal :bright_red) (get pal :bright_green) (get pal :bright_yellow)
+      (get pal :bright_blue) (get pal :bright_magenta) (get pal :bright_cyan)))
+
+  (def hyprland-lua
+    (string/format
+      ```
+      -- Generated by kikko-theme (%s)
+      local active_border = "rgba(%sff)"
+      local inactive_border = "rgba(%saa)"
+      hl.config({
+        general = {
+          col = {
+            active_border = active_border,
+            inactive_border = inactive_border,
+          },
+        },
+        group = {
+          col = {
+            border_active = active_border,
+            border_inactive = inactive_border,
+            border_locked_active = active_border,
+            border_locked_inactive = inactive_border,
+          },
+          groupbar = {
+            text_color = "rgb(%s)",
+            text_color_inactive = "rgba(%s99)",
+            col = {
+              active = "rgba(%see)",
+              inactive = "rgba(%scc)",
+            },
+          },
+        },
+        misc = {
+          background_color = "rgb(%s)",
+        },
+      })
+      ```
+      slug acc mut bfg fg lbg dbg bg))
+
+  (def hyprlock-conf
+    (string/format
+      ```
+      # Generated by kikko-theme (%s)
+      $bg_color    = rgba(%sff)
+      $outer_color = rgba(%sff)
+      $inner_color = rgba(%see)
+      $font_color  = rgba(%sff)
+      $check_color = rgba(%sff)
+      $fail_color  = rgba(%sff)
+      ```
+      slug bg acc lbg bfg acc red))
+
+  (def waybar-css
+    (string/format
+      ```
+      /* Generated by kikko-theme (%s) */
+      * {
+        font-family: "Spleen 16x32", "JetBrainsMono Nerd Font", "Sarasa Mono SC", "Noto Sans", monospace;
+        font-size: 12px;
+        border: none;
+        border-radius: 0;
+        min-height: 0;
+      }
+
+      window#waybar {
+        background-color: #%s;
+        color: #%s;
+        border-bottom: 1px solid #%s;
+      }
+
+      #workspaces button {
+        padding: 0 8px;
+        background-color: #%s;
+        color: #%s;
+      }
+
+      #workspaces button.active {
+        background-color: #%s;
+        color: #%s;
+        font-weight: bold;
+      }
+
+      #custom-vms {
+        padding: 0 14px;
+        background-color: #%s;
+        color: #%s;
+        font-weight: bold;
+        border-left: 1px solid #%s;
+        border-right: 1px solid #%s;
+      }
+
+      #custom-desktop {
+        padding: 0 10px;
+        background-color: #%s;
+        color: #%s;
+        font-weight: bold;
+        border-right: 1px solid #%s;
+      }
+
+      #custom-desktop.empty {
+        padding: 0;
+        border: none;
+      }
+
+      #window, #wireplumber, #backlight, #cpu, #memory, #network, #battery, #clock {
+        padding: 0 10px;
+        color: #%s;
+        border-left: 1px solid #%s;
+      }
+
+      #wireplumber.muted {
+        color: #%s;
+      }
+      ```
+      slug bg fg mut bg dfg acc inv-fg lbg bfg mut mut dbg acc mut fg lbg dfg))
+
+  (def foot-ini
+    (string/format
+      ```
+      # Generated by kikko-theme (%s)
+      [cursor]
+      style=block
+
+      [colors-dark]
+      cursor=%s %s
+      background=%s
+      foreground=%s
+      selection-background=%s
+      selection-foreground=%s
+      regular0=%s
+      regular1=%s
+      regular2=%s
+      regular3=%s
+      regular4=%s
+      regular5=%s
+      regular6=%s
+      regular7=%s
+      bright0=%s
+      bright1=%s
+      bright2=%s
+      bright3=%s
+      bright4=%s
+      bright5=%s
+      bright6=%s
+      bright7=%s
+      ```
+      slug bg cur bg fg sel (strip-hex (get pal :selection_foreground))
+      (strip-hex (get pal :color0))
+      (strip-hex (get pal :color1))
+      (strip-hex (get pal :color2))
+      (strip-hex (get pal :color3))
+      (strip-hex (get pal :color4))
+      (strip-hex (get pal :color5))
+      (strip-hex (get pal :color6))
+      (strip-hex (get pal :color7))
+      (strip-hex (get pal :color8))
+      (strip-hex (get pal :color9))
+      (strip-hex (get pal :color10))
+      (strip-hex (get pal :color11))
+      (strip-hex (get pal :color12))
+      (strip-hex (get pal :color13))
+      (strip-hex (get pal :color14))
+      (strip-hex (get pal :color15))))
+
+  (def fuzzel-ini
+    (string/format
+      ```
+      # Generated by kikko-theme (%s)
+      [colors]
+      background=%sf2
+      text=%sff
+      prompt=%sff
+      placeholder=%sff
+      input=%sff
+      match=%sff
+      selection=%sff
+      selection-text=%sff
+      selection-match=%sff
+      counter=%sff
+      border=%sff
+      ```
+      slug bg fg acc dfg bfg acc sel (strip-hex (get pal :selection_foreground)) acc dfg acc))
+
+  (def fnott-ini
+    (string/format
+      ```
+      # Generated by kikko-theme (%s)
+      [main]
+      anchor=top-right
+      stacking-order=bottom-up
+      min-width=320
+      max-width=440
+      edge-margin-vertical=34
+      edge-margin-horizontal=12
+      notification-margin=8
+      padding-vertical=10
+      padding-horizontal=14
+      dpi-aware=yes
+      title-font=JetBrainsMono Nerd Font:weight=bold:size=10
+      summary-font=JetBrainsMono Nerd Font:weight=bold:size=10
+      body-font=JetBrainsMono Nerd Font:size=10
+      background=%sf2
+      border-color=%sff
+      border-size=2
+      border-radius=0
+      title-color=%sff
+      summary-color=%sff
+      body-color=%sff
+      progress-color=%sff
+      progress-style=bar
+      default-timeout=4
+      idle-timeout=120
+
+      [low]
+      border-color=%sff
+      title-color=%sff
+      summary-color=%sff
+      default-timeout=3
+
+      [normal]
+      border-color=%sff
+      default-timeout=4
+
+      [critical]
+      background=%sff
+      border-color=%sff
+      border-size=2
+      title-color=%sff
+      summary-color=%sff
+      body-color=%sff
+      default-timeout=0
+      ```
+      slug bg acc bfg fg (strip-hex (get pal :light_foreground)) acc
+      mut dfg fg acc lbg red bfg bfg fg))
+
+  (def wob-ini
+    (string/format
+      ```
+      # Generated by kikko-theme (%s)
+      timeout = 1100
+      max = 100
+      width = 320
+      height = 28
+      border_offset = 0
+      border_size = 2
+      bar_padding = 4
+      anchor = bottom center
+      margin = 48
+      background_color = %see
+      border_color = %sff
+      bar_color = %sff
+      overflow_mode = wrap
+      overflow_bar_color = %sff
+      overflow_background_color = %sff
+      overflow_border_color = %sff
+      ```
+      slug bg acc bfg red lbg red))
+
+  (def tmux-conf
+    (string/format
+      ```
+      # Generated by kikko-theme (%s)
+      set -g status-style "bg=#%s,fg=#%s"
+      set -g status-left "#[bg=#%s,fg=#%s,bold] #S #[bg=#%s,fg=#%s] │ "
+      set -g status-right "#[fg=#%s]kikko/%s │ #[fg=#%s,bold]%%H:%%M "
+      setw -g window-status-format "#[fg=#%s] #I:#W "
+      setw -g window-status-current-format "#[bg=#%s,fg=#%s,bold] #I:#W "
+      set -g pane-border-style "fg=#%s"
+      set -g pane-active-border-style "fg=#%s"
+      set -g popup-border-style "fg=#%s"
+      set -g message-style "bg=#%s,fg=#%s,bold"
+      set -g cursor-colour "#%s"
+      ```
+      slug bg fg acc inv-fg bg dfg dfg slug bfg dfg sel bfg mut acc mut lbg bfg cur))
+
+  (def vim-vim
+    (if (= slug "preto")
+      "set background=dark\nsilent! colorscheme preto\n"
+      (string/format
+        ```
+        " Generated by kikko-theme (%s)
+        set background=%s
+        highlight clear
+        if exists('syntax_on')
+          syntax reset
+        endif
+        let g:colors_name = '%s'
+        hi Normal       guifg=#%s guibg=#%s
+        hi NormalFloat  guifg=#%s guibg=#%s
+        hi FloatBorder  guifg=#%s guibg=#%s
+        hi CursorLine   guibg=#%s
+        hi CursorLineNr guifg=#%s guibg=#%s gui=bold
+        hi LineNr       guifg=#%s guibg=#%s
+        hi SignColumn   guifg=#%s guibg=#%s
+        hi Visual       guibg=#%s
+        hi Search       guifg=#%s guibg=#%s gui=bold
+        hi IncSearch    guifg=#%s guibg=#%s gui=bold
+        hi StatusLine   guifg=#%s guibg=#%s gui=bold
+        hi StatusLineNC guifg=#%s guibg=#%s
+        hi VertSplit    guifg=#%s guibg=#%s
+        hi Pmenu        guifg=#%s guibg=#%s
+        hi PmenuSel     guifg=#%s guibg=#%s gui=bold
+        hi Comment      guifg=#%s gui=italic
+        hi Constant     guifg=%s
+        hi String       guifg=%s
+        hi Identifier   guifg=%s
+        hi Function     guifg=%s gui=bold
+        hi Statement    guifg=%s gui=bold
+        hi Keyword      guifg=%s gui=bold
+        hi Type         guifg=%s
+        hi Special      guifg=%s
+        hi ErrorMsg     guifg=%s guibg=#%s gui=bold
+        hi WarningMsg   guifg=%s gui=bold
+        ```
+        slug (get pal :mode) slug
+        fg bg fg lbg acc lbg lbg acc lbg dfg bg dfg bg sel
+        inv-fg (strip-hex (get pal :yellow)) inv-fg acc
+        bfg lbg dfg dbg mut bg fg lbg inv-fg acc
+        dfg (get pal :orange) (get pal :green) (get pal :cyan)
+        (get pal :blue) (get pal :magenta) (get pal :magenta)
+        (get pal :yellow) (get pal :cyan) (get pal :red) bg (get pal :yellow))))
+
+  {"colors.toml"   (string colors-toml "\n")
+   "hyprland.lua"  (string hyprland-lua "\n")
+   "hyprlock.conf" (string hyprlock-conf "\n")
+   "waybar.css"    (string waybar-css "\n")
+   "foot.ini"      (string foot-ini "\n")
+   "fuzzel.ini"    (string fuzzel-ini "\n")
+   "fnott.ini"     (string fnott-ini "\n")
+   "wob.ini"       (string wob-ini "\n")
+   "tmux.conf"     (string tmux-conf "\n")
+   "vim.vim"       (string vim-vim "\n")})
+
+(defn- theme-search-roots
+  []
+  (def home (getenv-nonempty "HOME" "/tmp"))
+  (def xdg-cfg (getenv-nonempty "XDG_CONFIG_HOME" (path-join home ".config")))
+  (def stock (getenv-nonempty "KIKKO_THEMES_DIR" "/run/current-system/sw/share/kikko-themes"))
+  {:stock stock
+   :omarchy-user (path-join xdg-cfg "omarchy/themes")
+   :kikko-user   (path-join xdg-cfg "kikko/themes")
+   :omarchy-bg   (path-join xdg-cfg "omarchy/backgrounds")
+   :kikko-bg     (path-join xdg-cfg "kikko/backgrounds")})
+
+(defn list-available-themes
+  []
+  (def roots (theme-search-roots))
+  (def seen @{})
+  (each dir-key [:stock :omarchy-user :kikko-user]
+    (def d (get roots dir-key))
+    (when (dir-exists? d)
+      (each entry (os/dir d)
+        (when (and (valid-theme-slug? entry)
+                   (file-exists? (path-join d entry "colors.toml")))
+          (put seen entry true)))))
+  (def others (sort (filter |(not= $ "preto") (keys seen))))
+  (if (get seen "preto")
+    (array/concat @["preto"] others)
+    others))
+
+(defn load-theme-palette
+  [slug]
+  (when (not (valid-theme-slug? slug))
+    (break nil))
+  (def roots (theme-search-roots))
+  (def merged @{})
+  (var found false)
+  (each dir-key [:stock :omarchy-user :kikko-user]
+    (def cfile (path-join (get roots dir-key) slug "colors.toml"))
+    (when (file-exists? cfile)
+      (set found true)
+      (merge-into merged (parse-colors-toml (slurp cfile)))))
+  (when found
+    (resolve-palette merged)))
+
+(defn- state-current-dir
+  []
+  (def home (getenv-nonempty "HOME" "/tmp"))
+  (def state-home (getenv-nonempty "XDG_STATE_HOME" (path-join home ".local/state")))
+  (path-join state-home "kikko/current"))
+
+(defn- cache-wallpapers-dir
+  []
+  (def home (getenv-nonempty "HOME" "/tmp"))
+  (def cache-home (getenv-nonempty "XDG_CACHE_HOME" (path-join home ".cache")))
+  (path-join cache-home "kikko/wallpapers"))
+
+(defn current-theme-slug
+  []
+  (def name-file (path-join (state-current-dir) "theme.name"))
+  (if (file-exists? name-file)
+    (let [s (slugify-theme-name (slurp name-file))]
+      (if (valid-theme-slug? s) s "preto"))
+    (slugify-theme-name (getenv-nonempty "KIKKO_DEFAULT_THEME" "preto"))))
+
+(defn- image-ext?
+  [f]
+  (def low (string/ascii-lower f))
+  (or (string/has-suffix? ".png" low)
+      (string/has-suffix? ".jpg" low)
+      (string/has-suffix? ".jpeg" low)
+      (string/has-suffix? ".webp" low)))
+
+(defn- collect-theme-backgrounds
+  [slug]
+  (def roots (theme-search-roots))
+  (def bgs @[])
+  (each candidate-dir [(path-join (get roots :kikko-user) slug "backgrounds")
+                       (path-join (get roots :kikko-bg) slug)
+                       (path-join (get roots :omarchy-user) slug "backgrounds")
+                       (path-join (get roots :omarchy-bg) slug)
+                       (path-join (get roots :stock) slug "backgrounds")]
+    (when (dir-exists? candidate-dir)
+      (each entry (sort (os/dir candidate-dir))
+        (def full (path-join candidate-dir entry))
+        (when (and (file-exists? full) (image-ext? entry))
+          (array/push bgs full)))))
+  bgs)
+
+(defn- ensure-generated-wallpaper
+  [slug pal]
+  (def home (getenv-nonempty "HOME" "/tmp"))
+  (def fallback-preto (path-join home ".config/hypr/wallpaper.png"))
+  (when (and (= slug "preto") (file-exists? fallback-preto))
+    (break fallback-preto))
+  (def wp-dir (cache-wallpapers-dir))
+  (ensure-dir wp-dir)
+  (def out-png (path-join wp-dir (string slug ".png")))
+  (when (file-exists? out-png)
+    (break out-png))
+  (def magick-bin (getenv-nonempty "KIKKO_MAGICK_BIN" "magick"))
+  (def r
+    (run-capture
+      [magick-bin "-size" "3840x2400" (string "xc:" (get pal :background))
+       "-attenuate" "0.08" "+noise" "Gaussian"
+       "-stroke" (get pal :lighter_background) "-strokewidth" "1"
+       "-draw" "line 0,1200 3840,1200"
+       "-draw" "line 1920,0 1920,2400"
+       "-stroke" (get pal :muted) "-fill" "none"
+       "-draw" "rectangle 1720,1000 2120,1400"
+       out-png]))
+  (if (and (= (get r :exit-code) 0) (file-exists? out-png))
+    out-png
+    (if (file-exists? fallback-preto) fallback-preto "")))
+
+(defn- unique-tmp-tag
+  []
+  (def pid (try (os/readlink "/proc/self") ([_] "0")))
+  (string pid "-" (math/floor (* 1000000 (os/clock)))))
+
+(defn- write-symlink-atomic
+  [target link-path]
+  (when (and (string? target) (not= target ""))
+    (def tmp-link (string link-path ".tmp-" (unique-tmp-tag)))
+    (try (os/rm tmp-link) ([_] nil))
+    (try
+      (do
+        (os/symlink target tmp-link)
+        (os/rename tmp-link link-path))
+      ([_]
+        (try (os/rm tmp-link) ([_] nil))))))
+
+(def- interactive-shells
+  {"sh" true "bash" true "zsh" true "fish" true "nu" true "elvish" true
+   "dash" true "ksh" true "mksh" true "oksh" true "janet" true})
+
+(defn- idle-shell-on-pid?
+  "Return true when `/proc/<pid>/stat` shows an interactive shell owning the foreground `tpgid`."
+  [pid]
+  (def stat-raw (try (slurp (string "/proc/" pid "/stat")) ([_] nil)))
+  (if (nil? stat-raw)
+    false
+    (do
+      (def lparen (string/find "(" stat-raw))
+      (def rparen (last (string/find-all ")" stat-raw)))
+      (if (or (nil? lparen) (nil? rparen) (<= rparen lparen))
+        false
+        (do
+          (def comm (string/trim (string/slice stat-raw (+ lparen 1) rparen) "-"))
+          (def rest-fields
+            (filter |(not= $ "")
+                    (string/split " " (string/trim (string/slice stat-raw (+ rparen 1))))))
+          (def pgrp (get rest-fields 2))
+          (def tpgid (get rest-fields 5))
+          (and (get interactive-shells comm false)
+               (string? pgrp)
+               (= pgrp tpgid)))))))
+
+(defn- write-tty-bounded
+  "Write OSC bytes to a slave PTY in a short-lived non-controlling child so an XOFF-paused
+   terminal never freezes `kikko-theme` and never becomes our controlling terminal."
+  [tty osc-bytes]
+  (try
+    (do
+      (def proc (os/spawn ["sh" "-c" "exec dd of=\"$1\" bs=4096 status=none oflag=nonblock" "--" tty]
+                          :p {:in :pipe :out :pipe :err :pipe}))
+      (defer (do
+               (try (:close (get proc :in)) ([_] nil))
+               (try (:close (get proc :out)) ([_] nil))
+               (try (:close (get proc :err)) ([_] nil)))
+        (try
+          (ev/with-deadline 0.25
+            (ev/gather
+              (do
+                (:write (get proc :in) osc-bytes)
+                (:close (get proc :in)))
+              (:read (get proc :out) :all)
+              (:read (get proc :err) :all))
+            (os/proc-wait proc))
+          ([_]
+            (try (os/proc-kill proc) ([_] nil))
+            (try (os/proc-wait proc) ([_] nil))))))
+    ([_] nil)))
+
+(defn- push-osc-to-running-ttys
+  [osc-bytes]
+  # 1. Running `foot` server/terminal child PTYs at an idle shell prompt
+  #    (avoids interleaving OSC bytes mid-CSI render inside fullscreen TUIs)
+  (def f-pids
+    (filter |(not= $ "")
+            (map string/trim (string/split "\n" (get (run-capture ["pgrep" "-x" "foot"]) :stdout)))))
+  (def visited @{})
+  (each fpid f-pids
+    (def kids
+      (filter |(not= $ "")
+              (map string/trim (string/split "\n" (get (run-capture ["pgrep" "-P" fpid]) :stdout)))))
+    (each cpid kids
+      (when (idle-shell-on-pid? cpid)
+        (when-let [tty (try (os/readlink (string "/proc/" cpid "/fd/1")) ([_] nil))]
+          (when (and (string/has-prefix? "/dev/pts/" tty) (not (get visited tty)))
+            (put visited tty true)
+            (write-tty-bounded tty osc-bytes))))))
+
+  # 2. Active `tmux` outer client TTYs + status bar reload & clean repaint
+  #    (never raw-write outer-terminal OSC 10/11/4 onto inner `#{pane_tty}` slaves)
+  (def tmux-theme (path-join (state-current-dir) "theme/tmux.conf"))
+  (when (file-exists? tmux-theme)
+    (def src-res (run-capture ["tmux" "source-file" tmux-theme]))
+    (when (= (get src-res :exit-code) 0)
+      (def clients (run-capture ["tmux" "list-clients" "-F" "#{client_name}\t#{client_tty}"]))
+      (each line (map string/trim (string/split "\n" (get clients :stdout)))
+        (when (not= line "")
+          (def parts (string/split "\t" line))
+          (def cl (get parts 0 ""))
+          (def ctty (get parts 1 ""))
+          (when (and (string/has-prefix? "/dev/pts/" ctty) (not (get visited ctty)))
+            (put visited ctty true)
+            (write-tty-bounded ctty osc-bytes))
+          (when (not= cl "")
+            (run-capture ["tmux" "refresh-client" "-t" cl])))))))
+
+(defn- run-user-theme-hooks
+  [slug]
+  (def home (getenv-nonempty "HOME" "/tmp"))
+  (def xdg-cfg (getenv-nonempty "XDG_CONFIG_HOME" (path-join home ".config")))
+  (each hook [(path-join xdg-cfg "kikko/hooks/theme-set")
+              (path-join xdg-cfg "omarchy/hooks/theme-set")]
+    (when (executable-file? hook)
+      (run-capture [hook slug]))))
+
+(defn write-rendered-dir!
+  [out-dir slug pal]
+  (ensure-dir out-dir)
+  (def files (render-theme-bundle slug pal))
+  (eachp [fname content] files
+    (spit (path-join out-dir fname) content)))
+
+(defn apply-theme!
+  [raw-name &opt headless?]
+  (def slug (slugify-theme-name raw-name))
+  (def pal (load-theme-palette slug))
+  (when (nil? pal)
+    (eprint "kikko-theme: unknown theme '" raw-name "' (run 'kikko-theme list' to inspect available themes)")
+    (os/exit 1))
+
+  (def cur-root (state-current-dir))
+  (ensure-dir cur-root)
+  (def gen-name (string ".theme-" (unique-tmp-tag)))
+  (def stage-dir (path-join cur-root gen-name))
+  (def live-link (path-join cur-root "theme"))
+  (run-capture ["rm" "-rf" stage-dir])
+  (write-rendered-dir! stage-dir slug pal)
+
+  # Migrate legacy directory-at-`theme` once, then swap atomically via symlink so readers
+  # (`foot`, `waybar`, `fuzzel`, `hyprlock`) never observe a missing `current/theme` window.
+  (def live-lst (try (os/lstat live-link) ([_] nil)))
+  (if (and live-lst (= (get live-lst :mode) :directory))
+    (do
+      (def old-backup (path-join cur-root (string ".theme-old-" (unique-tmp-tag))))
+      (run-capture ["chmod" "-R" "u+w" live-link])
+      (try (os/rename live-link old-backup) ([_] (run-capture ["rm" "-rf" live-link])))
+      (write-symlink-atomic stage-dir live-link)
+      (run-capture ["rm" "-rf" old-backup]))
+    (let [prev-target (try (os/readlink live-link) ([_] nil))]
+      (write-symlink-atomic stage-dir live-link)
+      (when (and prev-target (not= prev-target stage-dir) (string/find "/.theme-" prev-target))
+        (run-capture ["rm" "-rf" prev-target]))))
+  (spit (path-join cur-root "theme.name") (string slug "\n"))
+
+  # Resolve wallpaper (`backgrounds/` first, generated geometric grain fallback)
+  (def bgs (collect-theme-backgrounds slug))
+  (def chosen-bg
+    (if (> (length bgs) 0)
+      (first bgs)
+      (ensure-generated-wallpaper slug pal)))
+  (when (not= chosen-bg "")
+    (write-symlink-atomic chosen-bg (path-join cur-root "background")))
+
+  (when (not headless?)
+    (push-osc-to-running-ttys (render-osc-sequences pal))
+    (when (os/getenv "HYPRLAND_INSTANCE_SIGNATURE")
+      (run-capture ["hyprctl" "reload"]))
+    (when (os/getenv "WAYLAND_DISPLAY")
+      (run-capture ["systemctl" "--user" "reload-or-restart" "waybar.service"])
+      (run-capture ["systemctl" "--user" "restart" "fnott.service"])
+      (run-capture ["systemctl" "--user" "stop" "wob.service"])
+      (when (not= chosen-bg "")
+        (run-capture ["systemctl" "--user" "restart" "swaybg.service"]))
+      (run-capture [(getenv-nonempty "KIKKO_NOTIFY_BIN" "notify-send")
+                    "-h" "string:x-canonical-private-synchronous:kikko-theme"
+                    "-t" "1800"
+                    "Theme Applied"
+                    (humanize-theme-slug slug)]))
+    (run-user-theme-hooks slug))
+  slug)
+
+(defn cycle-background!
+  []
+  (def slug (current-theme-slug))
+  (def bgs (collect-theme-backgrounds slug))
+  (when (<= (length bgs) 1)
+    (when (os/getenv "WAYLAND_DISPLAY")
+      (run-capture [(getenv-nonempty "KIKKO_NOTIFY_BIN" "notify-send")
+                    "-t" "1800" "Wallpaper"
+                    (string "Add images to ~/.config/kikko/backgrounds/" slug "/ to cycle backgrounds.")]))
+    (break 0))
+  (def bg-link (path-join (state-current-dir) "background"))
+  (def cur-target (or (try (os/readlink bg-link) ([_] nil)) ""))
+  (var next-idx 0)
+  (for i 0 (length bgs)
+    (when (= (get bgs i) cur-target)
+      (set next-idx (% (+ i 1) (length bgs)))))
+  (def picked (get bgs next-idx))
+  (write-symlink-atomic picked bg-link)
+  (when (os/getenv "WAYLAND_DISPLAY")
+    (run-capture ["systemctl" "--user" "restart" "swaybg.service"])
+    (run-capture [(getenv-nonempty "KIKKO_NOTIFY_BIN" "notify-send")
+                  "-t" "1500" "Background Updated" (last (string/split "/" picked))]))
+  0)
+
+(defn cycle-theme!
+  [delta]
+  (def themes (list-available-themes))
+  (when (= (length themes) 0)
+    (eprint "kikko-theme: no themes found")
+    (os/exit 1))
+  (def cur (current-theme-slug))
+  (var idx 0)
+  (for i 0 (length themes)
+    (when (= (get themes i) cur)
+      (set idx i)))
+  (def next-idx (% (+ idx delta (length themes)) (length themes)))
+  (apply-theme! (get themes next-idx) false))
+
+(defn interactive-switcher!
+  []
+  (def themes (list-available-themes))
+  (when (= (length themes) 0)
+    (eprint "kikko-theme: no themes found")
+    (os/exit 1))
+  (def cur (current-theme-slug))
+  (def rows @[])
+  (def slug-by-row @{})
+  (each s themes
+    (def row-lbl (string "󰸌  " (humanize-theme-slug s) (if (= s cur) "  ✓" "")))
+    (array/push rows row-lbl)
+    (put slug-by-row row-lbl s))
+
+  (def fuzzel-bin (getenv-nonempty "KIKKO_FUZZEL_BIN" "fuzzel"))
+  (def proc
+    (try
+      (os/spawn [fuzzel-bin "--dmenu" "--prompt=  Theme ❯ " "--width=38"
+                 (string "--lines=" (min 14 (length rows)))]
+                :p {:in :pipe :out :pipe})
+      ([_] nil)))
+  (when (nil? proc)
+    (eprint "kikko-theme: failed to launch fuzzel")
+    (os/exit 1))
+  (:write (get proc :in) (string (string/join rows "\n") "\n"))
+  (:close (get proc :in))
+  (def out (string/trim (or (:read (get proc :out) :all) "")))
+  (:close (get proc :out))
+  (def code (os/proc-wait proc))
+  (when (and (= code 0) (not= out ""))
+    (when-let [chosen (get slug-by-row out)]
+      (apply-theme! chosen false)))
+  0)
+
+(defn self-test
+  []
+  (assert (= (slugify-theme-name "Tokyo Night") "tokyo-night") "slugify Tokyo Night failed")
+  (assert (= (slugify-theme-name "  Catppuccin_Latte  ") "catppuccin-latte") "slugify Catppuccin_Latte failed")
+  (assert (valid-theme-slug? "tokyo-night") "tokyo-night must be valid slug")
+  (assert (not (valid-theme-slug? "../evil")) "traversal slug must be rejected")
+  (assert (= (normalize-hex-color "#7AA2F7") "#7aa2f7") "hex normalization failed")
+  (assert (= (normalize-hex-color "#fff") "#ffffff") "short hex normalization failed")
+  (assert (nil? (normalize-hex-color "not-a-color")) "invalid hex must return nil")
+
+  (def parsed (parse-colors-toml @"mode = \"dark\"\naccent = \"#7aa2f7\" # comment\nbackground = \"#1a1b26\"\nforeground = \"#a9b1d6\"\n"))
+  (def pal (resolve-palette parsed))
+  (assert (= (get pal :mode) "dark") "dark mode parse failed")
+  (assert (= (get pal :accent) "#7aa2f7") "accent parse failed")
+  (assert (= (get pal :background) "#1a1b26") "buffer background parse failed")
+  (when (file-exists? "resources/themes/tokyo-night/colors.toml")
+    (def tn-pal (resolve-palette (parse-colors-toml (slurp "resources/themes/tokyo-night/colors.toml"))))
+    (assert (= (get tn-pal :background) "#1a1b26") "slurp tokyo-night background failed")
+    (assert (= (get tn-pal :accent) "#7aa2f7") "slurp tokyo-night accent failed"))
+  (def bundle (render-theme-bundle "tokyo-night" pal))
+  (each fname ["colors.toml" "hyprland.lua" "hyprlock.conf" "waybar.css"
+               "foot.ini" "fuzzel.ini" "fnott.ini" "wob.ini" "tmux.conf" "vim.vim"]
+    (assert (not (empty? (or (get bundle fname) ""))) (string "empty bundle output for " fname)))
+  (def osc (render-osc-sequences pal))
+  (assert (truthy? (string/find "\x1b]11;#1a1b26\x07" osc)) "OSC 11 background missing")
+  (assert (truthy? (string/find "\x1b]4;0;#1a1b26\x07" osc)) "OSC 4;0 missing")
+  (print "kikko-theme self-test ok")
+  0)
+
+(defn main
+  [& args]
+  (def sub (or (get args 1) "switcher"))
+  (case sub
+    "--self-test" (os/exit (self-test))
+
+    "--render-dir"
+    (do
+      (def out-dir (get args 2))
+      (def slug (slugify-theme-name (or (get args 3) "preto")))
+      (when (or (nil? out-dir) (= out-dir ""))
+        (eprint "Usage: kikko-theme --render-dir <out-dir> <theme>")
+        (os/exit 2))
+      (def pal (load-theme-palette slug))
+      (when (nil? pal)
+        (eprint "kikko-theme: theme '" slug "' not found")
+        (os/exit 1))
+      (write-rendered-dir! out-dir slug pal))
+
+    "init"
+    (let [cur-dir (path-join (state-current-dir) "theme")
+          bg-link (path-join (state-current-dir) "background")
+          req-files ["foot.ini" "fuzzel.ini" "fnott.ini" "wob.ini" "waybar.css"
+                     "hyprland.lua" "hyprlock.conf" "tmux.conf" "vim.vim"]
+          missing? (or (nil? (os/stat bg-link))
+                       (truthy? (some |(not (file-exists? (path-join cur-dir $))) req-files)))]
+      (when missing?
+        (def slug (current-theme-slug))
+        (apply-theme! slug true)
+        (when (and (not= slug "preto") (os/getenv "HYPRLAND_INSTANCE_SIGNATURE"))
+          (run-capture ["hyprctl" "reload"]))))
+
+    "switcher" (interactive-switcher!)
+    "select"   (interactive-switcher!)
+
+    "list"
+    (let [cur (current-theme-slug)]
+      (each s (list-available-themes)
+        (print (if (= s cur) (string "* " s) (string "  " s)))))
+
+    "current"
+    (print (current-theme-slug))
+
+    "set"
+    (let [target (get args 2)]
+      (when (or (nil? target) (= target ""))
+        (eprint "Usage: kikko-theme set <theme-name>")
+        (os/exit 2))
+      (apply-theme! target (= (get args 3) "--headless")))
+
+    "next" (cycle-theme! 1)
+    "prev" (cycle-theme! -1)
+
+    "bg"
+    (case (or (get args 2) "next")
+      "next"    (cycle-background!)
+      "current" (when-let [t (try (os/readlink (path-join (state-current-dir) "background")) ([_] nil))]
+                  (print t))
+      (do (eprint "Usage: kikko-theme bg [next|current]") (os/exit 2)))
+
+    "osc"
+    (let [slug (slugify-theme-name (or (get args 2) (current-theme-slug)))
+          pal  (load-theme-palette slug)]
+      (when pal (prin (render-osc-sequences pal))))
+
+    "-h"     (print "Usage: kikko-theme [switcher | list | current | set <name> | next | prev | bg [next|current] | init]")
+    "--help" (print "Usage: kikko-theme [switcher | list | current | set <name> | next | prev | bg [next|current] | init]")
+    "help"   (print "Usage: kikko-theme [switcher | list | current | set <name> | next | prev | bg [next|current] | init]")
+
+    # Bare theme name convenience (`kikko-theme tokyo-night`)
+    (apply-theme! sub false)))

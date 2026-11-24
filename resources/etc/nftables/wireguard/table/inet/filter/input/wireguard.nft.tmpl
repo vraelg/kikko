@@ -1,0 +1,6 @@
+# allow incoming WireGuard connections
+udp dport $WIREGUARD_PORT counter accept
+
+# allow DNS from WireGuard
+iifname $WIREGUARD_INTERFACE tcp dport 53 counter accept
+iifname $WIREGUARD_INTERFACE udp dport 53 counter accept

@@ -1,0 +1,243 @@
+# Kikko Guest VM Helix Configuration (mattwparas/helix `steel-event-system` branch)
+# Paired alongside Neovim with orthodox `vim-preto` grayscale aesthetics & 15 Steel plugins.
+
+theme = "preto"
+
+[editor]
+line-number = "relative"
+mouse = true
+cursorline = true
+color-modes = true
+true-color = true
+popup-border = "all"
+bufferline = "multiple"
+rulers = [100]
+completion-trigger-len = 1
+idle-timeout = 150
+rainbow-brackets = true
+end-of-line-diagnostics = "hint"
+
+[editor.cursor-shape]
+insert = "bar"
+normal = "block"
+select = "underline"
+
+[editor.file-picker]
+hidden = false
+git-ignore = true
+
+[editor.statusline]
+left = ["mode", "spinner", "file-name", "read-only-indicator", "file-modification-indicator"]
+center = []
+right = ["diagnostics", "selections", "register", "position", "file-encoding", "file-type"]
+separator = "│"
+mode.normal = "NOR"
+mode.insert = "INS"
+mode.select = "SEL"
+
+[editor.lsp]
+display-messages = true
+display-inlay-hints = true
+auto-signature-help = true
+
+[editor.indent-guides]
+render = true
+character = "│"
+skip-levels = 1
+
+[editor.soft-wrap]
+enable = false
+
+[editor.inline-diagnostics]
+cursor-line = "warning"
+
+# =============================================================================
+# KEYBINDINGS — Native Helix + 15 Steel Plugins + Structural Lisp (`paredit.hx` / `extend-sibling.hx`)
+# =============================================================================
+
+[keys.normal]
+# Seamless Helix <-> Tmux directional split navigation (`hx-tmux-navigator`)
+C-h = ":tmux-move-left"
+C-j = ":tmux-move-down"
+C-k = ":tmux-move-up"
+C-l = ":tmux-move-right"
+
+# Animated smooth scrolling (`smooth-scroll.hx`)
+C-d = ":half-page-down-smooth"
+C-u = ":half-page-up-smooth"
+pagedown = ":page-down-smooth"
+pageup = ":page-up-smooth"
+
+# Direct Lisp structural slurp/barf chords (`paredit.hx`), sibling accretion (`extend-sibling.hx`) & nREPL eval (`nrepl.hx`)
+C-right = ":slurp-forward"
+C-left = ":barf-forward"
+A-right = ":drag-element-forward"
+A-left = ":drag-element-backward"
+A-up = ":raise-element"
+A-down = ":splice-form"
+A-N = ":extend_next_sibling"
+A-P = ":extend_prev_sibling"
+A-ret = ":nrepl-eval-selection"
+
+[keys.normal.g]
+# Flash 2D jump labels (`flash.hx`)
+"/" = ":flash"
+"?" = ":flash-backward"
+
+[keys.normal.space]
+# File explorer sidebar (`grove.hx`)
+e = ":grove-focus!"
+E = ":grove-visibility-toggle!"
+
+# Interactive project search & replace (`scooter.hx`)
+S = ":scooter"
+R = ":scooter-new"
+
+# Tree-sitter / LSP symbol breadcrumbs popup (`breadcrumbs.hx`)
+B = ":breadcrumbs"
+
+# Single-chord focused split zoom (`matte.hx`)
+Z = ":zoom"
+
+# Pipe selection/buffer through `parinfer-rust` smart indentation/paren inference
+P = ":parinfer-smart"
+
+# Centered text column, split zoom & Zen mode (`matte.hx`)
+[keys.normal.space.z]
+z = ":zen"
+m = ":matte"
+o = ":zoom"
+w = ":matte_widen"
+n = ":matte_narrow"
+
+# Zellij pane dispatch (native Zellij 0.44+ `zellij-send-keys`)
+[keys.normal.space.t]
+l = ":zellij-send-line"
+s = ":zellij-send-selection"
+b = ":zellij-send-buffer"
+p = ":zellij-send-prompt"
+t = ":zellij-target-pane"
+L = ":zellij-list-panes"
+f = ":zellij-pick-pane"
+
+# Interactive nREPL (`nrepl.hx` — Clojure, ClojureScript, Janet, Guile, Steel, Elixir, Erlang, Python)
+[keys.normal.space.n]
+j = ":nrepl-jack-in"
+J = ":nrepl-jack-out"
+c = ":nrepl-connect"
+q = ":nrepl-disconnect"
+e = ":nrepl-eval-selection"
+b = ":nrepl-eval-buffer"
+m = ":nrepl-eval-multiple-selections"
+p = ":nrepl-eval-prompt"
+f = ":nrepl-load-file"
+d = ":nrepl-lookup"
+s = ":nrepl-sessions"
+i = ":nrepl-interrupt"
+I = ":nrepl-stdin"
+o = ":nrepl-set-orientation"
+t = ":nrepl-stats"
+
+# Structural S-expression editing (`paredit.hx` & `extend-sibling.hx` — Clojure, Janet, Fennel, Scheme, Common Lisp)
+[keys.normal.space.l]
+s = ":slurp-forward"
+S = ":slurp-backward"
+b = ":barf-forward"
+B = ":barf-backward"
+e = ":drag-element-forward"
+E = ":drag-element-backward"
+f = ":drag-form-forward"
+F = ":drag-form-backward"
+p = ":drag-pair-forward"
+P = ":drag-pair-backward"
+r = ":raise-element"
+R = ":raise-form"
+u = ":splice-form"
+j = ":paredit-join"
+k = ":paredit-split"
+n = ":extend_next_sibling"
+N = ":extend_prev_sibling"
+i = ":paredit-inspect"
+
+# Smith declarative Steel plugin manager (`smith.hx`)
+[keys.normal.space.m]
+l = ":smith-list"
+k = ":smith-lock"
+r = ":smith-restore"
+u = ":smith-update"
+
+[keys.select]
+C-h = ":tmux-move-left"
+C-j = ":tmux-move-down"
+C-k = ":tmux-move-up"
+C-l = ":tmux-move-right"
+C-d = ":half-page-down-smooth"
+C-u = ":half-page-up-smooth"
+C-right = ":slurp-forward"
+C-left = ":barf-forward"
+A-right = ":drag-element-forward"
+A-left = ":drag-element-backward"
+A-up = ":raise-element"
+A-down = ":splice-form"
+A-N = ":extend_next_sibling"
+A-P = ":extend_prev_sibling"
+A-ret = ":nrepl-eval-selection"
+
+[keys.select.g]
+"/" = ":flash-extend"
+"?" = ":flash-extend-backward"
+
+[keys.select.space]
+# Monochrome code screenshot capture (`codesnap.hx`)
+x = ":codesnap-menu"
+X = ":codesnap-copy"
+Z = ":zoom"
+P = ":pipe parinfer-rust --mode smart"
+
+[keys.select.space.z]
+z = ":zen"
+m = ":matte"
+o = ":zoom"
+w = ":matte_widen"
+n = ":matte_narrow"
+
+[keys.select.space.t]
+s = ":zellij-send-selection"
+l = ":zellij-send-line"
+b = ":zellij-send-buffer"
+p = ":zellij-send-prompt"
+t = ":zellij-target-pane"
+L = ":zellij-list-panes"
+f = ":zellij-pick-pane"
+
+[keys.select.space.n]
+e = ":nrepl-eval-selection"
+m = ":nrepl-eval-multiple-selections"
+
+[keys.select.space.l]
+s = ":slurp-forward"
+S = ":slurp-backward"
+b = ":barf-forward"
+B = ":barf-backward"
+e = ":drag-element-forward"
+E = ":drag-element-backward"
+f = ":drag-form-forward"
+F = ":drag-form-backward"
+p = ":drag-pair-forward"
+P = ":drag-pair-backward"
+r = ":raise-element"
+R = ":raise-form"
+u = ":splice-form"
+j = ":paredit-join"
+k = ":paredit-split"
+n = ":extend_next_sibling"
+N = ":extend_prev_sibling"
+
+[keys.insert]
+C-h = ":tmux-move-left"
+C-j = ":tmux-move-down"
+C-k = ":tmux-move-up"
+C-l = ":tmux-move-right"
+C-right = ":slurp-forward"
+C-left = ":barf-forward"
+A-ret = ":nrepl-eval-selection"

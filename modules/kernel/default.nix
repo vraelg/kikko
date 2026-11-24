@@ -1,0 +1,904 @@
+# modules/kernel/default.nix
+# =============================================================================
+# Kikko Kernel, Bootloader, Stage-1 LUKS2/bcachefs Initrd & Sysctl/Modprobe Module
+# =============================================================================
+/**
+  Kikko Host kernel, GRUB2/Limine bootloader, Stage-1 LUKS2/`bcachefs` initrd,
+  and sysctl/modprobe hardening module.
+
+  Exports `config.kikko.kernel` (`options.kikko.kernel`) so Guest and MicroVM
+  modules can resolve whittled `hardened-lts` or stock Linux kernel package sets uniformly.
+
+  # Type
+
+  ```nix
+  NixOSModule
+  ```
+*/
+{ config, pkgs, lib, kikkoVars, ... }:
+
+let
+  inherit (kikkoVars)
+    adminUser;
+
+  storageLib  = import ../../lib/storage.nix { inherit lib; };
+  storagePlan = storageLib.resolveStoragePlan kikkoVars;
+
+  cpuVendor        = kikkoVars.cpuVendor or "intel";
+  grubUser         = kikkoVars.grubUser or adminUser;
+  grubPasswordHash = kikkoVars.grubPasswordHash or "";
+  serialConsoleCfg =
+    (kikkoVars.vmLib.defaultSerialConsoleDict or {
+      host = false;
+      guests = true;
+      hostPort = "ttyS0";
+      hostBaud = 115200;
+      hostUnit = 0;
+    })
+    // (if builtins.isAttrs (kikkoVars.serialConsole or null) then kikkoVars.serialConsole else {});
+  storageAuthErrors =
+    if kikkoVars ? vmLib && (kikkoVars.vmLib ? validateStorageAndAuthConfig) then
+      kikkoVars.vmLib.validateStorageAndAuthConfig kikkoVars
+    else
+      storagePlan.errors;
+
+  hostConfig = kikkoVars.host or {};
+  inherit (config.kikko.host) syncAndMirrorBootMetaScript;
+
+  kconfig = import ./kconfig.nix { inherit lib; };
+  inherit (kconfig)
+    commonHardenedKconfig
+    mkHostHardenedKconfig
+    mkGuestVirtioHardenedKconfig
+    guestVirtioHardenedKconfig
+    guestVirtioCanHardenedKconfig
+    guestVirtioGpuHardenedKconfig;
+  hostHardenedKconfig = mkHostHardenedKconfig (storagePlan // {
+    disableBluetooth   = kikkoVars.disableBluetooth or true;
+    disableThunderbolt = kikkoVars.disableThunderbolt or true;
+  });
+
+  falseBin = "${pkgs.coreutils}/bin/false";
+  mkBlacklistBlock = mods:
+    (lib.concatMapStringsSep "\n" (m: "blacklist ${m}") mods)
+    + "\n"
+    + (lib.concatMapStringsSep "\n" (m: "install ${m} ${falseBin}") mods);
+
+  # Pure-Nix modprobe hardening configuration (eliminates Import-From-Derivation on `renderedEtcDir`)
+  modprobeConfText = lib.concatStringsSep "\n\n" (
+    [
+      "# disable automatic conntrack ALG helpers & FireWire physical DMA\noptions nf_conntrack nf_conntrack_helper=0\noptions ohci1394 phys_dma=0"
+      ("# disable x86 MSR device exposure & USB webcam driver by default\n" + mkBlacklistBlock [ "msr" "uvcvideo" ])
+      ("# disable floppy drives\n" + mkBlacklistBlock [ "floppy" ])
+      ("# disable beeping speakers\n" + mkBlacklistBlock [ "pcspkr" "snd_pcsp" ])
+      ("# disable Intel MEI (CSME management engine interface) & iTCO hardware watchdog\n" + mkBlacklistBlock [
+        "mei" "mei_me" "mei_hdcp" "mei_pxp" "iTCO_wdt"
+      ])
+      ("# disable firewire (DMA attack vector)\n" + mkBlacklistBlock [
+        "firewire-core" "firewire_core" "firewire-ohci" "firewire_ohci"
+        "firewire-sbp2" "firewire_sbp2" "ohci1394" "sbp2" "dv1394" "raw1394" "video1394"
+      ])
+    ]
+    ++ lib.optional (kikkoVars.disableThunderbolt or true)
+      ("# disable thunderbolt (DMA attack vector)\n" + mkBlacklistBlock [ "thunderbolt" ])
+    ++ lib.optional (kikkoVars.disableBluetooth or true)
+      ("# disable bluetooth\n" + mkBlacklistBlock [
+        "bluetooth" "btusb" "btrtl" "btbcm" "btintel" "btmtk" "bnep" "rfcomm" "hidp"
+      ])
+    ++ [
+      ("# disable uncommon network protocols\n" + mkBlacklistBlock [
+        "dccp" "sctp" "rds" "tipc" "n-hdlc" "ax25" "netrom" "x25" "rose"
+        "decnet" "econet" "af_802154" "ipx" "appletalk" "psnap" "p8023" "p8022" "can" "atm"
+      ])
+      ("# disable uncommon filesystems\n" + mkBlacklistBlock [
+        "cifs" "cramfs" "freevxfs" "gfs2" "jffs2" "hfs" "hfsplus" "udf" "vivid"
+      ])
+    ]
+  ) + "\n";
+
+  tryAttr = set: attr:
+    if builtins.isAttrs set && (set ? ${attr}) then
+      let r = builtins.tryEval set.${attr}; in
+      if r.success then r.value else null
+    else
+      null;
+
+  # Base Linux 6.18 LTS (+ `linux-hardened` when available) kernel derivation:
+  # Prefers `linux_6_18_hardened` / `linuxPackages_hardened` when available in nixpkgs,
+  # falling back cleanly via `tryEval` (when nixpkgs aliases `linuxPackages_hardened`
+  # to a `throw` stub) to `pkgs.linuxPackages_6_18` (and `pkgs.linuxPackages_6_12`).
+  /**
+    Base Linux LTS (`linux-hardened` / `6.18` LTS) kernel package set from `pkgs`,
+    falling back gracefully across `linux_6_18_hardened`, `linux_6_12_hardened`,
+    `linuxPackages_hardened`, `linuxPackages_6_18`, and `linuxPackages_6_12`
+    (safely handling `throw` removal aliases via `builtins.tryEval`).
+
+    # Type
+
+    ```nix
+    AttrSet
+    ```
+  */
+  baseHardenedLtsPackages =
+    let
+      kPkgs = if pkgs ? linuxKernel then tryAttr pkgs.linuxKernel "packages" else null;
+      c0    = if kPkgs != null then tryAttr kPkgs "linux_6_18_hardened" else null;
+      c1    = if kPkgs != null then tryAttr kPkgs "linux_6_12_hardened" else null;
+      c2    = tryAttr pkgs "linuxPackages_6_12_hardened";
+      c3    = tryAttr pkgs "linuxPackages_hardened";
+      c618  = tryAttr pkgs "linuxPackages_6_18";
+    in
+    if c0 != null then c0
+    else if c1 != null then c1
+    else if c2 != null then c2
+    else if c3 != null then c3
+    else if c618 != null then c618
+    else pkgs.linuxPackages_6_12;
+
+  /**
+    Construct a `linuxPackagesFor` set atop `baseHardenedLtsPackages.kernel`
+    overridden with the given `structuredExtraConfig` Kconfig attribute set.
+
+    # Type
+
+    ```nix
+    AttrSet -> AttrSet
+    ```
+
+    # Inputs
+
+    `structuredExtraConfig`
+    : Structured `lib.kernel` Kconfig attribute set (e.g. `hostHardenedKconfig` or `guestVirtioHardenedKconfig`).
+  */
+  mkWhittledHardenedLtsPackages = structuredExtraConfig:
+    let
+      whittledKernel = baseHardenedLtsPackages.kernel.override {
+        structuredExtraConfig = lib.mapAttrs (
+          _: v:
+            if builtins.isAttrs v && (v._type or null) == "override" then v else lib.mkForce v
+        ) structuredExtraConfig;
+        ignoreConfigErrors = true;
+      };
+    in
+    pkgs.linuxPackagesFor whittledKernel;
+
+  # 1. Whittled Host Hypervisor Kernel (`hardened-lts` on Host)
+  /**
+    Whittled Linux LTS (`linux-hardened` / `6.18` LTS) kernel package set built with `hostHardenedKconfig`.
+
+    # Type
+
+    ```nix
+    AttrSet
+    ```
+  */
+  linuxPackages_hardened_lts_host = mkWhittledHardenedLtsPackages hostHardenedKconfig;
+
+  # 2. Whittled `virtio`-Only Guest VM Kernel (`hardened-lts` in Guest VMs; `DRM = no`)
+  /**
+    Whittled `virtio`-only Linux LTS (`linux-hardened` / `6.18` LTS) kernel package set built with `guestVirtioHardenedKconfig`.
+
+    # Type
+
+    ```nix
+    AttrSet
+    ```
+  */
+  linuxPackages_hardened_lts_guest = mkWhittledHardenedLtsPackages guestVirtioHardenedKconfig;
+
+  # 2b. Whittled `virtio` + SocketCAN Guest VM Kernel (`domains.robotics = true` Guest VMs)
+  /**
+    Whittled `virtio` + virtual SocketCAN (`vcan`/`can_raw`) Linux LTS kernel package set
+    built with `guestVirtioCanHardenedKconfig` selectively for `domains.robotics` VMs.
+
+    # Type
+
+    ```nix
+    AttrSet
+    ```
+  */
+  linuxPackages_hardened_lts_guest_can = mkWhittledHardenedLtsPackages guestVirtioCanHardenedKconfig;
+
+  # 3. Whittled `virtio-gpu` Cross-Domain Guest VM Kernel (`gui.accel = "crosvm-gpu"` App VMs)
+  /**
+    Whittled Linux LTS (`linux-hardened` / `6.18` LTS) kernel package set built with `guestVirtioGpuHardenedKconfig`
+    (enabling `DRM_VIRTIO_GPU` for `crosvm` cross-domain Wayland while keeping physical GPU drivers disabled).
+
+    # Type
+
+    ```nix
+    AttrSet
+    ```
+  */
+  linuxPackages_hardened_lts_guest_gpu = mkWhittledHardenedLtsPackages guestVirtioGpuHardenedKconfig;
+
+  # Kernel selector helper (`void-mklive -v` equivalent for Host & Guest VMs):
+  # Accepts:
+  #   - "hardened-lts" (default): Linux LTS + PlagueOS-style Kconfig
+  #     (automatically selects `hostHardenedKconfig` on Host and `guestVirtioHardenedKconfig` on Guest VMs)
+  #   - "hardened-lts-host" / "hardened-lts-guest": Explicit Host or Guest whittled Kconfig
+  #   - "hardened" / "linux-hardened": Stock nixpkgs `pkgs.linuxPackages_hardened` (falling back to whittled LTS)
+  #   - "lts" / "6.18": Stock Linux 6.18 LTS (`pkgs.linuxPackages_6_18`)
+  #   - "6.12": Stock Linux 6.12 LTS (`pkgs.linuxPackages_6_12`)
+  #   - "6.6": Stock Linux 6.6 LTS (`pkgs.linuxPackages_6_6`)
+  #   - "latest" / "mainline": `pkgs.linuxPackages_latest`
+  #   - "zen" / "xanmod" / "rt"
+  #   - Or a custom function `pkgs: ...` / kernelPackages attribute set.
+  /**
+    Resolve a Kikko kernel specification (`"hardened-lts"`, `"lts"`, `"6.18"`, `"hardened"`,
+    `"latest"`, `"zen"`, `pkgs: ...`, or an explicit `linuxPackages` attrset) for
+    either `"host"` or `"guest"` role.
+
+    # Type
+
+    ```nix
+    String -> (String | (AttrSet -> AttrSet) | AttrSet | null) -> AttrSet
+    ```
+
+    # Inputs
+
+    `role`
+    : Target role (`"host"` or `"guest"`), selecting `hostHardenedKconfig` vs. `guestVirtioHardenedKconfig` when `kernelSpec` is `"hardened-lts"`.
+
+    `kernelSpec`
+    : Kernel selector string, `pkgs -> linuxPackages` function, or `linuxPackages` attrset.
+  */
+  resolveKernelPackagesFor = role: kernelSpec:
+    if kernelSpec == null || kernelSpec == "hardened-lts" || kernelSpec == "default" then
+      (if role == "guest-gpu" then linuxPackages_hardened_lts_guest_gpu
+       else if role == "guest-can" then linuxPackages_hardened_lts_guest_can
+       else if role == "guest" then linuxPackages_hardened_lts_guest
+       else linuxPackages_hardened_lts_host)
+    else if kernelSpec == "hardened-lts-host" then
+      linuxPackages_hardened_lts_host
+    else if kernelSpec == "hardened-lts-guest" then
+      linuxPackages_hardened_lts_guest
+    else if kernelSpec == "hardened-lts-guest-can" then
+      linuxPackages_hardened_lts_guest_can
+    else if kernelSpec == "hardened-lts-guest-gpu" then
+      linuxPackages_hardened_lts_guest_gpu
+    else if kernelSpec == "6.18" || kernelSpec == "lts" then
+      pkgs.linuxPackages_6_18 or pkgs.linuxPackages_6_12
+    else if kernelSpec == "6.12" then
+      pkgs.linuxPackages_6_12
+    else if kernelSpec == "6.6" then
+      pkgs.linuxPackages_6_6
+    else if kernelSpec == "latest" || kernelSpec == "mainline" then
+      pkgs.linuxPackages_latest
+    else if kernelSpec == "hardened" || kernelSpec == "linux-hardened" then
+      let h = tryAttr pkgs "linuxPackages_hardened"; in
+      if h != null then h
+      else (if role == "guest-gpu" then linuxPackages_hardened_lts_guest_gpu
+            else if role == "guest-can" then linuxPackages_hardened_lts_guest_can
+            else if role == "guest" then linuxPackages_hardened_lts_guest
+            else linuxPackages_hardened_lts_host)
+    else if kernelSpec == "zen" || kernelSpec == "linux-zen" then
+      pkgs.linuxPackages_zen
+    else if kernelSpec == "xanmod" || kernelSpec == "linux-xanmod" then
+      pkgs.linuxPackages_xanmod_latest or pkgs.linuxPackages_xanmod or pkgs.linuxPackages_6_12
+    else if kernelSpec == "rt" || kernelSpec == "linux-rt" then
+      pkgs.linuxPackages_rt_latest or pkgs.linuxPackages_6_12
+    else if builtins.isString kernelSpec && pkgs ? ${"linuxPackages_${builtins.replaceStrings ["." "-"] ["_" "_"] kernelSpec}"} then
+      pkgs.${"linuxPackages_${builtins.replaceStrings ["." "-"] ["_" "_"] kernelSpec}"}
+    else if builtins.isFunction kernelSpec then
+      kernelSpec pkgs
+    else if builtins.isAttrs kernelSpec then
+      kernelSpec
+    else
+      throw "Kikko: Unsupported kernel specification '${toString kernelSpec}'.";
+
+  /**
+    Resolve a kernel specification for the Host hypervisor (`resolveKernelPackagesFor "host"`).
+
+    # Type
+
+    ```nix
+    (String | (AttrSet -> AttrSet) | AttrSet | null) -> AttrSet
+    ```
+  */
+  resolveHostKernelPackages  = resolveKernelPackagesFor "host";
+
+  /**
+    Resolve a kernel specification for a Guest VM (`resolveKernelPackagesFor "guest"`).
+
+    # Type
+
+    ```nix
+    (String | (AttrSet -> AttrSet) | AttrSet | null) -> AttrSet
+    ```
+  */
+  resolveGuestKernelPackages = resolveKernelPackagesFor "guest";
+
+  /**
+    Resolve a kernel specification for a `domains.robotics` SocketCAN Guest VM (`resolveKernelPackagesFor "guest-can"`).
+
+    # Type
+
+    ```nix
+    (String | (AttrSet -> AttrSet) | AttrSet | null) -> AttrSet
+    ```
+  */
+  resolveGuestCanKernelPackages = resolveKernelPackagesFor "guest-can";
+
+  /**
+    Resolve a kernel specification for a `virtio-gpu` Cross-Domain App VM (`resolveKernelPackagesFor "guest-gpu"`).
+
+    # Type
+
+    ```nix
+    (String | (AttrSet -> AttrSet) | AttrSet | null) -> AttrSet
+    ```
+  */
+  resolveGuestGpuKernelPackages = resolveKernelPackagesFor "guest-gpu";
+
+  /**
+    Resolve a Guest VM kernel package set for a normalized `vmSpec`, composing
+    orthogonal whittled Kconfig capabilities (`enableCan` for `domains.robotics`,
+    `enableGpu` for `gui.accel = "crosvm-gpu"`, `enableWineLdt` for `gui.windows.enable`,
+    and `disableIpv6`) cleanly while memoizing the standard headless, CAN, and GPU sets.
+
+    # Type
+
+    ```nix
+    AttrSet -> AttrSet
+    ```
+  */
+  resolveGuestKernelForSpec = vmSpec:
+    let
+      kernelSpec    = vmSpec.kernel or "hardened-lts";
+      enableCan     = (vmSpec.domains or {}).robotics or false;
+      enableGpu     = ((vmSpec.gui or {}).accel or "waypipe") == "crosvm-gpu";
+      enableWineLdt = ((vmSpec.gui or {}).windows or {}).enable or false;
+      usesWhittledDefault =
+        kernelSpec == null
+        || kernelSpec == "hardened-lts"
+        || kernelSpec == "default"
+        || ((kernelSpec == "hardened" || kernelSpec == "linux-hardened") && (tryAttr pkgs "linuxPackages_hardened" == null));
+    in
+    if usesWhittledDefault then
+      if !enableCan && !enableGpu && !enableWineLdt then
+        linuxPackages_hardened_lts_guest
+      else if enableCan && !enableGpu && !enableWineLdt then
+        linuxPackages_hardened_lts_guest_can
+      else if !enableCan && enableGpu && !enableWineLdt then
+        linuxPackages_hardened_lts_guest_gpu
+      else
+        mkWhittledHardenedLtsPackages (mkGuestVirtioHardenedKconfig {
+          inherit enableCan enableGpu enableWineLdt;
+        })
+    else
+      resolveKernelPackagesFor
+        (if enableGpu then "guest-gpu" else if enableCan then "guest-can" else "guest")
+        kernelSpec;
+
+  /**
+    Alias for `resolveGuestKernelPackages`.
+
+    # Type
+
+    ```nix
+    (String | (AttrSet -> AttrSet) | AttrSet | null) -> AttrSet
+    ```
+  */
+  resolveKernelPackages      = resolveGuestKernelPackages;
+
+  hostKernelSpec = hostConfig.kernel or "hardened-lts";
+  rawPinnedKernelPackages = resolveHostKernelPackages hostKernelSpec;
+  zfsKmodCandidate        = tryAttr rawPinnedKernelPackages "zfs";
+  zfsNeedsStockLtsFallback =
+    storagePlan.filesystem == "zfs"
+    && (
+      zfsKmodCandidate == null
+      || ((zfsKmodCandidate.meta or {}).broken or false)
+    );
+  /**
+    Resolved Linux `kernelPackages` set pinned for the Host hypervisor (`kikkoVars.host.kernel`),
+    automatically falling back to `linuxPackages_6_18` when `storage.filesystem == "zfs"` and
+    OpenZFS is marked incompatible with the selected hardened kernel in `nixpkgs`.
+
+    # Type
+
+    ```nix
+    AttrSet
+    ```
+  */
+  pinnedKernelPackages =
+    if zfsNeedsStockLtsFallback then (pkgs.linuxPackages_6_18 or pkgs.linuxPackages_6_12) else rawPinnedKernelPackages;
+
+  # True when using Kikko's whittled Kconfig (`MODULE_SIG = no`), where early-boot
+  # `lockdown=confidentiality` on the kernel cmdline never blocks out-of-tree `.ko`
+  # modules (`bcachefs.ko`) in Stage-1 initrd.
+  isWhittledHardenedKernel =
+    !zfsNeedsStockLtsFallback
+    && (
+      hostKernelSpec == null
+      || hostKernelSpec == "hardened-lts"
+      || hostKernelSpec == "hardened-lts-host"
+      || hostKernelSpec == "default"
+    );
+
+  # Future-proof detection of in-tree vs. out-of-tree `bcachefs`:
+  # Inspects the selected kernel's source tree for `fs/bcachefs` (present in 6.7..6.16,
+  # absent in 6.17+ and future LTS releases). When absent from the kernel tree, Kikko
+  # automatically pulls in the out-of-tree `config.boot.kernelPackages.bcachefs` module.
+  # Pure version-based detection of in-tree (< 6.17) vs. out-of-tree (6.17+) `bcachefs`
+  # (avoids Import-From-Derivation against `kernel.src` tarball FODs during pure flake eval).
+  hasInTreeBcachefs =
+    !(lib.versionAtLeast config.boot.kernelPackages.kernel.version "6.17");
+
+  luksAllCiphers = [ (storagePlan.luksRoot.cipher or "") (storagePlan.luksBoot.cipher or "") ];
+  luksAllHashes  = [ (storagePlan.luksRoot.hash   or "") (storagePlan.luksBoot.hash   or "") ];
+  extraLuksCryptoModules =
+    lib.optional (lib.any (c: lib.hasInfix "essiv" c) luksAllCiphers) "essiv"
+    ++ lib.optional (builtins.elem "blake2b-512" luksAllHashes) "blake2b_generic"
+    ++ lib.optional (builtins.elem "blake2s-256" luksAllHashes) "blake2s_generic"
+    ++ lib.optional (builtins.elem "whirlpool"   luksAllHashes) "wp512"
+    ++ lib.optional (builtins.elem "ripemd160"   luksAllHashes) "rmd160";
+
+  extraSysctlOverrides = hostConfig.extraSysctl or {};
+  kikkoDefaultSysctl =
+    let
+      disableIpv6      = kikkoVars.disableIpv6      or true;
+      strictOvercommit = kikkoVars.strictOvercommit or false;
+      fileMax          = kikkoVars.fileMax          or 2097152;
+      sysrqMask        = kikkoVars.sysrqMask        or 0;
+      swappiness       = kikkoVars.swappiness       or 100;
+      rawDefaults = {
+        "dev.tty.ldisc_autoload"                   = 0;
+        "fs.suid_dumpable"                         = 0;
+        "fs.protected_hardlinks"                   = 1;
+        "fs.protected_symlinks"                    = 1;
+        "fs.protected_fifos"                       = 2;
+        "fs.protected_regular"                     = 2;
+        "fs.file-max"                              = fileMax;
+        "kernel.kptr_restrict"                    = 2;
+        "kernel.dmesg_restrict"                    = 1;
+        "kernel.printk"                            = "3 3 3 3";
+        "kernel.unprivileged_bpf_disabled"         = 1;
+        "kernel.perf_cpu_time_max_percent"         = 1;
+        "kernel.perf_event_max_sample_rate"        = 1;
+        "kernel.perf_event_paranoid"               = 3;
+        "kernel.yama.ptrace_scope"                 = 1;
+        "-kernel.kexec_load_disabled"              = 1;
+        "-kernel.sysrq"                            = sysrqMask;
+        "-kernel.core_pattern"                     = "|${falseBin}";
+        "kernel.core_uses_pid"                     = 1;
+        "kernel.pid_max"                           = 4194304;
+        "kernel.msgmnb"                            = 65535;
+        "kernel.msgmax"                            = 65535;
+        "net.core.bpf_jit_harden"                  = 2;
+        "-net.core.default_qdisc"                  = "fq_codel";
+        "net.core.somaxconn"                       = 8192;
+        "net.core.netdev_max_backlog"              = 16384;
+        "-net.ipv4.tcp_congestion_control"         = "bbr";
+        "net.ipv4.tcp_ecn"                         = 0;
+        "net.ipv4.tcp_fastopen"                    = 3;
+        "net.ipv4.tcp_syncookies"                  = 1;
+        "net.ipv4.tcp_syn_retries"                 = 2;
+        "net.ipv4.tcp_synack_retries"              = 2;
+        "net.ipv4.tcp_max_syn_backlog"             = 8192;
+        "net.ipv4.tcp_rfc1337"                     = 1;
+        "net.ipv4.conf.all.rp_filter"              = 1;
+        "net.ipv4.conf.default.rp_filter"          = 1;
+        "net.ipv4.conf.all.accept_redirects"       = 0;
+        "net.ipv4.conf.default.accept_redirects"   = 0;
+        "net.ipv4.conf.all.secure_redirects"       = 0;
+        "net.ipv4.conf.default.secure_redirects"   = 0;
+        "net.ipv4.conf.all.send_redirects"         = 0;
+        "net.ipv4.conf.default.send_redirects"     = 0;
+        "net.ipv4.conf.all.accept_source_route"    = 0;
+        "net.ipv4.conf.default.accept_source_route"= 0;
+        "net.ipv4.conf.all.log_martians"           = 1;
+        "net.ipv4.conf.default.log_martians"       = 1;
+        "net.ipv4.icmp_echo_ignore_broadcasts"     = 1;
+        "net.ipv4.icmp_ignore_bogus_error_responses" = 1;
+        "net.ipv4.tcp_tw_reuse"                    = 1;
+        "net.ipv4.tcp_slow_start_after_idle"       = 0;
+        "net.ipv4.tcp_no_metrics_save"             = 1;
+        "net.ipv4.tcp_moderate_rcvbuf"             = 1;
+        "net.ipv4.tcp_timestamps"                  = 0;
+        "net.ipv4.tcp_mtu_probing"                 = 1;
+        "net.ipv4.tcp_base_mss"                    = 1024;
+        "net.ipv4.tcp_window_scaling"              = 1;
+        "vm.mmap_min_addr"                         = 4096;
+        "vm.mmap_rnd_bits"                         = 32;
+        "vm.mmap_rnd_compat_bits"                  = 16;
+        "vm.min_free_kbytes"                       = 131072;
+        "vm.dirty_background_ratio"                = 5;
+        "vm.dirty_ratio"                           = 10;
+        "-vm.unprivileged_userfaultfd"             = 0;
+        "vm.swappiness"                            = swappiness;
+      }
+      // lib.optionalAttrs disableIpv6 {
+        "-net.ipv6.conf.all.disable_ipv6"          = 1;
+        "-net.ipv6.conf.default.disable_ipv6"      = 1;
+        "-net.ipv6.conf.lo.disable_ipv6"           = 1;
+      }
+      // lib.optionalAttrs (!disableIpv6) {
+        "-net.ipv6.conf.all.accept_redirects"      = 0;
+        "-net.ipv6.conf.default.accept_redirects"  = 0;
+        "-net.ipv6.conf.all.accept_source_route"   = 0;
+        "-net.ipv6.conf.default.accept_source_route" = 0;
+        "-net.ipv6.conf.all.max_desync_factor"     = 160;
+        "-net.ipv6.conf.default.max_desync_factor" = 160;
+      }
+      // lib.optionalAttrs strictOvercommit {
+        "vm.overcommit_memory"                     = 2;
+        "vm.oom_kill_allocating_task"              = 1;
+        "vm.overcommit_ratio"                      = 97;
+      };
+      filteredDefaults =
+        lib.filterAttrs (k: _:
+          !(extraSysctlOverrides ? ${k})
+          && !(extraSysctlOverrides ? ${lib.removePrefix "-" k})
+        ) rawDefaults;
+      # For every `-`-prefixed optional sysctl (e.g. `-kernel.core_pattern` or
+      # `-net.ipv6.conf.all.disable_ipv6`), explicitly suppress the unprefixed
+      # NixOS `mkDefault` key (`null`) so `60-nixos.conf` does not emit a second
+      # unprefixed entry later in ASCII sort order (which would revert core_pattern
+      # or cause `systemd-sysctl.service` to fail when CONFIG_IPV6=n / CONFIG_KEXEC=n).
+      suppressedUnprefixed = builtins.listToAttrs (
+        lib.concatMap (k:
+          if lib.hasPrefix "-" k then
+            let plain = lib.removePrefix "-" k; in
+            lib.optional (!(extraSysctlOverrides ? ${plain}) && !(filteredDefaults ? ${plain})) {
+              name  = plain;
+              value = null;
+            }
+          else
+            []
+        ) (builtins.attrNames filteredDefaults)
+      );
+    in
+    lib.mapAttrs (_: lib.mkOverride 950) (filteredDefaults // suppressedUnprefixed);
+in
+{
+  /**
+    Shared kernel library exports published under `config.kikko.kernel`
+    (`commonHardenedKconfig`, `hostHardenedKconfig`, `guestVirtioHardenedKconfig`,
+    `linuxPackages_hardened_lts_host`, `linuxPackages_hardened_lts_guest`,
+    `resolveKernelPackagesFor`, `resolveHostKernelPackages`,
+    `resolveGuestKernelPackages`, `resolveGuestKernelForSpec`,
+    `resolveKernelPackages`, and `pinnedKernelPackages`).
+
+    # Type
+
+    ```nix
+    AttrSet
+    ```
+  */
+  kikko.kernel = {
+    inherit
+      mkHostHardenedKconfig
+      hostHardenedKconfig
+      guestVirtioHardenedKconfig
+      guestVirtioCanHardenedKconfig
+      guestVirtioGpuHardenedKconfig
+      resolveGuestKernelPackages
+      resolveGuestCanKernelPackages
+      resolveGuestGpuKernelPackages
+      resolveGuestKernelForSpec;
+  };
+
+  #############################################################################
+  # 0. KERNEL, CPU VENDOR & GRUB2 SUPERUSER HASH ASSERTIONS
+  #############################################################################
+  assertions = [
+    {
+      assertion = lib.versionAtLeast config.boot.kernelPackages.kernel.version "6.12.4";
+      message = "Selected Linux kernel (${config.boot.kernelPackages.kernel.version}) must be >= 6.12.4.";
+    }
+    {
+      assertion = builtins.elem cpuVendor [ "intel" "amd" ];
+      message = "kikko.nix `system.cpuVendor` must be either \"intel\" or \"amd\" (got \"${toString cpuVendor}\").";
+    }
+    {
+      # Upstream Limine intentionally implements zero user/superuser password-hash directives
+      # (locking interactive editing via `enableEditor = false` + BLAKE2b `enrollConfig = true`),
+      # so `system.grubPasswordHash` is required strictly when `storage.boot.loader == "grub"`.
+      assertion =
+        storagePlan.boot.isLimine
+        || (
+          (builtins.isString grubPasswordHash)
+          && (builtins.match "^grub\\.pbkdf2\\.sha512\\.[0-9]+\\.[0-9A-Fa-f]+\\.[0-9A-Fa-f]+$" grubPasswordHash != null)
+        );
+      message = ''
+        kikko.nix `system.grubPasswordHash` is empty or malformed (required when `storage.boot.loader = "grub"`).
+        Generate a GRUB2 PBKDF2-SHA512 bootloader password hash before bootstrapping or rebuilding:
+          nix --extra-experimental-features "nix-command flakes" shell nixpkgs#grub2 -c grub-mkpasswd-pbkdf2
+        Then paste the `grub.pbkdf2.sha512.10000...` string into `system.grubPasswordHash` in `kikko.nix`
+        (or switch to `storage.boot.loader = "limine"` with `boot.encryption = "none"`).
+      '';
+    }
+    {
+      assertion = storageAuthErrors == [];
+      message = "Kikko pre-bootstrap validation failed in `kikko.nix`:\n  - "
+        + lib.concatStringsSep "\n  - " storageAuthErrors;
+    }
+  ];
+
+  #############################################################################
+  # 1. BOOTLOADER (`grub` | `limine`), SYSTEMD STAGE-1 INITRD & STORAGE UNLOCK
+  #############################################################################
+  boot.loader.grub =
+    {
+      enable = !storagePlan.boot.isLimine;
+    }
+    // lib.optionalAttrs (!storagePlan.boot.isLimine) {
+      # Pin GRUB BIOS stage (`EF02`) strictly to `bootDisk` when `usesSeparateBootDisk = true`
+      # so `grub-install` never overwrites LBA 0 of partitionless raw-ciphertext `targetDisk`!
+      devices = lib.mkDefault [
+        (if storagePlan.usesSeparateBootDisk then storagePlan.bootDisk else storagePlan.targetDisk)
+      ];
+      configurationLimit    = storagePlan.boot.maxGenerations;
+      enableCryptodisk      = storagePlan.boot.hasGrubLuks;
+      efiSupport            = true;
+      efiInstallAsRemovable = true;
+      # Kikko hardening: optional RS-232/IPMI serial terminal + PBKDF2-authenticated GRUB2 superuser
+      extraConfig =
+        lib.optionalString (serialConsoleCfg.host or false) ''
+          serial --unit=${toString serialConsoleCfg.hostUnit} --speed=${toString serialConsoleCfg.hostBaud} --word=8 --parity=no --stop=1
+          terminal_input console serial
+          terminal_output console serial
+        ''
+        + ''
+          set superusers="${grubUser}"
+        ''
+        + lib.optionalString (grubPasswordHash != "") ''
+          password_pbkdf2 ${grubUser} ${grubPasswordHash}
+        '';
+      extraInstallCommands = ''
+        "${syncAndMirrorBootMetaScript}" || true
+      '';
+    };
+
+  boot.loader.limine = lib.optionalAttrs storagePlan.boot.isLimine {
+    enable                  = true;
+    efiSupport              = true;
+    efiInstallAsRemovable   = true;
+    biosSupport             = storagePlan.boot.limine.biosSupport;
+    biosDevice              =
+      if storagePlan.boot.limine.biosSupport then
+        (if storagePlan.usesSeparateBootDisk then storagePlan.bootDisk else storagePlan.targetDisk)
+      else
+        "nodev";
+    partitionIndex          = if storagePlan.boot.limine.biosSupport then 1 else null;
+    maxGenerations          = storagePlan.boot.maxGenerations;
+    enableEditor            = storagePlan.boot.limine.enableEditor;
+    enrollConfig            = storagePlan.boot.limine.enrollConfig;
+    panicOnChecksumMismatch = storagePlan.boot.limine.panicOnChecksumMismatch;
+    secureBoot = {
+      enable           = storagePlan.boot.limine.secureBoot;
+      autoGenerateKeys = storagePlan.boot.limine.secureBoot;
+    };
+    style = {
+      backdrop = "000000";
+      graphicalTerminal = {
+        background       = "00000000";
+        foreground       = "d0d0d0";
+        brightForeground = "ffffff";
+        palette          = "000000;808080;a0a0a0;b0b0b0;909090;a8a8a8;c0c0c0;d0d0d0";
+        brightPalette    = "505050;989898;b8b8b8;c8c8c8;a8a8a8;c0c0c0;e0e0e0;ffffff";
+      };
+    };
+    extraConfig =
+      ''
+        interface_branding: Kikko Hypervisor
+      ''
+      + lib.optionalString (serialConsoleCfg.host or false) ''
+        serial: yes
+        serial_baudrate: ${toString serialConsoleCfg.hostBaud}
+      '';
+  };
+
+  boot.loader.efi.efiSysMountPoint = storagePlan.boot.efiMountPoint;
+  boot.loader.efi.canTouchEfiVariables = false;
+
+  # High-ratio Stage-1 zstd compression shrinks each initrd by ~35-45% on `/boot`
+  boot.initrd.compressor     = "zstd";
+  boot.initrd.compressorArgs = [ "-19" "-T0" ];
+
+  # Systemd Stage-1 initrd enables declarative `systemd-cryptsetup` (`systemd-cryptenroll`
+  # TPM2 / TPM2+PIN / FIDO2 tokens), cycle-free Stage-1 `/boot` mounting for detached LUKS
+  # headers (`conflicts = [ "initrd-switch-root.target" ]`), and uniform multi-filesystem early boot.
+  boot.initrd.systemd = {
+    enable = true;
+    # Never drop to an unauthenticated Stage-1 root shell on mount/unlock failure
+    emergencyAccess = false;
+    tpm2.enable =
+      storagePlan.unlock.usesCryptenroll
+      && storagePlan.unlock.cryptenroll.method != "fido2";
+    mounts = lib.optionals storagePlan.detachedHeader [
+      {
+        what =
+          if storagePlan.boot.isLimine then
+            "/dev/disk/by-partlabel/disk-boot-esp"
+          else if storagePlan.boot.hasGrubLuks then
+            "/dev/mapper/crypted-boot"
+          else
+            "/dev/disk/by-partlabel/disk-boot-boot";
+        where = "/boot";
+        type  = if storagePlan.boot.isLimine then "vfat" else "ext4";
+        options =
+          if storagePlan.boot.isLimine then
+            "ro,nodev,nosuid,noexec,fmask=0077,dmask=0077"
+          else
+            "ro,nodev,nosuid,noexec";
+        unitConfig.DefaultDependencies = false;
+        wantedBy  = [ "cryptsetup.target" ];
+        after     =
+          [ "systemd-modules-load.service" ]
+          ++ lib.optional storagePlan.boot.hasGrubLuks "systemd-cryptsetup@crypted\\x2dboot.service";
+        requires  = lib.optional storagePlan.boot.hasGrubLuks "systemd-cryptsetup@crypted\\x2dboot.service";
+        before    = [ "systemd-cryptsetup@crypted\\x2droot.service" "initrd-switch-root.target" ];
+        conflicts = [ "initrd-switch-root.target" ];
+      }
+    ];
+  };
+
+  # Embed /etc/secrets/initrd/luks.key into Stage-1 initrd only when keyfile chaining is active.
+  # CRITICAL: Keep the right-hand side as a quoted string ("/etc/...") rather than a
+  # Nix path literal so the keyfile is appended at install time and NEVER copied into /nix/store!
+  boot.initrd.secrets = lib.optionalAttrs storagePlan.unlock.needsInitrdKeyfile {
+    "/etc/secrets/initrd/luks.key" = "/etc/secrets/initrd/luks.key";
+  };
+
+  boot.initrd.luks.devices =
+    let
+      cryptenrollOpts =
+        if !storagePlan.unlock.usesCryptenroll then []
+        else if storagePlan.unlock.cryptenroll.method == "tpm2" then [ "tpm2-device=auto" ]
+        else if storagePlan.unlock.cryptenroll.method == "tpm2+pin" then [ "tpm2-device=auto" "tpm2-pin=yes" ]
+        else [ "fido2-device=auto" ];
+      bootLuksDev =
+        if storagePlan.usesSeparateBootDisk then
+          "/dev/disk/by-partlabel/disk-boot-luks_boot"
+        else
+          "/dev/disk/by-partlabel/disk-main-luks_boot";
+      rootLuksDev =
+        if storagePlan.detachedHeader then
+          storagePlan.targetDisk
+        else
+          "/dev/disk/by-partlabel/disk-main-luks_root";
+    in
+    (lib.optionalAttrs (!storagePlan.boot.isUnified && storagePlan.boot.hasGrubLuks) {
+      "crypted-boot" = {
+        device  = lib.mkDefault bootLuksDev;
+        keyFile = "/etc/secrets/initrd/luks.key";
+      };
+    })
+    // (lib.optionalAttrs storagePlan.encryption.hasLuks {
+      "crypted-root" =
+        {
+          device           = lib.mkDefault rootLuksDev;
+          bypassWorkqueues = !storagePlan.boot.isUnified;
+        }
+        // lib.optionalAttrs storagePlan.unlock.enrollsKeyInRoot {
+          keyFile = "/etc/secrets/initrd/luks.key";
+        }
+        // lib.optionalAttrs storagePlan.detachedHeader {
+          header = lib.mkForce storagePlan.headerPathOnBoot;
+        }
+        // lib.optionalAttrs (cryptenrollOpts != []) {
+          crypttabExtraOpts = cryptenrollOpts;
+        };
+    });
+
+  networking = lib.optionalAttrs (storagePlan.filesystem == "zfs" && storagePlan.zfs.hostId != null) {
+    hostId = storagePlan.zfs.hostId;
+  };
+  boot.zfs = lib.optionalAttrs (storagePlan.filesystem == "zfs") {
+    forceImportRoot = false;
+  };
+
+  boot.kernelPackages           = pinnedKernelPackages;
+  boot.kernelPatches            = kikkoVars.vmLib.normalizeKernelPatches (hostConfig.kernelPatches or []);
+  boot.supportedFilesystems     = [ storagePlan.filesystem ];
+  boot.initrd.supportedFilesystems = lib.unique (
+    [ storagePlan.filesystem ]
+    ++ lib.optional (!storagePlan.boot.isUnified && !storagePlan.boot.isLimine) "ext4"
+    ++ lib.optional (storagePlan.detachedHeader && storagePlan.boot.isLimine) "vfat"
+  );
+  boot.initrd.availableKernelModules =
+    lib.optionals storagePlan.lvm.enable [ "dm-mod" ]
+    ++ lib.optionals (storagePlan.lvm.enable && storagePlan.lvm.thinPool) [ "dm-snapshot" "dm-thin-pool" ]
+    ++ lib.optionals storagePlan.usesSeparateBootDisk [ "uas" "usb_storage" "sd_mod" ]
+    ++ lib.optionals (storagePlan.detachedHeader && storagePlan.boot.isLimine) [ "vfat" "nls_cp437" "nls_iso8859-1" ]
+    ++ lib.optionals (storagePlan.unlock.usesCryptenroll && storagePlan.unlock.cryptenroll.method == "fido2") [ "usbhid" "hid-generic" ]
+    ++ extraLuksCryptoModules;
+  # Out-of-tree `bcachefs.ko` on Linux 6.17+ is automatically wired into
+  # `boot.extraModulePackages` by NixOS's `tasks/filesystems/bcachefs.nix` via
+  # `boot.supportedFilesystems = [ "bcachefs" ]`; eager `initrd.kernelModules` ensures
+  # `systemd-modules-load.service` loads `bcachefs` early in Stage 1.
+  boot.initrd.kernelModules =
+    lib.optional (storagePlan.filesystem == "bcachefs" && !hasInTreeBcachefs) "bcachefs";
+
+  #############################################################################
+  # 2. GOMPLATE-RENDERED KIKKO KERNEL HARDENING (CMDLINE, MODPROBE, SYSCTL)
+  #############################################################################
+  boot.kernelParams =
+    [
+      "kvm.nx_huge_pages=force"
+      "slab_nomerge"
+      "init_on_alloc=1"
+      "init_on_free=1"
+      "page_alloc.shuffle=1"
+      "pti=on"
+      "randomize_kstack_offset=on"
+      "vsyscall=none"
+    ]
+    # On whittled `"hardened-lts"` (`MODULE_SIG = no`), `lockdown=confidentiality` is safe on
+    # the early kernel cmdline even with out-of-tree `bcachefs.ko` in Stage-1 initrd.
+    # On stock prebuilt kernels (where Nixpkgs sets `CONFIG_MODULE_SIG=y`), we enable the
+    # `lockdown` LSM on cmdline and latch `/sys/kernel/security/lockdown` to `confidentiality`
+    # via `kikko-kernel-lockdown.service` right after Stage-1/Stage-2 modules finish loading.
+    ++ (if isWhittledHardenedKernel then [
+      "lockdown=confidentiality"
+    ] else [
+      "lsm=landlock,lockdown,yama,integrity,apparmor,bpf"
+    ])
+    ++ lib.optionals kikkoVars.enableClassicIfnames [ "net.ifnames=0" "biosdevname=0" ]
+    ++ lib.optional kikkoVars.disableIpv6 "ipv6.disable=1"
+    ++ lib.optionals (serialConsoleCfg.host or false) [
+      "console=tty0"
+      "console=${serialConsoleCfg.hostPort},${toString serialConsoleCfg.hostBaud}n8"
+    ]
+    ++ (hostConfig.extraKernelParams or []);
+
+  # Latch `/sys/kernel/security/lockdown` to `confidentiality` after boot modules load
+  # (acts as the primary latch on stock `CONFIG_MODULE_SIG=y` kernels and a no-op verification
+  # on `"hardened-lts"` where `lockdown=confidentiality` is already active from early boot).
+  systemd.services = {
+    kikko-kernel-lockdown = {
+      description = "Enforce Kernel Confidentiality Lockdown Post-Module Load";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "systemd-modules-load.service" "local-fs.target" ];
+      before = [ "sysinit.target" "ai-vm@.service" ];
+      unitConfig.DefaultDependencies = false;
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      script = ''
+        if [ -w /sys/kernel/security/lockdown ]; then
+          if ! grep -q '\[confidentiality\]' /sys/kernel/security/lockdown 2>/dev/null; then
+            echo confidentiality > /sys/kernel/security/lockdown || true
+          fi
+        fi
+      '';
+    };
+  } // lib.optionalAttrs storagePlan.boot.isLimine {
+    # NixOS's Limine module does not expose `extraInstallCommands`, so mirror `/boot`
+    # metadata whenever `limine-install` updates `limine.conf` (triggered by path unit).
+    kikko-boot-meta-mirror = {
+      description = "Mirror Updated Limine Bootloader Metadata to /var/backups/kikko-boot-meta";
+      after = [ "local-fs.target" ];
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${syncAndMirrorBootMetaScript}";
+      };
+    };
+  };
+
+  systemd.paths = lib.optionalAttrs storagePlan.boot.isLimine {
+    kikko-boot-meta-mirror = {
+      description = "Watch Limine Bootloader Configuration for Post-Install Metadata Mirroring";
+      wantedBy = [ "multi-user.target" ];
+      pathConfig = {
+        PathChanged = [
+          "/boot/limine.conf"
+          "/boot/limine/limine.conf"
+        ];
+        Unit = "kikko-boot-meta-mirror.service";
+      };
+    };
+  };
+
+  # Native NixOS `boot.kernel.sysctl` (`60-nixos.conf` + `systemd-sysctl.service` restartTrigger):
+  # Kikko defaults at priority 950 beat NixOS's `mkDefault` (1000) while letting user
+  # `host.extraSysctl` (default priority 100) override any parameter cleanly without `mkForce`.
+  boot.kernel.sysctl = kikkoDefaultSysctl // extraSysctlOverrides;
+
+  # Pure-Nix modprobe hardening config (copied into Stage-1 initrd and /etc/modprobe.d/nixos.conf; zero IFD)
+  boot.extraModprobeConfig = modprobeConfText;
+}

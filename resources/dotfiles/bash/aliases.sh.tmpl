@@ -1,0 +1,54 @@
+# ==============================================================================
+# BASH ALIASES — XDG COMPLIANCE & MODERN SYSADMIN CLI REWRITES (<% if .isHost %>Host<% else %>Guest VM<% end %>)
+# ==============================================================================
+
+# 1. XDG Base Directory Enforcement Aliases
+alias wget='wget --hsts-file="${XDG_CACHE_HOME:-$HOME/.cache}/wget/hsts"'
+alias tmux='tmux -f "${XDG_CONFIG_HOME:-$HOME/.config}/tmux/tmux.conf"'
+
+# 2. Modern Sysadmin CLI Rewrites (`eza`, `bat`, `dust`, `duf`, `procs`, `bottom`, `glow`, `fd`, `ripgrep`)
+alias ls='eza --group-directories-first --color=auto'
+alias ll='eza -lh --git --group-directories-first'
+alias la='eza -lah --git --group-directories-first'
+alias lt='eza --tree --level=2 --group-directories-first'
+alias tree='eza --tree --group-directories-first'
+alias catp='bat --style=plain --paging=never'
+alias df='duf'
+alias top='btm'
+alias psg='procs'
+alias md='glow -s "${XDG_CONFIG_HOME:-$HOME/.config}/glow/preto.json"'
+alias grep='grep --color=auto'
+alias diff='diff --color=auto'
+alias ip='ip -color=never'
+
+# 3. Editors, Multiplexers & Git Ergonomics
+alias v='<% if .isHost %>vim<% else %>nvim<% end %>'
+alias zj='zellij'
+alias tm='tmux -f "${XDG_CONFIG_HOME:-$HOME/.config}/tmux/tmux.conf" new-session -A -s main'
+alias g='git'
+alias gs='git status -sb'
+alias gd='git diff'
+alias gds='git diff --staged'
+alias gl='git log --oneline --graph -n 25'
+alias docs='kikko-docs'
+
+<%- if .isHost %>
+# 4. Host Hypervisor Orchestration Shortcuts
+alias vms='vmshell'
+alias vmg='vmgui'
+alias vmc='ai-vm-ctl'
+alias kctl='kikko-ctl'
+alias kssh='kikko-ssh'
+alias ksftp='kikko-sftp'
+alias kclip='kikko-clip'
+alias kdoc='kikko-doctor'
+<%- else %>
+# 4. Sandbox Guest VM Development & AI Agent Shortcuts
+alias nv='nvim'
+alias a='ante'
+alias kw='kwt'
+alias hr='herdr'
+alias gr='gui-run'
+alias kclip='kikko-clip'
+alias kopen='kikko-open'
+<%- end %>

@@ -1,0 +1,79 @@
+zellij-send-keys(1) "Kikko <% if .isHost %>Workstation (<% .hostName %>)<% else %>Guest VM (<% .guestProfile.profileKey %>)<% end %>" "Kikko User Commands"
+
+# NAME
+
+zellij-send-keys - inspect Zellij 0.44+ panes, select sticky target panes via floating fzf, and dispatch stdin-safe text or REPL expressions
+
+# SYNOPSIS
+
+```
+zellij-send-keys send [-t <id|name>] [-s <session>] [--enter|--no-enter] [--type terminal|plugin] [--stdin | -- <text...>]
+zellij-send-keys list [-s <session>] [--plain|--json|--compact] [--all]
+zellij-send-keys target [-s <session>] [--clear | <id|name>]
+zellij-send-keys pick [-s <session>] [--floating]
+zellij-send-keys <pane_id> <text> [true|false]
+```
+
+# DESCRIPTION
+
+*zellij-send-keys* uses native *zellij*(1) 0.44+ CLI actions (*zellij action list-panes --json*, *paste --pane-id*, *write-chars --pane-id*, and *send-keys --pane-id*) paired with a monochrome floating *fzf*(1) target selector (*pick*) — requiring zero WebAssembly plugins and zero *permissions.kdl* seeding.
+
+When *--pane*/*-t* is omitted on *send*, *zellij-send-keys* resolves the destination terminal pane in priority order:
+
+. Explicit sticky target saved for the current session via *zellij-send-keys target <id|name>* or *zellij-send-keys pick*.
+. Non-self terminal pane in the same Zellij tab as the caller (*$ZELLIJ\_PANE\_ID*).
+. Any non-self terminal pane in the active session (falling back to the focused terminal pane).
+
+# SUBCOMMANDS
+
+- *send*: Send arguments or *--stdin* payload to a target pane (uses bracketed *paste --pane-id* for multi-line selections and *write-chars --pane-id* for single lines, appending *Enter* unless *--no-enter*/*-n* is given).
+- *list*: Query live pane metadata via *zellij action list-panes --json* in tabular (*--plain*), statusline (*--compact*), or JSON (*--json*) form.
+- *target*: Print, set, or *--clear* the per-session sticky target pane stored under *$XDG\_STATE\_HOME/zellij-send-keys/*.
+- *pick* (*ui*): Open the monochrome *fzf* target-pane selector (pass *--floating* from editors/scripts to spawn a self-closing floating Zellij pane; also bound inside Zellij to *Ctrl+g* then *Alt+Shift+S*).
+- *<pane\_id> <text> [true|false]*: Positional shorthand sending *<text>* to *<pane\_id>* with optional *send\_enter* boolean (default: *true*).
+
+# OPTIONS
+
+- *-t <id|name>*, *--pane <id|name>*: Pane ID (*2*, *terminal\_2*, *plugin\_1*) or case-insensitive pane title/command substring.
+- *-s <session>*, *--session <session>*: Explicit Zellij session name (defaults to *$ZELLIJ\_SESSION\_NAME* or the first non-exited session).
+- *--enter* / *-n*, *--no-enter*: Append or omit trailing Enter keystroke after dispatching text.
+- *--stdin*: Read multi-line payload verbatim from standard input (used by Vim, Neovim, and Helix integrations).
+- *--type <terminal|plugin>*: Target a standard terminal pane (default) or a plugin pane.
+- *--plain* | *--compact* | *--json*: Select output format for *list*.
+- *-a*, *--all*: Include plugin panes in *list* output.
+- *-c*, *--clear*: Remove the saved sticky target pane for the session.
+- *--floating*: Spawn *zellij-send-keys pick* inside a self-closing floating Zellij pane.
+
+# EDITOR KEYBINDINGS
+
+<% if .isHost -%>
+- *Vim* (*~/.config/vim/vimrc*): *<Leader>zl* (*:ZellijSendLine*), Visual *<Leader>zs* (*:ZellijSendSelection*), *<Leader>zb* (*:ZellijSendBuffer*), *<Leader>zp* (*:ZellijSendCommand*), *<Leader>zt* (*:ZellijTargetPane*), *<Leader>zL* (*:ZellijListPanes*), *<Leader>zf* (*:ZellijPickPane*).
+<% else -%>
+- *Neovim* (*~/.config/nvim/lua/plugins/zellij.lua*): *<leader>zl* (*:ZellijSendLine*), Visual *<leader>zs* (exact character/line/block selection), *<leader>zb* (*:ZellijSendBuffer*), *<leader>zp* (*:ZellijSendPrompt*), *<leader>zt* (*:ZellijSelectPane*), *<leader>zL* (*:ZellijListPanes*), *<leader>zf* (*:ZellijPickPane*).
+- *Helix* (*~/.config/helix/config.toml* & *helix.scm*): *<Space>tl* (*:zellij-send-line*), *<Space>ts* (*:zellij-send-selection*), *<Space>tb* (*:zellij-send-buffer*), *<Space>tp* (*:zellij-send-prompt*), *<Space>tt* (*:zellij-target-pane*), *<Space>tL* (*:zellij-list-panes*), *<Space>tf* (*:zellij-pick-pane*).
+- *Vim* (*~/.config/vim/vimrc*): *<Leader>zl* (*:ZellijSendLine*), Visual *<Leader>zs* (*:ZellijSendSelection*), *<Leader>zb* (*:ZellijSendBuffer*), *<Leader>zp* (*:ZellijSendCommand*), *<Leader>zt* (*:ZellijTargetPane*), *<Leader>zL* (*:ZellijListPanes*), *<Leader>zf* (*:ZellijPickPane*).
+<% end -%>
+
+# FILES
+
+- *~/.config/zellij/config.kdl*: Hjem-managed Zellij configuration binding *Alt+Shift+S* to the floating *zellij-send-keys pick* selector.
+- *$XDG\_STATE\_HOME/zellij-send-keys/target-<session>*: Per-session sticky target pane ID (*0600*).
+
+# EXAMPLES
+
+```
+zellij-send-keys list
+zellij-send-keys pick --floating
+zellij-send-keys target 2
+zellij-send-keys send -- "cargo test --workspace"
+printf '(+ 1 2 3)\n' | zellij-send-keys send --stdin
+zellij-send-keys 1 "janet ./scripts/verify.janet" true
+```
+
+# SEE ALSO
+
+<% if .isHost -%>
+*zellij*(1), *vim*(1), *kikko*(7), *kikko-docs*(1)
+<% else -%>
+*zellij*(1), *nvim*(1), *hx*(1), *vim*(1), *kikko-vm*(7), *kikko-docs*(1)
+<% end -%>

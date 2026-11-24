@@ -1,0 +1,19 @@
+# ai-vm-ctl
+
+> Orchestrate Kikko QEMU/KVM Sandbox Guest VM systemd units (`ai-vm@<id>.service`).
+
+- List all configured VMs, SquashFS profile hashes, CIDs, vsock ports, and booted generation status:
+
+`ai-vm-ctl list`
+
+- Start or stop a specific Guest VM (or `all`):
+
+`ai-vm-ctl {{start|stop|restart}} {{<% .defaultVmId %>}}`
+
+- Restart only running VMs whose SquashFS profile changed after `nixos-rebuild switch`:
+
+`ai-vm-ctl restart-updated`
+
+- Tail systemd journal logs for a VM:
+
+`ai-vm-ctl logs {{<% .defaultVmId %>}}`

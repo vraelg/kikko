@@ -1,0 +1,8 @@
+# Orthodox vim-preto grayscale procs configuration ($XDG_CONFIG_HOME/procs/config.toml)
+[display]
+color_mode = "Disable"
+theme = "Dark"
+separator = "│"
+
+[pager]
+mode = "Auto"

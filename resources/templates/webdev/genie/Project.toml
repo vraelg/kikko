@@ -1,0 +1,6 @@
+name = "KikkoGenieApp"
+uuid = "712f2a60-7f01-4d83-94a3-1e9a4c9f0101"
+version = "0.1.0"
+
+[deps]
+Genie = "c43c736e-a2d1-11e8-161f-af95117fbd1e"

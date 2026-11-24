@@ -1,0 +1,365 @@
+# Kikko NixOS Workstation
+
+Declarative NixOS Flake workstation (**Kikko** / 亀甲 — Japanese hexagonal tortoise-shell armor; originally inspired by [voidvault](https://github.com/atweiden/voidvault)) for provisioning x86_64 hardware from a NixOS Minimal LiveUSB with full-disk encryption (including encrypted `/boot`), `bcachefs` on LUKS2 (zero LVM), `gomplate`-rendered security hardening configs, compartmentalized Wayland GUI App VMs (`appVms`), and privilege-separated QEMU/KVM polyglot sandboxes (`vms`).
+
+> [!WARNING]
+> Running `nix run .#install` or Disko **irrevocably destroys all partition tables and data** on `storage.targetDisk` in [`kikko.nix`](./kikko.nix) (default `/dev/nvme0n1`). Always verify your target drive with `lsblk` first.
+
+---
+
+## Quick Start
+
+Kikko separates its **NixOS engine** (`./lib`, `./guests`, `./modules`) from your **Single Source of Truth**: **[`kikko.nix`](./kikko.nix)**. You never need to edit `flake.nix` or `configuration.nix` to customize disk layout, Host packages/patches, GUI App VMs, or your Guest VM fleet.
+
+### 1. Configure [`kikko.nix`](./kikko.nix)
+
+```nix
+{ lib, pkgs, vmLib, guests, ... }:
+let
+  inherit (vmLib) installFont patchPkg;
+
+  vmTemplate = {
+    extraPackages = with pkgs; [
+      htop
+      ripgrep
+      (patchPkg "httpx" ./patches/custom-pool.patch)
+    ];
+    provision = [
+      (installFont ./fonts/BerkeleyMono.zip { family = "Berkeley Mono"; })
+    ];
+  };
+in
+{
+  storage = {
+    targetDisk        = "/dev/nvme0n1"; # Primary root/pool block device (`bootDisk = null` or distinct `/boot` device)
+    rootPartitionSize = "100%";         # Or e.g. "500G" to leave unallocated space
+    filesystem        = "bcachefs";     # "bcachefs" (default) | "zfs" | "xfs" | "ext4" (+ optional `lvm.enable = true` on ext4/xfs)
+    encryption = {
+      mode        = "luks";             # "none" | "luks" (default) | "native" (`bcachefs`/`zfs`) | "luks+native"
+      luksVersion = "luks2";            # "luks2" (default) | "luks1"
+    };
+    boot = {
+      loader         = "grub";          # "grub" (default) | "limine" (`split` + `encryption = "none"`, `2G` FAT32 `/boot` ESP)
+      layout         = "split";         # "split" (default) | "unified" (`ext4`/`xfs` [+LVM] single-LUKS `/boot` + `/`)
+      encryption     = "grub-luks1";    # "none" | "grub-luks1" (default) | "grub-luks2"
+      maxGenerations = 10;              # Bounded boot menu generations (`limine.maxGenerations` / `grub.configurationLimit`)
+    };
+    unlock = {
+      policy = "two-prompts";           # "none" | "two-prompts" (default) | "single-prompt" | "cryptenroll" (TPM2 / FIDO2)
+    };
+    tmpNoexec         = true;           # Mount Host `/tmp` `nodev,nosuid,noexec` (toggle live via `kikko-tmp window 15m`)
+  };
+
+  system = {
+    hostName          = "kikko";
+    cpuVendor         = "intel";           # "intel" or "amd" (gates microcode & kvm-intel/kvm-amd)
+    grubUser          = "grub";            # GRUB2 superuser username
+    grubPasswordHash  = "grub.pbkdf2.sha512.10000..."; # Required for `"grub"`; generate via `grub-mkpasswd-pbkdf2`
+    adminPasswordHash = null;              # Optional pre-hashed `mkpasswd -m yescrypt` `$y$...` (skips interactive `passwd`)
+    timeZone          = "America/New_York";
+    locale           = "en_US.UTF-8";
+    gitPager         = "delta";            # "delta" | "comview" | "difftastic" | "diffr" | "diff-so-fancy" | "less"
+    consoleKeyMap    = null;              # null = console.useXkbConfig (compiles xkb* for Stage-1 initrd & VTs)
+    xkbLayout        = "us";
+    xkbOptions       = "caps:backspace";  # Universal CapsLock -> Backspace from LUKS prompt to Hyprland
+    inetInterface    = "wlan0";
+    sshAutoStart     = false;             # Keep sshd & port 22 closed until opened via `kikko-ssh`
+  };
+
+  host = vmLib.defineHost {
+    kernel         = "hardened-lts"; # Linux 6.18 LTS + PlagueOS-style Kconfig
+    extraPackages  = [];
+    packagePatches = {};
+    provision      = [];
+  };
+
+  appVms = {
+    firefox     = guests.app-firefox;
+    libreoffice = guests.app-libreoffice;
+  };
+
+  # Named VM fleet: every attribute key pins its own disk, workspace, quota, and systemd unit.
+  vms = {
+    sandbox = guests.sandbox vmTemplate [ "work" "agent" ]; # -> sandbox.work, sandbox.agent (1 SquashFS)
+    sys     = guests.systems vmTemplate [ "linux" "embed" ];# -> sys.linux, sys.embed
+    win     = guests.windows-dev;                           # -> win
+  };
+}
+```
+
+### 2. Install from a NixOS Minimal LiveUSB
+
+Boot a standard **NixOS Minimal LiveUSB**, connect to Wi-Fi, clone this repository, edit [`kikko.nix`](./kikko.nix), and run the single-step installer:
+
+```bash
+# 1. Connect to Wi-Fi
+wpa_passphrase "YOUR_SSID" "YOUR_PSK" | sudo tee /etc/wpa_supplicant.conf >/dev/null
+sudo systemctl restart wpa_supplicant
+
+# 2. Clone Kikko, generate GRUB2 PBKDF2 hash (and optional `mkpasswd -m yescrypt` user hashes), & edit kikko.nix
+git clone https://github.com/your-org/kikko.git /tmp/kikko
+cd /tmp/kikko
+lsblk -d -o NAME,SIZE,MODEL,TYPE
+nix --experimental-features "nix-command flakes" shell nixpkgs#grub2 -c grub-mkpasswd-pbkdf2
+# Optional: pre-hash user passwords locally (`adminPasswordHash`, `devPasswordHash`, `sftpPasswordHash`)
+nix --experimental-features "nix-command flakes" shell nixpkgs#mkpasswd -c mkpasswd -m yescrypt
+vim kikko.nix
+
+# 3. Validate config (pre-Disko Step [0/9]), partition, encrypt, format bcachefs & install
+sudo nix --experimental-features "nix-command flakes" run .#install
+```
+
+#### Preflight Validation, Network-Outage Resilience, Offline LiveISO & `--resume`
+
+- **Pre-Disko Validation Gate (Steps `[0/9]` & `[2/9]`)**: Before loading `bcachefs` or touching `storage.targetDisk`, `nix run .#install` evaluates `nixosConfigurations.workstation.config.system.build.toplevel.drvPath` end-to-end (and re-evaluates after generating [`hardware-configuration.nix`](./hardware-configuration.nix) in Step `[2/9]`). Deterministic schema/assertion errors—such as an empty `system.grubPasswordHash`, invalid `system.cpuVendor`, Polkit activation, or malformed Guest VM schema—abort immediately with **zero changes to the target disk**.
+- **Pinned Disko & Split Store/Bootloader Boundary (Steps `[3a/3b]` & `[7a/7b]`)**:
+  - **Step `[3a/9]` -> `[3b/9]`**: Realizes the locked `inputs.disko` script into `/nix/store` *before* touching `storage.targetDisk` (eliminating unpinned `github:nix-community/disko/latest` network fetches), then runs interactive partitioning/LUKS formatting locally.
+  - **Step `[7a/9]` (Pure Network/Cache Store Sync)**: Runs `nix build --store /mnt --keep-going --no-link` inside a link-aware retry supervisor (`bootstrap.*` in [`kikko.nix`](./kikko.nix)), populating `/mnt/nix/store` directly on NVMe with `narinfo-cache-negative-ttl = 0`, `stalled-download-timeout = 20`, `filetransfer-retry-attempts = 6`, automatic Wi-Fi `power_save off`, exponential backoff + `cache.nixos.org` TLS health probing, automatic `--flaky-net` downgrade (`4` HTTP/1.1 connections, `4` jobs) after retry #2, and an interactive `[r]etry / [f]laky-net / [c]ache / [o]ffline / [s]hell / [a]bort` pause prompt if retries exhaust.
+  - **Step `[7b/9]` (100% Offline Activation)**: Runs `nixos-install --no-root-passwd --no-channel-copy --option substitute false --system "$BUILT_CLOSURE"` completely offline in seconds once `[7a/9]` finishes, guaranteeing GRUB2/initrd installation is never hit by a network drop.
+- **Flaky Links, Local USB/LAN Binary Caches & Custom Offline LiveISO**:
+  ```bash
+  # Throttle connections immediately on cellular tethering / congested Wi-Fi & retry forever:
+  sudo nix --experimental-features "nix-command flakes" run .#install -- --flaky-net --retries infinite
+
+  # Pull from a pre-populated USB directory (`nix copy --to file:///mnt/usb-cache ...`) or LAN cache first:
+  sudo nix --experimental-features "nix-command flakes" run .#install -- --cache /mnt/usb-cache
+
+  # Build a custom Kikko LiveISO (`bcachefs.ko` + locked `disko` + `grub2` + `/root/kikko` pre-staged),
+  # or `install-iso-offline` with the entire Host + Guest VM `/nix/store` closure pre-baked for air-gapped installs:
+  nix --experimental-features "nix-command flakes" build .#install-iso
+  nix --experimental-features "nix-command flakes" build .#install-iso-offline
+  ```
+- **Resuming Without Re-Wiping (`--resume` / `--skip-disko`)**:
+  - **Same LiveUSB session**: `/mnt` and `/mnt/etc/secrets/initrd/luks.key` (`0400`) remain mounted and intact. Re-run with `-- --resume` to skip Steps `[1–3/9]` and continue directly from Step `[4/9]`:
+    ```bash
+    sudo nix --experimental-features "nix-command flakes" run .#install -- --resume
+    ```
+  - **After rebooting the LiveUSB** (when partitions were already formatted in Step `[3/9]`): load `bcachefs`, unlock `crypted-root` + `crypted-boot`, mount `/mnt`, `/mnt/boot`, and `/mnt/boot/efi`, then run `-- --resume`:
+    ```bash
+    ./bootstrap-liveusb.sh
+    sudo cryptsetup open /dev/disk/by-partlabel/disk-main-luks_root crypted-root
+    sudo cryptsetup open /dev/disk/by-partlabel/disk-main-luks_boot crypted-boot
+    sudo mkdir -p /mnt
+    sudo mount -t bcachefs -o noatime /dev/mapper/crypted-root /mnt
+    sudo mount /dev/mapper/crypted-boot /mnt/boot
+    sudo mount /dev/disk/by-partlabel/disk-main-esp /mnt/boot/efi
+    sudo nix --experimental-features "nix-command flakes" run .#install -- --resume
+    ```
+
+<details>
+<summary><strong>Manual Step-by-Step LiveUSB Bootstrap (Optional)</strong></summary>
+
+If you prefer to inspect or run each phase of `nix run .#install` manually (for example, to perform an NVMe cryptographic erase beforehand):
+
+```bash
+# 1. Verify target disk in kikko.nix and generate hardware-configuration.nix (stripping thunderbolt)
+lsblk -d -o NAME,SIZE,MODEL,TYPE
+vim kikko.nix
+sudo nixos-generate-config --no-filesystems --show-hardware-config \
+  | sed 's/"thunderbolt" //g' > ./hardware-configuration.nix
+
+# 2. Load out-of-tree bcachefs.ko on the LiveUSB and generate 4096-byte /tmp/luks.key
+chmod +x ./bootstrap-liveusb.sh
+./bootstrap-liveusb.sh
+
+# Optional NVMe cryptographic erase (keep 512B LBA format --lbaf=0 for GRUB cryptodisk on /boot;
+# crypted-root explicitly formats LUKS2 with --sector-size 4096):
+# sudo nvme format /dev/nvme0n1 --lbaf=0 --ses=1
+
+# 3. Partition, encrypt, format & mount via pinned Disko from this flake
+sudo nix --experimental-features "nix-command flakes" \
+  run .#disko -- \
+  --mode destroy,format,mount --flake path:.#workstation
+
+# 4. Stage initrd LUKS keyfile (0400), flake sources & Wi-Fi config
+sudo mkdir -p /mnt/etc/secrets/initrd /etc/secrets/initrd /mnt/etc/nixos
+sudo cp /tmp/luks.key /mnt/etc/secrets/initrd/luks.key
+sudo cp /tmp/luks.key /etc/secrets/initrd/luks.key
+sudo chmod 0400 /mnt/etc/secrets/initrd/luks.key /etc/secrets/initrd/luks.key
+rm -f /tmp/luks.key
+
+sudo cp -r ./* /mnt/etc/nixos/
+sudo install -d -m 0750 /mnt/etc/wpa_supplicant
+sudo cp /etc/wpa_supplicant.conf /mnt/etc/wpa_supplicant/imperative.conf
+sudo chmod 0660 /mnt/etc/wpa_supplicant/imperative.conf
+
+# 5. Install NixOS, set account passwords & reboot
+sudo nixos-install --no-root-passwd --flake /mnt/etc/nixos#workstation
+sudo nixos-enter --root /mnt -c 'passwd admin'
+sudo nixos-enter --root /mnt -c 'passwd dev'
+sudo nixos-enter --root /mnt -c 'passwd sftp'
+
+sudo umount -R /mnt
+sudo cryptsetup close crypted-root
+sudo cryptsetup close crypted-boot
+sudo reboot
+```
+
+</details>
+
+---
+
+## Architecture Overview
+
+### Storage & Full-Disk Encryption (`lib/storage.nix`, `modules/storage/disko.nix`)
+- **Composable 5-Axis Storage Planner (`lib/storage.nix`)**:
+  - Compiles `storage` in `kikko.nix` (plus optional `./kikko-bootstrap.json` TUI overrides via `flake.lib.storage.tuiSchema`) into a single validated `storagePlan` IR before Disko, kernel Kconfig, systemd Stage-1 initrd, or `nix run .#install` ever touch `targetDisk`.
+  - **Filesystems & Optional LVM**: `bcachefs` *(default, 4K blocks, subvolumes)*, `zfs` *(`ashift=12`, datasets, native `projectquota`)*, `xfs` *(`reflink=1,crc=1`, `prjquota`, optional `+lvm` / `dm-thin`; no upstream `fscrypt` in mainline Linux XFS)*, and `ext4` *(`-O encrypt,project,quota` with kernel `fscrypt` enabled, optional `+lvm` / `dm-thin` with NixOS-adapted Voidvault LVs: `root`, `nix`, `opt`, `srv`, `var`, `var-log`, `var-opt`, `var-spool`, `var-tmp`, `var-sftp`, `ai-vms`, `home`)*.
+  - **Encryption & Detached Headers**: `none` *(unencrypted)*, `luks` *(`luks2` default or `luks1`)*, `native` *(`bcachefs` ChaCha20-Poly1305 or `zfs` AES-256-GCM)*, or stacked `luks+native`, plus optional `detachedHeader = true` storing `/boot/kikko-root-luks.hdr` on a distinct `bootDisk` while formatting `targetDisk` as partitionless raw ciphertext.
+- **Bootloaders (`grub` | `limine`), Boot Layouts & Unlock Policies (`boot` & `unlock`, systemd Stage-1 Initrd)**:
+  - **GRUB2 Split Layout (`boot.loader = "grub"`, `boot.layout = "split"`, `boot.encryption = "grub-luks1"`)**: `bios` (2 MiB `EF02`), `esp` (550 MiB `EF00` `/boot/efi`, `flush`), `luks_boot` (2 GiB `LUKS1-PBKDF2`, 512B sectors, `ext4` `/boot`), and `luks_root` (`LUKS2-Argon2id`, 1 GiB RAM cost, 4096B sectors, 16 MiB aligned `--offset 32768`, `bypassWorkqueues = true`), authenticated via `system.grubPasswordHash`.
+  - **Limine KISS Layout (`boot.loader = "limine"`, `boot.layout = "split"`, `boot.encryption = "none"`)**: ~30k LoC upstream `boot.loader.limine` mounting a unified `2G` `flush`-backed FAT32 ESP directly at `/boot` (deduplicating `/boot/nixos/` kernels + `zstd -19` Stage-1 initrds across `maxGenerations = 10`, mirroring `limine.conf` + `EFI/` into `0700` `/var/backups/kikko-boot-meta`), omitting `system.grubPasswordHash` (upstream Limine has zero user/superuser password-hash directives, locking cmdline editing via `limine.enableEditor = false` + BLAKE2b `enrollConfig = true`), and supporting one-toggle `sbctl` Secure Boot (`limine.secureBoot = true`), dual BIOS+UEFI (`limine.biosSupport = true`), and `detachedHeader = true` on `bootDisk`.
+  - **Unified Layout (`boot.layout = "unified"` on `ext4`/`xfs` [+LVM] with `"grub"`)**: Places `/boot` inside `crypted-root` for the simplest single-password GRUB2 `cryptodisk` flow (`luks1` recommended for deterministic header parsing; `luks2` emits a PBKDF2 security-degradation warning; rejected on `bcachefs` since GRUB2 cannot read `bcachefs`).
+  - **Unlock Policies (`storage.unlock.policy`)**: `"two-prompts"` *(default triple-password avoidance: GRUB PBKDF2 + Stage-1 Argon2id)*, `"single-prompt"` *(double-password avoidance: 1 prompt)*, `"cryptenroll"` *(`systemd-cryptenroll` TPM2 / `tpm2+pin` / FIDO2 on LUKS2 with unencrypted `/boot`)*, or `"none"`, with `boot.initrd.systemd.emergencyAccess = false`.
+- **Multi-Backend VM Checkpoints, Protective Mounts & Quotas**:
+  - Signal-masked live QEMU QMP & Cloud-Hypervisor checkpoints dispatch across `bcachefs` (`BCH_IOCTL_SUBVOLUME_CREATE`), `xfs`/`zfs` (`ioctl(FICLONE)` zero-copy reflinks), and `ext4` (`SEEK_DATA`/`SEEK_HOLE` cold sparse checkpoints).
+  - Enforces Softpanorama `nodev,nosuid,noexec` / `nodev,nosuid` protective mount flags (automatically skipping self-bind mounts when dedicated LVM LVs or ZFS datasets already own those mountpoints) and **64 GiB per-VM workspace project quotas** (`kikko-storage-init.service`).
+
+### Kernel & Host Security Hardening (`modules/kernel`, `modules/host`)
+- **PlagueOS/KSPP `"hardened-lts"` Kernel**: Defaults to Linux 6.18 LTS (enforcing `.4+` stable point releases; applies `linux-hardened` when available for the target LTS series). Host Kconfig strips `debugfs`, `kprobes`, `ftrace`, `kexec`, hibernation, `/dev/mem`, IPv6, SysV IPC, `io_uring`, `userfaultfd`, FireWire/Thunderbolt, Intel MEI, and Guest paravirt drivers; Guest Kconfig strips all physical PCIe/GPU/USB/NVMe/Wi-Fi/sound drivers down to pure VirtIO (enabling `CAN` modules selectively only for `domains.robotics` VMs). Automatically detects in-tree vs. out-of-tree `bcachefs` under `lockdown=confidentiality`.
+- **Strict Host Reduction**: Polkit is banned via build-time assertions (`security.polkit.enable = false`); IPv6 is disabled at runtime (`ipv6.disable=1`, classic `eth0`/`wlan0` naming); `/proc` mounts with `hidepid=2,gid=proc`; `sudo` enforces `timestamp_timeout=0` (or `system.useDoas = true` for `OpenDoas`); `sftp` is chrooted to `/var/lib/sftp`; OpenSSH/PAM policies are declared natively in NixOS; and `nftables` firewall configs render via `gomplate` using Vim-fold-safe `<% ... %>` delimiters.
+
+### Privilege-Separated Host vs. Polyglot Guest Fleet (`./guests`, `./lib`)
+- **Monochrome Hyprland Host Desktop, Pure XDG Hjem & 4-Shell Suite**: Runs a Polkit-free monochrome Hyprland session (`vim-preto` 24-step grayscale, `seatd` + PipeWire + `xdg-desktop-portal-hyprland`, Hjem-managed `kikko-hyprland-session.target` user services for `swaybg`, `waybar`, `fnott`, `hypridle`, `hyprsunset`, `cliphist`, and `wob` OSD, plus `kikko-capture` / `satty` / `wf-recorder` / `hyprpicker` / `kikko-keybindings`), standalone **Vim**, **Fish** (Tier-1) + **Bash** + **Nushell** + **Elvish**, pure `$XDG_*` configuration/state (`hjem.users.<user>.files = {}`), Lua/Fennel/Janet/Perl/Raku, and Host CLI tools—strictly omitting Neovim, Helix, Steel, compilers, C headers, `nix-ld`, LSPs, `binfmt_misc`, Wine, and AI agents.
+- **Named Sandboxes, Mediated Peripherals & Isolated `/nix/store` Deduplication**: Guest definitions live in `./guests/<name>/{default.nix,files,patches}` (Void `srcpkgs/` corollary) over `./lib/` (`common/` corollary), pairing AOT-compiled `nfnl` Fennel **Neovim** (`nvim`) alongside **Steel-enabled Helix** (`hx`, 15 Steel plugins + `paredit.hx`/`extend-sibling.hx`/`nrepl.hx` Clojure & Janet structural S-expression editing). Declaring `vms = { sandbox = guests.sandbox [ "work" "agent" ]; }` pins persistent names (`sandbox.work`, `sandbox.agent`) with SHA-256-derived `vsock` CIDs/ports and project IDs, while VMs never mount the Host `/nix/store`—sharing content-addressed `storeBackend` images (`"squashfs"` default, `"erofs"`, or `bcachefs` CoW closure-reflinked `"hardlink-virtiofs"`). Desktop `appVms` (`app-firefox`, `app-libreoffice`) additionally support opt-in zero-copy `crosvm-gpu` Wayland (`virtio-gpu` `cross-domain`), playback-only `AF_VSOCK` PipeWire audio, Fuzzel-mediated CTAPHID FIDO2 security-key proxying (`/dev/uhid`), cross-realm `kikko-open` URL brokering, and explicit `kikko-clip` clipboard transfers.
+- **Elastic Resource Caps & FHS Compatibility**: Each VM bursts up to 75% Host RAM/CPU inside `ai-sandbox.slice` (`MemoryHigh=70%`, `MemoryMax=75%`, two-tier Guest `zram` + 16 GiB `/var/swapfile`, `virtio-balloon` free-page reporting, and Host+Guest `earlyoom`). The FUSE-free Host syncs an immutable build-time `/bin` & `/usr/bin` symlink farm (`hostFhsBinFarm`), while Guest VMs enable `services.envfs`.
+- **Void & Chimera-Inspired Customization**: Drop files into `./rootfs/` (`rsync -rlptDc` into `/` with checksum diffing and rolling backups), compose `vmTemplate` with `install*` directives (`installFile`, `installBin`, `installFont`, `installService`, ...), or apply patches from `./patches/` via `packagePatches`, `vmLib.patchPkg`, `kernelPatches`, and `install*` `{ patches = [...]; }`.
+
+---
+
+## Repository Structure
+
+```text
+.
+├── kikko.nix                  # Single Source of Truth (storage, system, host, rootfs, appVms, vms)
+├── flake.nix                  # Flake inputs, kikko.nix normalizer & `nix run .#install` app
+├── disko-config.nix           # Top-level Disko entrypoint -> `modules/storage/disko.nix`
+├── configuration.nix          # Top-level NixOS module importer
+├── hardware-configuration.nix # Hardware & Stage-1 initrd kernel modules
+├── bootstrap-liveusb.sh       # LiveUSB module loader & conditional `/tmp/luks.key` helper
+├── lib/                       # Pure-Nix VM & storage engine (`common/` corollary)
+│   ├── default.nix            # Public `vmLib` entrypoint
+│   ├── storage.nix            # 5-axis storage planner, LVM/ZFS/LUKS solver & `tuiSchema`
+│   ├── engine.nix             # `mkVm`, `group`, `install*`, `patchPkg` & `normalizeFleet`
+│   ├── mixins.nix             # Composable capability mixins (`vmLib.mixins.*`)
+│   └── templates.nix          # Reusable `vmTemplate` presets (`vmLib.templates.*`)
+├── guests/                    # Self-contained Guest VM catalog (`srcpkgs/` corollary)
+│   ├── default.nix            # Auto-discovers `./guests/<name>/default.nix` + `guests.presets.*`
+│   ├── sandbox/               # Baseline Guest VM (`default.nix`, `files/`, `patches/`)
+│   ├── app-*/                 # 10 compartmentalized GUI & sync App VMs (`firefox`, `libreoffice`, `obs`, `signal`, ...)
+│   └── <role>/                # 36 specialized Guest definitions (`systems`, `webdev`, `clojure`, `pentest`, `wine-app`, `ux-wine`, ...)
+├── modules/                   # Modular NixOS Host, Kernel, Guest, App VM & CLI layers
+│   ├── kernel/                # Kernel selector, Kconfig whittling (`kconfig.nix`) & LUKS/bcachefs boot
+│   ├── host/                  # Host hypervisor, bcachefs quotas, PipeWire VM audio, docs, Hjem & Hyprland
+│   ├── guest/                 # Guest VM synthesis (`mkGuestVmProfile`) & isolated `storeBackend` images
+│   ├── microvm/               # Multi-backend GUI App VMs (`qemu-kvm`, `microvm`, `cloud-hypervisor`, `crosvm`)
+│   └── cli/                   # `kikko-ctl`, `kikko-clip`, `kikko-broker`, `ai-vm-ctl`, `vmshell`, `vmfind`, `vmgui` & `kikko-doctor`
+├── rootfs/                    # Rootfs overlay tree (`rsync -dlptD` into `/` on Host and/or VMs)
+├── resources/                 # Static-PIE `musl` C/Janet IPC helpers, dotfiles & `gomplate` `docs/` templates
+├── scripts/                   # Zero-dependency Janet verification & API doc suite (`verify.janet`, `gen-api-docs.janet`)
+├── tests/                     # Pure-Nix & mock-module evaluation assertions (`eval.nix`)
+├── .agents/                   # Antigravity lifecycle hooks (`hooks.json`) & procedural skills
+├── AGENTS.md                  # Agentic engineering constitution, Host/Guest boundaries & test workflow
+└── docs/                      # Deep-dive architecture & workflow guides
+```
+
+---
+
+## Day-2 Operations
+
+### Non-Disruptive Rebuilds & Lifecycle (`nixos-rebuild switch`)
+Running `nixos-rebuild switch` **never** terminates active Guest `tmux`/`nvim`/`ante` sessions or open GUI App VMs (`restartIfChanged = false`). Running VMs whose `profileKey` changed are marked **`ACTIVE*`** (`◈` in Waybar) until you restart them:
+
+```bash
+sudo nixos-rebuild switch --flake /etc/nixos#workstation
+
+ai-vm-ctl list                # Inspect VM states (`ACTIVE`, `ACTIVE*`, `inactive`)
+ai-vm-ctl restart-updated     # Restart only VMs with staged updates
+kikko-app restart-updated     # Restart updated GUI App VMs
+```
+
+### Kikko Control Center & Differentiated SSH vs. Strict SFTP Airlock (`kikko-ctl`, `kikko-ssh`, `kikko-sftp`)
+By default (`system.sshAutoStart = false`), `sshd.service` does not start at boot and TCP `system.sshPort` stays closed in `nftables` (`@ssh_allowed_ports`). Kikko separates full remote administration (`kikko-ssh` -> `/etc/ssh/sshd_config`) from strict write-only dropbox transfers (`kikko-sftp` -> `/etc/ssh/sshd_config_sftp`):
+
+```bash
+kikko-ctl                     # Launch monochrome Janet + fzf Kikko Control Center TUI
+kikko-sftp up                 # Strict dropbox-only (`AllowUsers sftp` ONLY, `PermitTTY no`; admin SSH rejected)
+kikko-sftp window 30m         # Open a self-expiring 30-minute strict SFTP-only dropbox window
+kikko-ssh up                  # Full SSH+SFTP (`AllowUsers admin sftp`: admin login/exec + chrooted sftp)
+kikko-ssh window 30m          # Open a self-expiring 30-minute full SSH+SFTP window
+kikko-ssh status              # Inspect sshd posture (`SSH+SFTP` vs `SFTP-ONLY`), @ssh_allowed_ports & dropbox
+kikko-ssh down                # Stop sshd/sshd-sftp and flush @ssh_allowed_ports immediately (`kikko-sftp down` alias)
+kikko-lan window localsend 15m # Open timed 15m LocalSend LAN window (`53317/tcp+udp`, kernel auto-expiry)
+kikko-lan down all            # Flush `@app_tcp_allowed_ports` & `@app_udp_allowed_ports` immediately
+sudo kikko-tmp window 15m     # Temporarily allow `exec` on `/tmp` for `mise`/`cpanm`/`zef` (auto-restores `noexec`)
+sudo kikko-tmp down           # Restore `/tmp` `nodev,nosuid,noexec` immediately (`kikko-tmp status` inspects flags)
+```
+
+### Fuzzy-Finding, Shells & GUI Forwarding
+```bash
+# Interactive fzf finder (`Super + Shift + V` in Hyprland runs `vmfind --gui` via fuzzel; `Super + Space` opens `kikko-menu`)
+vmfind                        # Alias: `vmf` (filter by role, `ACTIVE*`, `lang:rust`, `git:main`, ...)
+
+# Attach to VirtIO consoles (`hvc0` = unprivileged `dev`, `hvc1` = `admin`)
+vmshell sandbox.work -s -r    # Auto-start (-s) and sync terminal dimensions (-r)
+vmshell win --admin -s -r     # Attach as `admin`
+
+# Launch compartmentalized App VMs or forward Sandbox GUI windows over virtio-vsock
+kikko-app firefox             # Starts Firefox App VM (playback-only audio + Fuzzel-mediated FIDO2 proxy)
+kikko-clip push --gui         # Explicit Host -> VM clipboard push (`Super + Alt + V` in Hyprland)
+kikko-clip pull --gui         # Explicit VM -> Host clipboard pull (`Super + Alt + Shift + V` in Hyprland)
+kikko-open https://nixos.org  # Inside Guest: send URL over vsock to Host Fuzzel broker -> `kikko-app firefox`
+vmgui win                     # On Host: start Wayland vsock listener for `win`
+gui-run ./my-linux-app        # Inside Guest: forward Wayland/X11 window to Host Hyprland
+wine-gui ./my-win-app.exe     # Inside Guest: forward Windows PE GUI (or `--headless-shot out.png`)
+```
+
+### Instant Copy-on-Write Checkpoints & Rollbacks
+```bash
+# Workspace reflink checkpoint (zero extra space, unprivileged `dev` user)
+cp -a --reflink=always /home/dev/workspaces/sandbox.work /home/dev/workspaces/sandbox.work-pre-ai
+
+# Roll back workspace and restore its bcachefs project quota inheritance
+PROJ_ID=$(awk -F: '$1 == "sandbox.work" {print $2}' /etc/projid)
+rm -rf /home/dev/workspaces/sandbox.work
+mv /home/dev/workspaces/sandbox.work-pre-ai /home/dev/workspaces/sandbox.work
+chattr -p "$PROJ_ID" +P /home/dev/workspaces/sandbox.work
+
+# Live hypervisor-quiesced VM OS subvolume checkpoint (or cold when stopped; also via `vmfind` -> G)
+ai-vm-ctl checkpoint sandbox.work pre-ai
+kikko-app checkpoint firefox clean-profile
+```
+
+### Verifying Quotas, 4K Alignment, Health & Offline System Manuals
+```bash
+sudo kikko-doctor                          # Full runtime security, 4K alignment, provenance & flake audit
+sudo alignment-validator                   # Verify 4096B LBA -> GPT -> LUKS2 -> bcachefs alignment
+sudo lsattr -p -d /home/dev/workspaces/*   # Verify project IDs & +P inheritance
+sudo repquota -P -s /                      # Inspect space used vs. 64 GiB hard caps
+sudo bcachefs fs usage /                   # Inspect compression ratios & subvolume allocation
+systemctl list-timers 'bcachefs-scrub*'    # Check scheduled xxhash data/metadata scrub timers
+
+# Tailored offline documentation (works on Host & inside airgapped Guest VMs; `Super + F1` in Hyprland)
+kikko-docs                                 # Interactive fzf + glow picker (guides + RFC 145 Nix API docs)
+kikko-docs --html                          # Static zero-JS vim-preto HTML handbook in terminal (`cha`)
+man 7 kikko                                # Host manual customized to active kikko.nix options & VM fleet
+man 8 kikko-ctl                            # Kikko Control Center & SSH/SFTP airlock manual (`man kikko-sftp`)
+man 7 kikko-vm                             # Inside Guest VM: manual scoped to that VM's SquashFS profile
+man 1 zellij-send-keys                     # Cross-pane Zellij dispatch CLI & Vim/Neovim/Helix keybindings
+tldr kikko-sftp                            # Pre-seeded offline tealdeer cache + custom Kikko tldr pages (`tldr kikko-clip`, `tldr kikko-open`)
+```
+
+---
+
+## Documentation
+
+| Guide | Contents |
+| :--- | :--- |
+| **[docs/vm-profiles.md](./docs/vm-profiles.md)** | Pure-Nix VM schema, 47 `./guests` blueprints, 15 VM-isolated `domains.*` stacks, 23 vendored `/usr/share/kikko/templates/webdev` starter projects (`cp -R --no-preserve=mode`), `guests.wine-app` / `guests.ux-wine` & `kikko-win-vm` licensed Windows KVM workflow + live QMP checkpoints, bidirectional `kikko-lan` Netlink port airlock, presets, mixins, `./rootfs`, `vmTemplate` + `install*`, and `./patches/`. |
+| **[docs/languages-and-editor.md](./docs/languages-and-editor.md)** | 51 gated language toolchains (including `zig` + `zigdoc` + `ziglint` and 5 Clojure dialects: `carp`, `clojuredart`, `jank`, `jolt`, `letgo`), 50 LSPs with configurable competing providers (`clj-pulse`/`clojure-lsp`, `ty`/`pyright`, `tsgo`/`vtsls`/`tsserver`, `expert`/`elixir-ls`, `ccls`/`clangd`, etc.), configurable CLI Git pagers (`delta`, `comview`, `difftastic`, ...), multilingual Asian/Hebrew/Arabic/Russian `i18n` fonts/locales/Wayland `fcitx5` IME, AOT `nfnl` Fennel Neovim + Steel-enabled Helix (`hx`, 15 Steel plugins), and `tmux`/`zellij`. |
+| **[docs/nix-and-hjem.md](./docs/nix-and-hjem.md)** | NixOS vs. Hjem separation of concerns, zero-clutter pure XDG Base Directory layout, Tier-1 Fish + Bash/Nushell/Elvish multi-shell suite, and Polkit-free `systemd --user` Hyprland desktop architecture. |
+| **[docs/cross-compilation.md](./docs/cross-compilation.md)** | Threat model, `gui` vs. `cross` gating, `waypipe` over `AF_VSOCK`, headless PNG capture, MinGW + official Windows 11 MSVC SDK (`cargo-xwin`/`xwin`), Authenticode/MSI packaging, `qemu-user-static` `binfmt_misc`, and per-language cross recipes. |
+| **[docs/wireguard.md](./docs/wireguard.md)** | Voidvault-ported Host & Guest WireGuard client/server architecture (`/etc/nftables/wireguard` `$INET_INTERFACE` masquerade, `kikko-ctl wg` / `kikko-wg-server-{up,down}` static-PIE airlock-preserving `nftables` + `dnscrypt-proxy` hooks, and MTU tuning). |
+| **[docs/agentic-workflow.md](./docs/agentic-workflow.md)** | Human reviewer guide to Kikko's Janet + pure-Nix verification harness (`scripts/verify.janet`, `tests/eval.nix`), Antigravity `PreToolUse` / `Stop` hooks (`.agents/hooks.json`), guaranteed vs. human-reviewed invariants, and CLI/Git hook controls. |
+| **On-Disk Tailored Manuals** | Every build compiles customized `scdoc` man pages (`man 7 kikko`, `man 7 kikko-vm`, `man 5 kikko.nix`), `/usr/share/doc/kikko/{index.md,guides,api,html,tldr}`, and `/root/RECOVERY.md` (`0600`), while `nix run .#install` records `/var/log/kikko-install/` provenance and `/.snapshots/install-baseline`. |
+| **Inline RFC 145 `nixdoc`** | Every module and exported function across [`./lib`](./lib), [`./guests`](./guests), and [`./modules`](./modules) carries structured `/** ... */` docstrings compiled offline by [`scripts/gen-api-docs.janet`](./scripts/gen-api-docs.janet). |

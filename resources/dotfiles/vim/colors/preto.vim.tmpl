@@ -1,0 +1,67 @@
+" ==============================================================================
+" PRETO.VIM — ORTHODOX 24-STEP XTERM GRAYSCALE RAMP (Gomplate-Rendered)
+" ==============================================================================
+set background=dark
+highlight clear
+if exists('syntax_on')
+  syntax reset
+endif
+let g:colors_name = 'preto'
+
+" Core Editor Surfaces
+hi Normal          guifg=<% .palette.gray21 %> guibg=<% .palette.gray01 %> gui=NONE      ctermfg=252 ctermbg=232 cterm=NONE
+hi NormalNC        guifg=<% .palette.gray16 %> guibg=<% .palette.gray01 %> gui=NONE      ctermfg=247 ctermbg=232 cterm=NONE
+hi NormalFloat     guifg=<% .palette.gray21 %> guibg=<% .palette.gray02 %> gui=NONE      ctermfg=252 ctermbg=233 cterm=NONE
+hi Cursor          guifg=<% .palette.black %>  guibg=<% .palette.white %>  gui=NONE      ctermfg=16  ctermbg=231 cterm=NONE
+hi CursorLine      guifg=NONE                  guibg=<% .palette.gray02 %> gui=NONE      ctermfg=NONE ctermbg=233 cterm=NONE
+hi CursorColumn    guifg=NONE                  guibg=<% .palette.gray02 %> gui=NONE      ctermfg=NONE ctermbg=233 cterm=NONE
+hi ColorColumn     guifg=NONE                  guibg=<% .palette.gray02 %> gui=NONE      ctermfg=NONE ctermbg=233 cterm=NONE
+hi LineNr          guifg=<% .palette.gray07 %> guibg=<% .palette.gray01 %> gui=NONE      ctermfg=238 ctermbg=232 cterm=NONE
+hi CursorLineNr    guifg=<% .palette.white %>  guibg=<% .palette.gray02 %> gui=bold      ctermfg=231 ctermbg=233 cterm=bold
+hi SignColumn      guifg=<% .palette.gray08 %> guibg=<% .palette.gray01 %> gui=NONE      ctermfg=239 ctermbg=232 cterm=NONE
+hi VertSplit       guifg=<% .palette.gray04 %> guibg=<% .palette.gray01 %> gui=NONE      ctermfg=235 ctermbg=232 cterm=NONE
+hi StatusLine      guifg=<% .palette.gray22 %> guibg=<% .palette.gray03 %> gui=bold      ctermfg=253 ctermbg=234 cterm=bold
+hi StatusLineNC    guifg=<% .palette.gray10 %> guibg=<% .palette.gray02 %> gui=NONE      ctermfg=241 ctermbg=233 cterm=NONE
+hi Pmenu           guifg=<% .palette.gray19 %> guibg=<% .palette.gray02 %> gui=NONE      ctermfg=250 ctermbg=233 cterm=NONE
+hi PmenuSel        guifg=<% .palette.black %>  guibg=<% .palette.gray22 %> gui=bold      ctermfg=16  ctermbg=253 cterm=bold
+hi PmenuSbar       guifg=NONE                  guibg=<% .palette.gray03 %> gui=NONE      ctermfg=NONE ctermbg=234 cterm=NONE
+hi PmenuThumb      guifg=NONE                  guibg=<% .palette.gray09 %> gui=NONE      ctermfg=NONE ctermbg=240 cterm=NONE
+hi Visual          guifg=<% .palette.white %>  guibg=<% .palette.gray05 %> gui=NONE      ctermfg=231 ctermbg=236 cterm=NONE
+hi Search          guifg=<% .palette.black %>  guibg=<% .palette.gray20 %> gui=bold      ctermfg=16  ctermbg=251 cterm=bold
+hi IncSearch       guifg=<% .palette.black %>  guibg=<% .palette.white %>  gui=bold      ctermfg=16  ctermbg=231 cterm=bold
+hi MatchParen      guifg=<% .palette.white %>  guibg=<% .palette.gray06 %> gui=bold      ctermfg=231 ctermbg=237 cterm=bold
+hi NonText         guifg=<% .palette.gray05 %> guibg=NONE                  gui=NONE      ctermfg=236 ctermbg=NONE cterm=NONE
+hi SpecialKey      guifg=<% .palette.gray06 %> guibg=NONE                  gui=NONE      ctermfg=237 ctermbg=NONE cterm=NONE
+hi Directory       guifg=<% .palette.gray22 %> guibg=NONE                  gui=bold      ctermfg=253 ctermbg=NONE cterm=bold
+hi Title           guifg=<% .palette.white %>  guibg=NONE                  gui=bold      ctermfg=231 ctermbg=NONE cterm=bold
+hi Folded          guifg=<% .palette.gray14 %> guibg=<% .palette.gray02 %> gui=NONE      ctermfg=245 ctermbg=233 cterm=NONE
+hi FoldColumn      guifg=<% .palette.gray08 %> guibg=<% .palette.gray01 %> gui=NONE      ctermfg=239 ctermbg=232 cterm=NONE
+
+" Syntax Typography (Strictly Monochromatic Hierarchy)
+hi Comment         guifg=<% .palette.gray09 %> guibg=NONE                  gui=italic    ctermfg=240 ctermbg=NONE cterm=italic
+hi Constant        guifg=<% .palette.gray22 %> guibg=NONE                  gui=NONE      ctermfg=253 ctermbg=NONE cterm=NONE
+hi String          guifg=<% .palette.gray17 %> guibg=NONE                  gui=NONE      ctermfg=248 ctermbg=NONE cterm=NONE
+hi Character       guifg=<% .palette.gray17 %> guibg=NONE                  gui=NONE      ctermfg=248 ctermbg=NONE cterm=NONE
+hi Number          guifg=<% .palette.gray23 %> guibg=NONE                  gui=NONE      ctermfg=254 ctermbg=NONE cterm=NONE
+hi Boolean         guifg=<% .palette.white %>  guibg=NONE                  gui=bold      ctermfg=231 ctermbg=NONE cterm=bold
+hi Identifier      guifg=<% .palette.gray20 %> guibg=NONE                  gui=NONE      ctermfg=251 ctermbg=NONE cterm=NONE
+hi Function        guifg=<% .palette.white %>  guibg=NONE                  gui=bold      ctermfg=231 ctermbg=NONE cterm=bold
+hi Statement       guifg=<% .palette.gray23 %> guibg=NONE                  gui=bold      ctermfg=254 ctermbg=NONE cterm=bold
+hi Conditional     guifg=<% .palette.gray23 %> guibg=NONE                  gui=bold      ctermfg=254 ctermbg=NONE cterm=bold
+hi Repeat          guifg=<% .palette.gray23 %> guibg=NONE                  gui=bold      ctermfg=254 ctermbg=NONE cterm=bold
+hi Operator        guifg=<% .palette.gray16 %> guibg=NONE                  gui=NONE      ctermfg=247 ctermbg=NONE cterm=NONE
+hi Keyword         guifg=<% .palette.white %>  guibg=NONE                  gui=bold      ctermfg=231 ctermbg=NONE cterm=bold
+hi PreProc         guifg=<% .palette.gray18 %> guibg=NONE                  gui=NONE      ctermfg=249 ctermbg=NONE cterm=NONE
+hi Type            guifg=<% .palette.gray22 %> guibg=NONE                  gui=NONE      ctermfg=253 ctermbg=NONE cterm=NONE
+hi Special         guifg=<% .palette.gray23 %> guibg=NONE                  gui=NONE      ctermfg=254 ctermbg=NONE cterm=NONE
+hi Underlined      guifg=<% .palette.gray20 %> guibg=NONE                  gui=underline ctermfg=251 ctermbg=NONE cterm=underline
+hi Error           guifg=<% .palette.black %>  guibg=<% .palette.white %>  gui=bold      ctermfg=16  ctermbg=231 cterm=bold
+hi ErrorMsg        guifg=<% .palette.black %>  guibg=<% .palette.white %>  gui=bold      ctermfg=16  ctermbg=231 cterm=bold
+hi WarningMsg      guifg=<% .palette.gray22 %> guibg=<% .palette.gray03 %> gui=bold      ctermfg=253 ctermbg=234 cterm=bold
+hi Todo            guifg=<% .palette.black %>  guibg=<% .palette.gray21 %> gui=bold      ctermfg=16  ctermbg=252 cterm=bold
+
+" Diff Surfaces
+hi DiffAdd         guifg=<% .palette.white %>  guibg=<% .palette.gray03 %> gui=bold      ctermfg=231 ctermbg=234 cterm=bold
+hi DiffChange      guifg=<% .palette.gray20 %> guibg=<% .palette.gray02 %> gui=NONE      ctermfg=251 ctermbg=233 cterm=NONE
+hi DiffDelete      guifg=<% .palette.gray08 %> guibg=<% .palette.gray01 %> gui=NONE      ctermfg=239 ctermbg=232 cterm=NONE
+hi DiffText        guifg=<% .palette.black %>  guibg=<% .palette.gray21 %> gui=bold      ctermfg=16  ctermbg=252 cterm=bold

@@ -1,0 +1,191 @@
+# ==============================================================================
+# NUSHELL CONFIG — KIKKO VIM-PRETO MONOCHROME SHELL (<% if .isHost %>Host<% else %>Guest VM<% end %>)
+# ==============================================================================
+
+$env.config.show_banner = false
+$env.config.table.mode = "thin"
+$env.config.history.max_size = 50000
+$env.config.history.sync_on_enter = true
+
+# 1. Strict 24-Step Grayscale `vim-preto` Color Theme (Zero Chromatic ANSI)
+$env.config.color_config = {
+    separator: "<% .palette.gray08 %>"
+    leading_trailing_space_bg: { attr: n }
+    header: { fg: "<% .palette.white %>" attr: b }
+    empty: "<% .palette.gray12 %>"
+    bool: "<% .palette.white %>"
+    int: "<% .palette.gray21 %>"
+    filesize: "<% .palette.gray20 %>"
+    duration: "<% .palette.gray18 %>"
+    date: "<% .palette.gray17 %>"
+    range: "<% .palette.gray19 %>"
+    float: "<% .palette.gray21 %>"
+    string: "<% .palette.gray19 %>"
+    nothing: "<% .palette.gray10 %>"
+    binary: "<% .palette.gray22 %>"
+    cell-path: "<% .palette.gray20 %>"
+    row_index: { fg: "<% .palette.gray12 %>" attr: b }
+    record: "<% .palette.gray21 %>"
+    list: "<% .palette.gray21 %>"
+    block: "<% .palette.gray22 %>"
+    hints: "<% .palette.gray09 %>"
+    search_result: { fg: "<% .palette.black %>" bg: "<% .palette.white %>" }
+    shape_and: { fg: "<% .palette.white %>" attr: b }
+    shape_binary: { fg: "<% .palette.gray22 %>" attr: b }
+    shape_block: { fg: "<% .palette.gray22 %>" attr: b }
+    shape_bool: "<% .palette.white %>"
+    shape_closure: { fg: "<% .palette.gray22 %>" attr: b }
+    shape_custom: "<% .palette.white %>"
+    shape_datetime: "<% .palette.gray18 %>"
+    shape_directory: { fg: "<% .palette.white %>" attr: b }
+    shape_external: { fg: "<% .palette.white %>" attr: b }
+    shape_externalarg: "<% .palette.gray20 %>"
+    shape_external_resolved: { fg: "<% .palette.white %>" attr: b }
+    shape_filepath: { fg: "<% .palette.gray22 %>" attr: u }
+    shape_flag: { fg: "<% .palette.gray19 %>" attr: b }
+    shape_float: "<% .palette.gray21 %>"
+    shape_garbage: { fg: "<% .palette.white %>" bg: "<% .palette.gray05 %>" attr: b }
+    shape_glob_interpolation: { fg: "<% .palette.white %>" attr: b }
+    shape_globpattern: { fg: "<% .palette.white %>" attr: b }
+    shape_int: "<% .palette.gray21 %>"
+    shape_internalcall: { fg: "<% .palette.white %>" attr: b }
+    shape_keyword: { fg: "<% .palette.white %>" attr: b }
+    shape_list: "<% .palette.gray21 %>"
+    shape_literal: "<% .palette.gray20 %>"
+    shape_match_pattern: "<% .palette.gray22 %>"
+    shape_matching_brackets: { attr: u }
+    shape_nothing: "<% .palette.gray11 %>"
+    shape_operator: { fg: "<% .palette.white %>" attr: b }
+    shape_or: { fg: "<% .palette.white %>" attr: b }
+    shape_pipe: { fg: "<% .palette.white %>" attr: b }
+    shape_range: "<% .palette.gray19 %>"
+    shape_record: "<% .palette.gray21 %>"
+    shape_redirection: { fg: "<% .palette.gray23 %>" attr: b }
+    shape_signature: { fg: "<% .palette.white %>" attr: b }
+    shape_string: "<% .palette.gray18 %>"
+    shape_string_interpolation: { fg: "<% .palette.white %>" attr: b }
+    shape_table: "<% .palette.gray21 %>"
+    shape_variable: "<% .palette.gray22 %>"
+    shape_vardecl: { fg: "<% .palette.white %>" attr: u }
+    shape_raw_string: "<% .palette.gray18 %>"
+}
+
+# 2. Modern Sysadmin CLI Aliases & XDG Wrappers (preserving Nushell's native structured `ls`/`ps`)
+alias l    = ^eza --group-directories-first --color=auto
+alias ll   = ^eza -lh --git --group-directories-first
+alias la   = ^eza -lah --git --group-directories-first
+alias lt   = ^eza --tree --level=2 --group-directories-first
+alias tree = ^eza --tree --group-directories-first
+alias catp = ^bat --style=plain --paging=never
+alias top  = ^btm
+alias psg  = ^procs
+alias v    = ^<% if .isHost %>vim<% else %>nvim<% end %>
+alias zj   = ^zellij
+alias docs = ^kikko-docs
+
+def --wrapped wget [...args: string] {
+    let hsts = ($env.XDG_CACHE_HOME | path join "wget" "hsts")
+    ^wget $"--hsts-file=($hsts)" ...$args
+}
+
+def --wrapped md [...args: string] {
+    let style = ($env.XDG_CONFIG_HOME | path join "glow" "preto.json")
+    if ($style | path exists) {
+        ^glow -s $style ...$args
+    } else {
+        ^glow ...$args
+    }
+}
+
+# 3. Ctrl+R `fzf` History Picker Keybinding
+$env.config.keybindings = (
+    ($env.config.keybindings? | default [])
+    | append {
+        name: kikko_fzf_history
+        modifier: control
+        keycode: char_r
+        mode: [emacs, vi_normal, vi_insert]
+        event: {
+            send: executehostcommand
+            cmd: "try { let sel = (history | get command | reverse | uniq | str join (char nl) | ^fzf --scheme=history | complete); if $sel.exit_code == 0 { commandline edit --replace ($sel.stdout | str trim) } }"
+        }
+    }
+)
+
+# 4. Typed `extern` Completions for Kikko CLIs
+extern "kikko-docs" [
+    query?: string
+    --html            # Browse static monochrome HTML handbook in terminal (chawan)
+    --browser         # Open HTML handbook in Firefox App VM
+    --list (-l)       # List installed offline documentation paths
+    --help (-h)       # Show usage summary
+    ...rest: string
+]
+
+<%- if .isHost %>
+alias vms   = ^vmshell
+alias vmf   = ^vmfind
+alias vmg   = ^vmgui
+alias vmc   = ^ai-vm-ctl
+alias kctl  = ^kikko-ctl
+alias kssh  = ^kikko-ssh
+alias ksftp = ^kikko-sftp
+alias kclip = ^kikko-clip
+alias kdoc  = ^kikko-doctor
+
+extern "vmshell" [
+    vm?: string
+    --admin (-a)      # Attach to Guest admin console (hvc1)
+    --resize (-r)     # Sync Guest TTY geometry with terminal window
+    --auto-start (-s) # Start the Sandbox VM automatically if inactive
+    --nth: int        # Select Sandbox VM by 1-based fleet index
+    --help (-h)       # Show usage summary
+    ...rest: string
+]
+
+extern "ai-vm-ctl" [
+    action?: string
+    target?: string
+    --help (-h)       # Show usage summary
+    ...rest: string
+]
+
+extern "kikko-ssh" [
+    action?: string
+    ttl?: string
+    --ttl: string     # Timed full SSH+SFTP airlock window duration (e.g. 15m, 30m, 1h)
+    --help (-h)       # Show usage summary
+    ...rest: string
+]
+
+extern "kikko-sftp" [
+    action?: string
+    ttl?: string
+    --ttl: string     # Timed strict SFTP-only dropbox window duration (e.g. 15m, 30m, 1h)
+    --help (-h)       # Show usage summary
+    ...rest: string
+]
+
+extern "kikko-doctor" [
+    --quick (-q)      # Skip full flake Janet verification suite
+    --json (-j)       # Emit machine-readable JSON audit report
+    --help (-h)       # Show usage summary
+    ...rest: string
+]
+
+extern "kikko-clip" [
+    action?: string
+    target?: string
+    --gui (-g)        # Select active Sandbox or App VM via Fuzzel
+    --help (-h)       # Show usage summary
+    ...rest: string
+]
+<%- else %>
+alias nv    = ^nvim
+alias a     = ^ante
+alias kw    = ^kwt
+alias hr    = ^herdr
+alias gr    = ^gui-run
+alias kclip = ^kikko-clip
+alias kopen = ^kikko-open
+<%- end %>

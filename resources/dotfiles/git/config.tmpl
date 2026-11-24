@@ -1,0 +1,87 @@
+# Orthodox vim-preto Git & configurable CLI diff pager configuration (<% if .isHost %>Host<% else %>Guest VM<% end %>; pager: <% .gitPager %>)
+[core]
+  editor = <% if .isHost %>vim<% else %>nvim<% end %>
+<%- if eq .gitPager "delta" %>
+  pager = delta
+<%- else if eq .gitPager "comview" %>
+  pager = less -FRX
+<%- else if eq .gitPager "difftastic" %>
+  pager = less -FRX
+<%- else if eq .gitPager "diffr" %>
+  pager = diffr | less -FRX
+<%- else if eq .gitPager "diff-so-fancy" %>
+  pager = diff-so-fancy | less --tabs=4 -RFX
+<%- else %>
+  pager = less -FRX
+<%- end %>
+<%- if eq .gitPager "comview" %>
+
+[pager]
+  diff = comview
+  show = comview
+<%- else if eq .gitPager "difftastic" %>
+
+[pager]
+  difftool = true
+<%- end %>
+
+[interactive]
+<%- if eq .gitPager "diffr" %>
+  diffFilter = diffr
+<%- else if eq .gitPager "diff-so-fancy" %>
+  diffFilter = diff-so-fancy --patch
+<%- else if eq .gitPager "less" %>
+  diffFilter = cat
+<%- else %>
+  diffFilter = delta --color-only
+<%- end %>
+
+[delta]
+  navigate = true
+  light = false
+  line-numbers = true
+  side-by-side = false
+  syntax-theme = ansi
+  file-style = bold "<% .palette.white %>"
+  file-decoration-style = "<% .palette.gray06 %>" ul
+  hunk-header-style = file line-number syntax
+  hunk-header-decoration-style = "<% .palette.gray06 %>" box
+  plus-style = bold "<% .palette.white %>" "<% .palette.gray03 %>"
+  plus-emph-style = bold "<% .palette.black %>" "<% .palette.gray21 %>"
+  minus-style = "<% .palette.gray09 %>" "<% .palette.gray02 %>"
+  minus-emph-style = bold "<% .palette.white %>" "<% .palette.gray05 %>"
+  zero-style = syntax
+  line-numbers-minus-style = "<% .palette.gray08 %>"
+  line-numbers-plus-style = bold "<% .palette.white %>"
+  line-numbers-zero-style = "<% .palette.gray07 %>"
+
+[diff]
+  algorithm = histogram
+  colorMoved = default
+<%- if eq .gitPager "difftastic" %>
+  external = difft --color=always
+  tool = difftastic
+
+[difftool]
+  prompt = false
+
+[difftool "difftastic"]
+  cmd = difft "$LOCAL" "$REMOTE"
+<%- end %>
+
+[merge]
+  conflictStyle = zdiff3
+
+[rerere]
+  enabled = true
+  autoupdate = true
+
+[pull]
+  rebase = true
+
+[rebase]
+  autoStash = true
+  autoSquash = true
+
+[init]
+  defaultBranch = main

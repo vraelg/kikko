@@ -1,0 +1,11 @@
+# alignment-validator
+
+> Verify 4096-byte sector & payload alignment across hardware LBA, GPT partitions, LUKS, and `bcachefs`.
+
+- Validate all 4 storage layers on the configured target disk (`<% .targetDisk %>`):
+
+`<% .privCmd %> alignment-validator`
+
+- Validate a specific block device and mountpoint (e.g. `/mnt` during LiveUSB install):
+
+`<% .privCmd %> alignment-validator {{<% .targetDisk %>}} {{/mnt}}`

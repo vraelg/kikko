@@ -1,0 +1,64 @@
+;; Olical/conjure: Interactive REPL evaluation for Fennel, Lua, Janet, Clojure, Common Lisp, Scheme, Python & Rust
+;; Configured before Conjure loads via lazy.nvim's `:init` hook so `conjure#...` globals take effect at boot.
+
+;; Gate active Conjure filetypes according to the Guest VM's enabled `languages`
+(tset vim.g "conjure#filetypes"
+  ["fennel"
+   "lua"<%- if or .languages.clojure .languages.clojurescript .languages.carp .languages.clojuredart .languages.jank .languages.jolt .languages.letgo %>
+   "clojure"<%- end %><%- if .languages.janet %>
+   "janet"<%- end %><%- if .languages.sbcl %>
+   "lisp"<%- end %><%- if or .languages.chicken .languages.guile .languages.gambit .languages.jolt %>
+   "scheme"<%- end %><%- if .languages.julia %>
+   "julia"<%- end %><%- if .languages.python %>
+   "python"<%- end %><%- if .languages.rust %>
+   "rust"<%- end %>])
+
+;; Keep bare `K` for LSP hover; bind Conjure REPL doc lookup to `,K` and `gk`
+(tset vim.g "conjure#mapping#prefix" "<localleader>")
+(tset vim.g "conjure#mapping#doc_word" ["<localleader>K" "gk"])
+
+;; Orthodox vim-preto single-border floating HUD & log split behavior
+(tset vim.g "conjure#log#hud#enabled" true)
+(tset vim.g "conjure#log#hud#border" "single")
+(tset vim.g "conjure#log#hud#width" 0.42)
+(tset vim.g "conjure#log#hud#height" 0.32)
+(tset vim.g "conjure#log#hud#anchor" "NE")
+(tset vim.g "conjure#log#botright" true)
+(tset vim.g "conjure#log#wrap" true)
+(tset vim.g "conjure#log#strip_ansi_escape_sequences_line_limit" 1000)
+
+;; Brief monochrome visual flash when evaluating forms (,ee, ,er, ,eb)
+(tset vim.g "conjure#highlight#enabled" true)
+(tset vim.g "conjure#highlight#group" "Visual")
+(tset vim.g "conjure#highlight#timeout" 180)
+
+;; Fennel: Use standalone `fennel` stdio REPL by default
+(tset vim.g "conjure#client#fennel#stdio#command" "fennel")
+
+<%- if .languages.chicken %>
+;; Chicken Scheme (`csi`) stdio REPL client configuration
+(tset vim.g "conjure#client#scheme#stdio#command" "csi -quiet -:c")
+(tset vim.g "conjure#client#scheme#stdio#prompt_pattern" "\n-#;%d-> ")
+<%- else if .languages.guile %>
+;; GNU Guile Scheme (`guile -q`) stdio REPL client configuration
+(tset vim.g "conjure#client#scheme#stdio#command" "guile -q")
+(tset vim.g "conjure#client#scheme#stdio#prompt_pattern" "\nscheme@%([%w%- %s]+%)> ")
+<%- else if .languages.gambit %>
+;; Gambit Scheme (`gsi`) stdio REPL client configuration
+(tset vim.g "conjure#client#scheme#stdio#command" "gsi -:d-")
+(tset vim.g "conjure#client#scheme#stdio#prompt_pattern" "\n> ")
+<%- else if .languages.jolt %>
+;; Chez Scheme (`scheme -q` via Jolt) stdio REPL client configuration
+(tset vim.g "conjure#client#scheme#stdio#command" "scheme -q")
+(tset vim.g "conjure#client#scheme#stdio#prompt_pattern" "\n> ")
+<%- end %>
+
+<%- if .languages.julia %>
+;; Julia interactive stdio REPL client configuration
+(tset vim.g "conjure#client#julia#stdio#command" "julia --banner=no --color=no")
+<%- end %>
+
+<%- if .languages.python %>
+;; Python 3 interactive stdio REPL client configuration
+(tset vim.g "conjure#client#python#stdio#command" "python3 -iq")
+<%- end %>

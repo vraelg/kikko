@@ -1,0 +1,96 @@
+;;; ~/.config/helix/init.scm
+;;; Kikko top-level Steel startup hook for Helix (`mattwparas/helix` `steel-event-system`).
+;;; All 15 Steel plugins are pre-packaged offline in `$STEEL_HOME` (`/home/dev/.local/share/steel`)
+;;; while keeping `~/.local/share/steel` and `~/.config/helix/steel/plugins` writable for `smith.hx` & `forge`.
+
+(require "nrepl.hx/nrepl.scm")
+(require "paredit.hx/paredit.scm")
+(require "smith.hx/smith.scm")
+(require "vim-hx/init.scm")
+(require "helix-file-watcher/file-watcher.scm")
+(require "grove/grove.scm")
+(require "codesnap/codesnap.scm")
+(require "codesnap/codesnap-menu.scm")
+(require "context/context.scm")
+(require "breadcrumbs/breadcrumbs.scm")
+(require "scooter/scooter.scm")
+(require "smooth-scroll/smooth-scroll.scm")
+(require "matte.hx/matte.scm")
+(require "extend-sibling.hx/extend-sibling.scm")
+(require "flash.hx/flash.scm")
+(require-builtin steel/filesystem)
+
+;; Seed `smith.hx` registry on first launch so `:smith-list` & `:smith-lock` inspect all 15 Nix-packaged plugins
+;; even inside air-gapped (`network.mode = "offline"`) Guest VMs, without clobbering user runtime edits.
+(define *kikko-preinstalled-smith-registry*
+  '(("nrepl.hx" "https://github.com/waddie/nrepl.hx.git" "nrepl.scm" #f #t)
+    ("paredit.hx" "https://github.com/waddie/paredit.hx.git" "paredit.scm" #f #t)
+    ("smith.hx" "https://github.com/kn66/smith.hx.git" "smith.scm" #f #t)
+    ("vim-hx" "https://github.com/mattwparas/vim.hx.git" "init.scm" #f #t)
+    ("helix-file-watcher" "https://github.com/mattwparas/helix-file-watcher.git" "file-watcher.scm" #f #t)
+    ("grove" "https://github.com/ivoronin/grove.hx.git" "grove.scm" #f #t)
+    ("codesnap" "https://github.com/Vyrnexis/codesnap.hx.git" "codesnap.scm" #f #t)
+    ("hx-tmux-navigator" "https://github.com/piotrkwarcinski/hx-tmux-navigator.git" "navigator.scm" #f #t)
+    ("context" "https://codeberg.org/gwid/context.hx.git" "context.scm" #f #t)
+    ("breadcrumbs" "https://codeberg.org/gwid/breadcrumbs.hx.git" "breadcrumbs.scm" #f #t)
+    ("scooter" "https://github.com/thomasschafer/scooter.hx.git" "scooter.scm" #f #t)
+    ("smooth-scroll" "https://github.com/thomasschafer/smooth-scroll.hx.git" "smooth-scroll.scm" #f #t)
+    ("matte.hx" "https://github.com/waddie/matte.hx.git" "matte.scm" #f #t)
+    ("extend-sibling.hx" "https://github.com/waddie/extend-sibling.hx.git" "extend-sibling.scm" #f #t)
+    ("flash.hx" "https://github.com/shybovycha/flash.hx.git" "flash.scm" #f #t)))
+
+(let ([reg-path (smith-registry-path)]
+      [reg-dir (smith-root)])
+  (unless (path-exists? reg-path)
+    (unless (path-exists? reg-dir)
+      (create-directory! reg-dir))
+    (let ([port (open-output-file reg-path #:exists 'truncate)])
+      (write *kikko-preinstalled-smith-registry* port)
+      (display "\n" port)
+      (close-port port))))
+
+;; Monochrome `vim-preto` defaults for `codesnap.hx` (zero drop-shadow, zero macOS traffic-light dots)
+(codesnap-configure!
+  #:background "<% .palette.gray02 %>"
+  #:shadow-blur 0
+  #:window-controls? #f
+  #:line-numbers? #t
+  #:pad-horiz 24
+  #:pad-vert 20)
+
+;; Auto-show Grove sidebar when launched with `hx -w <dir>` / `--working-dir <dir>`; toggle anytime via `Space e` / `Space E`
+(define (kikko-grove-workspace-launch?)
+  (let ([cl (command-line)])
+    (let loop ([args (if (pair? cl) (cdr cl) '())])
+      (cond
+        [(null? args) #f]
+        [(equal? (car args) "--") #f]
+        [(or (equal? (car args) "-w")
+             (equal? (car args) "--working-dir"))
+         #t]
+        [else (loop (cdr args))]))))
+
+(grove-start!
+  #:icons #f
+  #:guides #t
+  #:side 'left
+  #:width 32
+  #:visibility (if (kikko-grove-workspace-launch?) 'always 'focused))
+
+;; Start background Rust notify watcher (`helix-file-watcher`) for live buffer reload on external agent edits
+(spawn-watcher)
+
+;; Enable live Tree-sitter scope context in the right statusline (`context.hx`)
+(context-enable 'right)
+
+;; Centered text column measure & optical gutter compensation (`matte.hx`)
+(matte-width! 100)
+(matte-padding! 0)
+(matte-soft-wrap! #false)
+(matte-bufferline! #false)
+(matte-gutter-compensation! #true)
+<%- if .helix.vimMode %>
+
+;; Activate `vim.hx` modal Vim keybindings (`helix.vimMode = true`)
+(set-vim-keybindings!)
+<%- end %>

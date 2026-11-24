@@ -1,0 +1,22 @@
+# kwt Git worktree & tmux workspace manager configuration (~/.config/kwt/config.toml)
+[ui]
+icons = false
+tilde_home = true
+
+[agents]
+ante = "ante"
+herdr = "herdr"
+
+[layouts]
+default = "ante"
+auto_launch_on_add = true
+
+[[layouts.presets]]
+name = "ante"
+arrange = "main-vertical"
+panes = ["agent:ante", ""]
+
+[[layouts.presets]]
+name = "herdr"
+arrange = "even-horizontal"
+panes = ["agent:herdr", ""]

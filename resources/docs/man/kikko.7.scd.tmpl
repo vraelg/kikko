@@ -1,0 +1,89 @@
+kikko(7) "Kikko Workstation (<% .hostName %>)" "Kikko System Manual"
+
+# NAME
+
+kikko - security-hardened NixOS workstation hypervisor customized for *<% .hostName %>*
+
+# SYNOPSIS
+
+```
+kikko-ctl  [status | ssh <status|up|down|window> | sftp <status|up|down|window> | lan ... | vm ... | app ...]
+kikko-ssh  [status | up | down | window <ttl>]
+kikko-sftp [status | up | down | window <ttl>]
+kikko-lan  [status | window <target> [<ttl>] | up <target> | down [target|all]]
+vmshell [<% .vmRangeLabel %>] [--admin] [--auto-start] [-r]
+vmfind  [--gui]
+ai-vm-ctl <list|start|stop|restart|restart-updated|status|logs|checkpoint|checkpoints|rollback|checkpoint-rm> [vm-id|all]
+kikko-app <alias> [args...]
+kikko-clip <push|pull> [vm-or-app] [--gui]
+kikko-docs [--html|--browser|--list|query]
+kikko-doctor [--quick] [--json]
+zellij-send-keys <send|list|target|pick> [args...]
+```
+
+# DESCRIPTION
+
+*Kikko* is a privilege-separated NixOS workstation hypervisor installed on *<% .targetDisk %>* for host *<% .hostName %>*. The Host runs a monochrome *vim-preto* Hyprland Wayland compositor with kernel *lockdown=confidentiality*, zero Polkit, zero compilers/LSPs, standalone *vim*(1), *tmux*(1), *zellij*(1) (with native *zellij-send-keys*(1) + floating *fzf* target picker), and the shared scripting quartet (*lua*, *fennel*, *janet*, *perl*/*raku*).
+
+Polyglot compilers, language servers, cross-compilers, *nvim*(1), Steel-enabled *hx*(1), and AI coding agents (*ante*, *herdr*, *kwt*) run exclusively inside isolated QEMU/KVM Guest VMs (*ai-vm@<id>.service*).
+
+# THIS INSTALLATION
+
+- *Hostname*: <% .hostName %> (time zone: <% .timeZone %>, locale: <% .locale %>)
+- *Privilege Escalation*: *<% .privCmd %>* (password required on every invocation; *reboot*/*poweroff* passwordless for *wheel*)
+- *Primary Network Interface*: <% .inetInterface %> (IPv6 disabled: <% .disableIpv6 %>, SSH port: <% .sshPort %>)
+- *Boot Unlock Policy*: <% .bootPassphrasePrompts %> prompt(s) (*storage.unlock.policy* = "<% .storageSummary.unlockPolicy %>", systemd Stage-1 initrd)
+- *Target Block Device*: <% .targetDisk %> (filesystem: *<% .storageSummary.filesystem %>*, lvm: <% .storageSummary.lvm %>, encryption: *<% .storageSummary.encryptionMode %>*/*<% .storageSummary.luksVersion %>*, boot: *<% .storageSummary.bootLoader %>*/*<% .storageSummary.bootLayout %>*/*<% .storageSummary.bootEncryption %>*, root sector: <% .luksRootSectorSize %>B, payload offset: <% .luksRootPayloadOffset %> 512B-sectors / <% .luksRootPayloadOffsetBytes %> bytes)
+- *Default Sandbox VM*: <% .defaultVmId %> (<% .totalVmCount %> total Sandbox VMs configured)
+
+# CONFIGURED SANDBOX VM FLEET
+
+```
+<% range .vms -%>
+[<% .index %>] <% .id %> (role: <% .name %>, profile: <% .profileKey %>)
+    Description : <% .description %>
+    Addressing  : CID=<% .guestCid %>  vsockPort=<% .vsockPort %>  projId=<% .projId %>
+    Resources   : disk=<% .diskSizeGiB %>GiB  swap=<% .swapFileGiB %>GiB  quota=<% .workspaceQuotaGiB %>GiB  cpu=<% .maxCpuPercent %>%  ram=<% .maxRamPercent %>%
+    Kernel/Net  : kernel=<% .kernel %>  network=<% .networkMode %>  gui=<% .guiEnable %>  wine=<% .windowsGui %>  cross=<% .crossEnable %>
+<% end -%>
+```
+
+# CONFIGURED APP VMS
+
+```
+<% if gt (len .appVms) 0 -%>
+<% range .appVms -%>
+- kikko-app <% .shortAlias %>  (unit: kikko-app-vm@<% .appKey %>.service, net: <% .networkMode %>) — <% .description %>
+<% end -%>
+<% else -%>
+(No compartmentalized desktop App VMs configured in kikko.nix)
+<% end -%>
+```
+
+# HYPRLAND KEYBINDINGS
+
+- *Super + Return*: Open Host *foot*(1) terminal
+- *Super + Shift + Return*: Attach primary Guest VM shell (*vmshell --nth 1 --auto-start -r*)
+- *Super + Shift + V*: Open *vmfind --gui* fuzzy VM switcher and lifecycle launcher
+- *Super + Alt + V*: Push Host Wayland clipboard into an active VM (*kikko-clip push --gui*)
+- *Super + Alt + Shift + V*: Pull an active VM's clipboard to Host (*kikko-clip pull --gui*)
+- *Super + Space*: Open *kikko-menu* workstation action menu
+- *Super + Alt + Space*: Open *fuzzel* Apps launcher (includes compartmentalized App VMs)
+- *Super + F1*: Open *kikko-docs* interactive offline handbook
+- *Super + Shift + F1*: Open static HTML handbook in *cha* (*chawan*)
+- *Super + Ctrl + L*: Lock screen (*hyprlock*)
+- *Super + Escape*: Open System / Power Menu (*kikko-menu toggle system*)
+
+# FILES
+
+- */etc/nixos/kikko.nix*: Single source of truth for storage, Host, App VMs, and Guest VM fleet
+- */usr/share/doc/kikko/*: Tailored offline Markdown guides, RFC 145 Nix API docs, static HTML handbook, and *tldr* cache
+- */root/RECOVERY.md*: Tailored LUKS/*bcachefs* disaster-recovery runbook (*0600 root:root*)
+- */var/log/kikko-install/*: Initial LiveUSB bootstrap log, provenance manifest, and 4K storage audit (*0700 root:root*)
+- */.snapshots/*: *bcachefs* subvolume snapshots including *install-baseline* (*0700 root:root*)
+- *<% .vmBaseStateDir %>/<id>/*: Per-VM *bcachefs* state subvolume (copy-on-write root disk image)
+- *<% .devWorkspacesDir %>/<id>/*: Per-VM Host-shared workspace directory with project quota enforcement
+
+# SEE ALSO
+
+*vmshell*(1), *vmfind*(1), *zellij-send-keys*(1), *kikko-docs*(1), *kikko.nix*(5), *kikko-ctl*(8), *ai-vm-ctl*(8), *kikko-doctor*(8)

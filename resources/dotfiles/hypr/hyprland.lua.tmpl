@@ -1,0 +1,581 @@
+-- ==============================================================================
+-- HYPRLAND 0.55+ LUA — KIKKO HYPERVISOR WORKSTATION (OMARCHY + VIM ERGONOMICS)
+-- ==============================================================================
+-- Evaluated directly by Hyprland's embedded Lua 5.5 runtime (`~/.config/hypr/hyprland.lua`).
+-- Provides:
+--   - Vim-style `Super + H/J/K/L` focus, `Super + Alt + H/J/K/L` resize, and
+--     layout-aware same-desktop `Super + Alt + Shift + H/J/K/L` (`dwindle`) /
+--     `Super + Alt + Shift + H/L` (`scrolling` horizontal tape) window swapping
+--   - Omarchy universal selection & clipboard (`Super + A/X/C/V` via `send_key_state`
+--     with in-process `+terminal` detection + `Super + Ctrl + V` clipboard history)
+--   - Live cross-application theme overrides (`~/.local/state/kikko/current/theme/hyprland.lua`)
+--   - Persisted per-workspace `dwindle` / `scrolling` layouts & Omarchy desktop bindings
+
+local home       = os.getenv("HOME") or "/home/admin"
+local state_home = os.getenv("XDG_STATE_HOME") or (home .. "/.local/state")
+
+_G.KIKKO_BINDS = {}
+
+local function bind(keys, desc, action, opts)
+  local o = {}
+  if type(opts) == "table" then
+    for k, v in pairs(opts) do
+      o[k] = v
+    end
+  end
+  if desc and desc ~= "" then
+    o.description = desc
+  end
+
+  local disp = action
+  local cmd_str = nil
+  if type(action) == "string" then
+    cmd_str = action
+    disp = hl.dsp.exec_cmd(action)
+  end
+
+  table.insert(_G.KIKKO_BINDS, {
+    keys        = keys,
+    description = desc or "",
+    cmd         = cmd_str,
+    opts        = o,
+    action      = action,
+  })
+
+  return hl.bind(keys, disp, o)
+end
+
+-- ------------------------------------------------------------------------------
+-- 1. MONITOR & SYSTEMD SESSION STARTUP
+-- ------------------------------------------------------------------------------
+hl.monitor({
+  output   = "",
+  mode     = "preferred",
+  position = "auto",
+  scale    = 1,
+})
+
+hl.env("XDG_SESSION_TYPE", "wayland")
+hl.env("XDG_CURRENT_DESKTOP", "Hyprland")
+hl.env("XDG_SESSION_DESKTOP", "Hyprland")
+
+hl.on("hyprland.start", function()
+  hl.exec_cmd(
+    "export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=Hyprland XDG_SESSION_DESKTOP=Hyprland && "
+      .. "kikko-theme init && "
+      .. "dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY HYPRLAND_INSTANCE_SIGNATURE XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP XDG_SESSION_ID XMODIFIERS QT_PLUGIN_PATH && "
+      .. "systemctl --user start kikko-hyprland-session.target"
+  )
+end)
+
+-- ------------------------------------------------------------------------------
+-- 2. LOOK & FEEL (ORTHODOX VIM-PRETO DEFAULT + OMARCHY ANIMATIONS & LAYOUTS)
+-- ------------------------------------------------------------------------------
+local default_active_border   = "rgba(e4e4e4ff)"
+local default_inactive_border = "rgba(4e4e4eaa)"
+
+hl.config({
+  general = {
+    gaps_in          = 5,
+    gaps_out         = 10,
+    border_size      = 2,
+    resize_on_border = false,
+    allow_tearing    = false,
+    layout           = "dwindle",
+    col = {
+      active_border   = default_active_border,
+      inactive_border = default_inactive_border,
+    },
+  },
+
+  decoration = {
+    rounding           = 0,
+    active_opacity     = 1.0,
+    inactive_opacity   = 1.0,
+    fullscreen_opacity = 1.0,
+    blur   = { enabled = false },
+    shadow = { enabled = false },
+  },
+
+  group = {
+    col = {
+      border_active          = default_active_border,
+      border_inactive        = default_inactive_border,
+      border_locked_active   = default_active_border,
+      border_locked_inactive = default_inactive_border,
+    },
+    groupbar = {
+      font_size                 = 11,
+      font_family               = "JetBrainsMono Nerd Font",
+      font_weight_active        = "bold",
+      font_weight_inactive      = "normal",
+      indicator_height          = 1,
+      indicator_gap             = 4,
+      height                    = 22,
+      gaps_in                   = 4,
+      gaps_out                  = 0,
+      text_color                = "rgb(ffffff)",
+      text_color_inactive       = "rgba(d0d0d099)",
+      gradients                 = true,
+      gradient_rounding         = 0,
+      gradient_round_only_edges = false,
+      col = {
+        active   = "rgba(121212ee)",
+        inactive = "rgba(080808cc)",
+      },
+    },
+  },
+
+  animations = {
+    enabled = true,
+  },
+
+  dwindle = {
+    preserve_split = true,
+    force_split    = 2,
+  },
+
+  scrolling = {
+    column_width            = 0.49,
+    direction               = "right",
+    focus_fit_method        = 1,
+    follow_focus            = true,
+    fullscreen_on_one_column = true,
+    wrap_focus              = false,
+    wrap_swapcol            = false,
+  },
+
+  master = {
+    new_status = "master",
+  },
+
+  input = {
+    kb_layout    = "<% .xkbLayout %>",
+    kb_variant   = "<% .xkbVariant %>",
+    kb_options   = "<% .xkbOptions %>",
+    repeat_rate  = 55,
+    repeat_delay = 190,
+    follow_mouse = 1,
+    touchpad = {
+      natural_scroll = true,
+    },
+  },
+
+  misc = {
+    disable_hyprland_logo      = true,
+    disable_splash_rendering   = true,
+    focus_on_activate          = true,
+    on_focus_under_fullscreen  = 1,
+    initial_workspace_tracking = 0,
+    allow_session_lock_restore = true,
+    background_color           = "rgb(080808)",
+  },
+
+  cursor = {
+    hide_on_key_press        = true,
+    warp_on_change_workspace = 1,
+  },
+
+  binds = {
+    hide_special_on_workspace_change = true,
+  },
+})
+
+hl.curve("easeOutQuint",  { type = "bezier", points = { { 0.23, 1.0 },  { 0.32, 1.0 } } })
+hl.curve("easeInOutCubic",{ type = "bezier", points = { { 0.65, 0.05 }, { 0.36, 1.0 } } })
+hl.curve("linear",        { type = "bezier", points = { { 0.0, 0.0 },   { 1.0, 1.0 } } })
+hl.curve("almostLinear",  { type = "bezier", points = { { 0.5, 0.5 },   { 0.75, 1.0 } } })
+hl.curve("quick",         { type = "bezier", points = { { 0.15, 0.0 },  { 0.1, 1.0 } } })
+
+hl.animation({ leaf = "global",       enabled = true,  speed = 10,   bezier = "default" })
+hl.animation({ leaf = "border",       enabled = true,  speed = 5.39, bezier = "easeOutQuint" })
+hl.animation({ leaf = "windows",      enabled = true,  speed = 3.79, bezier = "easeOutQuint" })
+hl.animation({ leaf = "windowsIn",    enabled = true,  speed = 4.1,  bezier = "easeOutQuint", style = "popin 87%" })
+hl.animation({ leaf = "windowsOut",   enabled = true,  speed = 1.49, bezier = "linear",       style = "popin 87%" })
+hl.animation({ leaf = "fadeIn",       enabled = true,  speed = 1.73, bezier = "almostLinear" })
+hl.animation({ leaf = "fadeOut",      enabled = true,  speed = 1.46, bezier = "almostLinear" })
+hl.animation({ leaf = "fade",         enabled = true,  speed = 3.03, bezier = "quick" })
+hl.animation({ leaf = "fadeSwitch",   enabled = false })
+hl.animation({ leaf = "layers",       enabled = true,  speed = 3.81, bezier = "easeOutQuint" })
+hl.animation({ leaf = "layersIn",     enabled = true,  speed = 4.0,  bezier = "easeOutQuint", style = "fade" })
+hl.animation({ leaf = "layersOut",    enabled = true,  speed = 1.5,  bezier = "linear",       style = "fade" })
+hl.animation({ leaf = "fadeLayersIn", enabled = true,  speed = 1.79, bezier = "almostLinear" })
+hl.animation({ leaf = "fadeLayersOut",enabled = true,  speed = 1.39, bezier = "almostLinear" })
+hl.animation({ leaf = "workspaces",   enabled = false })
+
+-- Load live `kikko-theme` colors & persisted workspace layout / gap toggles if present
+local function try_source_lua(path)
+  local f = io.open(path, "r")
+  if f then
+    f:close()
+    pcall(dofile, path)
+  end
+end
+
+try_source_lua(state_home .. "/kikko/current/theme/hyprland.lua")
+try_source_lua(state_home .. "/kikko/workspace-layouts/workspaces.lua")
+try_source_lua(state_home .. "/kikko/hypr-toggles.lua")
+
+-- ------------------------------------------------------------------------------
+-- 3. WINDOW RULES (`+terminal` TAG FOR UNIVERSAL CLIPBOARD & FLOATING TUIS)
+-- ------------------------------------------------------------------------------
+hl.window_rule({
+  name  = "kikko-terminals",
+  match = {
+    class = "^(foot|org\\.codeberg\\.dnkl\\.foot|Alacritty|kitty|com\\.mitchellh\\.ghostty|wezterm|TUI\\..*|kikko-tui)$",
+  },
+  tag = "+terminal",
+})
+
+hl.window_rule({
+  name  = "kikko-floating-utilities",
+  match = {
+    class = "^(imv|com\\.gabm\\.satty|TUI\\.float|kikko-auth)$",
+  },
+  float  = true,
+  center = true,
+  size   = "1100 720",
+})
+
+hl.window_rule({
+  name           = "suppress-maximize-events",
+  match          = { class = ".*" },
+  suppress_event = "maximize",
+})
+
+hl.window_rule({
+  name     = "fix-xwayland-drags",
+  match    = { class = "^$", title = "^$", xwayland = true, float = true, fullscreen = false, pin = false },
+  no_focus = true,
+})
+
+-- ------------------------------------------------------------------------------
+-- 4. OMARCHY UNIFIED SELECTION & CLIPBOARD (`SUPER + A / X / C / V` + `SUPER + CTRL + V`)
+-- ------------------------------------------------------------------------------
+local function send_shortcut_once(mods, key)
+  return function()
+    hl.dispatch(hl.dsp.send_key_state({ mods = mods, key = key, state = "down" }))
+    hl.timer(function()
+      hl.dispatch(hl.dsp.send_key_state({ mods = mods, key = key, state = "up" }))
+    end, { timeout = 50, type = "oneshot" })
+  end
+end
+
+local function active_window_is_terminal()
+  local win = hl.get_active_window()
+  if not win then
+    return false
+  end
+  if type(win.tags) == "table" then
+    for _, tag in ipairs(win.tags) do
+      if tostring(tag):gsub("%*$", "") == "terminal" then
+        return true
+      end
+    end
+  end
+  local cls = tostring(win.class or "")
+  return cls == "foot"
+    or cls == "org.codeberg.dnkl.foot"
+    or cls == "Alacritty"
+    or cls == "kitty"
+    or cls == "com.mitchellh.ghostty"
+    or cls == "wezterm"
+    or cls == "kikko-tui"
+    or cls:match("^TUI%.") ~= nil
+end
+
+local function universal_clipboard_shortcut(default_mods, default_key, term_mods, term_key)
+  return function()
+    if active_window_is_terminal() then
+      send_shortcut_once(term_mods, term_key)()
+    else
+      send_shortcut_once(default_mods, default_key)()
+    end
+  end
+end
+
+local function universal_select_all()
+  return function()
+    if not active_window_is_terminal() then
+      send_shortcut_once("CTRL", "A")()
+    end
+  end
+end
+
+bind("SUPER + A",        "Universal select all (GUI apps)",   universal_select_all())
+bind("SUPER + C",        "Universal copy",                    universal_clipboard_shortcut("CTRL", "C", "CTRL", "Insert"))
+bind("SUPER + V",        "Universal paste",                   universal_clipboard_shortcut("CTRL", "V", "SHIFT", "Insert"))
+bind("SUPER + X",        "Universal cut",                     send_shortcut_once("CTRL", "X"))
+bind("SUPER + CTRL + V", "Clipboard history manager",         "kikko-menu toggle clipboard")
+bind("SUPER + ALT + V",  "Push Host clipboard to VM",         "kikko-clip push --gui")
+bind("SUPER + ALT + SHIFT + V", "Pull VM clipboard to Host",  "kikko-clip pull --gui")
+
+-- ------------------------------------------------------------------------------
+-- 5. VIM-STYLE WINDOW FOCUS (`SUPER+HJKL`), RESIZE (`SUPER+ALT+HJKL`) &
+--    LAYOUT-AWARE SAME-DESKTOP SWAP (`DWINDLE` HJKL vs. `SCROLLING` HL)
+-- ------------------------------------------------------------------------------
+local function vec_xy(v)
+  if type(v) == "table" then
+    return (v.x or v[1] or 0), (v.y or v[2] or 0)
+  end
+  return 0, 0
+end
+
+local function has_same_desktop_neighbor(active, ws, dir)
+  if not active or not ws or type(hl.get_windows) ~= "function" then
+    return true
+  end
+  local wins = hl.get_windows({ workspace = ws }) or {}
+  local ax, ay = vec_xy(active.at)
+  for _, w in ipairs(wins) do
+    if w.address ~= active.address and w.mapped ~= false and not w.floating and not w.hidden then
+      local wx, wy = vec_xy(w.at)
+      if dir == "l" and (wx + 2) < ax then return true end
+      if dir == "r" and (wx - 2) > ax then return true end
+      if dir == "u" and (wy + 2) < ay then return true end
+      if dir == "d" and (wy - 2) > ay then return true end
+    end
+  end
+  return false
+end
+
+local function active_workspace_layout()
+  local ws = hl.get_active_workspace()
+  if ws and ws.tiled_layout and ws.tiled_layout ~= "" then
+    return ws.tiled_layout, ws
+  end
+  local cfg_layout = hl.get_config("general.layout")
+  return (cfg_layout or "dwindle"), ws
+end
+
+local function swap_window_same_desktop(dir)
+  return function()
+    local layout, ws = active_workspace_layout()
+    if layout == "scrolling" then
+      -- Horizontal scroll layout: only Super+Alt+Shift+H/L swap left/right on the desktop tape
+      if dir == "l" or dir == "r" then
+        hl.dispatch(hl.dsp.layout("swapcol " .. dir))
+      end
+      return
+    end
+    -- Dwindle layout: swap left/down/up/right strictly on the current desktop
+    local active = hl.get_active_window()
+    if not active or active.floating then
+      return
+    end
+    if has_same_desktop_neighbor(active, ws, dir) then
+      hl.dispatch(hl.dsp.window.swap({ direction = dir }))
+    end
+  end
+end
+
+-- Vim focus movement
+bind("SUPER + H", "Focus window left",  hl.dsp.focus({ direction = "l" }))
+bind("SUPER + J", "Focus window down",  hl.dsp.focus({ direction = "d" }))
+bind("SUPER + K", "Focus window up",    hl.dsp.focus({ direction = "u" }))
+bind("SUPER + L", "Focus window right", hl.dsp.focus({ direction = "r" }))
+
+-- Vim window resizing
+bind("SUPER + ALT + H", "Resize window narrower (left)", hl.dsp.window.resize({ x = -60, y = 0, relative = true }), { repeating = true })
+bind("SUPER + ALT + J", "Resize window taller (down)",   hl.dsp.window.resize({ x = 0, y = 60, relative = true }),  { repeating = true })
+bind("SUPER + ALT + K", "Resize window shorter (up)",    hl.dsp.window.resize({ x = 0, y = -60, relative = true }), { repeating = true })
+bind("SUPER + ALT + L", "Resize window wider (right)",   hl.dsp.window.resize({ x = 60, y = 0, relative = true }),  { repeating = true })
+
+-- Layout-aware same-desktop window swap (`dwindle` HJKL vs `scrolling` HL)
+bind("SUPER + ALT + SHIFT + H", "Swap window left on desktop",                  swap_window_same_desktop("l"))
+bind("SUPER + ALT + SHIFT + J", "Swap window down on desktop (dwindle)",        swap_window_same_desktop("d"))
+bind("SUPER + ALT + SHIFT + K", "Swap window up on desktop (dwindle)",          swap_window_same_desktop("u"))
+bind("SUPER + ALT + SHIFT + L", "Swap window right on desktop",                 swap_window_same_desktop("r"))
+
+-- Directional window move (`Super + Shift + HJKL`)
+bind("SUPER + SHIFT + H", "Move window left",  hl.dsp.window.move({ direction = "l" }))
+bind("SUPER + SHIFT + J", "Move window down",  hl.dsp.window.move({ direction = "d" }))
+bind("SUPER + SHIFT + K", "Move window up",    hl.dsp.window.move({ direction = "u" }))
+bind("SUPER + SHIFT + L", "Move window right", hl.dsp.window.move({ direction = "r" }))
+
+-- ------------------------------------------------------------------------------
+-- 6. RETAINED OMARCHY TILING, ARROWS, WORKSPACES, SCRATCHPAD & WINDOW GROUPS
+-- ------------------------------------------------------------------------------
+bind("SUPER + W",             "Close active window",               hl.dsp.window.close())
+bind("SUPER + Q",             "Close active window",               hl.dsp.window.close())
+bind("CTRL + ALT + DELETE",   "Close all windows on workspace",    "kikko-hypr close-all")
+
+bind("SUPER + semicolon",     "Toggle dwindle split orientation",  hl.dsp.layout("togglesplit"))
+bind("SUPER + backslash",     "Toggle workspace layout (dwindle/scrolling)", "kikko-hypr layout-toggle")
+bind("SUPER + P",             "Pseudo-tile window",                hl.dsp.window.pseudo())
+bind("SUPER + T",             "Toggle floating/tiling",            hl.dsp.window.float({ action = "toggle" }))
+bind("SUPER + F",             "Fullscreen",                        hl.dsp.window.fullscreen({ mode = "fullscreen" }))
+bind("SUPER + CTRL + F",      "Tiled fullscreen",                  "kikko-hypr tiled-fullscreen")
+bind("SUPER + ALT + F",       "Full width (maximize)",             hl.dsp.window.fullscreen({ mode = "maximized" }))
+bind("SUPER + O",             "Pop window out (float & pin)",      "kikko-hypr window-pop")
+
+bind("SUPER + BACKSPACE",         "Toggle window transparency",       "kikko-hypr transparency-toggle")
+bind("SUPER + SHIFT + BACKSPACE", "Toggle window gaps",               "kikko-hypr gaps-toggle")
+bind("SUPER + CTRL + BACKSPACE",  "Toggle 1-window square aspect",    "kikko-hypr aspect-toggle")
+
+-- Omarchy arrow focus, swap, and monitor-move bindings
+bind("SUPER + LEFT",              "Focus on left window",             hl.dsp.focus({ direction = "l" }))
+bind("SUPER + RIGHT",             "Focus on right window",            hl.dsp.focus({ direction = "r" }))
+bind("SUPER + UP",                "Focus on above window",            hl.dsp.focus({ direction = "u" }))
+bind("SUPER + DOWN",              "Focus on below window",            hl.dsp.focus({ direction = "d" }))
+
+bind("SUPER + SHIFT + LEFT",      "Swap window left",                 hl.dsp.window.swap({ direction = "l" }))
+bind("SUPER + SHIFT + RIGHT",     "Swap window right",                hl.dsp.window.swap({ direction = "r" }))
+bind("SUPER + SHIFT + UP",        "Swap window up",                   hl.dsp.window.swap({ direction = "u" }))
+bind("SUPER + SHIFT + DOWN",      "Swap window down",                 hl.dsp.window.swap({ direction = "d" }))
+
+bind("SUPER + SHIFT + ALT + LEFT",  "Move workspace to left monitor",  hl.dsp.workspace.move({ monitor = "l" }))
+bind("SUPER + SHIFT + ALT + RIGHT", "Move workspace to right monitor", hl.dsp.workspace.move({ monitor = "r" }))
+bind("SUPER + SHIFT + ALT + UP",    "Move workspace to up monitor",    hl.dsp.workspace.move({ monitor = "u" }))
+bind("SUPER + SHIFT + ALT + DOWN",  "Move workspace to down monitor",  hl.dsp.workspace.move({ monitor = "d" }))
+
+bind("ALT + TAB", "Cycle next window & bring to top", function()
+  hl.dispatch(hl.dsp.window.cycle_next())
+  hl.dispatch(hl.dsp.window.bring_to_top())
+end)
+bind("ALT + SHIFT + TAB", "Cycle previous window & bring to top", function()
+  hl.dispatch(hl.dsp.window.cycle_next({ next = false }))
+  hl.dispatch(hl.dsp.window.bring_to_top())
+end)
+
+bind("CTRL + ALT + TAB",         "Focus next monitor",     hl.dsp.focus({ monitor = "+1" }))
+bind("CTRL + ALT + SHIFT + TAB", "Focus previous monitor", hl.dsp.focus({ monitor = "-1" }))
+
+-- Workspaces 1..10 (`code:10..19`) + Sandbox VM Quick-Summon (`Super + Ctrl + 1..0`)
+for ws = 1, 10 do
+  local key = "code:" .. tostring(ws + 9)
+  bind("SUPER + " .. key,               "Switch to workspace " .. ws,              hl.dsp.focus({ workspace = tostring(ws) }))
+  bind("SUPER + SHIFT + " .. key,       "Move window to workspace " .. ws,         hl.dsp.window.move({ workspace = tostring(ws) }))
+  bind("SUPER + SHIFT + ALT + " .. key, "Move window silently to workspace " .. ws,hl.dsp.window.move({ workspace = tostring(ws), follow = false }))
+  bind(
+    "SUPER + CTRL + " .. key,
+    "Attach Sandbox VM #" .. ws .. " on workspace " .. ws,
+    string.format("foot -T 'vmshell-%d' -e vmshell --nth %d --auto-start -r", ws, ws)
+  )
+end
+
+-- Scratchpad (`Super + S` and `Super + ~`)
+bind("SUPER + S",             "Toggle scratchpad",       hl.dsp.workspace.toggle_special("scratchpad"))
+bind("SUPER + ALT + S",       "Move window to scratchpad", hl.dsp.window.move({ workspace = "special:scratchpad", follow = false }))
+bind("SUPER + grave",         "Toggle scratchpad",       hl.dsp.workspace.toggle_special("scratchpad"))
+bind("SUPER + SHIFT + grave", "Move window to scratchpad", hl.dsp.window.move({ workspace = "special:scratchpad", follow = false }))
+
+-- Workspace cycling & mouse wheel
+bind("SUPER + TAB",           "Next workspace",          hl.dsp.focus({ workspace = "e+1" }))
+bind("SUPER + SHIFT + TAB",   "Previous workspace",      hl.dsp.focus({ workspace = "e-1" }))
+bind("SUPER + CTRL + TAB",    "Former workspace",        hl.dsp.focus({ workspace = "previous" }))
+bind("SUPER + mouse_down",    "Scroll workspace forward",hl.dsp.focus({ workspace = "e+1" }))
+bind("SUPER + mouse_up",      "Scroll workspace back",   hl.dsp.focus({ workspace = "e-1" }))
+
+-- Mouse drag / resize
+bind("SUPER + mouse:272",     "Drag move window",        hl.dsp.window.drag(),   { mouse = true })
+bind("SUPER + mouse:273",     "Drag resize window",      hl.dsp.window.resize(), { mouse = true })
+
+-- Omarchy `-` / `=` (`code:20` / `code:21`) relative resize chords
+bind("SUPER + code:20",                 "Expand window left",          hl.dsp.window.resize({ x = -100, y = 0, relative = true }))
+bind("SUPER + code:21",                 "Shrink window left",          hl.dsp.window.resize({ x = 100, y = 0, relative = true }))
+bind("SUPER + SHIFT + code:20",         "Shrink window up",            hl.dsp.window.resize({ x = 0, y = -100, relative = true }))
+bind("SUPER + SHIFT + code:21",         "Expand window down",          hl.dsp.window.resize({ x = 0, y = 100, relative = true }))
+bind("SUPER + ALT + code:20",           "Expand window left finely",   hl.dsp.window.resize({ x = -25, y = 0, relative = true }))
+bind("SUPER + ALT + code:21",           "Shrink window left finely",   hl.dsp.window.resize({ x = 25, y = 0, relative = true }))
+bind("SUPER + SHIFT + ALT + code:20",   "Shrink window up finely",     hl.dsp.window.resize({ x = 0, y = -25, relative = true }))
+bind("SUPER + SHIFT + ALT + code:21",   "Expand window down finely",   hl.dsp.window.resize({ x = 0, y = 25, relative = true }))
+bind("SUPER + CTRL + code:20",          "Expand window left coarsely", hl.dsp.window.resize({ x = -300, y = 0, relative = true }))
+bind("SUPER + CTRL + code:21",          "Shrink window left coarsely", hl.dsp.window.resize({ x = 300, y = 0, relative = true }))
+bind("SUPER + CTRL + SHIFT + code:20",  "Shrink window up coarsely",   hl.dsp.window.resize({ x = 0, y = -300, relative = true }))
+bind("SUPER + CTRL + SHIFT + code:21",  "Expand window down coarsely", hl.dsp.window.resize({ x = 0, y = 300, relative = true }))
+
+-- Window Grouping
+bind("SUPER + G",                 "Toggle window group",             hl.dsp.group.toggle())
+bind("SUPER + ALT + G",           "Move active window out of group", hl.dsp.window.move({ out_of_group = true }))
+bind("SUPER + ALT + LEFT",        "Move window into group left",     hl.dsp.window.move({ into_group = "l" }))
+bind("SUPER + ALT + RIGHT",       "Move window into group right",    hl.dsp.window.move({ into_group = "r" }))
+bind("SUPER + ALT + UP",          "Move window into group up",       hl.dsp.window.move({ into_group = "u" }))
+bind("SUPER + ALT + DOWN",        "Move window into group down",     hl.dsp.window.move({ into_group = "d" }))
+bind("SUPER + ALT + TAB",         "Next window in group",            hl.dsp.group.next())
+bind("SUPER + ALT + SHIFT + TAB", "Previous window in group",        hl.dsp.group.prev())
+bind("SUPER + CTRL + LEFT",       "Previous grouped tab",            hl.dsp.group.prev())
+bind("SUPER + CTRL + RIGHT",      "Next grouped tab",                hl.dsp.group.next())
+bind("SUPER + ALT + mouse_down",  "Next window in group",            hl.dsp.group.next())
+bind("SUPER + ALT + mouse_up",    "Previous window in group",        hl.dsp.group.prev())
+
+for idx = 1, 5 do
+  bind("SUPER + ALT + code:" .. tostring(idx + 9), "Switch to group tab " .. idx, hl.dsp.group.active({ index = idx }))
+end
+
+-- ------------------------------------------------------------------------------
+-- 7. APPLICATIONS, MENUS, THEME SWITCHER, VM FLEET & DESKTOP UTILITIES
+-- ------------------------------------------------------------------------------
+bind("SUPER + RETURN",              "Terminal (foot)",                    "foot")
+bind("SUPER + ALT + RETURN",        "Terminal + Tmux",                    "foot -T 'tmux' -e tmux new-session -A -s main")
+bind("SUPER + CTRL + RETURN",       "Terminal + Fish",                    "foot -T 'fish' -e fish")
+bind("SUPER + SHIFT + RETURN",      "Summon primary Sandbox VM",          "foot -T 'vmshell' -e vmshell --nth 1 --auto-start -r")
+
+bind("SUPER + SHIFT + B",           "Browser App VM (Firefox)",           "kikko-app firefox")
+bind("SUPER + SHIFT + G",           "Signal App VM",                      "kikko-app signal")
+bind("SUPER + SHIFT + O",           "Obsidian App VM",                    "kikko-app obsidian")
+bind("SUPER + SHIFT + N",           "Vim Editor",                         "foot -T 'vim' -e vim")
+bind("SUPER + SHIFT + C",           "Kikko Control Center TUI",           "foot -a TUI.float -T 'kikko-ctl' -e kikko-ctl")
+bind("SUPER + SHIFT + V",           "Fuzzy Find & Manage VMs (GUI)",      "vmfind --gui")
+bind("SUPER + CTRL + SHIFT + V",    "Fuzzy Find & Manage VMs (TUI)",      "foot -a TUI.float -T 'vmfind' -e vmfind")
+
+bind("SUPER + SPACE",               "Kikko Menu",                         "kikko-menu toggle root")
+bind("SUPER + ALT + SPACE",         "Apps Launcher",                      "kikko-menu toggle apps")
+bind("SUPER + SHIFT + SPACE",       "Toggle Top Bar (Waybar)",            "kikko-hypr bar-toggle")
+bind("SUPER + CTRL + SPACE",        "Cycle Theme Background",             "kikko-theme bg next")
+bind("SUPER + SHIFT + CTRL + SPACE","Color Theme Switcher",               "kikko-theme switcher")
+bind("SUPER + ESCAPE",              "System / Power Menu",                "kikko-menu toggle system")
+bind("XF86PowerOff",                "System / Power Menu",                "kikko-menu toggle system", { locked = true })
+
+bind("SUPER + CTRL + C",            "Capture Menu",                       "kikko-menu toggle capture")
+bind("SUPER + CTRL + O",            "Toggle Menu",                        "kikko-menu toggle toggles")
+bind("SUPER + CTRL + S",            "Share & Airlocks Menu",              "kikko-menu toggle share")
+bind("SUPER + CTRL + T",            "Activity Monitor (bottom)",          "foot -a TUI.float -T 'btm' -e btm")
+
+bind("SUPER + slash",               "Keybindings Cheatsheet",             "kikko-keybindings")
+bind("SUPER + SHIFT + slash",       "Keybindings Cheatsheet",             "kikko-keybindings")
+bind("SUPER + F1",                  "Kikko Offline Handbook (TUI)",       "foot -a TUI.float -T 'kikko-docs' -e kikko-docs")
+bind("SUPER + SHIFT + F1",          "Kikko Offline Handbook (HTML)",      "foot -a TUI.float -T 'kikko-docs-html' -e kikko-docs --html")
+
+bind("SUPER + comma",               "Dismiss last notification",          "fnottctl dismiss")
+bind("SUPER + SHIFT + comma",       "Dismiss all notifications",          "fnottctl dismiss all")
+bind("SUPER + CTRL + I",            "Toggle Stay Awake (Caffeine)",       "kikko-caffeine toggle")
+bind("SUPER + CTRL + N",            "Toggle Nightlight (4300K)",          "kikko-nightlight toggle")
+bind("SUPER + CTRL + L",            "Lock Screen",                        "hyprlock")
+
+bind("SUPER + CTRL + Z", "Zoom in", function()
+  local zoom = hl.get_config("cursor.zoom_factor") or 1
+  hl.config({ cursor = { zoom_factor = zoom + 1 } })
+end)
+bind("SUPER + CTRL + ALT + Z", "Reset zoom", function()
+  hl.config({ cursor = { zoom_factor = 1 } })
+end)
+
+-- ------------------------------------------------------------------------------
+-- 8. SCREENSHOTS, SCREEN RECORDING, COLOR PICKER & HARDWARE MEDIA / OSD KEYS
+-- ------------------------------------------------------------------------------
+bind("PRINT",                       "Screenshot region",                  "kikko-capture region")
+bind("SHIFT + PRINT",               "Screenshot & annotate (Satty)",      "kikko-capture annotate")
+bind("SUPER + PRINT",               "Pick screen color (Hyprpicker)",     "kikko-capture color")
+bind("SUPER + SHIFT + PRINT",       "Screenshot fullscreen",              "kikko-capture screen")
+bind("ALT + PRINT",                 "Toggle screen recording",            "kikko-capture record")
+bind("SUPER + SHIFT + R",           "Toggle screen recording",            "kikko-capture record")
+bind("SUPER + F10",                 "Screenshot active window",           "kikko-capture window")
+bind("SUPER + F11",                 "Screenshot region",                  "kikko-capture region")
+bind("SUPER + F12",                 "Screenshot fullscreen",              "kikko-capture screen")
+bind("SUPER + ALT + F12",           "Toggle screen recording",            "kikko-capture record")
+
+bind("XF86AudioRaiseVolume",        "Volume up",                          "kikko-osd volume-up 5",     { locked = true, repeating = true })
+bind("XF86AudioLowerVolume",        "Volume down",                        "kikko-osd volume-down 5",   { locked = true, repeating = true })
+bind("ALT + XF86AudioRaiseVolume",  "Volume up precise (+1%)",            "kikko-osd volume-up 1",     { locked = true, repeating = true })
+bind("ALT + XF86AudioLowerVolume",  "Volume down precise (-1%)",          "kikko-osd volume-down 1",   { locked = true, repeating = true })
+bind("XF86AudioMute",               "Toggle audio mute",                  "kikko-osd volume-mute",     { locked = true })
+bind("XF86AudioMicMute",            "Toggle microphone mute",             "kikko-osd mic-mute",        { locked = true })
+bind("XF86MonBrightnessUp",         "Brightness up",                      "kikko-osd brightness-up 5", { locked = true, repeating = true })
+bind("XF86MonBrightnessDown",       "Brightness down",                    "kikko-osd brightness-down 5",{ locked = true, repeating = true })
+bind("ALT + XF86MonBrightnessUp",   "Brightness up precise (+1%)",        "kikko-osd brightness-up 1", { locked = true, repeating = true })
+bind("ALT + XF86MonBrightnessDown", "Brightness down precise (-1%)",      "kikko-osd brightness-down 1",{ locked = true, repeating = true })
+bind("XF86AudioPlay",               "Play / Pause media",                 "playerctl play-pause",      { locked = true })
+bind("XF86AudioPause",              "Play / Pause media",                 "playerctl play-pause",      { locked = true })
+bind("XF86AudioNext",               "Next track",                         "playerctl next",            { locked = true })
+bind("XF86AudioPrev",               "Previous track",                     "playerctl previous",        { locked = true })

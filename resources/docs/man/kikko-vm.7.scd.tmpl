@@ -1,0 +1,87 @@
+kikko-vm(7) "Kikko Guest VM (<% .guestProfile.profileKey %>)" "Kikko Guest Manual"
+
+# NAME
+
+kikko-vm - privilege-separated Kikko Guest VM development environment (profile *<% .guestProfile.profileKey %>*)
+
+# SYNOPSIS
+
+```
+nvim [file...]
+hx [file...]
+zellij-send-keys <send|list|target|pick> [args...]
+ante [args...]
+herdr [args...]
+kwt [args...]
+gui-run [--x11] <command> [args...]
+wine-gui <program.exe> [args...]
+gui-headless-shot <output.png> <command> [args...]
+kikko-open <https://url>
+kikko-clip <copy|paste|clear>
+kikko-docs [--html|--list|query]
+```
+
+# DESCRIPTION
+
+This environment is a privilege-separated Kikko QEMU/KVM Guest VM synthesized from SquashFS profile *<% .guestProfile.profileKey %>* (role *<% .guestProfile.roleName %>*). Your read-only */nix/store* is backed by a deduplicated Host SquashFS image over *virtio-blk*, while *~/workspace* (*/home/<% .devUser %>/workspace*) is shared with the Host over high-throughput *virtio-9p* and bounded by a Host *bcachefs* project quota.
+
+To detach from an interactive *vmshell*(1) serial console without stopping the VM, press *Ctrl+]*.
+
+# PROFILE SPECIFICATION
+
+- *SquashFS Profile Key*: <% .guestProfile.profileKey %>
+- *Blueprint Role*: <% .guestProfile.roleName %>
+- *Guest Kernel*: <% .guestProfile.kernel %>
+- *VM Instances Sharing Profile*: <% .guestProfile.matchingVmIdsCsv %>
+- *Network Modes*: <% .guestProfile.networkModesCsv %>
+- *Storage Allocation*: root=<% .guestProfile.diskSizeGiB %>GiB, swap=<% .guestProfile.swapFileGiB %>GiB, workspace quota=<% .guestProfile.workspaceQuotaGiB %>GiB
+- *GUI Forwarding*: waypipe=<% .guestProfile.guiEnable %>, wine=<% .guestProfile.windowsGui %>, headless-shot=<% .guestProfile.headlessShot %>
+- *Cross-Compilation*: enabled=<% .guestProfile.crossEnable %>
+
+# ENABLED LANGUAGES
+
+```
+<% .guestProfile.enabledLanguagesCsv %>
+```
+
+# ENABLED LSP SERVERS (NEOVIM)
+
+```
+<% .guestProfile.enabledLspServersCsv %>
+```
+
+# ENABLED CROSS-COMPILATION TARGETS
+
+```
+<% .guestProfile.enabledCrossTargetsCsv %>
+```
+
+# EXTRA HOST SHARES
+
+```
+<% if gt (len .guestProfile.extraShares) 0 -%>
+<% range .guestProfile.extraShares -%>
+- <% . %>
+<% end -%>
+<% else -%>
+(only default /home/<% .devUser %>/workspace 9p share)
+<% end -%>
+```
+
+# GUI & HEADLESS VERIFICATION
+
+. On the Host, start the Wayland *AF\_VSOCK* listener: *vmgui <vm-id>*.
+. Inside this Guest VM, run *gui-run <app>* for native Wayland apps or *gui-run --x11 <app>* for X11 tools.
+. For autonomous visual regression checks without Host interaction, run *gui-headless-shot /tmp/out.png <app>*.
+
+# FILES
+
+- */home/<% .devUser %>/workspace*: Host-shared project directory (*virtio-9p*)
+- *~/.config/nvim/*: AOT-compiled *nfnl* Fennel Neovim configuration tailored to this profile's enabled LSPs
+- *~/.config/helix/*: Steel-enabled Helix (*hx*) configuration, 15 pre-installed Steel plugins, and monochrome *preto* theme
+- *$XDG\_STATE\_HOME/zellij-send-keys/*: Per-session sticky target pane state (*0700*) for *zellij-send-keys*(1)
+- */usr/share/doc/kikko/*: Offline Markdown guides, RFC 145 Nix API reference, static HTML handbook, and *tldr* cache
+
+# SEE ALSO
+
+*zellij-send-keys*(1), *kikko-docs*(1), *kikko.nix*(5)

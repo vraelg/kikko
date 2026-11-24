@@ -1,0 +1,4 @@
+(executable
+ (public_name kikko_dream_app)
+ (name main)
+ (libraries dream))

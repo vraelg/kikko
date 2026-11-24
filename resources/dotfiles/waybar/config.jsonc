@@ -1,0 +1,56 @@
+{
+  "layer": "top",
+  "position": "top",
+  "height": 26,
+  "spacing": 0,
+  "modules-left": ["hyprland/workspaces", "hyprland/window"],
+  "modules-center": ["custom/vms", "custom/desktop"],
+  "modules-right": ["wireplumber", "backlight", "cpu", "memory", "network", "battery", "clock"],
+  "hyprland/workspaces": {
+    "format": "{name}",
+    "persistent-workspaces": {
+      "*": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    }
+  },
+  "custom/vms": {
+    "exec": "waybar-vm-status",
+    "return-type": "json",
+    "interval": 30,
+    "signal": 8,
+    "on-click": "kikko-menu"
+  },
+  "custom/desktop": {
+    "exec": "waybar-desktop-status",
+    "return-type": "json",
+    "interval": 30,
+    "signal": 9,
+    "on-click": "kikko-menu"
+  },
+  "wireplumber": {
+    "format": "VOL {volume}%",
+    "format-muted": "VOL MUTE",
+    "scroll-step": 5,
+    "on-click": "kikko-osd volume-mute"
+  },
+  "backlight": {
+    "format": "BRI {percent}%"
+  },
+  "cpu": {
+    "format": "CPU {usage}%"
+  },
+  "memory": {
+    "format": "MEM {percentage}%"
+  },
+  "network": {
+    "format-wifi": "WLAN {essid}",
+    "format-ethernet": "ETH {ipaddr}",
+    "format-disconnected": "OFFLINE",
+    "on-click": "foot -a TUI.float -T 'wpa_cli' -e kikko-ctl wifi cli"
+  },
+  "battery": {
+    "format": "BAT {capacity}%"
+  },
+  "clock": {
+    "format": "{:%Y-%m-%d // %H:%M}"
+  }
+}

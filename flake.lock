@@ -1,0 +1,706 @@
+{
+  "nodes": {
+    "ante-dist": {
+      "flake": false,
+      "locked": {
+        "narHash": "sha256-nkbBAokNiKjWhsDJncHDZ7FBBT8cdAgvD563gmpvpfU=",
+        "type": "tarball",
+        "url": "https://github.com/AntigmaLabs/ante/releases/download/v0.3.5/ante-v0.3.5-linux-x86_64-musl.tar.gz"
+      },
+      "original": {
+        "type": "tarball",
+        "url": "https://github.com/AntigmaLabs/ante/releases/download/v0.3.5/ante-v0.3.5-linux-x86_64-musl.tar.gz"
+      }
+    },
+    "carp-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1793796649,
+        "narHash": "sha256-chxxAPJ9RnrOS/PAyIxCxn6yN3pnCJv3eLBKHbee6XY=",
+        "owner": "carp-lang",
+        "repo": "Carp",
+        "rev": "ad5a96ee3cde068e97246cc251a64667bb446ce6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "carp-lang",
+        "repo": "Carp",
+        "type": "github"
+      }
+    },
+    "clojuredart-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1794221345,
+        "narHash": "sha256-P4F9ekwaWAzRwVN85o04A3LvGA8KHjM+KS6s+d3bbEg=",
+        "owner": "Tensegritics",
+        "repo": "ClojureDart",
+        "rev": "082fd60e62ada6318b43d96e8082453a1ae0cbdf",
+        "type": "github"
+      },
+      "original": {
+        "owner": "Tensegritics",
+        "repo": "ClojureDart",
+        "type": "github"
+      }
+    },
+    "disko": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1794328522,
+        "narHash": "sha256-h2BYMW4nTFpIqnMd8gwAPFmJAp/1wWLQ6vT0NfL5qt4=",
+        "owner": "nix-community",
+        "repo": "disko",
+        "rev": "1dd30c29c88d99ce295f15e27f93c49bc5fbae07",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nix-community",
+        "repo": "disko",
+        "type": "github"
+      }
+    },
+    "helix-steel-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1792684031,
+        "narHash": "sha256-wBjRHntxoxT+fo85i0rct/NWN/OG/Z6nVky/Efb2gjE=",
+        "owner": "mattwparas",
+        "repo": "helix",
+        "rev": "424add100eac9ca258d969b985a8ac370469ec05",
+        "type": "github"
+      },
+      "original": {
+        "owner": "mattwparas",
+        "ref": "steel-event-system",
+        "repo": "helix",
+        "type": "github"
+      }
+    },
+    "herdr-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1793278609,
+        "narHash": "sha256-0B58jR/v1vxbK7cwoq++SnOCsED0sHDkgqVMvsrjezE=",
+        "owner": "herdrdev",
+        "repo": "herdr",
+        "rev": "ee5bfb5041bb3e4a49d591c72308aae3c81ecdde",
+        "type": "github"
+      },
+      "original": {
+        "owner": "herdrdev",
+        "repo": "herdr",
+        "type": "github"
+      }
+    },
+    "hjem": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1794572558,
+        "narHash": "sha256-N6aGkpxbDeisIUygDapIVX2aXZuGEK4kRmUPMhtu1zc=",
+        "owner": "feel-co",
+        "repo": "hjem",
+        "rev": "5469a3ae3cd5cc182ddc4201a21a8de44b2c26f2",
+        "type": "github"
+      },
+      "original": {
+        "owner": "feel-co",
+        "repo": "hjem",
+        "type": "github"
+      }
+    },
+    "hx-dep-devicons": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1784842565,
+        "narHash": "sha256-CbT3erUjBFn/WWzv1NFbkFE0B/uhofNhPTK5LlS8R+Q=",
+        "owner": "ivoronin",
+        "repo": "devicons.hx",
+        "rev": "6e847c1e00850d98d69aca07e63cc81417a6959c",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ivoronin",
+        "repo": "devicons.hx",
+        "rev": "6e847c1e00850d98d69aca07e63cc81417a6959c",
+        "type": "github"
+      }
+    },
+    "hx-dep-repl-ui": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1791480907,
+        "narHash": "sha256-JqVUONP/6OKL/ZHuISBYQ8BsJ30dwVZSISucJj8Ul2I=",
+        "owner": "waddie",
+        "repo": "repl-ui.hx",
+        "rev": "f274c26b23424929a38949c8e47fb2826e9eb2cb",
+        "type": "github"
+      },
+      "original": {
+        "owner": "waddie",
+        "repo": "repl-ui.hx",
+        "rev": "f274c26b23424929a38949c8e47fb2826e9eb2cb",
+        "type": "github"
+      }
+    },
+    "hx-dep-run-command": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1783282913,
+        "narHash": "sha256-S6K9/3RB2SJu7eH3UlgPQ37YAF+WQLbvMYVuG7E4q+I=",
+        "owner": "waddie",
+        "repo": "run-command.scm",
+        "rev": "ed42a376c4761e10530981c34797e7dde8e5abef",
+        "type": "github"
+      },
+      "original": {
+        "owner": "waddie",
+        "repo": "run-command.scm",
+        "rev": "ed42a376c4761e10530981c34797e7dde8e5abef",
+        "type": "github"
+      }
+    },
+    "hx-dep-ts-utils": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1783314148,
+        "narHash": "sha256-xsf6bNJIyPKdhB+zJkRsnjoaUy1dR39BXPB3/DLD5oc=",
+        "owner": "waddie",
+        "repo": "ts-utils.hx",
+        "rev": "ea38be16925c0024ed9f3ca2340e0fee291b5439",
+        "type": "github"
+      },
+      "original": {
+        "owner": "waddie",
+        "repo": "ts-utils.hx",
+        "rev": "ea38be16925c0024ed9f3ca2340e0fee291b5439",
+        "type": "github"
+      }
+    },
+    "hx-dep-ui-utils": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1787604797,
+        "narHash": "sha256-DrWhnO0NWKHEvXoPuaySdhb3MtJleSGvmROdLsO8IiU=",
+        "owner": "waddie",
+        "repo": "ui-utils.hx",
+        "rev": "b76558ddff6cd74a68148268c31c71ad4f8f5c75",
+        "type": "github"
+      },
+      "original": {
+        "owner": "waddie",
+        "repo": "ui-utils.hx",
+        "rev": "b76558ddff6cd74a68148268c31c71ad4f8f5c75",
+        "type": "github"
+      }
+    },
+    "hx-plugin-breadcrumbs": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1771185418,
+        "narHash": "sha256-xzaUZFRv2hKJKru5GAhFA8kmy2hosZDPNPvcK/UKwxs=",
+        "rev": "989886b1ab0485c3501ac3a716475a64a4191d9c",
+        "type": "tarball",
+        "url": "https://codeberg.org/api/v1/repos/gwid/breadcrumbs.hx/archive/989886b1ab0485c3501ac3a716475a64a4191d9c.tar.gz"
+      },
+      "original": {
+        "type": "tarball",
+        "url": "https://codeberg.org/gwid/breadcrumbs.hx/archive/989886b1ab0485c3501ac3a716475a64a4191d9c.tar.gz"
+      }
+    },
+    "hx-plugin-codesnap": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1792632597,
+        "narHash": "sha256-6wvNDs2IJ/sBo1mRCvkuXYHcD8ZD7t5w5YuNw3pkW40=",
+        "owner": "Vyrnexis",
+        "repo": "codesnap.hx",
+        "rev": "435563868a314212575fe40df6619d280cea27c4",
+        "type": "github"
+      },
+      "original": {
+        "owner": "Vyrnexis",
+        "repo": "codesnap.hx",
+        "type": "github"
+      }
+    },
+    "hx-plugin-context": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1791398778,
+        "narHash": "sha256-7okPQ4u/XYTLBdZKpHLSIqpNCboyrf5SmDlCXZUc8vM=",
+        "rev": "186a7f2062d45eba901f87e7151d0e4eece0603f",
+        "type": "tarball",
+        "url": "https://codeberg.org/api/v1/repos/gwid/context.hx/archive/186a7f2062d45eba901f87e7151d0e4eece0603f.tar.gz"
+      },
+      "original": {
+        "type": "tarball",
+        "url": "https://codeberg.org/gwid/context.hx/archive/186a7f2062d45eba901f87e7151d0e4eece0603f.tar.gz"
+      }
+    },
+    "hx-plugin-extend-sibling": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1787406371,
+        "narHash": "sha256-D/MDRe1oex4T0wmYAxSeNYvA3iAj9au6HOeJqTC5c4Y=",
+        "owner": "waddie",
+        "repo": "extend-sibling.hx",
+        "rev": "51a9d1cd301d0267dcc5df386c03d840267bae0a",
+        "type": "github"
+      },
+      "original": {
+        "owner": "waddie",
+        "repo": "extend-sibling.hx",
+        "type": "github"
+      }
+    },
+    "hx-plugin-file-watcher": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1786237312,
+        "narHash": "sha256-auqS4wcJGCUJXzRVj4neQLJnqErvty3+3shfq5DU/pg=",
+        "owner": "mattwparas",
+        "repo": "helix-file-watcher",
+        "rev": "8cd0726da47be4a1011c3246ff308c1dfefda9d1",
+        "type": "github"
+      },
+      "original": {
+        "owner": "mattwparas",
+        "repo": "helix-file-watcher",
+        "type": "github"
+      }
+    },
+    "hx-plugin-flash": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1763109910,
+        "narHash": "sha256-yxKgzoAbwsAUSZ3f8cNoDjC2u9TFMbRWHeJFGeq7inQ=",
+        "owner": "shybovycha",
+        "repo": "flash.hx",
+        "rev": "94ec40289f80333f0430b97312137cc5cd4c4f24",
+        "type": "github"
+      },
+      "original": {
+        "owner": "shybovycha",
+        "repo": "flash.hx",
+        "type": "github"
+      }
+    },
+    "hx-plugin-grove": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1789471068,
+        "narHash": "sha256-6YnT/sWGRYQdyrOmpZFW4fGtnWYHGgqTcDtSCdqbIq0=",
+        "owner": "ivoronin",
+        "repo": "grove.hx",
+        "rev": "82b8aa936a535644bb724d1319b9a0217d21b0c4",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ivoronin",
+        "repo": "grove.hx",
+        "type": "github"
+      }
+    },
+    "hx-plugin-matte": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1785444866,
+        "narHash": "sha256-Tldq41IySuhvZ/KSsOVImtJTLXpMwY90R9hXU44GX20=",
+        "owner": "waddie",
+        "repo": "matte.hx",
+        "rev": "fc24977e04177ef66142c45ca6436b50a8d279e6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "waddie",
+        "repo": "matte.hx",
+        "type": "github"
+      }
+    },
+    "hx-plugin-nrepl": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1794209410,
+        "narHash": "sha256-XJKkINS2K918nFE9pSR0XEfMpAmpRnMikoDsCrXyd0A=",
+        "owner": "waddie",
+        "repo": "nrepl.hx",
+        "rev": "32f9260050ea495ff3ea55d2398032fd20e76aa4",
+        "type": "github"
+      },
+      "original": {
+        "owner": "waddie",
+        "repo": "nrepl.hx",
+        "type": "github"
+      }
+    },
+    "hx-plugin-paredit": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1783315194,
+        "narHash": "sha256-udEftBvVI3vYlmmMemuCb+oIKHVxnZIBdm1a5jQtVQo=",
+        "owner": "waddie",
+        "repo": "paredit.hx",
+        "rev": "cb34f0e3b27fbefc54487a711ba55bc498cea275",
+        "type": "github"
+      },
+      "original": {
+        "owner": "waddie",
+        "repo": "paredit.hx",
+        "type": "github"
+      }
+    },
+    "hx-plugin-scooter": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1794221403,
+        "narHash": "sha256-uuIFcVeFOqUw2YC1T63I6x6JM7P1d2mnnoxZ5zg93ck=",
+        "owner": "thomasschafer",
+        "repo": "scooter.hx",
+        "rev": "84c7ea082289f436efa522179dca9afed77bdfe9",
+        "type": "github"
+      },
+      "original": {
+        "owner": "thomasschafer",
+        "repo": "scooter.hx",
+        "type": "github"
+      }
+    },
+    "hx-plugin-smith": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1783848654,
+        "narHash": "sha256-ccLoMI9E3v8BLPLKtrjg1c0UK5VgdBH6L/d59HaQ4yg=",
+        "owner": "kn66",
+        "repo": "smith.hx",
+        "rev": "a5ddb240aad6999b7c095ceb352b90a12167034e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "kn66",
+        "repo": "smith.hx",
+        "type": "github"
+      }
+    },
+    "hx-plugin-smooth-scroll": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1763025298,
+        "narHash": "sha256-4lxGZrT4cEcg3jqae3uJGGGCSy4WeVZeJ0hIApMb7jY=",
+        "owner": "thomasschafer",
+        "repo": "smooth-scroll.hx",
+        "rev": "1ed8b088e465fb139389c36ad158ba4a2d9e1bbc",
+        "type": "github"
+      },
+      "original": {
+        "owner": "thomasschafer",
+        "repo": "smooth-scroll.hx",
+        "type": "github"
+      }
+    },
+    "hx-plugin-tmux-navigator": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1754936716,
+        "narHash": "sha256-5NK318B17iJZ81D5svLGnAy/ke8zW5nfEQouzdynlp0=",
+        "owner": "piotrkwarcinski",
+        "repo": "hx-tmux-navigator",
+        "rev": "e6f28c5c7e4182a003e9e0bdddbec6c6284ec621",
+        "type": "github"
+      },
+      "original": {
+        "owner": "piotrkwarcinski",
+        "repo": "hx-tmux-navigator",
+        "type": "github"
+      }
+    },
+    "hx-plugin-vim": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1772945055,
+        "narHash": "sha256-ITssLSJGdhwlt7JBZKFaFrxwme9HyFOY6NrGpIY+1q4=",
+        "owner": "mattwparas",
+        "repo": "vim.hx",
+        "rev": "43f9c7fd26216c15fdf2455ac19ff0441a272876",
+        "type": "github"
+      },
+      "original": {
+        "owner": "mattwparas",
+        "repo": "vim.hx",
+        "type": "github"
+      }
+    },
+    "janet-cmd-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1746550134,
+        "narHash": "sha256-Kkwde3hHgbi8aj9ud6rOh13KWVxdNCNY4zXnDVj7uzA=",
+        "owner": "CFiggers",
+        "repo": "cmd",
+        "rev": "b0a34d6e854578bd672d43303e80b9777af08b42",
+        "type": "github"
+      },
+      "original": {
+        "owner": "CFiggers",
+        "repo": "cmd",
+        "rev": "b0a34d6e854578bd672d43303e80b9777af08b42",
+        "type": "github"
+      }
+    },
+    "janet-lsp-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1786406654,
+        "narHash": "sha256-VkEhGifL49UsBsDfXUOMv0N2VgFPWC6HwbC5yEEHqKA=",
+        "owner": "CFiggers",
+        "repo": "janet-lsp",
+        "rev": "f38b4c8a17ac01ff29536b93d66198a0fec8a680",
+        "type": "github"
+      },
+      "original": {
+        "owner": "CFiggers",
+        "repo": "janet-lsp",
+        "type": "github"
+      }
+    },
+    "janet-spork-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1794624315,
+        "narHash": "sha256-2pzgNOmkHIjkORKwxOvUTWZeZaztME+XqALnSloYB0w=",
+        "owner": "janet-lang",
+        "repo": "spork",
+        "rev": "c55a6f242bee5d22e8d8448905ef2d166bdfa913",
+        "type": "github"
+      },
+      "original": {
+        "owner": "janet-lang",
+        "repo": "spork",
+        "type": "github"
+      }
+    },
+    "jank-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1794862392,
+        "narHash": "sha256-rinmf49c7hqTfIz27Z/dFG/F8sYLil3Hm9Hpu93Efcg=",
+        "owner": "jank-lang",
+        "repo": "jank",
+        "rev": "a013d8dfe6b6ab18618ac20d73a5e99f50af2433",
+        "type": "github"
+      },
+      "original": {
+        "owner": "jank-lang",
+        "repo": "jank",
+        "type": "github"
+      }
+    },
+    "jolt-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1794880156,
+        "narHash": "sha256-NhRj608qJrXMQ8LmdrSIgG5mPmkpbbLda1Oil/fE5Hk=",
+        "owner": "jolt-lang",
+        "repo": "jolt",
+        "rev": "54ded1dfd98a30a4c7677891e209eac14ab7d4bd",
+        "type": "github"
+      },
+      "original": {
+        "owner": "jolt-lang",
+        "repo": "jolt",
+        "type": "github"
+      }
+    },
+    "kwt-dist": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1791431187,
+        "narHash": "sha256-xUdTBDZYraYdqdGrowQ/B16bcPzR2vdUNWuDCF9RKI4=",
+        "type": "tarball",
+        "url": "https://github.com/kenn-io/kwt/releases/download/v0.7.0/kwt_0.7.0_linux_amd64.tar.gz"
+      },
+      "original": {
+        "type": "tarball",
+        "url": "https://github.com/kenn-io/kwt/releases/download/v0.7.0/kwt_0.7.0_linux_amd64.tar.gz"
+      }
+    },
+    "let-go-dist": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1789865950,
+        "narHash": "sha256-CNpq7hp0qWvuBvEGyJoorXNZVqBF6/QDJbFrzerd6T4=",
+        "type": "tarball",
+        "url": "https://github.com/nooga/let-go/releases/download/v1.13.0/let-go_1.13.0_linux_amd64.tar.gz"
+      },
+      "original": {
+        "type": "tarball",
+        "url": "https://github.com/nooga/let-go/releases/download/v1.13.0/let-go_1.13.0_linux_amd64.tar.gz"
+      }
+    },
+    "let-go-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1794706241,
+        "narHash": "sha256-7e2dQ5oLASeCrAaGY/FP6p1jBmdnhFZu3rpK2s+h9xs=",
+        "owner": "nooga",
+        "repo": "let-go",
+        "rev": "e37ed200d32a0bcdc3104fd1e54b93e26dad4eea",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nooga",
+        "repo": "let-go",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1794552581,
+        "narHash": "sha256-qXFIqA6FCcx7XeDzw0ZNlkDT9UiCzrNDwK8RuU8RcHM=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "f1e5c356f35d07e7b71a6b5e6c9338e0b029e0c0",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-26.05",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nrepl-janet-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1793712088,
+        "narHash": "sha256-BPUKXu7a/+7xJfIlTervizbNnVjeKbNM4wIZIxtD9QE=",
+        "owner": "waddie",
+        "repo": "nrepl-janet",
+        "rev": "cb66013352633c97fd2ab9f2ea7ce55358dcc840",
+        "type": "github"
+      },
+      "original": {
+        "owner": "waddie",
+        "repo": "nrepl-janet",
+        "type": "github"
+      }
+    },
+    "rescript-dist": {
+      "flake": false,
+      "locked": {
+        "lastModified": 499162500,
+        "narHash": "sha256-KALApz5Ry0H1jrlU67g/EXy7L1szEqNV/5WRlCwzFRE=",
+        "type": "tarball",
+        "url": "https://registry.npmjs.org/rescript/-/rescript-11.1.4.tgz"
+      },
+      "original": {
+        "type": "tarball",
+        "url": "https://registry.npmjs.org/rescript/-/rescript-11.1.4.tgz"
+      }
+    },
+    "root": {
+      "inputs": {
+        "ante-dist": "ante-dist",
+        "carp-src": "carp-src",
+        "clojuredart-src": "clojuredart-src",
+        "disko": "disko",
+        "helix-steel-src": "helix-steel-src",
+        "herdr-src": "herdr-src",
+        "hjem": "hjem",
+        "hx-dep-devicons": "hx-dep-devicons",
+        "hx-dep-repl-ui": "hx-dep-repl-ui",
+        "hx-dep-run-command": "hx-dep-run-command",
+        "hx-dep-ts-utils": "hx-dep-ts-utils",
+        "hx-dep-ui-utils": "hx-dep-ui-utils",
+        "hx-plugin-breadcrumbs": "hx-plugin-breadcrumbs",
+        "hx-plugin-codesnap": "hx-plugin-codesnap",
+        "hx-plugin-context": "hx-plugin-context",
+        "hx-plugin-extend-sibling": "hx-plugin-extend-sibling",
+        "hx-plugin-file-watcher": "hx-plugin-file-watcher",
+        "hx-plugin-flash": "hx-plugin-flash",
+        "hx-plugin-grove": "hx-plugin-grove",
+        "hx-plugin-matte": "hx-plugin-matte",
+        "hx-plugin-nrepl": "hx-plugin-nrepl",
+        "hx-plugin-paredit": "hx-plugin-paredit",
+        "hx-plugin-scooter": "hx-plugin-scooter",
+        "hx-plugin-smith": "hx-plugin-smith",
+        "hx-plugin-smooth-scroll": "hx-plugin-smooth-scroll",
+        "hx-plugin-tmux-navigator": "hx-plugin-tmux-navigator",
+        "hx-plugin-vim": "hx-plugin-vim",
+        "janet-cmd-src": "janet-cmd-src",
+        "janet-lsp-src": "janet-lsp-src",
+        "janet-spork-src": "janet-spork-src",
+        "jank-src": "jank-src",
+        "jolt-src": "jolt-src",
+        "kwt-dist": "kwt-dist",
+        "let-go-dist": "let-go-dist",
+        "let-go-src": "let-go-src",
+        "nixpkgs": "nixpkgs",
+        "nrepl-janet-src": "nrepl-janet-src",
+        "rescript-dist": "rescript-dist",
+        "smart-splits-backend-tmux": "smart-splits-backend-tmux",
+        "smart-splits-backend-zellij-lua": "smart-splits-backend-zellij-lua",
+        "steel-src": "steel-src"
+      }
+    },
+    "smart-splits-backend-tmux": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1790943526,
+        "narHash": "sha256-RcJdM6wFHZOEOK+cXVIT10anktqGgIilPmojFpdY+4g=",
+        "owner": "smart-splits-nvim",
+        "repo": "backend-tmux",
+        "rev": "9e9e6aa9b3eb7a8d3896a993611622ac97abff52",
+        "type": "github"
+      },
+      "original": {
+        "owner": "smart-splits-nvim",
+        "repo": "backend-tmux",
+        "type": "github"
+      }
+    },
+    "smart-splits-backend-zellij-lua": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1791398917,
+        "narHash": "sha256-QAKX3jHYd2xHjhs8uf44OB04Q+Gl+wXVZOqS09IcRSk=",
+        "owner": "smart-splits-nvim",
+        "repo": "backend-zellij-lua",
+        "rev": "4e3e588795efb95548dd2ebeaf385a7823821ceb",
+        "type": "github"
+      },
+      "original": {
+        "owner": "smart-splits-nvim",
+        "repo": "backend-zellij-lua",
+        "type": "github"
+      }
+    },
+    "steel-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1789526376,
+        "narHash": "sha256-o8/8x5B+ZXOBlf3+s74hvN/pDXl0ed2xKyYh9hs5aRI=",
+        "owner": "mattwparas",
+        "repo": "steel",
+        "rev": "24cd21598c091fb88bc10a6375a1ded25e677c37",
+        "type": "github"
+      },
+      "original": {
+        "owner": "mattwparas",
+        "repo": "steel",
+        "rev": "24cd21598c091fb88bc10a6375a1ded25e677c37",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
