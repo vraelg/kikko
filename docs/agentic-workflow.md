@@ -106,17 +106,35 @@ When `janet ./scripts/verify.janet` passes, human reviewers do **not** need to m
 
 ## 4. Running, Enforcing Outside Antigravity & Troubleshooting
 
+### Provisioning the Verification Toolchain with Nix (`x86_64-linux` & `aarch64-linux`)
+All tools needed for the 5-stage suite (`janet` + `libjanet.a`, `gcc`, `gomplate`, `shellcheck`, `lua 5.5`, `neovim`, `just`, `jq`) and local `x86_64` VM bootstrap testing (`qemu`, `swtpm`, `expect`, `socat`, `xorriso`, `mtools`, `x86_64` `OVMFFull.fd`) are exported declaratively from [`flake.nix`](../flake.nix):
+
 ```bash
-# Run the full 5-stage suite (~400 ms; works via `janet` or `just`)
+# Ephemeral reviewer shell (verification tools only; no QEMU download):
+nix --extra-experimental-features "nix-command flakes" develop .#verify
+
+# Full local dev + QEMU/UEFI/TPM2 shell:
+nix --extra-experimental-features "nix-command flakes" develop
+
+# Or install persistently into `~/.nix-profile` (so Antigravity hooks also see Nix `janet`):
+nix --extra-experimental-features "nix-command flakes" profile add .#verify-tools
+nix --extra-experimental-features "nix-command flakes" profile add .#dev-tools
+```
+
+### Running Verifiers & Git Hooks
+
+```bash
+# Run the full 5-stage suite (works via `janet` or `just`)
 janet ./scripts/verify.janet
 just verify                       # Aliases: `just check`, `just test`
 
 # Run individual verifiers
 just check-nixdoc
 just check-docs
+just check-gomplate
 just test-eval
 
-# Include `nix flake check --no-build` when `flake.lock` is present
+# Include real-Nixpkgs `.drvPath` matrix (`tests/flake-matrix.nix`) when `flake.lock` is present
 janet ./scripts/verify.janet --flake
 
 # Enforce the exact same gate on `git commit` for CLI agents (`ante`, `herdr`, Codex, humans)

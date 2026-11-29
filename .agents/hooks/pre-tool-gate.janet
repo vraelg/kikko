@@ -150,12 +150,12 @@
           (common/parent-dir (common/parent-dir (os/realpath jb)))))
       (def janet-inc
         (cond
-          (common/file-exists? "/usr/include/janet.h") "/usr/include"
-          (common/file-exists? "/usr/include/janet/janet.h") "/usr/include/janet"
           (and janet-prefix (common/file-exists? (string janet-prefix "/include/janet/janet.h")))
           (string janet-prefix "/include/janet")
           (and janet-prefix (common/file-exists? (string janet-prefix "/include/janet.h")))
           (string janet-prefix "/include")
+          (common/file-exists? "/usr/include/janet.h") "/usr/include"
+          (common/file-exists? "/usr/include/janet/janet.h") "/usr/include/janet"
           nil))
       (when (or (not uses-janet?) janet-inc)
         (os/mkdir tmp-dir)

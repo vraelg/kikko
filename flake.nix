@@ -646,6 +646,92 @@
           done
           touch "$out"
         '';
+
+      # Multi-architecture local development, verification & `x86_64` VM bootstrap
+      # testing toolchains (`devShells` for ephemeral `nix develop`, plus `dev-tools`
+      # and `verify-tools` `buildEnv` packages for persistent `nix profile add`).
+      devSystems = [ "x86_64-linux" "aarch64-linux" ];
+
+      # Always pull `x86_64-linux` OVMF UEFI Secure Boot + TPM 2.0 firmware even on
+      # `aarch64-linux` hosts, since Kikko target VMs run under `qemu-system-x86_64`.
+      ovmfFullX86Fd = nixpkgs.legacyPackages.x86_64-linux.OVMFFull.fd;
+
+      mkDevTooling = devSystem:
+        let
+          devPkgs = nixpkgs.legacyPackages.${devSystem};
+
+          # Core static/eval/C-IPC verification tools safe to install into
+          # `~/.nix-profile` (avoids shadowing host desktop `bash`, `coreutils`,
+          # `git`, or `nvim` binaries on non-NixOS workstations).
+          verifyProfilePackages = [
+            devPkgs.janet      # 5-stage verifier, Antigravity hooks, `janet.h` + `libjanet.a`
+            devPkgs.gcc        # C11 `-Werror` + `--self-test` for all 9 IPC binaries (ABI-matched to Nix `libjanet.a`)
+            devPkgs.gomplate   # Live `--missing-key error` rendering of all 64 `.tmpl` templates
+            devPkgs.shellcheck # Static error linting (`-S error`) on `.sh` installer/bootstrap scripts
+            devPkgs.lua5_5     # Hyprland 0.55 mock compositor harness (`scripts/check-hypr.janet`)
+            devPkgs.just       # `Justfile` targets (`just verify`, `just check-docs`, `just install-git-hook`)
+            devPkgs.jq         # JSON inspection (`tests/eval.nix`, `tests/flake-matrix.nix`, manifests)
+          ];
+
+          # Local `x86_64` VM bootstrap & storage/UEFI/TPM2 testing stack
+          # (native KVM on `x86_64-linux`; multi-threaded TCG on `aarch64-linux`).
+          vmTestProfilePackages = [
+            devPkgs.qemu       # Full multi-target QEMU (`qemu-system-x86_64`, `qemu-img`, `--enable-tpm`)
+            devPkgs.swtpm      # Virtual TPM 2.0 daemon for `systemd-cryptenroll` (`tpm2` / `tpm2+pin`)
+            devPkgs.expect     # PTY/serial prompt automation for CLI/TUI/GRUB/LUKS tests
+            devPkgs.socat      # QMP / `virtio-console` / serial UNIX socket scripting
+            devPkgs.xorriso    # Custom ISO / seed-media assembly for unattended bootstrap tests
+            devPkgs.mtools     # Rootless FAT32 ESP / seed-disk image manipulation
+            ovmfFullX86Fd      # `x86_64` UEFI firmware with Secure Boot + TPM 2.0 (`FV/OVMF_{CODE,VARS}.fd`)
+          ];
+
+          # Extra hermetic utilities scoped strictly to `nix develop` devShells so
+          # human reviewers on any bare Linux host have a self-contained test shell.
+          shellOnlyPackages = [
+            devPkgs.neovim-unwrapped # Headless Neovim smoke check (`scripts/check-nvim.janet`)
+            devPkgs.bashInteractive  # `bash -n` syntax checks & `Justfile` recipes
+            devPkgs.coreutils        # `id`, `sha256sum`, etc. (`scripts/lib/common.janet`)
+            devPkgs.git              # Worktree SHA-256 digest & `just install-git-hook`
+            devPkgs.gnugrep
+            devPkgs.gnused
+            devPkgs.gawk
+            devPkgs.findutils
+          ];
+
+          verifyToolsPkg = devPkgs.buildEnv {
+            name = "kikko-verify-tools";
+            paths = verifyProfilePackages;
+            pathsToLink = [ "/bin" "/share/man" "/share/bash-completion" "/share/fish" "/share/zsh" ];
+            extraOutputsToInstall = [ "man" ];
+          };
+
+          devToolsPkg = devPkgs.buildEnv {
+            name = "kikko-dev-tools";
+            paths = verifyProfilePackages ++ vmTestProfilePackages;
+            pathsToLink = [ "/bin" "/FV" "/share/man" "/share/bash-completion" "/share/fish" "/share/zsh" ];
+            extraOutputsToInstall = [ "man" ];
+          };
+
+          verifyShell = devPkgs.mkShell {
+            name = "kikko-verify-shell";
+            packages = verifyProfilePackages ++ shellOnlyPackages;
+          };
+
+          devShell = devPkgs.mkShell {
+            name = "kikko-dev-shell";
+            packages = verifyProfilePackages ++ vmTestProfilePackages ++ shellOnlyPackages;
+            KIKKO_OVMF_DIR     = "${ovmfFullX86Fd}/FV";
+            KIKKO_OVMF_CODE    = "${ovmfFullX86Fd}/FV/OVMF_CODE.fd";
+            KIKKO_OVMF_VARS    = "${ovmfFullX86Fd}/FV/OVMF_VARS.fd";
+            KIKKO_OVMF_CODE_MS = "${ovmfFullX86Fd}/FV/OVMF_CODE.ms.fd";
+            KIKKO_OVMF_VARS_MS = "${ovmfFullX86Fd}/FV/OVMF_VARS.ms.fd";
+          };
+        in
+        {
+          inherit verifyToolsPkg devToolsPkg verifyShell devShell;
+        };
+
+      devToolingBySystem = lib.genAttrs devSystems mkDevTooling;
     in
     {
       /**
@@ -657,13 +743,27 @@
 
       overlays.default = kikkoPackagesOverlay;
 
-      packages.x86_64-linux = {
-        install             = kikkoInstaller;
-        default             = kikkoInstaller;
-        disko               = diskoPkg;
-        install-iso         = mkInstallIso { bakeWorkstationStore = kikkoVars.bootstrap.bakeIsoWorkstationStore or false; };
-        install-iso-offline = mkInstallIso { bakeWorkstationStore = true; };
+      packages = {
+        x86_64-linux = {
+          install             = kikkoInstaller;
+          default             = kikkoInstaller;
+          disko               = diskoPkg;
+          install-iso         = mkInstallIso { bakeWorkstationStore = kikkoVars.bootstrap.bakeIsoWorkstationStore or false; };
+          install-iso-offline = mkInstallIso { bakeWorkstationStore = true; };
+          dev-tools           = devToolingBySystem.x86_64-linux.devToolsPkg;
+          verify-tools        = devToolingBySystem.x86_64-linux.verifyToolsPkg;
+        };
+        aarch64-linux = {
+          default             = devToolingBySystem.aarch64-linux.devToolsPkg;
+          dev-tools           = devToolingBySystem.aarch64-linux.devToolsPkg;
+          verify-tools        = devToolingBySystem.aarch64-linux.verifyToolsPkg;
+        };
       };
+
+      devShells = lib.genAttrs devSystems (sys: {
+        default = devToolingBySystem.${sys}.devShell;
+        verify  = devToolingBySystem.${sys}.verifyShell;
+      });
 
       checks.x86_64-linux = {
         nvim-config  = nvimConfigCheck;

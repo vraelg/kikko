@@ -351,6 +351,71 @@ tldr kikko-sftp                            # Pre-seeded offline tealdeer cache +
 
 ---
 
+## Verifying & Testing (Reviewers & Contributors)
+
+Kikko ships declarative, Nix-managed testing toolchains in [`flake.nix`](./flake.nix) for both **`x86_64-linux`** and **`aarch64-linux`** developer hosts—all pinned to [`flake.lock`](./flake.lock) and substituted prebuilt from `cache.nixos.org` without touching system packages.
+
+### 1. Ephemeral Reviewer Shell (`nix develop` — Zero Host Mutation)
+
+If you are reviewing a change and only want to run the verification suite without installing anything globally:
+
+```bash
+# Lightweight reviewer shell (janet + libjanet.a, gcc, gomplate, shellcheck, lua 5.5, nvim, just, jq, git):
+nix --extra-experimental-features "nix-command flakes" develop .#verify
+
+# Full local dev + x86_64 VM bootstrap testing shell (adds qemu, swtpm, expect, socat, xorriso, mtools, x86_64 OVMF UEFI/SecureBoot/TPM2):
+nix --extra-experimental-features "nix-command flakes" develop
+```
+
+*(Or run a one-shot check without entering an interactive shell: `nix --extra-experimental-features "nix-command flakes" develop .#verify --command janet ./scripts/verify.janet`.)*
+
+### 2. Persistent Local Profile (`nix profile add` — Recommended for Active Development)
+
+If you work in this repo regularly (or run Antigravity's [`PreToolUse` / `Stop` hooks](./.agents/hooks.json), which invoke `janet` outside interactive `nix develop` subshells), install a single Nix profile bundle from the repo root:
+
+```bash
+# Optional one-time user config so `--extra-experimental-features` is not needed:
+mkdir -p ~/.config/nix
+printf 'experimental-features = nix-command flakes\n' >> ~/.config/nix/nix.conf
+
+# Verification-only bundle (janet, gcc, gomplate, shellcheck, lua 5.5, just, jq):
+nix profile add .#verify-tools
+
+# Full testing bundle (everything above + qemu, swtpm, expect, socat, xorriso, mtools & x86_64 OVMF firmware under ~/.nix-profile/FV/):
+nix profile add .#dev-tools
+```
+
+Both `verify-tools` and `dev-tools` intentionally omit host desktop utilities (`bash`, `coreutils`, `git`, `nvim`) so installing them into `~/.nix-profile` never shadows your host OS environment, while `devShells.{verify,default}` include them for completely hermetic shells. Inside `nix develop`, `KIKKO_OVMF_DIR`, `KIKKO_OVMF_CODE`, and `KIKKO_OVMF_VARS` are pre-exported pointing to the `x86_64` Secure Boot + TPM 2.0 UEFI firmware images (`FV/OVMF_{CODE,VARS}.fd`).
+
+### 3. Running the Verification Suite
+
+```bash
+# Fast 5-stage verification suite (sandbox-safe; checks all .janet, .sh + shellcheck,
+# 9 C/Janet IPC binaries with gcc -Werror + --self-test, all .nix ASTs, RFC 145 nixdoc,
+# 49+ pure-Nix/mock assertions in tests/eval.nix, live gomplate renders, nvim, helix, hypr, docs):
+janet ./scripts/verify.janet
+just verify                       # Aliases: `just check`, `just test`
+
+# Real-Nixpkgs flake evaluation matrix (verifies 22 real-Nixpkgs `.drvPath` closures across
+# all storage/bootloader/VM topologies, ISO images, checks & multi-arch dev-tools/devShells
+# in tests/flake-matrix.nix — evaluates natively on both x86_64-linux and aarch64-linux):
+janet ./scripts/verify.janet --flake
+
+# Individual verifiers & optional Git pre-commit enforcement:
+just check-nixdoc
+just check-docs
+just check-gomplate
+just check-nvim
+just check-helix
+just check-hypr
+just test-eval
+just install-git-hook
+```
+
+See **[docs/agentic-workflow.md](./docs/agentic-workflow.md)** for a breakdown of what the automated suite guarantees mechanically vs. what human reviewers should focus on.
+
+---
+
 ## Documentation
 
 | Guide | Contents |

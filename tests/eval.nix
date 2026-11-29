@@ -3336,6 +3336,69 @@ let
         lispLspParityAndDeadCodeRemoved = true;
       };
     };
+
+    devToolingAndReviewerDocs = {
+      expr =
+        let
+          hasSubstr = needle: hay:
+            builtins.length (lib.splitString needle hay) > 1;
+          flakeSrc   = builtins.readFile ../flake.nix;
+          verifySrc  = builtins.readFile ../scripts/verify.janet;
+          hookSrc    = builtins.readFile ../.agents/hooks/pre-tool-gate.janet;
+          matrixSrc  = builtins.readFile ../tests/flake-matrix.nix;
+          readmeSrc  = builtins.readFile ../README.md;
+
+          prefixBeforeUsr = src: needlePrefix: needleUsr:
+            let
+              parts = lib.splitString needlePrefix src;
+            in
+            builtins.length parts > 1
+            && hasSubstr needleUsr src
+            && !(hasSubstr needleUsr (builtins.head parts));
+        in
+        {
+          flakeExportsMultiArchDevTooling =
+            hasSubstr "devSystems = [ \"x86_64-linux\" \"aarch64-linux\" ];" flakeSrc
+            && hasSubstr "ovmfFullX86Fd = nixpkgs.legacyPackages.x86_64-linux.OVMFFull.fd;" flakeSrc
+            && hasSubstr "devPkgs.janet" flakeSrc
+            && hasSubstr "devPkgs.gcc" flakeSrc
+            && hasSubstr "devPkgs.gomplate" flakeSrc
+            && hasSubstr "devPkgs.shellcheck" flakeSrc
+            && hasSubstr "devPkgs.lua5_5" flakeSrc
+            && hasSubstr "devPkgs.just" flakeSrc
+            && hasSubstr "devPkgs.jq" flakeSrc
+            && hasSubstr "devPkgs.qemu" flakeSrc
+            && hasSubstr "devPkgs.swtpm" flakeSrc
+            && hasSubstr "devPkgs.expect" flakeSrc
+            && hasSubstr "devPkgs.socat" flakeSrc
+            && hasSubstr "devPkgs.xorriso" flakeSrc
+            && hasSubstr "devPkgs.mtools" flakeSrc
+            && hasSubstr "devPkgs.neovim-unwrapped" flakeSrc
+            && hasSubstr "dev-tools           = devToolingBySystem.x86_64-linux.devToolsPkg;" flakeSrc
+            && hasSubstr "verify-tools        = devToolingBySystem.x86_64-linux.verifyToolsPkg;" flakeSrc
+            && hasSubstr "dev-tools           = devToolingBySystem.aarch64-linux.devToolsPkg;" flakeSrc
+            && hasSubstr "verify-tools        = devToolingBySystem.aarch64-linux.verifyToolsPkg;" flakeSrc
+            && hasSubstr "devShells = lib.genAttrs devSystems" flakeSrc;
+
+          janetPrefixPrecedesHostUsr =
+            prefixBeforeUsr verifySrc "janet-prefix \"/include/janet/janet.h\"" "\"/usr/include/janet.h\""
+            && prefixBeforeUsr verifySrc "janet-prefix \"/lib/libjanet.a\"" "\"/usr/lib/libjanet.a\""
+            && prefixBeforeUsr hookSrc "janet-prefix \"/include/janet/janet.h\"" "\"/usr/include/janet.h\"";
+
+          flakeMatrixAndReadmeWired =
+            hasSubstr "devToolsAarch64" matrixSrc
+            && hasSubstr "verifyShellX86" matrixSrc
+            && hasSubstr "devToolsAarch64" verifySrc
+            && hasSubstr "develop .#verify" readmeSrc
+            && hasSubstr "profile add .#dev-tools" readmeSrc
+            && hasSubstr "janet ./scripts/verify.janet --flake" readmeSrc;
+        };
+      expected = {
+        flakeExportsMultiArchDevTooling = true;
+        janetPrefixPrecedesHostUsr      = true;
+        flakeMatrixAndReadmeWired       = true;
+      };
+    };
   };
 
   failures = lib.runTests assertions;

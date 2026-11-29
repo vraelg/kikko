@@ -115,19 +115,19 @@
         (common/parent-dir (common/parent-dir (os/realpath jb)))))
     (def janet-inc
       (cond
-        (common/file-exists? "/usr/include/janet.h") "/usr/include"
-        (common/file-exists? "/usr/include/janet/janet.h") "/usr/include/janet"
         (and janet-prefix (common/file-exists? (string janet-prefix "/include/janet/janet.h")))
         (string janet-prefix "/include/janet")
         (and janet-prefix (common/file-exists? (string janet-prefix "/include/janet.h")))
         (string janet-prefix "/include")
+        (common/file-exists? "/usr/include/janet.h") "/usr/include"
+        (common/file-exists? "/usr/include/janet/janet.h") "/usr/include/janet"
         nil))
     (def janet-lib
       (cond
-        (common/file-exists? "/usr/lib/libjanet.a") "/usr/lib/libjanet.a"
-        (common/file-exists? "/usr/lib64/libjanet.a") "/usr/lib64/libjanet.a"
         (and janet-prefix (common/file-exists? (string janet-prefix "/lib/libjanet.a")))
         (string janet-prefix "/lib/libjanet.a")
+        (common/file-exists? "/usr/lib/libjanet.a") "/usr/lib/libjanet.a"
+        (common/file-exists? "/usr/lib64/libjanet.a") "/usr/lib64/libjanet.a"
         nil))
     (def c-hash-buf @"")
     (buffer/push-string c-hash-buf "CC:" cc-bin "\nJINC:" (or janet-inc "") "\nJLIB:" (or janet-lib "") "\n")
@@ -521,7 +521,9 @@
            "detachedHeaderDualDisk" "omniRoboticsAndCrosvmGpu"
            "ext4LvmDoasPamWindowsKvm" "lanAppVms"
            "installIso" "installIsoOffline" "kikkoInstaller" "disko"
-           "nvimConfigCheck" "helixConfigCheck"])
+           "nvimConfigCheck" "helixConfigCheck"
+           "devToolsX86" "verifyToolsX86" "devToolsAarch64" "verifyToolsAarch64"
+           "devShellX86" "verifyShellX86" "devShellAarch64" "verifyShellAarch64"])
         (var matrix-ok true)
         (each k expected-drv-keys
           (def v (get mparsed k))

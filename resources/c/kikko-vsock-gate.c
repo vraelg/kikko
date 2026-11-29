@@ -517,7 +517,13 @@ static int run_self_test(void) {
 
     int in_p[2], out_p[2];
     if (pipe2(in_p, O_CLOEXEC) < 0 || pipe2(out_p, O_CLOEXEC) < 0) return 1;
-    (void)write(in_p[1], "PING\n", 5);
+    if (write(in_p[1], "PING\n", 5) != 5) {
+        close(in_p[0]);
+        close(in_p[1]);
+        close(out_p[0]);
+        close(out_p[1]);
+        return 1;
+    }
     close(in_p[1]);
 
     pid_t cpid = fork();

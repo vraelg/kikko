@@ -211,6 +211,30 @@ in
   helixConfigCheck =
     flake.checks.x86_64-linux.helix-config.drvPath;
 
+  devToolsX86 =
+    flake.packages.x86_64-linux.dev-tools.drvPath;
+
+  verifyToolsX86 =
+    flake.packages.x86_64-linux.verify-tools.drvPath;
+
+  devToolsAarch64 =
+    flake.packages.aarch64-linux.dev-tools.drvPath;
+
+  verifyToolsAarch64 =
+    flake.packages.aarch64-linux.verify-tools.drvPath;
+
+  devShellX86 =
+    flake.devShells.x86_64-linux.default.drvPath;
+
+  verifyShellX86 =
+    flake.devShells.x86_64-linux.verify.drvPath;
+
+  devShellAarch64 =
+    flake.devShells.aarch64-linux.default.drvPath;
+
+  verifyShellAarch64 =
+    flake.devShells.aarch64-linux.verify.drvPath;
+
   defaultWorkstationGuard =
     let
       wCfg = flake.nixosConfigurations.workstation.config;

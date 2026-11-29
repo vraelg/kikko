@@ -773,12 +773,12 @@ static Janet c_spawn_detached(int32_t argc, Janet *argv) {
             pid_t gpid = fork();
             if (gpid < 0) {
                 pid_t neg = -1;
-                (void)write(pfd[1], &neg, sizeof(neg));
+                if (write(pfd[1], &neg, sizeof(neg)) < 0) { /* best-effort */ }
                 close(pfd[1]);
                 _exit(1);
             }
             if (gpid > 0) {
-                (void)write(pfd[1], &gpid, sizeof(gpid));
+                if (write(pfd[1], &gpid, sizeof(gpid)) < 0) { /* best-effort */ }
                 close(pfd[1]);
                 _exit(0);
             }
@@ -1503,7 +1503,7 @@ static Janet c_unix_tty_attach(int32_t argc, Janet *argv) {
     if (is_tty) {
         (void)tcsetattr(STDIN_FILENO, TCSANOW, &orig_tio);
         static const char nl[] = "\r\n";
-        (void)write(STDOUT_FILENO, nl, sizeof(nl) - 1);
+        if (write(STDOUT_FILENO, nl, sizeof(nl) - 1) < 0) { /* best-effort */ }
     }
     sigaction(SIGTERM, &old_term, NULL);
     sigaction(SIGHUP, &old_hup, NULL);
