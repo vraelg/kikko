@@ -736,6 +736,12 @@ in
     options = [ "nosuid" "nodev" "noexec" ];
   };
 
+  # Mirror static anti-fingerprinting `/etc/machine-id` into Stage-1 systemd initrd so
+  # early boot uses the exact same deterministic machine-id before switch-root.
+  boot.initrd.systemd.contents = lib.optionalAttrs (resolvedMachineId != null) {
+    "/etc/machine-id".text = "${resolvedMachineId}\n";
+  };
+
   fileSystems =
     {
       "/tmp" = {
@@ -1492,6 +1498,17 @@ in
   system.activationScripts.kikkoGcVmClosureStores = lib.stringAfter [ "users" "groups" "etc" ] ''
     ${gcVmClosureStoresScript} || true
   '';
+
+  # When reverting `system.machineId` back to `null` on a live `nixos-rebuild switch`,
+  # NixOS `setup-etc.pl` unlinks the previously managed `/etc/machine-id` via `/etc/.clean`.
+  # Regenerate a valid persistent `/etc/machine-id` immediately on live hosts (skipped inside
+  # `nixos-enter` chroots) so D-Bus/journald never observe a missing machine-id until reboot.
+  system.activationScripts.kikkoMachineIdRecovery =
+    lib.mkIf (resolvedMachineId == null) (lib.stringAfter [ "etc" ] ''
+      if [ ! -s /etc/machine-id ] && [ -z "''${IN_NIXOS_ENTER:-}" ]; then
+        ${pkgs.systemd}/bin/systemd-machine-id-setup --root=/ >/dev/null 2>&1 || true
+      fi
+    '');
 
   # 8. Host session environment, GnuPG & neutered package base (with QuickShell/Qt6 for Hyprland UX)
   programs.bash.completion.enable = true;

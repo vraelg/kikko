@@ -9,21 +9,25 @@
   Clojure dialects (`./clojure-dialects.nix`), and pinned upstream CLI/LSP tools
   (`./dev-tools.nix`: `clj-pulse`, `comview`, `zigdoc`).
 
+  When `allowPrebuiltBinaries = false`, all open-source overlay tools (`kwt`,
+  `comview`, `clj-pulse`, `zigdoc`, `let-go`) compile directly from audited
+  upstream source, while closed-source binary-preview `ante` fails closed.
+
   # Type
 
   ```nix
-  { inputs :: AttrSet, repoRoot :: Path } -> (AttrSet -> AttrSet -> AttrSet)
+  { inputs :: AttrSet, repoRoot :: Path, allowPrebuiltBinaries ? Bool } -> (AttrSet -> AttrSet -> AttrSet)
   ```
 
   # Inputs
 
   `ctx`
-  : Flake inputs and repository root (`{ inputs, repoRoot }`).
+  : Flake inputs, repository root, and binary-policy flag (`{ inputs, repoRoot, allowPrebuiltBinaries ? true }`).
 */
-{ inputs, repoRoot }:
+{ inputs, repoRoot, allowPrebuiltBinaries ? true }:
 final: prev:
-  (import ./ipc-helpers.nix      { inherit inputs repoRoot; } final prev)
-  // (import ./janet-tools.nix   { inherit inputs; }          final prev)
-  // (import ./editors-and-ai.nix { inherit inputs; }         final prev)
-  // (import ./clojure-dialects.nix { inherit inputs; }       final prev)
-  // (import ./dev-tools.nix     {}                           final prev)
+  (import ./ipc-helpers.nix        { inherit repoRoot; }                       final prev)
+  // (import ./janet-tools.nix     { inherit inputs; }                         final prev)
+  // (import ./editors-and-ai.nix  { inherit inputs allowPrebuiltBinaries; }   final prev)
+  // (import ./clojure-dialects.nix { inherit inputs allowPrebuiltBinaries; }  final prev)
+  // (import ./dev-tools.nix       { inherit allowPrebuiltBinaries; }          final prev)

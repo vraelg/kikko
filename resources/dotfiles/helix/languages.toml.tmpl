@@ -162,7 +162,7 @@ args = ["--stdio"]
 [language-server.jdtls]
 command = "jdtls"
 <%- end %>
-<%- if or (and .languages.javascript .lsp.servers.javascript) (and .languages.clojurescript .lsp.servers.clojurescript) (and .languages.fsharp .lsp.servers.fsharp) (and .languages.rescript .lsp.servers.rescript) %>
+<%- if or (and .languages.javascript .lsp.servers.javascript) (and .languages.clojurescript .lsp.servers.clojurescript) (and .languages.fsharp .lsp.servers.fsharp) %>
 <%- if eq .lsp.providers.javascript "vtsls" %>
 [language-server.vtsls]
 command = "vtsls"
@@ -266,11 +266,6 @@ args = ["--stdio"]
 [language-server.ruff]
 command = "ruff"
 args = ["server"]
-<%- end %>
-<%- if and .languages.rescript .lsp.servers.rescript %>
-[language-server.rescript-language-server]
-command = "rescript-language-server"
-args = ["--stdio"]
 <%- end %>
 <%- if and .languages.ruby .lsp.servers.ruby %>
 <%- if eq .lsp.providers.ruby "solargraph" %>
@@ -513,7 +508,7 @@ language-servers = ["qmlls"]
 name = "java"
 language-servers = ["jdtls"]
 <%- end %>
-<%- if or (and .languages.javascript .lsp.servers.javascript) (and .languages.clojurescript .lsp.servers.clojurescript) (and .languages.fsharp .lsp.servers.fsharp) (and .languages.rescript .lsp.servers.rescript) %>
+<%- if or (and .languages.javascript .lsp.servers.javascript) (and .languages.clojurescript .lsp.servers.clojurescript) (and .languages.fsharp .lsp.servers.fsharp) %>
 [[language]]
 name = "javascript"
 language-servers = [<%- if eq .lsp.providers.javascript "vtsls" %>"vtsls"<%- else if eq .lsp.providers.javascript "tsgo" %>"tsgo"<%- else %>"typescript-language-server"<%- end %>, "biome"]
@@ -577,14 +572,6 @@ language-servers = [<%- if eq .lsp.providers.php "intelephense" %>"intelephense"
 [[language]]
 name = "python"
 language-servers = [<%- if eq .lsp.providers.python "basedpyright" %>"basedpyright"<%- else if eq .lsp.providers.python "ty" %>"ty"<%- else if eq .lsp.providers.python "pyrefly" %>"pyrefly"<%- else if eq .lsp.providers.python "zuban" %>"zuban"<%- else if eq .lsp.providers.python "pylsp" %>"pylsp"<%- else if eq .lsp.providers.python "jedi" %>"jedi-language-server"<%- else %>"pyright"<%- end %>, "ruff"]
-<%- end %>
-<%- if and .languages.rescript .lsp.servers.rescript %>
-[[language]]
-name = "rescript"
-roots = ["rescript.json", "bsconfig.json", ".git"]
-file-types = ["res", "resi"]
-comment-token = "//"
-language-servers = ["rescript-language-server"]
 <%- end %>
 <%- if and .languages.ruby .lsp.servers.ruby %>
 [[language]]

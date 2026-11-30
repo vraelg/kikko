@@ -405,11 +405,11 @@ let
     # 1. Language & Host-shared scripting quartet invariants (Lua, Fennel, Janet, Perl)
     langKeyCount = {
       expr     = builtins.length vmLib.allLanguageKeys;
-      expected = 51;
+      expected = 50;
     };
     lspKeyCount = {
       expr     = builtins.length vmLib.allLspServerKeys;
-      expected = 50;
+      expected = 49;
     };
     haxeInLspServerKeys = {
       expr     = builtins.elem "haxe" vmLib.allLspServerKeys;
@@ -1501,7 +1501,7 @@ let
             "dream" "mojolicious" "laravel" "django" "fastapi" "rails"
             "axum" "actix-web" "play" "zio-http" "vapor"
           ];
-          newLangKeys = [ "carp" "clojuredart" "html" "jank" "jolt" "letgo" "php" "rescript" ];
+          newLangKeys = [ "carp" "clojuredart" "html" "jank" "jolt" "letgo" "php" ];
         in
         {
           newLanguagesAndLspsRegisteredAndDefaultFalse =
@@ -1510,7 +1510,9 @@ let
               && builtins.elem k vmLib.allLspServerKeys
               && vmLib.defaultVmDict.languages.${k} == false
               && guests.sandbox.languages.${k} == false
-            ) newLangKeys;
+            ) newLangKeys
+            && !(builtins.elem "rescript" vmLib.allLanguageKeys)
+            && !(builtins.elem "rescript" vmLib.allLspServerKeys);
 
           domainsSchemaDefaultFalseAndSandboxParity =
             vmLib.defaultVmDict.domains == vmLib.mkAllFalseDomains
@@ -1520,7 +1522,7 @@ let
 
           strictHostIsolationMaintained =
             lib.all (pkg: !(builtins.elem pkg hostSystemPkgNames)) [
-              "carp" "clojuredart" "jank" "jolt" "let-go" "rescript"
+              "carp" "clojuredart" "jank" "jolt" "let-go"
               "metasploit" "ghidra" "burpsuite" "sqlmap" "nuclei"
               "tailscale" "syncthing" "localsend" "filen-desktop"
               "ollama" "llama-cpp" "obs-studio" "kdenlive" "kikko-webdev-templates"
@@ -1546,12 +1548,9 @@ let
             webdevSpec.domains.webdev
             && webdevSpec.languages.html
             && webdevSpec.languages.php
-            && webdevSpec.languages.rescript
             && builtins.elem "kikko-webdev-templates" webdevPkgs
             && builtins.elem "php84" webdevPkgs
             && builtins.elem "composer" webdevPkgs
-            && builtins.elem "rescript" webdevPkgs
-            && builtins.elem "rescript-language-server" webdevPkgs
             && builtins.elem "tailwindcss-language-server" webdevPkgs
             && builtins.elem "/share/kikko" webdevCfg.environment.pathsToLink
             && webdevCfg.environment.sessionVariables.KIKKO_WEBDEV_TEMPLATES == "/usr/share/kikko/templates/webdev"
@@ -3578,8 +3577,8 @@ let
           diffHG     = recDefault.diffs.hostToGuest;
           matrixPkgs = vmLib.kernels.mkKernelMatrixPackages mockPkgs;
 
-          # 2. Pure Voidvault zero-VM minimal Host + Whonix machine-id + pwquality + airgap firmware
-          voidvaultVars = kikkoVars // {
+          # 2. Pure minimal zero-VM Host + Whonix machine-id (Stage-1 + Stage-2) + pwquality + airgap firmware
+          minimalVars = kikkoVars // {
             airgap        = true;
             enableWifi    = false;
             machineId     = "whonix";
@@ -3602,14 +3601,14 @@ let
               };
             };
           };
-          voidvaultHost = import ../modules/host {
+          minimalHost = import ../modules/host {
             config    = evalConfig;
             pkgs      = mockPkgs;
             inherit lib;
-            kikkoVars = voidvaultVars;
+            kikkoVars = minimalVars;
             hjem      = mockHjem;
           };
-          voidvaultPkgNames = map (p: p.pname or p.name) voidvaultHost.environment.systemPackages;
+          minimalPkgNames = map (p: p.pname or p.name) minimalHost.environment.systemPackages;
 
           # 3. Portable removable-media mode + cpuVendor = "auto" + Nvidia Open PRIME + balanced kernel + XWayland off
           portableVars = kikkoVars // {
@@ -3707,12 +3706,26 @@ let
             };
           });
           emptyFleetPreset = vmLib.normalizeFleet {
-            vmsInput   = vmLib.hostPresets.voidvault.vms;
+            vmsInput   = vmLib.hostPresets.minimal.vms;
             allowEmpty = true;
           };
           oneVmPreset = vmLib.normalizeFleet {
-            vmsInput = vmLib.hostPresets.voidvaultVm.vms;
+            vmsInput = vmLib.hostPresets.hypervisor.vms;
           };
+
+          # 6. Source-only binary policy (`system.allowPrebuiltBinaries = false`)
+          sourceOnlyGuestMod = import ../modules/guest {
+            config      = evalConfig;
+            pkgs        = mockPkgs;
+            inherit lib;
+            modulesPath = "/mock-nixpkgs/nixos/modules";
+            kikkoVars   = kikkoVars // { allowPrebuiltBinaries = false; };
+            hjem        = mockHjem;
+          };
+          sourceOnlySandbox = sourceOnlyGuestMod.kikko.guest.mkGuestVmProfile (builtins.head normalizedDefaultFleet);
+          sourceOnlySandboxPkgs = map (p: p.pname or p.name) sourceOnlySandbox.guestConfig.environment.systemPackages;
+          okSourceOnlyErrs = vmLib.validateStorageAndAuthConfig (kikkoVars // { allowPrebuiltBinaries = false; });
+          badSourceOnlyErrs = vmLib.validateStorageAndAuthConfig (kikkoVars // { allowPrebuiltBinaries = "no"; });
         in
         {
           epic2KernelAdvisorMatrixAndDiffs =
@@ -3727,31 +3740,40 @@ let
             && builtins.pathExists ../resources/bin/kikko-kernel.janet
             && builtins.pathExists ../resources/bin/kikko-sync-bundle.janet;
 
-          voidvaultMinimalPresetsPwqualityAirgapFirmwareAndMachineId =
-            emptyFleetPreset == []
+          minimalHostPresetsPwqualityAirgapFirmwareAndMachineId =
+            (vmLib.hostPresets ? minimal)
+            && (vmLib.hostPresets ? hypervisor)
+            && !(vmLib.hostPresets ? voidvault)
+            && !(vmLib.hostPresets ? voidvaultVm)
+            && emptyFleetPreset == []
             && builtins.length oneVmPreset == 1
-            && voidvaultHost.programs.hyprland.enable == false
-            && voidvaultHost.services.pipewire.enable == false
-            && voidvaultHost.services.seatd.enable == false
-            && voidvaultHost.programs.fish.enable == false
-            && voidvaultHost.hardware.graphics.enable == false
-            && voidvaultHost.hardware.enableAllFirmware == false
-            && voidvaultHost.hardware.enableRedistributableFirmware == false
-            && voidvaultHost.hardware.wirelessRegulatoryDatabase == false
-            && voidvaultHost.hardware.firmware.condition == true
-            && !(builtins.elem "hyprland" voidvaultPkgNames)
-            && !(builtins.elem "qemu_kvm" voidvaultPkgNames)
-            && !(builtins.elem "fish" voidvaultPkgNames)
-            && builtins.elem "vim" voidvaultPkgNames
-            && builtins.elem "libpwquality" voidvaultPkgNames
-            && !(builtins.elem "seat" voidvaultHost.users.users.admin.extraGroups)
-            && !(hasSubstr ":fzf \"\"" voidvaultHost.environment.etc."kikko/ctl.jdn".text)
-            && !(hasSubstr ":dnscryptProxy \"\"" voidvaultHost.environment.etc."kikko/ctl.jdn".text)
-            && voidvaultHost.security.pam.services.passwd.rules.password.pwquality.condition == true
-            && builtins.elem "minlen=16" voidvaultHost.security.pam.services.passwd.rules.password.pwquality.content.args
-            && builtins.elem "minclass=4" voidvaultHost.security.pam.services.passwd.rules.password.pwquality.content.args
-            && hasSubstr "minlen = 16" voidvaultHost.environment.etc."security/pwquality.conf".text
-            && voidvaultHost.environment.etc."machine-id".text == "b08dfa6083e7567a1921a715000001fb\n"
+            && minimalHost.programs.hyprland.enable == false
+            && minimalHost.services.pipewire.enable == false
+            && minimalHost.services.seatd.enable == false
+            && minimalHost.programs.fish.enable == false
+            && minimalHost.hardware.graphics.enable == false
+            && minimalHost.hardware.enableAllFirmware == false
+            && minimalHost.hardware.enableRedistributableFirmware == false
+            && minimalHost.hardware.wirelessRegulatoryDatabase == false
+            && minimalHost.hardware.firmware.condition == true
+            && !(builtins.elem "hyprland" minimalPkgNames)
+            && !(builtins.elem "qemu_kvm" minimalPkgNames)
+            && !(builtins.elem "fish" minimalPkgNames)
+            && builtins.elem "vim" minimalPkgNames
+            && builtins.elem "libpwquality" minimalPkgNames
+            && !(builtins.elem "seat" minimalHost.users.users.admin.extraGroups)
+            && !(hasSubstr ":fzf \"\"" minimalHost.environment.etc."kikko/ctl.jdn".text)
+            && !(hasSubstr ":dnscryptProxy \"\"" minimalHost.environment.etc."kikko/ctl.jdn".text)
+            && minimalHost.security.pam.services.passwd.rules.password.pwquality.condition == true
+            && builtins.elem "minlen=16" minimalHost.security.pam.services.passwd.rules.password.pwquality.content.args
+            && builtins.elem "minclass=4" minimalHost.security.pam.services.passwd.rules.password.pwquality.content.args
+            && hasSubstr "minlen = 16" minimalHost.environment.etc."security/pwquality.conf".text
+            && minimalHost.environment.etc."machine-id".text == "b08dfa6083e7567a1921a715000001fb\n"
+            && minimalHost.boot.initrd.systemd.contents."/etc/machine-id".text == "b08dfa6083e7567a1921a715000001fb\n"
+            && minimalHost.system.activationScripts.kikkoMachineIdRecovery.condition == false
+            && portableHost.boot.initrd.systemd.contents == {}
+            && portableHost.system.activationScripts.kikkoMachineIdRecovery.condition == true
+            && hasSubstr "systemd-machine-id-setup" portableHost.system.activationScripts.kikkoMachineIdRecovery.content.text
             && builtins.length badMachineIdZeroErrs > 0
             && builtins.length badPwqMinlenErrs > 0;
 
@@ -3787,12 +3809,21 @@ let
             && hasSubstr "nixos-facter" installSh;
 
           guestInitrdSystemdEnabled = guestInitrdSystemdOn;
+
+          sourceOnlyPrebuiltBinaryPolicy =
+            okSourceOnlyErrs == []
+            && builtins.length badSourceOnlyErrs > 0
+            && !(builtins.elem "ante" sourceOnlySandboxPkgs)
+            && builtins.elem "herdr" sourceOnlySandboxPkgs
+            && builtins.elem "kwt" sourceOnlySandboxPkgs
+            && sourceOnlySandbox.guestConfig.environment.sessionVariables.AI_AGENT == "herdr";
         };
       expected = {
-        epic2KernelAdvisorMatrixAndDiffs                           = true;
-        voidvaultMinimalPresetsPwqualityAirgapFirmwareAndMachineId = true;
-        portableAutoCpuNvidiaOpenAndBalancedKernel                 = true;
-        guestInitrdSystemdEnabled                                  = true;
+        epic2KernelAdvisorMatrixAndDiffs                      = true;
+        minimalHostPresetsPwqualityAirgapFirmwareAndMachineId = true;
+        portableAutoCpuNvidiaOpenAndBalancedKernel            = true;
+        guestInitrdSystemdEnabled                             = true;
+        sourceOnlyPrebuiltBinaryPolicy                        = true;
       };
     };
   };

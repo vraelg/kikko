@@ -77,6 +77,7 @@ let
       disableBluetooth      = mkReadOnlyOpt types.bool "Whether Bluetooth HCI/profile drivers are disabled.";
       enableWifi            = mkReadOnlyOpt types.bool "Whether Host Wi-Fi (`wpa_supplicant`, `iw`, wireless Kconfig/modules) is enabled.";
       airgap                = mkReadOnlyOpt types.bool "Whether the Host operates in permanently air-gapped mode (loopback-only nftables output, no dhcpcd/chrony/dnscrypt/Wi-Fi, `nix.settings.substitute = false`).";
+      allowPrebuiltBinaries = mkReadOnlyOpt types.bool "Whether prebuilt release overlay binaries (`ante`, `kwt`, `comview`, `clj-pulse`, `zigdoc`, `let-go`) are allowed (`false` builds all open-source tools from source and omits closed-source `ante`).";
       enableClassicIfnames  = mkReadOnlyOpt types.bool "Whether classic `eth0`/`wlan0` interface names are used.";
       enableNftIncludes     = mkReadOnlyOpt types.bool "Whether dynamic `/etc/nftables/includes/*` globs are enabled.";
       strictOvercommit      = mkReadOnlyOpt types.bool "Whether `vm.overcommit_memory = 2` is enforced.";
@@ -187,7 +188,7 @@ in
       commonPackages = mkReadOnlyOpt (types.listOf types.package)
         "Shared Host/Guest CLI & scripting quartet packages resolved against Host `pkgs`.";
       minimalHostPackages = mkReadOnlyOpt (types.listOf types.package)
-        "Stripped-down Voidvault-minimal Host CLI package set active when `host.minimal = true`.";
+        "Stripped-down minimal Host CLI package set active when `host.minimal = true`.";
       hostFhsBinFarm = mkReadOnlyOpt types.package
         "Immutable `/bin` and `/usr/bin` symlink farm derivation synced onto the FUSE-free Host.";
       commonMonochromeCliEnv = mkReadOnlyOpt (types.attrsOf types.str)

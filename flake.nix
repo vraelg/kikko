@@ -163,10 +163,6 @@
       url = "https://github.com/nooga/let-go/releases/download/v1.13.0/let-go_1.13.0_linux_amd64.tar.gz";
       flake = false;
     };
-    rescript-dist = {
-      url = "https://registry.npmjs.org/rescript/-/rescript-11.1.4.tgz";
-      flake = false;
-    };
   };
 
   outputs =
@@ -177,16 +173,24 @@
     , ...
     }:
     let
-      kikkoPackagesOverlay = import ./pkgs {
-        inherit inputs;
-        repoRoot = ./.;
-      };
+      mkKikkoOverlay = allowPrebuiltBinaries:
+        import ./pkgs {
+          inherit inputs allowPrebuiltBinaries;
+          repoRoot = ./.;
+        };
+      kikkoPackagesOverlay   = mkKikkoOverlay true;
+      kikkoSourceOnlyOverlay = mkKikkoOverlay false;
 
       lib = nixpkgs.lib;
       pkgs = import nixpkgs {
         system = "x86_64-linux";
         config.allowUnfree = true;
         overlays = [ kikkoPackagesOverlay ];
+      };
+      pkgsSourceOnly = import nixpkgs {
+        system = "x86_64-linux";
+        config.allowUnfree = true;
+        overlays = [ kikkoSourceOnlyOverlay ];
       };
       vmLib  = import ./lib { inherit lib pkgs; };
       guests = vmLib.guests;
@@ -306,6 +310,7 @@
             inetInterface         = "wlan0";
             enableWifi            = true;
             airgap                = false;
+            allowPrebuiltBinaries = true;
             sshPort               = 22;
             sshAutoStart          = false;
             sshPasswordAuth       = false;
@@ -479,36 +484,54 @@
 
       kikkoVars = mkKikkoVars baseEffectiveUserConfig;
 
-      mkWorkstation = extraVars: nixpkgs.lib.nixosSystem {
-        system = "x86_64-linux";
-        specialArgs = {
-          kikkoVars =
+      mkWorkstation = extraVars:
+        let
+          wsKikkoVars =
             if extraVars == {} then kikkoVars
             else mkKikkoVars (mergeUserConfig baseEffectiveUserConfig extraVars);
-          inherit hjem;
+          wsOverlay = mkKikkoOverlay (wsKikkoVars.allowPrebuiltBinaries or true);
+        in
+        nixpkgs.lib.nixosSystem {
+          system = "x86_64-linux";
+          specialArgs = {
+            kikkoVars = wsKikkoVars;
+            inherit hjem;
+          };
+          modules = [
+            { nixpkgs.overlays = [ wsOverlay ]; }
+            disko.nixosModules.disko
+            hjem.nixosModules.default
+            ./disko-config.nix
+            ./hardware-configuration.nix
+            ./configuration.nix
+          ];
         };
-        modules = [
-          { nixpkgs.overlays = [ kikkoPackagesOverlay ]; }
-          disko.nixosModules.disko
-          hjem.nixosModules.default
-          ./disko-config.nix
-          ./hardware-configuration.nix
-          ./configuration.nix
-        ];
-      };
 
       diskoPkg = disko.packages.x86_64-linux.disko;
+
+      effectiveOverlayPkgs =
+        if (kikkoVars.allowPrebuiltBinaries or true) then pkgs else pkgsSourceOnly;
+
+      collectOverlayFods = pkg:
+        ((pkg.passthru or {}).extraFodSrcs or [])
+        ++ lib.optional (pkg ? goModules) pkg.goModules
+        ++ lib.optional (pkg ? cargoDeps) pkg.cargoDeps;
 
       flakeInputStorePaths =
         (map (inp: inp.outPath) (
           builtins.filter (inp: builtins.isAttrs inp && (inp ? outPath))
-            (builtins.attrValues (removeAttrs inputs [ "self" ]))
+            (builtins.attrValues (removeAttrs inputs (
+              [ "self" ]
+              ++ lib.optionals (!(kikkoVars.allowPrebuiltBinaries or true)) [ "ante-dist" "kwt-dist" "let-go-dist" ]
+            )))
         ))
-        ++ ((pkgs.jank.passthru or {}).extraFodSrcs or [])
-        ++ ((pkgs.jolt.passthru or {}).extraFodSrcs or [])
-        ++ ((pkgs.clj-pulse.passthru or {}).extraFodSrcs or [])
-        ++ ((pkgs.comview.passthru or {}).extraFodSrcs or [])
-        ++ ((pkgs.zigdoc.passthru or {}).extraFodSrcs or []);
+        ++ collectOverlayFods effectiveOverlayPkgs.jank
+        ++ collectOverlayFods effectiveOverlayPkgs.jolt
+        ++ collectOverlayFods effectiveOverlayPkgs.kwt
+        ++ collectOverlayFods effectiveOverlayPkgs.clj-pulse
+        ++ collectOverlayFods effectiveOverlayPkgs.comview
+        ++ collectOverlayFods effectiveOverlayPkgs.zigdoc
+        ++ collectOverlayFods effectiveOverlayPkgs.let-go;
 
       installerRuntimePath = lib.makeBinPath (
         [
@@ -565,6 +588,24 @@
       kernelMatrixBundles = lib.mapAttrs' (
         name: drv: lib.nameValuePair "${name}-bundle" drv
       ) (vmLib.kernels.mkKernelMatrixBundles pkgs);
+
+      # Lazy top-level `packages.x86_64-linux.{*-source,source-overlay-bundle}` outputs
+      # sharing exact `.drvPath` hashes with `system.allowPrebuiltBinaries = false` workstations
+      # so CI / build hosts can compile once from audited source and publish to any Nix binary cache.
+      sourceOverlayPackages = {
+        kwt-source       = pkgsSourceOnly.kwt;
+        comview-source   = pkgsSourceOnly.comview;
+        clj-pulse-source = pkgsSourceOnly.clj-pulse;
+        zigdoc-source    = pkgsSourceOnly.zigdoc;
+        let-go-source    = pkgsSourceOnly.let-go;
+        source-overlay-bundle = pkgsSourceOnly.linkFarm "kikko-source-overlay-bundle" [
+          { name = "kwt";       path = pkgsSourceOnly.kwt; }
+          { name = "comview";   path = pkgsSourceOnly.comview; }
+          { name = "clj-pulse"; path = pkgsSourceOnly.clj-pulse; }
+          { name = "zigdoc";    path = pkgsSourceOnly.zigdoc; }
+          { name = "let-go";    path = pkgsSourceOnly.let-go; }
+        ];
+      };
 
       kikkoInstaller = pkgs.writeShellScriptBin "kikko-install" ''
         export PATH="${installerRuntimePath}:$PATH"
@@ -804,7 +845,10 @@
       lib.kernelRecommendation = vmLib.kernels.recommendForConfig kikkoVars;
       lib.mkWorkstation        = mkWorkstation;
 
-      overlays.default = kikkoPackagesOverlay;
+      overlays = {
+        default    = kikkoPackagesOverlay;
+        sourceOnly = kikkoSourceOnlyOverlay;
+      };
 
       packages = {
         x86_64-linux =
@@ -819,6 +863,7 @@
             dev-tools           = devToolingBySystem.x86_64-linux.devToolsPkg;
             verify-tools        = devToolingBySystem.x86_64-linux.verifyToolsPkg;
           }
+          // sourceOverlayPackages
           // kernelMatrixPackages
           // kernelMatrixBundles;
         aarch64-linux = {

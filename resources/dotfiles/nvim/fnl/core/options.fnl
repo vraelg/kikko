@@ -60,8 +60,6 @@
                :qml      "qml"
                :rc       "rc"
                :rc2      "rc"
-               :res      "rescript"
-               :resi     "rescript"
                :sc       "scala"
                :scm      "scheme"
                :sld      "scheme"

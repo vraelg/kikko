@@ -227,31 +227,71 @@ in
       };
     }).config.system.build.toplevel.drvPath;
 
-  voidvaultMinimalNoVms =
-    (flake.lib.mkWorkstation (
-      flake.lib.hostPresets.voidvault // {
-        system = {
-          grubPasswordHash = testGrubHash;
-          airgap           = true;
-          enableWifi       = false;
-          machineId        = "whonix";
-        };
-        pam = {
-          pwqualityEnable = true;
-          pwquality = {
-            minlen   = 16;
-            minclass = 3;
+  minimalHostNoVms =
+    let
+      ws = flake.lib.mkWorkstation (
+        flake.lib.hostPresets.minimal // {
+          system = {
+            grubPasswordHash = testGrubHash;
+            airgap           = true;
+            enableWifi       = false;
+            machineId        = "whonix";
           };
-        };
-      }
-    )).config.system.build.toplevel.drvPath;
+          pam = {
+            pwqualityEnable = true;
+            pwquality = {
+              minlen   = 16;
+              minclass = 3;
+            };
+          };
+        }
+      );
+      stage1Mid = ws.config.boot.initrd.systemd.contents."/etc/machine-id".text or "";
+      stage2Mid = ws.config.environment.etc."machine-id".text or "";
+    in
+    if stage1Mid != "b08dfa6083e7567a1921a715000001fb\n" || stage2Mid != "b08dfa6083e7567a1921a715000001fb\n" then
+      throw "Stage-1 / Stage-2 /etc/machine-id mismatch in minimalHostNoVms!"
+    else
+      ws.config.system.build.toplevel.drvPath;
 
-  voidvaultMinimalWithVm =
-    (flake.lib.mkWorkstation (
-      flake.lib.hostPresets.voidvaultVm // {
-        system.grubPasswordHash = testGrubHash;
-      }
-    )).config.system.build.toplevel.drvPath;
+  minimalHostHypervisor =
+    let
+      ws = flake.lib.mkWorkstation (
+        flake.lib.hostPresets.hypervisor // {
+          system.grubPasswordHash = testGrubHash;
+        }
+      );
+    in
+    ws.config.system.build.toplevel.drvPath;
+
+  sourceOnlyWorkstation =
+    let
+      ws = flake.lib.mkWorkstation {
+        system = {
+          grubPasswordHash      = testGrubHash;
+          allowPrebuiltBinaries = false;
+        };
+      };
+      defaultAnteHome = flake.nixosConfigurations.workstation.pkgs.ante.meta.homepage or "";
+      sourceAnteFails = !(builtins.tryEval ws.pkgs.ante.drvPath).success;
+      exactSourceCacheParity =
+        ws.pkgs.kwt.drvPath == flake.packages.x86_64-linux.kwt-source.drvPath
+        && ws.pkgs.comview.drvPath == flake.packages.x86_64-linux.comview-source.drvPath
+        && ws.pkgs.clj-pulse.drvPath == flake.packages.x86_64-linux.clj-pulse-source.drvPath
+        && ws.pkgs.zigdoc.drvPath == flake.packages.x86_64-linux.zigdoc-source.drvPath
+        && ws.pkgs.let-go.drvPath == flake.packages.x86_64-linux.let-go-source.drvPath;
+    in
+    if defaultAnteHome != "https://github.com/AntigmaLabs/ante" then
+      throw "Default workstation pkgs.ante did not resolve to AntigmaLabs/ante (got ${defaultAnteHome})!"
+    else if !sourceAnteFails then
+      throw "Expected pkgs.ante to fail closed under system.allowPrebuiltBinaries = false!"
+    else if !exactSourceCacheParity then
+      throw "Source-only overlay packages diverged from packages.x86_64-linux.*-source .drvPath!"
+    else
+      ws.config.system.build.toplevel.drvPath;
+
+  sourceOverlayBundle =
+    flake.packages.x86_64-linux.source-overlay-bundle.drvPath;
 
   portableAutoCpuNvidiaOpenBalanced =
     (flake.lib.mkWorkstation {

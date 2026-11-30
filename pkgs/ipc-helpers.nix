@@ -1,22 +1,22 @@
 # pkgs/ipc-helpers.nix
 # =============================================================================
-# Static-PIE musl C/Janet IPC Binaries, Zellij CLI, ReScript & Webdev Templates
+# Static-PIE musl C/Janet IPC Binaries, Zellij CLI & Webdev Templates
 # =============================================================================
 /**
   Constructs Kikko's static-PIE `musl` Host/Guest IPC & system CLI derivation
-  (`kikko-ipc-helpers`), `zellij-send-keys` multicall wrapper, `rescript` compiler,
-  and vendored `kikko-webdev-templates` bundle.
+  (`kikko-ipc-helpers`), `zellij-send-keys` multicall wrapper, and vendored
+  `kikko-webdev-templates` bundle.
 
   # Type
 
   ```nix
-  { inputs :: AttrSet, repoRoot :: Path } -> AttrSet -> AttrSet -> AttrSet
+  { repoRoot :: Path } -> AttrSet -> AttrSet -> AttrSet
   ```
 
   # Inputs
 
   `ctx`
-  : Flake inputs and repository root (`{ inputs, repoRoot }`).
+  : Repository root context (`{ repoRoot }`).
 
   `final`
   : Fixed-point `pkgs` overlay result.
@@ -24,11 +24,8 @@
   `prev`
   : Previous `pkgs` layer.
 */
-{ inputs, repoRoot }:
+{ repoRoot, ... }:
 final: prev:
-let
-  inherit (inputs) rescript-dist;
-in
 {
   # Static-PIE `musl` Host/Guest boundary IPC, Wayland `SCM_RIGHTS`, CTAPHID & System CLI:
   #   - Pure static-PIE `musl` C data-plane relays (`kikko-wayland-relay`,
@@ -301,46 +298,6 @@ in
     meta = {
       description = "Native Zellij 0.44+ cross-pane dispatch CLI and floating fzf target selector";
       mainProgram = "zellij-send-keys";
-    };
-  };
-
-  rescript = final.stdenv.mkDerivation {
-    pname = "rescript";
-    version = "11.1.4";
-    src = rescript-dist;
-    dontConfigure = true;
-    dontBuild = true;
-    nativeBuildInputs = [
-      final.autoPatchelfHook
-      final.makeBinaryWrapper
-    ];
-    buildInputs = [
-      final.stdenv.cc.cc.lib
-      final.zlib
-    ];
-    installPhase = ''
-      runHook preInstall
-      mkdir -p "$out/lib/node_modules/rescript" "$out/bin"
-      cp -r --no-preserve=mode . "$out/lib/node_modules/rescript/"
-      chmod -R +w "$out/lib/node_modules/rescript"
-      rm -rf \
-        "$out/lib/node_modules/rescript/darwin" \
-        "$out/lib/node_modules/rescript/darwinarm64" \
-        "$out/lib/node_modules/rescript/linuxarm64" \
-        "$out/lib/node_modules/rescript/win32"
-      if [ -d "$out/lib/node_modules/rescript/linux" ]; then
-        find "$out/lib/node_modules/rescript/linux" -type f -name '*.exe' -exec chmod 0755 {} +
-      fi
-      chmod 0755 "$out/lib/node_modules/rescript/rescript" "$out/lib/node_modules/rescript/bsc"
-      makeWrapper "${final.nodejs_22}/bin/node" "$out/bin/rescript" \
-        --add-flags "$out/lib/node_modules/rescript/rescript"
-      makeWrapper "${final.nodejs_22}/bin/node" "$out/bin/bsc" \
-        --add-flags "$out/lib/node_modules/rescript/bsc"
-      runHook postInstall
-    '';
-    meta = {
-      description = "Fastly typed functional language compiling to readable JavaScript (ReScript compiler)";
-      mainProgram = "rescript";
     };
   };
 

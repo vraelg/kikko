@@ -105,7 +105,7 @@ let
     "pev" "pgcli" "php" "php84" "phpactor" "phpstan" "picocom" "picotool" "pinentry-tty" "pinta" "pipewire" "pixman" "pkg-config" "platformio-core" "playerctl" "playwright-test" "pnpm" "polyml"
     "poppler-utils" "postgresql" "postgresql_17" "powertop" "prek" "prettier" "probe-rs-tools" "procps" "procs" "prometheus" "prometheus-alertmanager" "prometheus-blackbox-exporter" "prose" "proxychains-ng" "psmisc" "pulseaudio" "pulseview" "pv" "pwgen"
     "pwru" "pyrefly" "pyright" "python3" "qbe" "qemu" "qemu_kvm" "qemu-user" "qpdf"
-    "quickshell" "radare2" "rakudo" "raylib" "rcodesign" "re2" "readline" "readpe" "rebar3" "rescript" "rescript-language-server" "responder"
+    "quickshell" "radare2" "rakudo" "raylib" "rcodesign" "re2" "readline" "readpe" "rebar3" "responder"
     "ripgrep" "rizin" "rlwrap" "roslyn-ls" "roswell" "rsync" "rtl-sdr" "rubocop" "ruby" "ruby-lsp" "ruff" "rust-analyzer" "rust-docs" "rustc" "rustfmt" "rustscan" "rutabaga_gfx"
     "sarasa-gothic" "satty" "sbcl" "sbctl" "sbt" "scala" "scala-cli"
     "scalafmt" "sccache" "scdoc" "scheherazade-new" "scooter" "sd" "sdl3" "seatd" "serve-d" "shaderc" "shadow-cljs"

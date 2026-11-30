@@ -413,7 +413,7 @@ rec {
   };
 
   /**
-    Additive full-stack web and scripting mixin (`html`, `javascript`, `rescript`, `php`, `python`, `go`, `ruby`, `clojurescript`, `elm`, `gleam`).
+    Additive full-stack web and scripting mixin (`html`, `javascript`, `php`, `python`, `go`, `ruby`, `clojurescript`, `elm`, `gleam`).
 
     # Type
 
@@ -423,7 +423,7 @@ rec {
   */
   web = {
     languages = enableLangs [
-      "html" "javascript" "rescript" "php" "python" "go" "ruby" "clojurescript" "elm" "gleam"
+      "html" "javascript" "php" "python" "go" "ruby" "clojurescript" "elm" "gleam"
     ];
   };
 
@@ -478,7 +478,7 @@ rec {
   enterprise = combineDicts {} [ jvm dotnet apple ];
 
   /**
-    Additive typed functional and BEAM language mixin (`haskell`, `ocaml`, `reason`, `rescript`, `sml`, `elm`, `gleam`, `elixir`, `erlang`).
+    Additive typed functional and BEAM language mixin (`haskell`, `ocaml`, `reason`, `sml`, `elm`, `gleam`, `elixir`, `erlang`).
 
     # Type
 
@@ -487,7 +487,7 @@ rec {
     ```
   */
   functional = {
-    languages = enableLangs [ "haskell" "ocaml" "reason" "rescript" "sml" "elm" "gleam" "elixir" "erlang" ];
+    languages = enableLangs [ "haskell" "ocaml" "reason" "sml" "elm" "gleam" "elixir" "erlang" ];
   };
 
   /**
@@ -683,7 +683,7 @@ rec {
   ];
 
   /**
-    Enables all 51 supported programming language toolchains inside a Guest VM.
+    Enables all 50 supported programming language toolchains inside a Guest VM.
 
     # Type
 
@@ -867,7 +867,7 @@ rec {
     {
       domains.webdev = true;
       languages = enableLangs [
-        "html" "javascript" "rescript" "php" "python" "go" "ruby" "rust"
+        "html" "javascript" "php" "python" "go" "ruby" "rust"
         "elixir" "gleam" "csharp" "fsharp" "dart" "java" "scala" "ocaml"
         "lua" "perl" "julia" "swift"
       ];
@@ -1060,7 +1060,7 @@ rec {
   };
 
   /**
-    Maximalist mixin combining `allLanguages` (51 languages), `allDomains` (15 domain stacks), `windowsDev`, `crossLinux`, and mediated `audio`.
+    Maximalist mixin combining `allLanguages` (50 languages), `allDomains` (15 domain stacks), `windowsDev`, `crossLinux`, and mediated `audio`.
 
     # Type
 

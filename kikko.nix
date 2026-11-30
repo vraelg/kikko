@@ -255,6 +255,7 @@ in
     inetInterface        = "wlan0";            # Primary network interface for nftables
     enableWifi           = true;               # Set `false` on wired-only Hosts (strips `wpa_supplicant`, `iw`, Wi-Fi Kconfig & kernel modules)
     airgap               = false;              # Set `true` for permanently air-gapped Hosts (implies `enableWifi = false`, disables dhcpcd/chrony/dnscrypt, loopback-only nftables output)
+    allowPrebuiltBinaries = true;              # Set `false` to compile all open-source overlay tools (`kwt`, `comview`, `clj-pulse`, `zigdoc`, `let-go`) from source and omit closed-source `ante`
     sshPort              = 22;
     sshAutoStart         = false;              # Default-closed airlock; open full SSH+SFTP (`kikko-ssh up`), strict SFTP-only dropbox (`kikko-sftp up`), or via `kikko-ctl`
     sshPasswordAuth      = false;
@@ -346,8 +347,8 @@ in
   };
 
   # 3. Host Hypervisor Customization (Minimal Hyprland Desktop, Zero Host GUI Bloat)
-  #    For a stripped-down Voidvault-style headless deployment, set `minimal = true`
-  #    (or append `// vmLib.hostPresets.voidvault` / `// vmLib.hostPresets.voidvaultVm` to this file).
+  #    For a stripped-down headless/TTY-only deployment, set `minimal = true`
+  #    (or append `// vmLib.hostPresets.minimal` / `// vmLib.hostPresets.hypervisor` to this file).
   host = vmLib.defineHost {
     kernel            = "hardened-lts"; # "hardened-lts" (strict default) | "balanced" (KSPP + ftrace/kprobes/webcams) | "6.18" (stock cache.nixos.org LTS)
     minimal           = false;          # `true` omits Hyprland, XWayland, PipeWire, seatd, Qt6/QuickShell, fcitx5, extra shells, and desktop UX (also permits `vms = {}`)

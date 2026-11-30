@@ -1,10 +1,10 @@
 # modules/guest/toolchains.nix
 # =============================================================================
-# Kikko Guest 51-Language Toolchains, 50 LSPs, 15 Domains & Cross Sysroots
+# Kikko Guest 50-Language Toolchains, 49 LSPs, 15 Domains & Cross Sysroots
 # =============================================================================
 /**
   Synthesizes Kikko's strictly Guest-isolated polyglot software stacks across
-  51 programming languages (`languages.*`), 50 LSP servers (`lsp.servers.*`),
+  50 programming languages (`languages.*`), 49 LSP servers (`lsp.servers.*`),
   15 domain stacks (`domains.*`), and 11 cross-compilation sysroot targets
   (`cross.*`), using `tryEval`-safe attribute probing (`hasPkg`) so Nixpkgs
   deprecation/rename `throw` aliases never break fleet evaluation.
@@ -209,41 +209,45 @@ let
           (optPkg pkgs "python3")
           ++ lib.concatMap (a: optPkg (pkgs.python3Packages or {}) a) pythonLibAttrs;
 
+      allowPrebuiltBinaries = kikkoVars.allowPrebuiltBinaries or true;
+
       guestDevPackages =
-        lib.optionals (!isAppVm) (with pkgs; [
-          ante
-          blas
-          glib
-          gmp
-          herdr
-          icu
-          kwt
-          lapack
-          libev
-          libevent
-          libffi
-          libgit2
-          libmpc
-          libuv
-          libxml2
-          libxslt
-          libyaml
-          linuxHeaders
-          mise
-          mpfr
-          neovim
-          oniguruma
-          patchelf
-          pcre2
-          pkg-config
-          readline
-          sqlite
-          tinymist
-          tree-sitter
-          typst
-          usage
-          zlib
-        ])
+        lib.optionals (!isAppVm) (
+          lib.optional allowPrebuiltBinaries pkgs.ante
+          ++ (with pkgs; [
+            blas
+            glib
+            gmp
+            herdr
+            icu
+            kwt
+            lapack
+            libev
+            libevent
+            libffi
+            libgit2
+            libmpc
+            libuv
+            libxml2
+            libxslt
+            libyaml
+            linuxHeaders
+            mise
+            mpfr
+            neovim
+            oniguruma
+            patchelf
+            pcre2
+            pkg-config
+            readline
+            sqlite
+            tinymist
+            tree-sitter
+            typst
+            usage
+            zlib
+          ])
+        )
         ++ lib.optionals (!isAppVm && enableHelix) (
           [
             pkgs.helix-steel
@@ -323,7 +327,7 @@ let
         ])
         ++ lib.optionals languages.haxe (
           (with pkgs; [ hashlink haxe neko ])
-          ++ lib.optional (!(languages.javascript || languages.clojurescript || languages.fsharp || languages.rescript)) pkgs.nodejs_22
+          ++ lib.optional (!(languages.javascript || languages.clojurescript || languages.fsharp)) pkgs.nodejs_22
         )
         ++ lib.optionals languages.html (
           optPkg pkgs "superhtml"
@@ -384,7 +388,7 @@ let
         )
         ++ lib.optionals languages.jank [ pkgs.jank ]
         ++ lib.optionals (languages.java || languages.clojuredart || (languages.scala && !languages.mandrel)) [ pkgs.jdk25 ]
-        ++ lib.optionals (languages.javascript || languages.clojurescript || languages.fsharp || languages.rescript) (with pkgs; [
+        ++ lib.optionals (languages.javascript || languages.clojurescript || languages.fsharp) (with pkgs; [
           biome corepack_22 nodejs_22 pnpm typescript yarn
         ])
         ++ lib.optionals languages.jolt [
@@ -420,7 +424,6 @@ let
           ++ optPkg pkgs.php84Packages "psalm"
         )
         ++ lib.optionals languages.reason [ pkgs.ocamlPackages.reason ]
-        ++ lib.optionals languages.rescript [ pkgs.rescript ]
         ++ guestPythonEnv
         ++ lib.optionals languages.python [ pkgs.uv ]
         ++ lib.optionals languages.ruby (with pkgs; [
@@ -472,8 +475,7 @@ let
       jsFamilyLspEnabled =
         (languages.javascript       && lsp.servers.javascript)
         || (languages.clojurescript && lsp.servers.clojurescript)
-        || (languages.fsharp        && lsp.servers.fsharp)
-        || (languages.rescript      && lsp.servers.rescript);
+        || (languages.fsharp        && lsp.servers.fsharp);
 
       cFamilyNeedsCcls =
         (languages.c && lsp.servers.c && lspProviders.c == "ccls")
@@ -609,7 +611,6 @@ let
                 [ pkgs.pyright ])
              ++ [ pkgs.ruff ]
            )
-        ++ lib.optionals (lsp.enable && languages.rescript   && lsp.servers.rescript)   (optPkg pkgs "rescript-language-server")
         ++ lib.optionals (lsp.enable && languages.ruby       && lsp.servers.ruby) (
              if lspProviders.ruby == "solargraph" then
                optPkg pkgs "solargraph"

@@ -267,27 +267,27 @@ baseVmLib // {
   presets = presetSet;
 
   /**
-    Top-level Host + Fleet profile presets for Voidvault-style headless/minimal
-    deployments (`voidvault`: pure hardened NixOS base with zero VMs/desktop;
-    `voidvaultVm`: minimal headless hypervisor Host paired with one Sandbox VM).
+    Top-level Host + Fleet profile presets for headless/minimal deployments
+    (`minimal`: pure hardened TTY-only NixOS Host with zero desktop and zero VMs;
+    `hypervisor`: minimal headless hypervisor Host paired with one Sandbox VM).
 
     # Type
 
     ```nix
-    hostPresets :: { voidvault :: AttrSet, voidvaultVm :: AttrSet }
+    hostPresets :: { minimal :: AttrSet, hypervisor :: AttrSet }
     ```
 
     # Examples
 
     ```nix
     # Inside kikko.nix:
-    { ... } // vmLib.hostPresets.voidvault
-    # Or with a single Sandbox VM:
-    { ... } // vmLib.hostPresets.voidvaultVm
+    { ... } // vmLib.hostPresets.minimal
+    # Or minimal CLI-only hypervisor Host with a single Sandbox VM:
+    { ... } // vmLib.hostPresets.hypervisor
     ```
   */
   hostPresets = {
-    voidvault = {
+    minimal = {
       host = engine.defineHost {
         minimal = true;
       };
@@ -298,7 +298,7 @@ baseVmLib // {
       appVms = {};
       vms    = {};
     };
-    voidvaultVm = {
+    hypervisor = {
       host = engine.defineHost {
         minimal = true;
       };

@@ -10,13 +10,13 @@
   # Type
 
   ```nix
-  { inputs :: AttrSet } -> AttrSet -> AttrSet -> AttrSet
+  { inputs :: AttrSet, allowPrebuiltBinaries ? Bool } -> AttrSet -> AttrSet -> AttrSet
   ```
 
   # Inputs
 
   `ctx`
-  : Flake inputs record (`{ inputs }`).
+  : Flake inputs record and optional prebuilt-binary policy (`{ inputs, allowPrebuiltBinaries ? true }`).
 
   `final`
   : Fixed-point `pkgs` overlay result.
@@ -24,7 +24,7 @@
   `prev`
   : Previous `pkgs` layer.
 */
-{ inputs }:
+{ inputs, allowPrebuiltBinaries ? true }:
 final: prev:
 let
   inherit (inputs)
@@ -228,7 +228,10 @@ let
 in
 {
   ante =
-    if hasPkg prev "ante" then prev.ante
+    if (hasPkg prev "ante") && ((prev.ante.meta.homepage or "") == "https://github.com/AntigmaLabs/ante") then
+      prev.ante
+    else if !allowPrebuiltBinaries then
+      throw "pkgs.ante is distributed by AntigmaLabs as a closed-source binary preview without public CLI source (BINARY-TERMS.md). Set system.allowPrebuiltBinaries = true to enable prebuilt binaries, or rely on source-built `herdr` and `kwt`."
     else final.stdenv.mkDerivation {
       pname = "ante";
       version = "0.3.5";
@@ -241,8 +244,10 @@ in
         install -Dm0755 "$(find . -maxdepth 2 -type f -name ante | head -n 1)" "$out/bin/ante"
         runHook postInstall
       '';
+      passthru.isPrebuiltBinary = true;
       meta = {
         description = "Ante multi-agent terminal coding harness";
+        homepage = "https://github.com/AntigmaLabs/ante";
         mainProgram = "ante";
         platforms = [ "x86_64-linux" ];
       };
@@ -258,10 +263,22 @@ in
     };
 
   kwt =
+    let
+      kwtVersion = "0.7.0";
+      kwtSrc = final.fetchFromGitHub {
+        owner = "kenn-io";
+        repo  = "kwt";
+        tag   = "v${kwtVersion}";
+        hash  = "sha256-gE5ATuWg5HUmI4OdRy9aWuCNJ880a7h3QtY1HZNfGI8=";
+      };
+      buildGo127 = final.buildGoModule.override {
+        go = if hasPkg final "go_1_27" then final.go_1_27 else final.go;
+      };
+    in
     if hasPkg prev "kwt" then prev.kwt
-    else final.stdenv.mkDerivation {
+    else if allowPrebuiltBinaries then final.stdenv.mkDerivation {
       pname = "kwt";
-      version = "0.7.0";
+      version = kwtVersion;
       src = kwt-dist;
       sourceRoot = ".";
       dontConfigure = true;
@@ -272,10 +289,34 @@ in
         install -Dm0755 "$(find . -maxdepth 2 -type f -name kwt | head -n 1)" "$out/bin/kwt"
         runHook postInstall
       '';
+      passthru.isPrebuiltBinary = true;
       meta = {
         description = "Git worktree manager CLI for parallel agent branches";
+        homepage = "https://github.com/kenn-io/kwt";
         mainProgram = "kwt";
         platforms = [ "x86_64-linux" ];
+      };
+    }
+    else buildGo127 {
+      pname = "kwt";
+      version = kwtVersion;
+      src = kwtSrc;
+      vendorHash = "sha256-pgAgvBqV0wXq51mQSO5FNgigRsX+s27CMOS+GHA2ypc=";
+      subPackages = [ "cmd/kwt" ];
+      ldflags = [
+        "-s" "-w"
+        "-X" "go.kenn.io/kwt/internal/cmd.version=v${kwtVersion}"
+      ];
+      doCheck = false;
+      passthru = {
+        isPrebuiltBinary = false;
+        extraFodSrcs = [ kwtSrc ];
+      };
+      meta = {
+        description = "Git worktree manager CLI for parallel agent branches";
+        homepage = "https://github.com/kenn-io/kwt";
+        mainProgram = "kwt";
+        platforms = final.lib.platforms.linux;
       };
     };
 

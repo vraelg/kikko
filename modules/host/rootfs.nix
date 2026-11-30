@@ -959,7 +959,7 @@ let
   commonPackages = mkCommonPackages pkgs;
 
   /**
-    Stripped-down Voidvault-minimal Host CLI package set active when `host.minimal = true`
+    Stripped-down minimal Host CLI package set active when `host.minimal = true`
     (omits extra shells, modern CLI UX wrappers, and desktop utilities while preserving
     standalone Vim, core POSIX/crypto/storage/network/airlock tooling, and Janet).
 

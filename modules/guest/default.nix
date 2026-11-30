@@ -667,7 +667,7 @@ EOF
           NPM_CONFIG_CACHE = "$HOME/.cache/npm";
           EDITOR = if isAppVm then "vim" else "nvim";
           VISUAL = if isAppVm then "vim" else "nvim";
-          AI_AGENT = "ante";
+          AI_AGENT = if (kikkoVars.allowPrebuiltBinaries or true) then "ante" else "herdr";
           ANTE_HOME = "$HOME/.config/ante";
           XKB_DEFAULT_LAYOUT = kikkoVars.xkbLayout or "us";
           XKB_DEFAULT_VARIANT = kikkoVars.xkbVariant or "";

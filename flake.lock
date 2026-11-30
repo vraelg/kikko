@@ -593,19 +593,6 @@
         "type": "github"
       }
     },
-    "rescript-dist": {
-      "flake": false,
-      "locked": {
-        "lastModified": 499162500,
-        "narHash": "sha256-KALApz5Ry0H1jrlU67g/EXy7L1szEqNV/5WRlCwzFRE=",
-        "type": "tarball",
-        "url": "https://registry.npmjs.org/rescript/-/rescript-11.1.4.tgz"
-      },
-      "original": {
-        "type": "tarball",
-        "url": "https://registry.npmjs.org/rescript/-/rescript-11.1.4.tgz"
-      }
-    },
     "root": {
       "inputs": {
         "ante-dist": "ante-dist",
@@ -645,7 +632,6 @@
         "let-go-src": "let-go-src",
         "nixpkgs": "nixpkgs",
         "nrepl-janet-src": "nrepl-janet-src",
-        "rescript-dist": "rescript-dist",
         "smart-splits-backend-tmux": "smart-splits-backend-tmux",
         "smart-splits-backend-zellij-lua": "smart-splits-backend-zellij-lua",
         "steel-src": "steel-src"

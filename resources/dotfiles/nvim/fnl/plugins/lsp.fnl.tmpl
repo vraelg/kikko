@@ -430,7 +430,7 @@
 (setup-server :jdtls {:cmd ["jdtls"] :filetypes ["java"]})
 <%- end %>
 
-<%- if or (and .languages.javascript .lsp.servers.javascript) (and .languages.clojurescript .lsp.servers.clojurescript) (and .languages.fsharp .lsp.servers.fsharp) (and .languages.rescript .lsp.servers.rescript) %>
+<%- if or (and .languages.javascript .lsp.servers.javascript) (and .languages.clojurescript .lsp.servers.clojurescript) (and .languages.fsharp .lsp.servers.fsharp) %>
 <%- if eq .lsp.providers.javascript "vtsls" %>
 ;; 12. JavaScript / TypeScript (vtsls + Biome)
 (setup-server :vtsls
@@ -551,14 +551,6 @@
 (setup-server :pyright {})
 <%- end %>
 (setup-server :ruff {})
-<%- end %>
-
-<%- if and .languages.rescript .lsp.servers.rescript %>
-;; ReScript (rescript-language-server)
-(setup-server :rescriptls
-  {:cmd ["rescript-language-server" "--stdio"]
-   :filetypes ["rescript"]
-   :root_markers ["rescript.json" "bsconfig.json" ".git"]})
 <%- end %>
 
 <%- if and .languages.ruby .lsp.servers.ruby %>

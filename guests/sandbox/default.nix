@@ -105,7 +105,6 @@ vmLib.mkVm {
       php           = false; # PHP 8.4 (php84, composer, phpstan, psalm, php-cs-fixer; LSP: phpactor | intelephense)
       python        = true;  # Python 3 (python3, pip, virtualenv, uv; LSP: pyright | basedpyright | ty | pyrefly | zuban | pylsp | jedi + ruff)
       reason        = false; # ReasonML (reason, refmt, rtop; automatically pulls in OCaml/Dune)
-      rescript      = false; # ReScript (rescript, rescript-language-server, nodejs_22)
       ruby          = false; # Ruby (ruby, bundler, rubocop, rake, gem; LSP: ruby-lsp | solargraph)
       rust          = true;  # Rust (rustc, cargo, rustfmt, clippy)
       sbcl          = false; # Common Lisp (sbcl, roswell)
@@ -186,7 +185,6 @@ vmLib.mkVm {
         php           = true;
         python        = true;
         reason        = true;
-        rescript      = true;
         ruby          = true;
         rust          = true;
         sbcl          = true;

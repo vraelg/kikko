@@ -9,13 +9,13 @@
   # Type
 
   ```nix
-  { inputs :: AttrSet } -> AttrSet -> AttrSet -> AttrSet
+  { inputs :: AttrSet, allowPrebuiltBinaries ? Bool } -> AttrSet -> AttrSet -> AttrSet
   ```
 
   # Inputs
 
   `ctx`
-  : Flake inputs record (`{ inputs }`).
+  : Flake inputs record and optional prebuilt-binary policy (`{ inputs, allowPrebuiltBinaries ? true }`).
 
   `final`
   : Fixed-point `pkgs` overlay result.
@@ -23,7 +23,7 @@
   `prev`
   : Previous `pkgs` layer.
 */
-{ inputs }:
+{ inputs, allowPrebuiltBinaries ? true }:
 final: _prev:
 let
   inherit (inputs)
@@ -329,28 +329,65 @@ in
   let-go =
     let
       goPkg = if hasPkg final "go_1_27" then final.go_1_27 else final.go;
+      buildGo127 = final.buildGoModule.override { go = goPkg; };
     in
-    final.stdenv.mkDerivation {
-      pname = "let-go";
-      version = "1.13.0";
-      src = let-go-dist;
-      sourceRoot = ".";
-      dontConfigure = true;
-      dontBuild = true;
-      nativeBuildInputs = [ final.makeBinaryWrapper ];
-      installPhase = ''
-        runHook preInstall
-        mkdir -p "$out/bin" "$out/share/let-go"
-        install -Dm0755 "$(find . -maxdepth 2 -type f -name lg | head -n 1)" "$out/bin/.lg-unwrapped"
-        cp -r --no-preserve=mode ${let-go-src}/. "$out/share/let-go/"
-        makeWrapper "$out/bin/.lg-unwrapped" "$out/bin/lg" \
-          --set-default LETGO_SRC "$out/share/let-go" \
-          --prefix PATH : "${final.lib.makeBinPath [ goPkg ]}"
-        runHook postInstall
-      '';
-      meta = {
-        description = "Bytecode-compiled Clojure dialect written in Go with goroutines, channels, and nREPL";
-        mainProgram = "lg";
+    if allowPrebuiltBinaries then
+      final.stdenv.mkDerivation {
+        pname = "let-go";
+        version = "1.13.0";
+        src = let-go-dist;
+        sourceRoot = ".";
+        dontConfigure = true;
+        dontBuild = true;
+        nativeBuildInputs = [ final.makeBinaryWrapper ];
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out/bin" "$out/share/let-go"
+          install -Dm0755 "$(find . -maxdepth 2 -type f -name lg | head -n 1)" "$out/bin/.lg-unwrapped"
+          cp -r --no-preserve=mode ${let-go-src}/. "$out/share/let-go/"
+          makeWrapper "$out/bin/.lg-unwrapped" "$out/bin/lg" \
+            --set-default LETGO_SRC "$out/share/let-go" \
+            --prefix PATH : "${final.lib.makeBinPath [ goPkg ]}"
+          runHook postInstall
+        '';
+        passthru.isPrebuiltBinary = true;
+        meta = {
+          description = "Bytecode-compiled Clojure dialect written in Go with goroutines, channels, and nREPL";
+          homepage = "https://github.com/nooga/let-go";
+          mainProgram = "lg";
+          platforms = [ "x86_64-linux" ];
+        };
+      }
+    else
+      buildGo127 {
+        pname = "let-go";
+        version = "1.13.0";
+        src = let-go-src;
+        vendorHash = "sha256-nif2xb36bFTnXp5Kz+JI6GWATQkSV/yCZZipmsyJoPI=";
+        subPackages = [ "." ];
+        allowGoReference = true;
+        env.CGO_ENABLED = 0;
+        ldflags = [ "-s" "-w" "-X" "main.version=1.13.0" ];
+        doCheck = false;
+        nativeBuildInputs = [ final.makeBinaryWrapper ];
+        postInstall = ''
+          mkdir -p "$out/share/let-go"
+          cp -r --no-preserve=mode ${let-go-src}/. "$out/share/let-go/"
+          if [ -x "$out/bin/let-go" ]; then
+            mv "$out/bin/let-go" "$out/bin/.lg-unwrapped"
+          elif [ -x "$out/bin/lg" ]; then
+            mv "$out/bin/lg" "$out/bin/.lg-unwrapped"
+          fi
+          makeWrapper "$out/bin/.lg-unwrapped" "$out/bin/lg" \
+            --set-default LETGO_SRC "$out/share/let-go" \
+            --prefix PATH : "${final.lib.makeBinPath [ goPkg ]}"
+        '';
+        passthru.isPrebuiltBinary = false;
+        meta = {
+          description = "Bytecode-compiled Clojure dialect written in Go with goroutines, channels, and nREPL";
+          homepage = "https://github.com/nooga/let-go";
+          mainProgram = "lg";
+          platforms = final.lib.platforms.linux;
+        };
       };
-    };
 }

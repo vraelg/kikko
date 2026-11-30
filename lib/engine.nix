@@ -23,9 +23,9 @@
 { lib, pkgs ? null }:
 
 let
-  # All 51 supported language keys in Kikko
+  # All 50 supported language keys in Kikko
   /**
-    Canonical list of all 51 language toggle keys supported inside a Guest VM's `languages` attribute set.
+    Canonical list of all 50 language toggle keys supported inside a Guest VM's `languages` attribute set.
 
     # Type
 
@@ -38,12 +38,12 @@ let
     "ada" "asm" "carp" "chicken" "clojure" "clojuredart" "clojurescript" "csharp" "d" "dart"
     "elixir" "elm" "erlang" "fsharp" "gambit" "gleam" "guile" "hare"
     "haskell" "haxe" "html" "hyprland" "jank" "java" "jolt" "julia" "letgo" "mandrel" "nim"
-    "objc" "ocaml" "php" "reason" "rescript" "ruby" "sbcl" "scala" "sml" "swift" "v"
+    "objc" "ocaml" "php" "reason" "ruby" "sbcl" "scala" "sml" "swift" "v"
   ];
 
-  # All 50 supported LSP server keys in Kikko
+  # All 49 supported LSP server keys in Kikko
   /**
-    Canonical list of all 50 language server toggle keys supported inside `lsp.servers`.
+    Canonical list of all 49 language server toggle keys supported inside `lsp.servers`.
 
     # Type
 
@@ -55,7 +55,7 @@ let
     "ada" "asm" "c" "carp" "chicken" "clojure" "clojuredart" "clojurescript" "cpp" "csharp" "css"
     "d" "dart" "elixir" "elm" "erlang" "fennel" "fsharp" "gleam" "go" "guile"
     "haskell" "haxe" "html" "hyprland" "janet" "jank" "java" "javascript" "jolt" "julia" "letgo" "lua" "mandrel"
-    "nim" "objc" "ocaml" "perl" "php" "python" "reason" "rescript" "ruby" "rust" "sbcl" "scala"
+    "nim" "objc" "ocaml" "perl" "php" "python" "reason" "ruby" "rust" "sbcl" "scala"
     "sml" "swift" "v" "zig"
   ];
 
@@ -430,9 +430,9 @@ let
       }
     );
 
-  # Full 51-key `languages` dictionary with all keys set to `false` (or `true`)
+  # Full 50-key `languages` dictionary with all keys set to `false` (or `true`)
   /**
-    Full 51-key `languages` attribute set with every language key initialized to `false`.
+    Full 50-key `languages` attribute set with every language key initialized to `false`.
 
     # Type
 
@@ -443,7 +443,7 @@ let
   mkAllFalseLangs = lib.genAttrs allLanguageKeys (_: false);
 
   /**
-    Full 51-key `languages` attribute set with every language key initialized to `true`.
+    Full 50-key `languages` attribute set with every language key initialized to `true`.
 
     # Type
 
@@ -533,7 +533,7 @@ let
   enableLangs = keys:
     lib.genAttrs keys (_: true);
 
-  # Full 51-key `languages` dictionary with only `enabledList` (+ Host-shared Lua/Fennel/Janet/Perl) set to `true`
+  # Full 50-key `languages` dictionary with only `enabledList` (+ Host-shared Lua/Fennel/Janet/Perl) set to `true`
   /**
     Builds a complete `languages` attribute set resetting unmentioned languages to `false` and enabling `enabledList` plus Host-shared `"lua"`, `"fennel"`, `"janet"`, and `"perl"`.
 
@@ -665,7 +665,6 @@ let
       php           = false; # PHP 8.4 (php84, composer, phpstan, psalm, php-cs-fixer; LSP: phpactor | intelephense)
       python        = true;  # Python 3 (python3, uv, pip, virtualenv; LSP: pyright | basedpyright | ty | pyrefly | zuban | pylsp | jedi + ruff)
       reason        = false; # ReasonML (reason + ocaml toolchain)
-      rescript      = false; # ReScript (rescript, rescript-language-server, nodejs_22)
       ruby          = false; # Ruby (ruby, bundler, rubocop; LSP: ruby-lsp | solargraph)
       rust          = true;  # Rust (rustc, cargo, rustfmt, clippy)
       sbcl          = false; # Common Lisp (sbcl, roswell)
@@ -773,7 +772,7 @@ let
   defaultHostDict = {
     kernel            = "hardened-lts";
     theme             = "preto"; # Default cross-application Host desktop theme (`kikko-theme`: `preto`, `tokyo-night`, `catppuccin`, `gruvbox`, `kanagawa`, `nord`, ...)
-    minimal           = false;   # Stripped-down Voidvault-minimal Host mode (omits Hyprland, XWayland, PipeWire, seatd, Qt6/QuickShell, fcitx5, extra shells, desktop UX)
+    minimal           = false;   # Stripped-down headless/TTY-only Host mode (omits Hyprland, XWayland, PipeWire, seatd, Qt6/QuickShell, fcitx5, extra shells, desktop UX)
     enableXwayland    = true;    # Enable rootless XWayland legacy X11 bridge on Hyprland (ignored when `minimal = true`; set `false` for pure Wayland Host)
     windowsKvm        = false;   # Enable Polkit-free licensed Windows 10/11 QEMU/KVM + OVMF SecureBoot + TPM 2.0 + VirtIO + loopback FreeRDP (`kikko-win-vm`)
     disableSmt        = false;   # Opt-in SMT/Hyper-Threading disable (`nosmt=force`, `mds=full,nosmt`, `tsx_async_abort=full,nosmt` Voidvault parity)
@@ -1001,7 +1000,7 @@ let
         "sftpUser" "sftpPasswordHash" "rootPasswordHash" "sshAuthorizedKeys"
         "pam" "serialConsole" "i18n" "gitPager" "timeZone" "locale" "consoleKeyMap"
         "xkbLayout" "xkbVariant" "xkbOptions" "inetInterface"
-        "enableWifi" "airgap"
+        "enableWifi" "airgap" "allowPrebuiltBinaries"
         "sshPort" "sshAutoStart" "sshPasswordAuth" "useDoas" "enableDoasSudoShim"
         "disableIpv6" "disableThunderbolt" "disableBluetooth"
         "enableClassicIfnames" "enableNftIncludes" "strictOvercommit"
@@ -1144,8 +1143,8 @@ let
       "bootstrap.ignoreUpstreamSubstituters = true requires at least one custom binary cache in bootstrap.extraSubstituters (cannot disable cache.nixos.org with zero replacements)."
     ++ lib.optional (ignoreUpstream && hasHttpSub && !allowUnsigned && builtins.isList extraKeys && extraKeys == [])
       "bootstrap.ignoreUpstreamSubstituters = true with HTTP(S) substituters requires bootstrap.extraTrustedPublicKeys (or set bootstrap.allowUnsignedSubstituters = true explicitly)."
-    ++ lib.optional (!(builtins.isBool (cfg.enableWifi or true)) || !(builtins.isBool (cfg.airgap or false)))
-      "system.{enableWifi,airgap} must be booleans."
+    ++ lib.optional (!(builtins.isBool (cfg.enableWifi or true)) || !(builtins.isBool (cfg.airgap or false)) || !(builtins.isBool (cfg.allowPrebuiltBinaries or true)))
+      "system.{enableWifi,airgap,allowPrebuiltBinaries} must be booleans."
     ++ lib.optional (!(builtins.elem cpuVendorVal [ "intel" "amd" "auto" ]))
       "system.cpuVendor ('${toString cpuVendorVal}') must be \"intel\", \"amd\", or \"auto\"."
     ++ lib.optional (!validMachineId)
