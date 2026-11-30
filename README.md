@@ -124,10 +124,20 @@ sudo nix --experimental-features "nix-command flakes" run .#install
   # Pull from a pre-populated USB directory (`nix copy --to file:///mnt/usb-cache ...`) or LAN cache first:
   sudo nix --experimental-features "nix-command flakes" run .#install -- --cache /mnt/usb-cache
 
-  # Build a custom Kikko LiveISO (`bcachefs.ko` + locked `disko` + `grub2` + `/root/kikko` pre-staged),
+  # Build a custom Kikko LiveISO (`bcachefs.ko` + locked `disko` + `grub2` + `kikko-kernel` + `kikko-sync-bundle` + `/root/kikko`),
   # or `install-iso-offline` with the entire Host + Guest VM `/nix/store` closure pre-baked for air-gapped installs:
   nix --experimental-features "nix-command flakes" build .#install-iso
   nix --experimental-features "nix-command flakes" build .#install-iso-offline
+
+  # Portable removable-media install (universal x86_64 initrd, Intel+AMD microcode, dynamic KVM, skips live-host PCI probe & Wi-Fi copy):
+  sudo nix --experimental-features "nix-command flakes" run .#install -- --portable --disk /dev/sdX
+
+  # Inspect Kconfig tiers (`strict-hardened`, `balanced`, `stock-6.18`), view algorithmic Kconfig diffs,
+  # and pre-build/push custom kernels (`packages.x86_64-linux.kernel-*`) to a USB/LAN/Attic/Cachix binary cache:
+  nix --experimental-features "nix-command flakes" run .#kikko-kernel -- recommend
+  nix --experimental-features "nix-command flakes" run .#kikko-kernel -- diff strict-hardened balanced
+  nix --experimental-features "nix-command flakes" run .#kikko-kernel -- build --cache /mnt/usb-cache
+  nix --experimental-features "nix-command flakes" run .#kikko-kernel -- publish-matrix --cache attic://kikko
   ```
 - **Resuming Without Re-Wiping (`--resume` / `--skip-disko`)**:
   - **Same LiveUSB session**: `/mnt` and `/mnt/etc/secrets/initrd/luks.key` (`0400`) remain mounted and intact. Re-run with `-- --resume` to skip Steps `[1–3/9]` and continue directly from Step `[4/9]`:
@@ -215,9 +225,9 @@ sudo reboot
   - Signal-masked live QEMU QMP & Cloud-Hypervisor checkpoints dispatch across `bcachefs` (`BCH_IOCTL_SUBVOLUME_CREATE`), `xfs`/`zfs` (`ioctl(FICLONE)` zero-copy reflinks), and `ext4` (`SEEK_DATA`/`SEEK_HOLE` cold sparse checkpoints).
   - Enforces Softpanorama `nodev,nosuid,noexec` / `nodev,nosuid` protective mount flags (automatically skipping self-bind mounts when dedicated LVM LVs or ZFS datasets already own those mountpoints) and **64 GiB per-VM workspace project quotas** (`kikko-storage-init.service`).
 
-### Kernel & Host Security Hardening (`modules/kernel`, `modules/host`)
-- **PlagueOS/KSPP `"hardened-lts"` Kernel**: Defaults to Linux 6.18 LTS (enforcing `.4+` stable point releases; applies `linux-hardened` when available for the target LTS series). Host Kconfig strips `debugfs`, `kprobes`, `ftrace`, `kexec`, hibernation, `/dev/mem`, IPv6, SysV IPC, `io_uring`, `userfaultfd`, FireWire/Thunderbolt, Intel MEI, and Guest paravirt drivers; Guest Kconfig strips all physical PCIe/GPU/USB/NVMe/Wi-Fi/sound drivers down to pure VirtIO (enabling `CAN` modules selectively only for `domains.robotics` VMs). Automatically detects in-tree vs. out-of-tree `bcachefs` under `lockdown=confidentiality`.
-- **Strict Host Reduction**: Polkit is banned via build-time assertions (`security.polkit.enable = false`); IPv6 is disabled at runtime (`ipv6.disable=1`, classic `eth0`/`wlan0` naming); `/proc` mounts with `hidepid=2,gid=proc`; `sudo` enforces `timestamp_timeout=0` (or `system.useDoas = true` for `OpenDoas`); `sftp` is chrooted to `/var/lib/sftp`; OpenSSH/PAM policies are declared natively in NixOS; and `nftables` firewall configs render via `gomplate` using Vim-fold-safe `<% ... %>` delimiters.
+### Kernel & Host Security Hardening (`modules/kernel`, `modules/host`, `lib/kernels.nix`)
+- **PlagueOS/KSPP `"hardened-lts"` Kernel & Binary-Cache Pipeline (`kikko-kernel`)**: Defaults to Linux 6.18 LTS (`strict-hardened` tier; also supports `host.kernel = "balanced"` retaining `debugfs`/`ftrace`/`kprobes`/`perf`/UVC webcams, or `host.kernel = "6.18"` stock `cache.nixos.org` LTS). Lazy top-level `packages.x86_64-linux.kernel-*` (and `kernel-*-bundle`) outputs share exact `flake.lock` hashes with `nixosConfigurations.workstation` for 100% cache hits via `kikko-kernel {recommend|diff|list|build|publish-matrix}`. Host Kconfig strips `debugfs`, `kprobes`, `ftrace`, `kexec`, hibernation, `/dev/mem`, FireWire/Thunderbolt, Intel MEI, and optional Wi-Fi (`system.enableWifi = false` / `system.airgap = true`); Guest Kconfig strips physical PCIe/GPU/USB/NVMe/Wi-Fi/sound drivers down to pure VirtIO (`boot.initrd.systemd.enable = true`, `emergencyAccess = false`).
+- **Strict Host Reduction, Voidvault Minimal Mode, Air-Gap & Portable Media**: Polkit is banned via build-time assertions (`security.polkit.enable = false`); IPv6 is disabled at runtime (`ipv6.disable=1`, classic `eth0`/`wlan0` naming); `/proc` mounts with `hidepid=2,gid=proc`; `sudo` enforces `timestamp_timeout=0` (or `system.useDoas = true`); `sftp` is chrooted to `/var/lib/sftp`; PAM supports configurable `yescrypt`/`sha512` rounds, `/etc/login.defs`, and opt-in `pam.pwqualityEnable = true`; `system.machineId = "whonix"` opts into a Whonix-style anti-fingerprinting static `/etc/machine-id`; `host.gpu` wires VA-API / Intel media driver / Nvidia proprietary & open / PRIME (paired with `nixos-facter`); `host.minimal = true` (or `vmLib.hostPresets.{voidvault,voidvaultVm}`) drops Hyprland/XWayland/PipeWire/seatd/Qt6/QuickShell/fcitx5/extra shells for stripped-down headless Voidvault or Voidvault+VM deployments; `storage.portable = true` / `system.cpuVendor = "auto"` enables universal x86_64 Stage-1 initrd, dual Intel+AMD microcode, and dynamic KVM autoloading; and `system.airgap = true` strips radio firmware blobs from `/lib/firmware` and pairs with `kikko-sync-bundle {export|verify|apply}` for signed sneakernet USB updates.
 
 ### Privilege-Separated Host vs. Polyglot Guest Fleet (`./guests`, `./lib`)
 - **Monochrome Hyprland Host Desktop, Pure XDG Hjem & 4-Shell Suite**: Runs a Polkit-free monochrome Hyprland session (`vim-preto` 24-step grayscale, `seatd` + PipeWire + `xdg-desktop-portal-hyprland`, Hjem-managed `kikko-hyprland-session.target` user services for `swaybg`, `waybar`, `fnott`, `hypridle`, `hyprsunset`, `cliphist`, and `wob` OSD, plus `kikko-capture` / `satty` / `wf-recorder` / `hyprpicker` / `kikko-keybindings`), standalone **Vim**, **Fish** (Tier-1) + **Bash** + **Nushell** + **Elvish**, pure `$XDG_*` configuration/state (`hjem.users.<user>.files = {}`), Lua/Fennel/Janet/Perl/Raku, and Host CLI tools—strictly omitting Neovim, Helix, Steel, compilers, C headers, `nix-ld`, LSPs, `binfmt_misc`, Wine, and AI agents.
@@ -237,9 +247,10 @@ sudo reboot
 ├── configuration.nix          # Top-level NixOS module importer
 ├── hardware-configuration.nix # Hardware & Stage-1 initrd kernel modules
 ├── bootstrap-liveusb.sh       # LiveUSB module loader & conditional `/tmp/luks.key` helper
-├── lib/                       # Pure-Nix VM & storage engine (`common/` corollary)
-│   ├── default.nix            # Public `vmLib` entrypoint
-│   ├── storage.nix            # 5-axis storage planner, LVM/ZFS/LUKS solver & `tuiSchema`
+├── lib/                       # Pure-Nix VM, storage & kernel engine (`common/` corollary)
+│   ├── default.nix            # Public `vmLib` entrypoint (`hostPresets.{voidvault,voidvaultVm}`)
+│   ├── storage.nix            # 5-axis storage planner, portable mode, LVM/ZFS/LUKS solver & `tuiSchema`
+│   ├── kernels.nix            # Kernel tier catalog, Kconfig pitches, algorithmic diff & `kernel-*` matrix
 │   ├── engine.nix             # `mkVm`, `group`, `install*`, `patchPkg` & `normalizeFleet`
 │   ├── mixins.nix             # Composable capability mixins (`vmLib.mixins.*`)
 │   └── templates.nix          # Reusable `vmTemplate` presets (`vmLib.templates.*`)
@@ -396,9 +407,10 @@ Both `verify-tools` and `dev-tools` intentionally omit host desktop utilities (`
 janet ./scripts/verify.janet
 just verify                       # Aliases: `just check`, `just test`
 
-# Real-Nixpkgs flake evaluation matrix (verifies 22 real-Nixpkgs `.drvPath` closures across
-# all storage/bootloader/VM topologies, ISO images, checks & multi-arch dev-tools/devShells
-# in tests/flake-matrix.nix — evaluates natively on both x86_64-linux and aarch64-linux):
+# Real-Nixpkgs flake evaluation matrix (verifies 37 real-Nixpkgs `.drvPath` closures across
+# all storage/bootloader/VM/Voidvault/portable/Nvidia topologies, kernel cache-hit parity,
+# ISO images, checks & multi-arch dev-tools/devShells in tests/flake-matrix.nix — evaluates
+# natively on both x86_64-linux and aarch64-linux):
 janet ./scripts/verify.janet --flake
 
 # Individual verifiers & optional Git pre-commit enforcement:

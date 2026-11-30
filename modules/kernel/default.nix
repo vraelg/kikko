@@ -22,10 +22,13 @@ let
     adminUser;
 
   storageLib  = import ../../lib/storage.nix { inherit lib; };
+  kernelsLib  = import ../../lib/kernels.nix { inherit lib; };
   storagePlan = storageLib.resolveStoragePlan kikkoVars;
 
-  cpuVendor        = kikkoVars.cpuVendor or "intel";
-  grubUser         = kikkoVars.grubUser or adminUser;
+  cpuVendor          = kikkoVars.cpuVendor or "intel";
+  isPortable         = storagePlan.portable or false;
+  effectiveCpuVendor = if isPortable then "auto" else cpuVendor;
+  grubUser           = kikkoVars.grubUser or adminUser;
   grubPasswordHash = kikkoVars.grubPasswordHash or "";
   serialConsoleCfg =
     (kikkoVars.vmLib.defaultSerialConsoleDict or {
@@ -42,21 +45,37 @@ let
     else
       storagePlan.errors;
 
-  hostConfig = kikkoVars.host or {};
+  hostConfig          = kikkoVars.host or {};
+  hostKernelSpecEarly = hostConfig.kernel or "hardened-lts";
+  isBalancedHostKernel =
+    hostKernelSpecEarly == "balanced"
+    || hostKernelSpecEarly == "hardened-balanced";
+  airgapHost          = kikkoVars.airgap or false;
+  effectiveEnableWifi = (kikkoVars.enableWifi or true) && !airgapHost;
+  hostDisableSmt     = hostConfig.disableSmt or false;
+  bootMapper         = storagePlan.luksBoot.mapperName or "crypted-boot";
+  rootMapper         = storagePlan.luksRoot.mapperName or "crypted-root";
+  escapeSystemdUnit  = s: builtins.replaceStrings [ "-" ] [ "\\x2d" ] s;
+  bootCryptUnit      = "systemd-cryptsetup@${escapeSystemdUnit bootMapper}.service";
+  rootCryptUnit      = "systemd-cryptsetup@${escapeSystemdUnit rootMapper}.service";
   inherit (config.kikko.host) syncAndMirrorBootMetaScript;
 
   kconfig = import ./kconfig.nix { inherit lib; };
   inherit (kconfig)
     commonHardenedKconfig
     mkHostHardenedKconfig
+    mkHostBalancedKconfig
     mkGuestVirtioHardenedKconfig
     guestVirtioHardenedKconfig
     guestVirtioCanHardenedKconfig
     guestVirtioGpuHardenedKconfig;
-  hostHardenedKconfig = mkHostHardenedKconfig (storagePlan // {
+  hostKconfigInput = storagePlan // {
     disableBluetooth   = kikkoVars.disableBluetooth or true;
     disableThunderbolt = kikkoVars.disableThunderbolt or true;
-  });
+    enableWifi         = effectiveEnableWifi;
+  };
+  hostHardenedKconfig = mkHostHardenedKconfig hostKconfigInput;
+  hostBalancedKconfig = mkHostBalancedKconfig hostKconfigInput;
 
   falseBin = "${pkgs.coreutils}/bin/false";
   mkBlacklistBlock = mods:
@@ -68,7 +87,10 @@ let
   modprobeConfText = lib.concatStringsSep "\n\n" (
     [
       "# disable automatic conntrack ALG helpers & FireWire physical DMA\noptions nf_conntrack nf_conntrack_helper=0\noptions ohci1394 phys_dma=0"
-      ("# disable x86 MSR device exposure & USB webcam driver by default\n" + mkBlacklistBlock [ "msr" "uvcvideo" ])
+      ("# disable x86 MSR device exposure"
+        + lib.optionalString (!isBalancedHostKernel) " & USB webcam driver by default"
+        + "\n"
+        + mkBlacklistBlock ([ "msr" ] ++ lib.optional (!isBalancedHostKernel) "uvcvideo"))
       ("# disable floppy drives\n" + mkBlacklistBlock [ "floppy" ])
       ("# disable beeping speakers\n" + mkBlacklistBlock [ "pcspkr" "snd_pcsp" ])
       ("# disable Intel MEI (CSME management engine interface) & iTCO hardware watchdog\n" + mkBlacklistBlock [
@@ -84,6 +106,12 @@ let
     ++ lib.optional (kikkoVars.disableBluetooth or true)
       ("# disable bluetooth\n" + mkBlacklistBlock [
         "bluetooth" "btusb" "btrtl" "btbcm" "btintel" "btmtk" "bnep" "rfcomm" "hidp"
+      ])
+    ++ lib.optional (!effectiveEnableWifi)
+      ("# disable wireless networking (system.enableWifi = false or system.airgap = true)\n" + mkBlacklistBlock [
+        "cfg80211" "mac80211" "iwlwifi" "iwlmvm" "iwldvm"
+        "rtw88_core" "rtw89_core" "ath9k" "ath10k_core" "ath11k" "ath12k"
+        "mt76" "brcmfmac" "b43" "bcm43xx"
       ])
     ++ [
       ("# disable uncommon network protocols\n" + mkBlacklistBlock [
@@ -119,25 +147,13 @@ let
     AttrSet
     ```
   */
-  baseHardenedLtsPackages =
-    let
-      kPkgs = if pkgs ? linuxKernel then tryAttr pkgs.linuxKernel "packages" else null;
-      c0    = if kPkgs != null then tryAttr kPkgs "linux_6_18_hardened" else null;
-      c1    = if kPkgs != null then tryAttr kPkgs "linux_6_12_hardened" else null;
-      c2    = tryAttr pkgs "linuxPackages_6_12_hardened";
-      c3    = tryAttr pkgs "linuxPackages_hardened";
-      c618  = tryAttr pkgs "linuxPackages_6_18";
-    in
-    if c0 != null then c0
-    else if c1 != null then c1
-    else if c2 != null then c2
-    else if c3 != null then c3
-    else if c618 != null then c618
-    else pkgs.linuxPackages_6_12;
+  baseHardenedLtsPackages = kernelsLib.resolveBaseHardenedLtsPackages pkgs;
 
   /**
     Construct a `linuxPackagesFor` set atop `baseHardenedLtsPackages.kernel`
-    overridden with the given `structuredExtraConfig` Kconfig attribute set.
+    overridden with the given `structuredExtraConfig` Kconfig attribute set
+    (delegated to `lib/kernels.nix` so top-level `packages.x86_64-linux.kernel-*`
+    and workstation builds yield byte-identical `.drvPath` hashes).
 
     # Type
 
@@ -150,17 +166,7 @@ let
     `structuredExtraConfig`
     : Structured `lib.kernel` Kconfig attribute set (e.g. `hostHardenedKconfig` or `guestVirtioHardenedKconfig`).
   */
-  mkWhittledHardenedLtsPackages = structuredExtraConfig:
-    let
-      whittledKernel = baseHardenedLtsPackages.kernel.override {
-        structuredExtraConfig = lib.mapAttrs (
-          _: v:
-            if builtins.isAttrs v && (v._type or null) == "override" then v else lib.mkForce v
-        ) structuredExtraConfig;
-        ignoreConfigErrors = true;
-      };
-    in
-    pkgs.linuxPackagesFor whittledKernel;
+  mkWhittledHardenedLtsPackages = kernelsLib.mkWhittledHardenedLtsPackages pkgs;
 
   # 1. Whittled Host Hypervisor Kernel (`hardened-lts` on Host)
   /**
@@ -173,6 +179,19 @@ let
     ```
   */
   linuxPackages_hardened_lts_host = mkWhittledHardenedLtsPackages hostHardenedKconfig;
+
+  # 1b. Balanced KSPP Host Hypervisor Kernel (`balanced` / `hardened-balanced`)
+  /**
+    Balanced KSPP Linux LTS kernel package set built with `hostBalancedKconfig`
+    (retaining `DEBUG_FS`, `FTRACE`, `KPROBES`, `PROFILING`, `MAGIC_SYSRQ`, and UVC webcams).
+
+    # Type
+
+    ```nix
+    AttrSet
+    ```
+  */
+  linuxPackages_balanced_lts_host = mkWhittledHardenedLtsPackages hostBalancedKconfig;
 
   # 2. Whittled `virtio`-Only Guest VM Kernel (`hardened-lts` in Guest VMs; `DRM = no`)
   /**
@@ -251,6 +270,8 @@ let
        else linuxPackages_hardened_lts_host)
     else if kernelSpec == "hardened-lts-host" then
       linuxPackages_hardened_lts_host
+    else if kernelSpec == "balanced" || kernelSpec == "hardened-balanced" then
+      linuxPackages_balanced_lts_host
     else if kernelSpec == "hardened-lts-guest" then
       linuxPackages_hardened_lts_guest
     else if kernelSpec == "hardened-lts-guest-can" then
@@ -414,6 +435,8 @@ let
       hostKernelSpec == null
       || hostKernelSpec == "hardened-lts"
       || hostKernelSpec == "hardened-lts-host"
+      || hostKernelSpec == "balanced"
+      || hostKernelSpec == "hardened-balanced"
       || hostKernelSpec == "default"
     );
 
@@ -589,8 +612,8 @@ in
       message = "Selected Linux kernel (${config.boot.kernelPackages.kernel.version}) must be >= 6.12.4.";
     }
     {
-      assertion = builtins.elem cpuVendor [ "intel" "amd" ];
-      message = "kikko.nix `system.cpuVendor` must be either \"intel\" or \"amd\" (got \"${toString cpuVendor}\").";
+      assertion = builtins.elem cpuVendor [ "intel" "amd" "auto" ];
+      message = "kikko.nix `system.cpuVendor` must be \"intel\", \"amd\", or \"auto\" (got \"${toString cpuVendor}\").";
     }
     {
       # Upstream Limine intentionally implements zero user/superuser password-hash directives
@@ -714,7 +737,7 @@ in
           if storagePlan.boot.isLimine then
             "/dev/disk/by-partlabel/disk-boot-esp"
           else if storagePlan.boot.hasGrubLuks then
-            "/dev/mapper/crypted-boot"
+            "/dev/mapper/${bootMapper}"
           else
             "/dev/disk/by-partlabel/disk-boot-boot";
         where = "/boot";
@@ -728,9 +751,9 @@ in
         wantedBy  = [ "cryptsetup.target" ];
         after     =
           [ "systemd-modules-load.service" ]
-          ++ lib.optional storagePlan.boot.hasGrubLuks "systemd-cryptsetup@crypted\\x2dboot.service";
-        requires  = lib.optional storagePlan.boot.hasGrubLuks "systemd-cryptsetup@crypted\\x2dboot.service";
-        before    = [ "systemd-cryptsetup@crypted\\x2droot.service" "initrd-switch-root.target" ];
+          ++ lib.optional storagePlan.boot.hasGrubLuks bootCryptUnit;
+        requires  = lib.optional storagePlan.boot.hasGrubLuks bootCryptUnit;
+        before    = [ rootCryptUnit "initrd-switch-root.target" ];
         conflicts = [ "initrd-switch-root.target" ];
       }
     ];
@@ -762,13 +785,13 @@ in
           "/dev/disk/by-partlabel/disk-main-luks_root";
     in
     (lib.optionalAttrs (!storagePlan.boot.isUnified && storagePlan.boot.hasGrubLuks) {
-      "crypted-boot" = {
+      ${bootMapper} = {
         device  = lib.mkDefault bootLuksDev;
         keyFile = "/etc/secrets/initrd/luks.key";
       };
     })
     // (lib.optionalAttrs storagePlan.encryption.hasLuks {
-      "crypted-root" =
+      ${rootMapper} =
         {
           device           = lib.mkDefault rootLuksDev;
           bypassWorkqueues = !storagePlan.boot.isUnified;
@@ -800,7 +823,13 @@ in
     ++ lib.optional (storagePlan.detachedHeader && storagePlan.boot.isLimine) "vfat"
   );
   boot.initrd.availableKernelModules =
-    lib.optionals storagePlan.lvm.enable [ "dm-mod" ]
+    lib.optionals isPortable [
+      "xhci_pci" "ehci_pci" "ohci_pci" "ahci" "nvme"
+      "usb_storage" "uas" "sd_mod" "sr_mod"
+      "rtsx_pci_sdmmc" "mmc_block"
+      "virtio_pci" "virtio_blk" "virtio_scsi" "vmd"
+    ]
+    ++ lib.optionals storagePlan.lvm.enable [ "dm-mod" ]
     ++ lib.optionals (storagePlan.lvm.enable && storagePlan.lvm.thinPool) [ "dm-snapshot" "dm-thin-pool" ]
     ++ lib.optionals storagePlan.usesSeparateBootDisk [ "uas" "usb_storage" "sd_mod" ]
     ++ lib.optionals (storagePlan.detachedHeader && storagePlan.boot.isLimine) [ "vfat" "nls_cp437" "nls_iso8859-1" ]
@@ -827,6 +856,40 @@ in
       "randomize_kstack_offset=on"
       "vsyscall=none"
     ]
+    ++ lib.optional (!isBalancedHostKernel) "debugfs=off"
+    ++ [
+      "efi=disable_early_pci_dma"
+      "iommu=force"
+      "iommu.passthrough=0"
+      "iommu.strict=1"
+      "spectre_v2=on"
+      "spec_store_bypass_disable=on"
+      "tsx=off"
+      "l1tf=full,force"
+      "random.trust_cpu=off"
+      "random.trust_bootloader=off"
+      "mce=0"
+      "zswap.enabled=0"
+    ]
+    ++ (if effectiveCpuVendor == "auto" then [
+      "intel_iommu=on"
+      "kvm-intel.vmentry_l1d_flush=always"
+      "amd_iommu=on"
+      "amd_iommu=force_isolation"
+    ] else if effectiveCpuVendor == "amd" then [
+      "amd_iommu=on"
+      "amd_iommu=force_isolation"
+    ] else [
+      "intel_iommu=on"
+      "kvm-intel.vmentry_l1d_flush=always"
+    ])
+    ++ (if hostDisableSmt then [
+      "nosmt=force"
+      "mds=full,nosmt"
+      "tsx_async_abort=full,nosmt"
+    ] else [
+      "mds=full"
+    ])
     # On whittled `"hardened-lts"` (`MODULE_SIG = no`), `lockdown=confidentiality` is safe on
     # the early kernel cmdline even with out-of-tree `bcachefs.ko` in Stage-1 initrd.
     # On stock prebuilt kernels (where Nixpkgs sets `CONFIG_MODULE_SIG=y`), we enable the

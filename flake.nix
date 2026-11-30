@@ -271,14 +271,19 @@
               stalledDownloadTimeout  = 20;
               connectTimeout          = 5;
               flakyNet                = false;
-              extraSubstituters       = [];
-              extraTrustedPublicKeys  = [];
-              disableWifiPowerSave    = true;
-              pauseOnExhaustion       = true;
-              bakeIsoWorkstationStore = false;
+              extraSubstituters          = [];
+              extraTrustedPublicKeys     = [];
+              ignoreUpstreamSubstituters = false;
+              persistSubstitutersToHost  = true;
+              allowUnsignedSubstituters  = false;
+              augment                    = false;
+              disableWifiPowerSave       = true;
+              pauseOnExhaustion          = true;
+              bakeIsoWorkstationStore    = false;
             };
             hostName              = "kikko";
             cpuVendor             = "intel";
+            machineId             = null;
             grubPasswordHash      = "";
             adminPasswordHash     = null;
             devPasswordHash       = null;
@@ -299,6 +304,8 @@
             xkbVariant            = "";
             xkbOptions            = "caps:backspace";
             inetInterface         = "wlan0";
+            enableWifi            = true;
+            airgap                = false;
             sshPort               = 22;
             sshAutoStart          = false;
             sshPasswordAuth       = false;
@@ -328,7 +335,10 @@
 
             host = vmLib.defineHost {
               kernel            = "hardened-lts";
+              minimal           = false;
+              enableXwayland    = true;
               windowsKvm        = false;
+              disableSmt        = false;
               kernelPatches     = [];
               extraKernelParams = [];
               extraSysctl       = {};
@@ -409,7 +419,13 @@
             luksRootSectorSize    = compiledStoragePlan.luksRootSectorSize;
             luksRootPayloadOffset = compiledStoragePlan.luksRootPayloadOffset;
             avoidDoublePassword   = compiledStoragePlan.avoidDoublePassword;
-            pam                   = baseDefaults.pam               // (mergedUserConfig.pam or {});
+            pam                   =
+              let
+                rawPam = if builtins.isAttrs (mergedUserConfig.pam or null) then mergedUserConfig.pam else {};
+              in
+              baseDefaults.pam // rawPam // {
+                pwquality = baseDefaults.pam.pwquality // (if builtins.isAttrs (rawPam.pwquality or null) then rawPam.pwquality else {});
+              };
             serialConsole         = mergedSerialConsole;
             i18n                  = vmLib.normalizeI18nConfig (mergedUserConfig.i18n or baseDefaults.i18n);
             gitPager              = mergedUserConfig.gitPager or baseDefaults.gitPager;
@@ -421,6 +437,7 @@
           normalizedVms = vmLib.normalizeFleet {
             vmsInput             = rawKikkoVars.vms;
             baseVmDict           = rawKikkoVars.defaultVm;
+            allowEmpty           = rawKikkoVars.host.minimal or false;
             defaultSerialConsole = rawKikkoVars.serialConsole.guests;
             defaultGitPager      = rawKikkoVars.gitPager;
             inherit (rawKikkoVars) rootfs;
@@ -433,7 +450,17 @@
             inherit (rawKikkoVars) rootfs;
           };
           vmIds     = map (v: v.id) normalizedVms;
-          primaryVm = builtins.head normalizedVms;
+          primaryVm =
+            if normalizedVms != [] then
+              builtins.head normalizedVms
+            else
+              builtins.head (vmLib.normalizeFleet {
+                vmsInput             = { _default = rawKikkoVars.defaultVm; };
+                baseVmDict           = rawKikkoVars.defaultVm;
+                defaultSerialConsole = rawKikkoVars.serialConsole.guests;
+                defaultGitPager      = rawKikkoVars.gitPager;
+                inherit (rawKikkoVars) rootfs;
+              });
         in
         rawKikkoVars // {
           inherit normalizedVms normalizedAppVms vmIds primaryVm;
@@ -514,12 +541,36 @@
         ]
         ++ lib.optional (hasPkg pkgs "zfs") pkgs.zfs
         ++ lib.optional (hasPkg pkgs "sbctl") pkgs.sbctl
+        ++ lib.optional (hasPkg pkgs "nixos-facter") pkgs.nixos-facter
       );
+
+      mkKikkoKernelPkg = p:
+        p.writeShellScriptBin "kikko-kernel" ''
+          export PATH="${lib.makeBinPath [ p.coreutils p.git ]}:$PATH"
+          exec ${p.janet}/bin/janet ${./resources/bin/kikko-kernel.janet} "$@"
+        '';
+
+      mkKikkoSyncBundlePkg = p:
+        p.writeShellScriptBin "kikko-sync-bundle" ''
+          export PATH="${lib.makeBinPath ([ p.coreutils p.openssh p.git ] ++ lib.optional (hasPkg p "minisign") p.minisign)}:$PATH"
+          exec ${p.janet}/bin/janet ${./resources/bin/kikko-sync-bundle.janet} "$@"
+        '';
+
+      kikkoKernelPkgX86     = mkKikkoKernelPkg pkgs;
+      kikkoSyncBundlePkgX86 = mkKikkoSyncBundlePkg pkgs;
+
+      # Lazy top-level `packages.x86_64-linux.kernel-*` & `kernel-*-bundle` matrix outputs
+      # sharing exact `flake.lock` nixpkgs hashes with `nixosConfigurations.workstation`.
+      kernelMatrixPackages = vmLib.kernels.mkKernelMatrixPackages pkgs;
+      kernelMatrixBundles = lib.mapAttrs' (
+        name: drv: lib.nameValuePair "${name}-bundle" drv
+      ) (vmLib.kernels.mkKernelMatrixBundles pkgs);
 
       kikkoInstaller = pkgs.writeShellScriptBin "kikko-install" ''
         export PATH="${installerRuntimePath}:$PATH"
         export KIKKO_DISKO_BIN="${diskoPkg}/bin/disko"
         export KIKKO_DEFAULT_TARGET_DISK=${lib.escapeShellArg kikkoVars.targetDisk}
+        export KIKKO_DEFAULT_PORTABLE="${if (kikkoVars.storagePlan.portable or false) then "1" else "0"}"
         export KIKKO_DEFAULT_MAX_RETRIES="${toString kikkoVars.bootstrap.maxRetries}"
         export KIKKO_DEFAULT_RETRY_INITIAL_DELAY="${toString kikkoVars.bootstrap.retryInitialDelaySec}"
         export KIKKO_DEFAULT_RETRY_MAX_DELAY="${toString kikkoVars.bootstrap.retryMaxDelaySec}"
@@ -533,6 +584,9 @@
         export KIKKO_DEFAULT_PAUSE_ON_EXHAUSTION="${if kikkoVars.bootstrap.pauseOnExhaustion then "1" else "0"}"
         export KIKKO_DEFAULT_EXTRA_CACHES=${lib.escapeShellArg (lib.concatStringsSep " " (kikkoVars.bootstrap.extraSubstituters or []))}
         export KIKKO_DEFAULT_EXTRA_TRUSTED_KEYS=${lib.escapeShellArg (lib.concatStringsSep " " (kikkoVars.bootstrap.extraTrustedPublicKeys or []))}
+        export KIKKO_DEFAULT_IGNORE_UPSTREAM_CACHES="${if (kikkoVars.bootstrap.ignoreUpstreamSubstituters or false) then "1" else "0"}"
+        export KIKKO_DEFAULT_ALLOW_UNSIGNED_CACHE="${if (kikkoVars.bootstrap.allowUnsignedSubstituters or false) then "1" else "0"}"
+        export KIKKO_DEFAULT_AUGMENT="${if (kikkoVars.bootstrap.augment or false) then "1" else "0"}"
         exec ${pkgs.bash}/bin/bash ${./resources/bin/kikko-install.sh} "$@"
       '';
 
@@ -550,6 +604,8 @@
             kikkoIsoArgs = {
               repoSrc = self;
               inherit diskoPkg kikkoInstaller flakeInputStorePaths bakeWorkstationStore;
+              kikkoKernelPkg     = kikkoKernelPkgX86;
+              kikkoSyncBundlePkg = kikkoSyncBundlePkgX86;
               workstationSystem = checkWorkstation;
             };
           };
@@ -659,6 +715,8 @@
       mkDevTooling = devSystem:
         let
           devPkgs = nixpkgs.legacyPackages.${devSystem};
+          kikkoKernelPkg     = mkKikkoKernelPkg devPkgs;
+          kikkoSyncBundlePkg = mkKikkoSyncBundlePkg devPkgs;
 
           # Core static/eval/C-IPC verification tools safe to install into
           # `~/.nix-profile` (avoids shadowing host desktop `bash`, `coreutils`,
@@ -671,6 +729,8 @@
             devPkgs.lua5_5     # Hyprland 0.55 mock compositor harness (`scripts/check-hypr.janet`)
             devPkgs.just       # `Justfile` targets (`just verify`, `just check-docs`, `just install-git-hook`)
             devPkgs.jq         # JSON inspection (`tests/eval.nix`, `tests/flake-matrix.nix`, manifests)
+            kikkoKernelPkg     # Custom kernel advisor, Kconfig differ & binary-cache matrix publisher
+            kikkoSyncBundlePkg # Air-gapped sneakernet USB update bundle CLI
           ];
 
           # Local `x86_64` VM bootstrap & storage/UEFI/TPM2 testing stack
@@ -728,7 +788,7 @@
           };
         in
         {
-          inherit verifyToolsPkg devToolsPkg verifyShell devShell;
+          inherit verifyToolsPkg devToolsPkg verifyShell devShell kikkoKernelPkg kikkoSyncBundlePkg;
         };
 
       devToolingBySystem = lib.genAttrs devSystems mkDevTooling;
@@ -737,26 +797,36 @@
       /**
         Exported Kikko Guest VM combinator library, mixins, templates, `./guests` catalog (`import ./lib`), and workstation NixOS builder.
       */
-      lib.vms           = vmLib;
-      lib.storage       = vmLib.storage;
-      lib.mkWorkstation = mkWorkstation;
+      lib.vms                  = vmLib;
+      lib.storage              = vmLib.storage;
+      lib.kernels              = vmLib.kernels;
+      lib.hostPresets          = vmLib.hostPresets;
+      lib.kernelRecommendation = vmLib.kernels.recommendForConfig kikkoVars;
+      lib.mkWorkstation        = mkWorkstation;
 
       overlays.default = kikkoPackagesOverlay;
 
       packages = {
-        x86_64-linux = {
-          install             = kikkoInstaller;
-          default             = kikkoInstaller;
-          disko               = diskoPkg;
-          install-iso         = mkInstallIso { bakeWorkstationStore = kikkoVars.bootstrap.bakeIsoWorkstationStore or false; };
-          install-iso-offline = mkInstallIso { bakeWorkstationStore = true; };
-          dev-tools           = devToolingBySystem.x86_64-linux.devToolsPkg;
-          verify-tools        = devToolingBySystem.x86_64-linux.verifyToolsPkg;
-        };
+        x86_64-linux =
+          {
+            install             = kikkoInstaller;
+            default             = kikkoInstaller;
+            disko               = diskoPkg;
+            kikko-kernel        = kikkoKernelPkgX86;
+            kikko-sync-bundle   = kikkoSyncBundlePkgX86;
+            install-iso         = mkInstallIso { bakeWorkstationStore = kikkoVars.bootstrap.bakeIsoWorkstationStore or false; };
+            install-iso-offline = mkInstallIso { bakeWorkstationStore = true; };
+            dev-tools           = devToolingBySystem.x86_64-linux.devToolsPkg;
+            verify-tools        = devToolingBySystem.x86_64-linux.verifyToolsPkg;
+          }
+          // kernelMatrixPackages
+          // kernelMatrixBundles;
         aarch64-linux = {
           default             = devToolingBySystem.aarch64-linux.devToolsPkg;
           dev-tools           = devToolingBySystem.aarch64-linux.devToolsPkg;
           verify-tools        = devToolingBySystem.aarch64-linux.verifyToolsPkg;
+          kikko-kernel        = devToolingBySystem.aarch64-linux.kikkoKernelPkg;
+          kikko-sync-bundle   = devToolingBySystem.aarch64-linux.kikkoSyncBundlePkg;
         };
       };
 
@@ -770,18 +840,38 @@
         helix-config = helixConfigCheck;
       };
 
-      apps.x86_64-linux = {
-        install = {
-          type = "app";
-          program = "${kikkoInstaller}/bin/kikko-install";
+      apps = {
+        x86_64-linux = {
+          install = {
+            type = "app";
+            program = "${kikkoInstaller}/bin/kikko-install";
+          };
+          default = {
+            type = "app";
+            program = "${kikkoInstaller}/bin/kikko-install";
+          };
+          disko = {
+            type = "app";
+            program = "${diskoPkg}/bin/disko";
+          };
+          kikko-kernel = {
+            type = "app";
+            program = "${kikkoKernelPkgX86}/bin/kikko-kernel";
+          };
+          kikko-sync-bundle = {
+            type = "app";
+            program = "${kikkoSyncBundlePkgX86}/bin/kikko-sync-bundle";
+          };
         };
-        default = {
-          type = "app";
-          program = "${kikkoInstaller}/bin/kikko-install";
-        };
-        disko = {
-          type = "app";
-          program = "${diskoPkg}/bin/disko";
+        aarch64-linux = {
+          kikko-kernel = {
+            type = "app";
+            program = "${devToolingBySystem.aarch64-linux.kikkoKernelPkg}/bin/kikko-kernel";
+          };
+          kikko-sync-bundle = {
+            type = "app";
+            program = "${devToolingBySystem.aarch64-linux.kikkoSyncBundlePkg}/bin/kikko-sync-bundle";
+          };
         };
       };
 

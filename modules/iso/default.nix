@@ -75,6 +75,28 @@ let
   kikkoInstaller = kikkoIsoArgs.kikkoInstaller;
 
   /**
+    Optional pre-built `kikko-kernel` advisor & binary-cache publisher CLI.
+
+    # Type
+
+    ```nix
+    Derivation | null
+    ```
+  */
+  kikkoKernelPkg = kikkoIsoArgs.kikkoKernelPkg or null;
+
+  /**
+    Optional pre-built `kikko-sync-bundle` air-gapped sneakernet update CLI.
+
+    # Type
+
+    ```nix
+    Derivation | null
+    ```
+  */
+  kikkoSyncBundlePkg = kikkoIsoArgs.kikkoSyncBundlePkg or null;
+
+  /**
     Store paths for every locked flake input in `flake.lock`, embedded into the ISO
     SquashFS so `nix eval --offline` and `nix build --offline` never touch GitHub.
 
@@ -243,6 +265,9 @@ in
     jq
     rsync
   ]
+  ++ lib.optional (kikkoKernelPkg != null) kikkoKernelPkg
+  ++ lib.optional (kikkoSyncBundlePkg != null) kikkoSyncBundlePkg
+  ++ lib.optional ((pkgs ? nixos-facter) && (builtins.tryEval pkgs.nixos-facter).success) pkgs.nixos-facter
   ++ lib.optional ((pkgs ? sbctl) && (builtins.tryEval pkgs.sbctl).success) pkgs.sbctl
   ++ lib.optional ((pkgs ? zfs) && (builtins.tryEval pkgs.zfs).success) pkgs.zfs;
 

@@ -155,6 +155,13 @@ table inet filter {
   }
 
   chain output {
+    <%- if .airgap %>
+    type filter hook output priority 0; policy drop;
+
+    # Permanently air-gapped Host (`system.airgap = true`): loopback only
+    oifname "lo" accept
+    counter comment "count dropped egress packets on air-gapped Host"
+    <%- else %>
     type filter hook output priority 0; policy accept;
 
     # unrestricted Host <-> Guest loopback & kernel IGMP group management
@@ -185,6 +192,7 @@ table inet filter {
     include "/etc/nftables/includes/table/inet/filter/output/*.nft"
     <%- end %>
     counter comment "count accepted packets"
+    <%- end %>
   }
 }
 <%- if .enableNftIncludes %>

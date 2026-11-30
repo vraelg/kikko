@@ -18,6 +18,7 @@ RETRY_INITIAL_DELAY="${KIKKO_DEFAULT_RETRY_INITIAL_DELAY:-3}"
 RETRY_MAX_DELAY="${KIKKO_DEFAULT_RETRY_MAX_DELAY:-60}"
 NET_PROBE_TIMEOUT_SEC="${KIKKO_DEFAULT_NET_PROBE_TIMEOUT_SEC:-90}"
 NET_PROBE_URL="${KIKKO_DEFAULT_NET_PROBE_URL:-https://cache.nixos.org/nix-cache-info}"
+NET_PROBE_URL_OVERRIDDEN=0
 FILETRANSFER_RETRIES="${KIKKO_DEFAULT_FILETRANSFER_RETRIES:-6}"
 STALLED_TIMEOUT="${KIKKO_DEFAULT_STALLED_TIMEOUT:-20}"
 CONNECT_TIMEOUT="${KIKKO_DEFAULT_CONNECT_TIMEOUT:-5}"
@@ -26,7 +27,11 @@ DISABLE_WIFI_POWERSAVE="${KIKKO_DEFAULT_DISABLE_WIFI_POWERSAVE:-1}"
 PAUSE_ON_EXHAUSTION="${KIKKO_DEFAULT_PAUSE_ON_EXHAUSTION:-1}"
 DISKO_BIN="${KIKKO_DISKO_BIN:-disko}"
 OFFLINE_MODE=0
-ALLOW_UNSIGNED_CACHE=0
+IGNORE_UPSTREAM_CACHES="${KIKKO_DEFAULT_IGNORE_UPSTREAM_CACHES:-0}"
+ALLOW_UNSIGNED_CACHE="${KIKKO_DEFAULT_ALLOW_UNSIGNED_CACHE:-0}"
+AUGMENT_MODE="${KIKKO_DEFAULT_AUGMENT:-0}"
+PORTABLE_MODE="${KIKKO_DEFAULT_PORTABLE:-0}"
+PORTABLE_OVERRIDDEN=0
 
 RAW_EXTRA_CACHES=()
 if [ -n "${KIKKO_DEFAULT_EXTRA_CACHES:-}" ]; then
@@ -109,6 +114,7 @@ while [ "$#" -gt 0 ]; do
     --probe-url)
       require_arg "$1" "${2:-}"
       NET_PROBE_URL="$2"
+      NET_PROBE_URL_OVERRIDDEN=1
       shift 2
       ;;
     --flaky-net|--low-bandwidth)
@@ -125,8 +131,21 @@ while [ "$#" -gt 0 ]; do
       EXTRA_TRUSTED_KEYS+=("$2")
       shift 2
       ;;
+    --ignore-upstream-caches|--ignore-conf-caches)
+      IGNORE_UPSTREAM_CACHES=1
+      shift
+      ;;
     --allow-unsigned-cache)
       ALLOW_UNSIGNED_CACHE=1
+      shift
+      ;;
+    --augment)
+      AUGMENT_MODE=1
+      shift
+      ;;
+    --portable)
+      PORTABLE_MODE=1
+      PORTABLE_OVERRIDDEN=1
       shift
       ;;
     --offline)
@@ -155,7 +174,10 @@ Options:
   --cache <url|path>           Prepend local USB store (/mnt/usb-cache or file:///...) or LAN cache
                                (repeatable; local file:// stores are trusted at priority=10)
   --trusted-public-key <key>   Add trusted binary-cache public key for signed LAN caches (repeatable)
+  --ignore-upstream-caches     Drop https://cache.nixos.org & its key (use ONLY configured --cache sources)
   --allow-unsigned-cache       Allow unsigned HTTP LAN substituters (sets require-sigs = false)
+  --augment                    Drop into interactive root chroot (`nixos-enter --root /mnt`) before finishing
+  --portable                   Portable removable-media install (universal x86_64 initrd, Intel+AMD microcode, skip host probe & Wi-Fi copy)
   --offline                    100% air-gapped install using LiveISO /nix/store + local --cache only
   --no-pause                   Exit on retry exhaustion instead of prompting interactively on TTY
 
@@ -266,13 +288,42 @@ refresh_nix_config() {
     subs="${subs} ${c}"
   done
 
+  if [ "$IGNORE_UPSTREAM_CACHES" -eq 1 ]; then
+    if [ "${#EXTRA_CACHES[@]}" -eq 0 ] && [ "$OFFLINE_MODE" -eq 0 ]; then
+      echo "ERROR: --ignore-upstream-caches (bootstrap.ignoreUpstreamSubstituters = true) requires at least one --cache / bootstrap.extraSubstituters source." >&2
+      exit 1
+    fi
+    if [ "$NET_PROBE_URL_OVERRIDDEN" -eq 0 ] && [ "$NET_PROBE_URL" = "https://cache.nixos.org/nix-cache-info" ]; then
+      local derived_probe=""
+      for c in "${EXTRA_CACHES[@]+"${EXTRA_CACHES[@]}"}"; do
+        if [[ "$c" == http://* || "$c" == https://* ]]; then
+          derived_probe="${c%%\?*}"
+          derived_probe="${derived_probe%/}/nix-cache-info"
+          break
+        fi
+      done
+      if [ -n "$derived_probe" ]; then
+        NET_PROBE_URL="$derived_probe"
+      else
+        NET_PROBE_TIMEOUT_SEC=0
+      fi
+    fi
+  fi
+
   local cfg="${INITIAL_NIX_CONFIG}
 keep-going = true
 narinfo-cache-negative-ttl = 0
 fallback = false
 connect-timeout = ${CONNECT_TIMEOUT}
-stalled-download-timeout = ${STALLED_TIMEOUT}
+stalled-download-timeout = ${STALLED_TIMEOUT}"
+
+  if [ "$IGNORE_UPSTREAM_CACHES" -eq 1 ]; then
+    cfg="${cfg}
+substituters = ${subs}"
+  else
+    cfg="${cfg}
 extra-substituters = ${subs}"
+  fi
 
   if [ "$HAS_FILETRANSFER_RETRY" -eq 1 ]; then
     cfg="${cfg}
@@ -286,8 +337,13 @@ download-attempts = ${FILETRANSFER_RETRIES}"
   fi
 
   if [ "${#EXTRA_TRUSTED_KEYS[@]}" -gt 0 ]; then
-    cfg="${cfg}
+    if [ "$IGNORE_UPSTREAM_CACHES" -eq 1 ]; then
+      cfg="${cfg}
+trusted-public-keys = ${EXTRA_TRUSTED_KEYS[*]}"
+    else
+      cfg="${cfg}
 extra-trusted-public-keys = ${EXTRA_TRUSTED_KEYS[*]}"
+    fi
   fi
 
   if [ "$ALLOW_UNSIGNED_CACHE" -eq 1 ]; then
@@ -513,9 +569,9 @@ if command -v git >/dev/null 2>&1 && git -c safe.directory="$FLAKE_DIR" -C "$FLA
   fi
 fi
 
-if [ "$DISK_OVERRIDDEN" -eq 1 ] || [ "$BOOT_DISK_OVERRIDDEN" -eq 1 ]; then
+if [ "$DISK_OVERRIDDEN" -eq 1 ] || [ "$BOOT_DISK_OVERRIDDEN" -eq 1 ] || [ "$PORTABLE_OVERRIDDEN" -eq 1 ]; then
   if [ ! -w "$FLAKE_DIR" ]; then
-    log_msg "ERROR: --disk/--boot-disk passed, but flake directory '$FLAKE_DIR' is read-only (copy $FLAKE_DIR to a writable directory first so kikko-bootstrap.json can pin disk paths)."
+    log_msg "ERROR: --disk/--boot-disk/--portable passed, but flake directory '$FLAKE_DIR' is read-only (copy $FLAKE_DIR to a writable directory first so kikko-bootstrap.json can pin overrides)."
     rm -f "$LIVE_LOG"
     exit 1
   fi
@@ -535,12 +591,16 @@ if [ "$DISK_OVERRIDDEN" -eq 1 ] || [ "$BOOT_DISK_OVERRIDDEN" -eq 1 ]; then
     jq --arg bdisk "$BOOT_DISK_ARG" '.storage = ((.storage // {}) + {bootDisk: $bdisk})' "$BOOTSTRAP_TMP" > "${BOOTSTRAP_TMP}.next"
     mv -f "${BOOTSTRAP_TMP}.next" "$BOOTSTRAP_TMP"
   fi
+  if [ "$PORTABLE_OVERRIDDEN" -eq 1 ]; then
+    jq '.storage = ((.storage // {}) + {portable: true}) | .system = ((.system // {}) + {cpuVendor: "auto"})' "$BOOTSTRAP_TMP" > "${BOOTSTRAP_TMP}.next"
+    mv -f "${BOOTSTRAP_TMP}.next" "$BOOTSTRAP_TMP"
+  fi
   mv -f "$BOOTSTRAP_TMP" "$BOOTSTRAP_JSON"
   chmod 0644 "$BOOTSTRAP_JSON"
   if [ -e "$FLAKE_DIR/.git" ]; then
     git -c safe.directory="$FLAKE_DIR" -C "$FLAKE_DIR" add -f --intent-to-add kikko-bootstrap.json 2>/dev/null || true
   fi
-  log_msg "          Pinned disk overrides in $BOOTSTRAP_JSON for Disko & workstation closure."
+  log_msg "          Pinned bootstrap overrides in $BOOTSTRAP_JSON for Disko & workstation closure."
 fi
 
 log_msg "==> [0/9] Preflight-validating kikko.nix & full NixOS workstation closure before disk mutation..."
@@ -549,10 +609,13 @@ CLEANUP_TMP_PATHS+=("$PREFLIGHT_OUT")
 supervise_net_cmd "$PREFLIGHT_OUT" "Step [0/9] Preflight flake evaluation" \
   nix --experimental-features "nix-command flakes" "${NIX_OFFLINE_ARGS[@]+"${NIX_OFFLINE_ARGS[@]}"}" \
   eval --json "path:$FLAKE_DIR#nixosConfigurations.workstation" \
-  --apply 'ws: let kv = ws.config.kikko.vars; sp = ws.config.kikko.host.storagePlan; in { drvPath = ws.config.system.build.toplevel.drvPath; targetDisk = sp.targetDisk; bootDisk = if sp.usesSeparateBootDisk then sp.bootDisk else ""; filesystem = sp.filesystem; lvmEnable = sp.lvm.enable; lvmThin = sp.lvm.thinPool; encMode = sp.encryption.mode; bootLoader = sp.boot.loader; bootLayout = sp.boot.layout; bootEncryption = sp.boot.encryption; unlockPolicy = sp.unlock.policy; limineSecBoot = sp.boot.isLimine && sp.boot.limine.secureBoot; minDiskMiB = sp.minDiskMiB; minBootDiskMiB = sp.minBootDiskMiB; needsInitrdKeyfile = sp.unlock.needsInitrdKeyfile; usesCryptenroll = sp.unlock.usesCryptenroll; cryptenrollMethod = sp.unlock.cryptenroll.method; cryptenrollPcrs = sp.unlock.cryptenroll.tpm2Pcrs; detachedHeader = sp.detachedHeader; headerPathOnBoot = sp.headerPathOnBoot; zfsPoolName = sp.zfs.poolName; zfsHostId = if sp.zfs.hostId != null then sp.zfs.hostId else "8425e349"; warnings = sp.warnings; hostName = kv.hostName; luksBootType = sp.luksBootType; luksRootSectorSize = sp.luksRootSectorSize; luksRootPayloadOffset = sp.luksRootPayloadOffset; avoidDoublePassword = sp.avoidDoublePassword; vmIds = kv.vmIds; adminUser = kv.adminUser; devUser = kv.devUser; sftpUser = kv.sftpUser; hasAdminHash = (kv.adminPasswordHash or null) != null; hasDevHash = (kv.devPasswordHash or null) != null; hasSftpHash = (kv.sftpPasswordHash or null) != null; }'
+  --apply 'ws: let kv = ws.config.kikko.vars; sp = ws.config.kikko.host.storagePlan; in { drvPath = ws.config.system.build.toplevel.drvPath; targetDisk = sp.targetDisk; bootDisk = if sp.usesSeparateBootDisk then sp.bootDisk else ""; portable = sp.portable or false; enableWifi = (kv.enableWifi or true) && !(kv.airgap or false); airgap = kv.airgap or false; filesystem = sp.filesystem; lvmEnable = sp.lvm.enable; lvmThin = sp.lvm.thinPool; encMode = sp.encryption.mode; bootLoader = sp.boot.loader; bootLayout = sp.boot.layout; bootEncryption = sp.boot.encryption; unlockPolicy = sp.unlock.policy; limineSecBoot = sp.boot.isLimine && sp.boot.limine.secureBoot; minDiskMiB = sp.minDiskMiB; minBootDiskMiB = sp.minBootDiskMiB; needsInitrdKeyfile = sp.unlock.needsInitrdKeyfile; usesCryptenroll = sp.unlock.usesCryptenroll; cryptenrollMethod = sp.unlock.cryptenroll.method; cryptenrollPcrs = sp.unlock.cryptenroll.tpm2Pcrs; detachedHeader = sp.detachedHeader; headerPathOnBoot = sp.headerPathOnBoot; bootMapper = sp.luksBoot.mapperName or "crypted-boot"; rootMapper = sp.luksRoot.mapperName or "crypted-root"; zfsPoolName = sp.zfs.poolName; zfsHostId = if sp.zfs.hostId != null then sp.zfs.hostId else "8425e349"; warnings = sp.warnings; hostName = kv.hostName; luksBootType = sp.luksBootType; luksRootSectorSize = sp.luksRootSectorSize; luksRootPayloadOffset = sp.luksRootPayloadOffset; avoidDoublePassword = sp.avoidDoublePassword; vmIds = kv.vmIds; adminUser = kv.adminUser; devUser = kv.devUser; sftpUser = kv.sftpUser; hasAdminHash = (kv.adminPasswordHash or null) != null; hasDevHash = (kv.devPasswordHash or null) != null; hasSftpHash = (kv.sftpPasswordHash or null) != null; }'
 PREFLIGHT_DRV="$(jq -r '.drvPath' "$PREFLIGHT_OUT")"
 CFG_TARGET_DISK="$(jq -r '.targetDisk' "$PREFLIGHT_OUT")"
 CFG_BOOT_DISK="$(jq -r '.bootDisk' "$PREFLIGHT_OUT")"
+LIVE_PORTABLE="$(jq -c '.portable' "$PREFLIGHT_OUT")"
+LIVE_ENABLE_WIFI="$(jq -c '.enableWifi' "$PREFLIGHT_OUT")"
+LIVE_AIRGAP="$(jq -c '.airgap' "$PREFLIGHT_OUT")"
 LIVE_FILESYSTEM="$(jq -r '.filesystem' "$PREFLIGHT_OUT")"
 LIVE_LVM_ENABLE="$(jq -c '.lvmEnable' "$PREFLIGHT_OUT")"
 LIVE_LVM_THIN="$(jq -c '.lvmThin' "$PREFLIGHT_OUT")"
@@ -570,6 +633,8 @@ LIVE_CRYPTENROLL_METHOD="$(jq -r '.cryptenrollMethod' "$PREFLIGHT_OUT")"
 LIVE_CRYPTENROLL_PCRS="$(jq -r '.cryptenrollPcrs' "$PREFLIGHT_OUT")"
 LIVE_DETACHED_HDR="$(jq -r '.detachedHeader' "$PREFLIGHT_OUT")"
 LIVE_HDR_PATH_ON_BOOT="$(jq -r '.headerPathOnBoot' "$PREFLIGHT_OUT")"
+LIVE_BOOT_MAPPER="$(jq -r '.bootMapper' "$PREFLIGHT_OUT")"
+LIVE_ROOT_MAPPER="$(jq -r '.rootMapper' "$PREFLIGHT_OUT")"
 LIVE_ZFS_POOL="$(jq -r '.zfsPoolName' "$PREFLIGHT_OUT")"
 LIVE_ZFS_HOST_ID="$(jq -r '.zfsHostId' "$PREFLIGHT_OUT")"
 LIVE_WARNINGS="$(jq -r '.warnings[]?' "$PREFLIGHT_OUT")"
@@ -659,12 +724,33 @@ if [ "$SKIP_DISKO" -eq 0 ]; then
   supervise_net_cmd "" "Step [1/9] LiveUSB $LIVE_FILESYSTEM bootstrap" \
     bash "$FLAKE_DIR/bootstrap-liveusb.sh" "$TARGET_DISK" "$LIVE_FILESYSTEM" "$LIVE_NEEDS_KEYFILE" "$LIVE_ZFS_HOST_ID"
 
-  log_msg "==> [2/9] Probing hardware-probed.nix (stripping DMA modules while keeping tracked hardware-configuration.nix intact)..."
-  HW_TMP="$(mktemp -d)"
-  CLEANUP_TMP_PATHS+=("$HW_TMP")
-  nixos-generate-config --no-filesystems --dir "$HW_TMP"
-  {
-    cat <<'HWEOF'
+  if [ "$PORTABLE_MODE" -eq 1 ] || [ "$LIVE_PORTABLE" = "true" ]; then
+    log_msg "==> [2/9] Portable mode active: skipping booted-host PCI probe & emitting empty hardware-probed.nix..."
+    cat <<'PORTABLE_HWEOF' > "$FLAKE_DIR/hardware-probed.nix"
+# Portable removable-media build: host-specific PCI probing intentionally skipped.
+/**
+  Empty portable hardware stub generated during `storage.portable = true` / `--portable`
+  installation so booted build-host PCI modules never leak onto removable media.
+
+  # Type
+
+  ```nix
+  NixOSModule
+  ```
+*/
+{ ... }: {}
+PORTABLE_HWEOF
+    rm -f "$FLAKE_DIR/hardware-facter.json"
+    if [ -e "$FLAKE_DIR/.git" ]; then
+      git -c safe.directory="$FLAKE_DIR" -C "$FLAKE_DIR" add -f --intent-to-add hardware-probed.nix 2>/dev/null || true
+    fi
+  else
+    log_msg "==> [2/9] Probing hardware-probed.nix (stripping DMA modules) & optional nixos-facter report..."
+    HW_TMP="$(mktemp -d)"
+    CLEANUP_TMP_PATHS+=("$HW_TMP")
+    nixos-generate-config --no-filesystems --dir "$HW_TMP"
+    {
+      cat <<'HWEOF'
 # Generated by 'nixos-generate-config --no-filesystems' during Kikko bootstrap (DMA modules stripped).
 /**
   Probed Host hardware configuration generated during LiveUSB installation (`x86_64-linux`,
@@ -677,11 +763,24 @@ if [ "$SKIP_DISKO" -eq 0 ]; then
   ```
 */
 HWEOF
-    sed -e 's/"thunderbolt"//g' -e 's/"usb4"//g' -e 's/"firewire_ohci"//g' -e 's/"firewire-ohci"//g' "$HW_TMP/hardware-configuration.nix"
-  } > "$FLAKE_DIR/hardware-probed.nix"
-  rm -rf "$HW_TMP"
-  if [ -e "$FLAKE_DIR/.git" ]; then
-    git -c safe.directory="$FLAKE_DIR" -C "$FLAKE_DIR" add -f --intent-to-add hardware-probed.nix 2>/dev/null || true
+      sed -e 's/"thunderbolt"//g' -e 's/"usb4"//g' -e 's/"firewire_ohci"//g' -e 's/"firewire-ohci"//g' "$HW_TMP/hardware-configuration.nix"
+    } > "$FLAKE_DIR/hardware-probed.nix"
+    rm -rf "$HW_TMP"
+    if command -v nixos-facter >/dev/null 2>&1; then
+      if nixos-facter -o "$FLAKE_DIR/hardware-facter.json" 2>/dev/null; then
+        chmod 0644 "$FLAKE_DIR/hardware-facter.json"
+        log_msg "          Captured structured nixos-facter report in $FLAKE_DIR/hardware-facter.json."
+      else
+        rm -f "$FLAKE_DIR/hardware-facter.json"
+        log_msg "          WARNING: nixos-facter probe skipped (non-fatal); continuing with hardware-probed.nix."
+      fi
+    fi
+    if [ -e "$FLAKE_DIR/.git" ]; then
+      git -c safe.directory="$FLAKE_DIR" -C "$FLAKE_DIR" add -f --intent-to-add hardware-probed.nix 2>/dev/null || true
+      if [ -f "$FLAKE_DIR/hardware-facter.json" ]; then
+        git -c safe.directory="$FLAKE_DIR" -C "$FLAKE_DIR" add -f --intent-to-add hardware-facter.json 2>/dev/null || true
+      fi
+    fi
   fi
 
   HW_CHECK_OUT="$(mktemp /tmp/kikko-hwcheck.XXXXXX)"
@@ -704,10 +803,19 @@ HWEOF
   fi
 
   log_msg "==> [3b/9] Running Disko (destroy, format, mount) on $TARGET_DISK${CFG_BOOT_DISK:+ and bootDisk $CFG_BOOT_DISK}..."
+  # USB-hub / removable-media resilience (Voidvault parity): force kernel partition-table
+  # re-read and udev settle before Disko touches target block devices, and settle again after.
+  for pt_dev in "$TARGET_DISK" ${CFG_BOOT_DISK:+"$CFG_BOOT_DISK"}; do
+    if [ -b "$pt_dev" ]; then
+      blockdev --rereadpt "$pt_dev" 2>/dev/null || true
+    fi
+  done
+  udevadm settle --timeout=15 2>/dev/null || true
   if [ "$LIVE_ENC_MODE" != "none" ]; then
     echo "          (Enter your encryption passphrase when prompted by Disko)" >&2
   fi
   "$DISKO_SCRIPT_CMD"
+  udevadm settle --timeout=15 2>/dev/null || true
   printf '[%s] Disko destroy,format,mount completed on %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$TARGET_DISK" >> "$LIVE_LOG"
 else
   if ! mountpoint -q /mnt; then
@@ -781,7 +889,7 @@ install -m 0600 -o root -g root /dev/null "$AUDIT_FILE"
   lsblk -o NAME,TYPE,SIZE,ALIGNMENT,MIN-IO,OPT-IO,PHY-SEC,LOG-SEC,FSTYPE,PARTLABEL,PARTUUID,MOUNTPOINTS "$TARGET_DISK" ${CFG_BOOT_DISK:+"$CFG_BOOT_DISK"} 2>&1 || true
   echo
   echo "## 2. Raw Sector Geometry (blockdev)"
-  for dev in "$TARGET_DISK" ${CFG_BOOT_DISK:+"$CFG_BOOT_DISK"} /dev/mapper/crypted-boot /dev/mapper/crypted-root /dev/mapper/*; do
+  for dev in "$TARGET_DISK" ${CFG_BOOT_DISK:+"$CFG_BOOT_DISK"} "/dev/mapper/${LIVE_BOOT_MAPPER}" "/dev/mapper/${LIVE_ROOT_MAPPER}" /dev/mapper/*; do
     if [ -b "$dev" ]; then
       printf '%s: logical=%sB physical=%sB min_io=%sB align_offset=%sB\n' \
         "$dev" \
@@ -833,12 +941,14 @@ mkdir -p /mnt/etc/nixos
 if [ "$(realpath -m "$FLAKE_DIR")" != "/mnt/etc/nixos" ]; then
   tar -C "$FLAKE_DIR" --exclude='./result' --exclude='./result-*' -cf - . | tar -C /mnt/etc/nixos --overwrite -xf -
 fi
-for untracked_gen in kikko-bootstrap.json hardware-probed.nix; do
+for untracked_gen in kikko-bootstrap.json hardware-probed.nix hardware-facter.json; do
   if [ -f "/mnt/etc/nixos/$untracked_gen" ] && [ -e /mnt/etc/nixos/.git ]; then
     git -c safe.directory=/mnt/etc/nixos -C /mnt/etc/nixos add -f --intent-to-add "$untracked_gen" 2>/dev/null || true
   fi
 done
-if [ -f /etc/wpa_supplicant/imperative.conf ]; then
+if [ "$PORTABLE_MODE" -eq 1 ] || [ "$LIVE_PORTABLE" = "true" ] || [ "$LIVE_AIRGAP" = "true" ] || [ "$LIVE_ENABLE_WIFI" = "false" ]; then
+  log_msg "          Portable/airgap/no-WiFi mode active: skipping LiveUSB Wi-Fi credential copy."
+elif [ -f /etc/wpa_supplicant/imperative.conf ]; then
   install -d -m 0750 /mnt/etc/wpa_supplicant
   cp /etc/wpa_supplicant/imperative.conf /mnt/etc/wpa_supplicant/imperative.conf
   chmod 0660 /mnt/etc/wpa_supplicant/imperative.conf
@@ -925,6 +1035,7 @@ jq -n \
   --arg bootEncryption "$LIVE_BOOT_ENC" \
   --arg unlockPolicy "$LIVE_UNLOCK_POLICY" \
   --argjson detachedHeader "$LIVE_DETACHED_HDR" \
+  --argjson portable "$LIVE_PORTABLE" \
   --argjson luksBootType "$LUKS_BOOT_JSON" \
   --argjson luksRootSectorSize "$LUKS_SEC_JSON" \
   --argjson luksRootPayloadOffset "$LUKS_OFF_JSON" \
@@ -956,6 +1067,7 @@ jq -n \
       lvmThin: $lvmThin,
       encryptionMode: $encryptionMode,
       detachedHeader: $detachedHeader,
+      portable: $portable,
       bootDisk: $bootDisk,
       bootLoader: $bootLoader,
       bootLayout: $bootLayout,
@@ -998,6 +1110,19 @@ for pair in "$LIVE_ADMIN_USER:$LIVE_HAS_ADMIN_HASH" "$LIVE_DEV_USER:$LIVE_HAS_DE
     done
   fi
 done
+
+if [ "$AUGMENT_MODE" -eq 1 ]; then
+  log_msg "==> [AUGMENT] Dropping into interactive root chroot inside /mnt ('nixos-enter --root /mnt')..."
+  echo "          Target filesystem is fully mounted and decrypted at /mnt." >&2
+  echo "          Populate custom files or run root commands; type 'exit' to finish bootstrap." >&2
+  if [ -t 0 ] && [ -t 1 ]; then
+    nixos-enter --root /mnt || true
+  elif [ -r /dev/tty ] && [ -w /dev/tty ]; then
+    nixos-enter --root /mnt </dev/tty >/dev/tty 2>&1 || true
+  else
+    log_msg "WARNING: --augment requested, but no interactive TTY is attached; skipping chroot shell."
+  fi
+fi
 
 log_msg "==> Kikko installation complete! System closure: $SYSTEM_CLOSURE"
 chmod 0600 "$TARGET_LOG"

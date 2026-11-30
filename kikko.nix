@@ -76,6 +76,7 @@ in
   storage = {
     targetDisk           = "/dev/nvme0n1"; # Primary root/pool block device
     bootDisk             = null;           # Optional distinct block device for `/boot` + optional detached LUKS root header
+    portable             = false;          # Removable-media mode (`--portable`): universal x86_64 initrd, Intel+AMD microcode & dynamic KVM, skips live-host PCI probe & Wi-Fi copy
     espPartitionSize     = "550M";         # UEFI System Partition (`/boot/efi` VFAT on GRUB; auto-promoted to `bootPartitionSize` at `/boot` on Limine)
     bootPartitionSize    = "2G";           # `/boot` partition (`ext4` on GRUB split, or unified FAT32 `/boot` ESP size on Limine)
     rootPartitionSize    = "100%";         # Root/pool partition (`"100%"` or fixed size like `"500G"`)
@@ -85,14 +86,15 @@ in
     # 1a. Filesystem & Optional LVM Volume Topology:
     #     - `filesystem`: "bcachefs" (default) | "zfs" | "xfs" | "ext4"
     #     - `lvm`: supported on "ext4" and "xfs" (provisions NixOS-adapted Voidvault LVs:
-    #       `root` 4G, `nix` 80G, `opt` 512M, `srv` 512M, `var` 4G, `var-log` 2G, `var-opt` 256M,
-    #       `var-spool` 256M, `var-tmp` 2G, `var-sftp` 4G, `ai-vms` 128G, `home` 100%FREE)
+    #       `root` 4G, `nix` 80G, `opt` 512M, `srv` 512M, `var` 4G, `var-log` 2G, `var-opt` 512M,
+    #       `var-spool` 512M, `var-tmp` 2G, `var-sftp` 4G, `ai-vms` 128G, `home` 100%FREE)
     filesystem = "bcachefs";
     lvm = {
-      enable   = false;
-      vgName   = "vg0";
-      thinPool = false; # Optional dm-thin pool (`kikko_thinpool`) for `ai-vms` thin provisioning & `lvcreate -s` pool snapshots (pair with `filesystem = "xfs"` for live per-VM `FICLONE` checkpoints)
-      volumes  = {};    # Optional per-LV size overrides, e.g. `{ nix = "120G"; ai-vms = "256G"; }`
+      enable       = false;
+      vgName       = "vg0";
+      thinPool     = false; # Optional dm-thin pool (`thinPoolName`) for `ai-vms` thin provisioning & `lvcreate -s` pool snapshots (pair with `filesystem = "xfs"` for live per-VM `FICLONE` checkpoints)
+      thinPoolName = "kikko_thinpool";
+      volumes      = {};    # Optional per-LV size overrides, e.g. `{ nix = "120G"; ai-vms = "256G"; }`
     };
 
     # 1b. Disk Encryption Layering:
@@ -144,8 +146,9 @@ in
     #     and formats `targetDisk` as partitionless headerless ciphertext):
     detachedHeader = false;
 
-    # Encrypted `/boot` (`crypted-boot`) — unlocked by GRUB2 `cryptodisk` (`PBKDF2` only):
+    # Encrypted `/boot` (`/dev/mapper/<mapperName>`) — unlocked by GRUB2 `cryptodisk` (`PBKDF2` only):
     luksBoot = {
+      mapperName    = "crypted-boot";      # Custom `/dev/mapper/<name>` device-mapper label (Voidvault `--bootvault-name` parity)
       cipher        = "aes-xts-plain64";   # GRUB-compatible XTS/CBC cipher ("aes-xts-plain64", "serpent-xts-plain64", "twofish-xts-plain64", "aes-cbc-essiv:sha256")
       keySize       = 512;                 # 512-bit XTS = AES-256 + 256-bit tweak (or 256 for AES-128-XTS)
       hash          = "sha512";            # "sha256", "sha512", "ripemd160", or "whirlpool"
@@ -157,8 +160,9 @@ in
       # sectorSize  = 512;
     };
 
-    # Encrypted `/` (`crypted-root`) — unlocked by systemd Stage-1 initrd `cryptsetup`:
+    # Encrypted `/` (`/dev/mapper/<mapperName>`) — unlocked by systemd Stage-1 initrd `cryptsetup`:
     luksRoot = {
+      mapperName     = "crypted-root";     # Custom `/dev/mapper/<name>` device-mapper label (Voidvault `--vault-name` parity)
       cipher         = "aes-xts-plain64";  # XTS/CBC cipher ("aes-xts-plain64", "serpent-xts-plain64", "twofish-xts-plain64", ...)
       keySize        = 512;                # 512-bit XTS = AES-256 + 256-bit tweak
       pbkdf          = "argon2id";         # "argon2id" (default), "argon2i", or "pbkdf2" (forced to "pbkdf2" when `boot.layout = "unified"`)
@@ -194,17 +198,22 @@ in
     stalledDownloadTimeout  = 20;    # Reset hung TCP streams after 20s (Nix default: 300s)
     connectTimeout          = 5;     # TCP/TLS connect timeout in seconds
     flakyNet                = false; # Throttle to 4 connections / 4 jobs / HTTP/1.1 (auto-enabled after retry #2)
-    extraSubstituters       = [];    # Prepend USB/LAN caches (e.g. [ "file:///mnt/usb-cache" "http://192.168.1.10:5000" ])
-    extraTrustedPublicKeys  = [];    # Public keys for signed LAN caches (local `file://` caches are trusted automatically)
-    disableWifiPowerSave    = true;  # Run `iw dev <iface> set power_save off` during install to prevent TLS drops
-    pauseOnExhaustion       = true;  # Interactive `[r]etry / [f]laky-net / [o]ffline / [s]hell / [a]bort` on TTY
-    bakeIsoWorkstationStore = false; # Embed full workstation `/nix/store` closure in `nix build .#install-iso`
+    extraSubstituters          = [];    # Prepend self-hosted/USB/LAN caches (e.g. [ "file:///mnt/usb-cache" "https://cache.corp.internal" ])
+    extraTrustedPublicKeys     = [];    # Public keys for signed self-hosted caches (local `file://` caches are trusted automatically)
+    ignoreUpstreamSubstituters = false; # `true` drops `https://cache.nixos.org` & its key during install + on Host (Voidvault `--ignore-conf-repos` parity)
+    persistSubstitutersToHost  = true;  # Persist custom substituters (and `ignoreUpstreamSubstituters`) into installed Host `/etc/nix/nix.conf`
+    allowUnsignedSubstituters  = false; # Explicit opt-in for unsigned internal caches (`require-sigs = false`)
+    augment                    = false; # Voidvault `--augment`: drop into root `nixos-enter --root /mnt` shell before completing install
+    disableWifiPowerSave       = true;  # Run `iw dev <iface> set power_save off` during install to prevent TLS drops
+    pauseOnExhaustion          = true;  # Interactive `[r]etry / [f]laky-net / [o]ffline / [s]hell / [a]bort` on TTY
+    bakeIsoWorkstationStore    = false; # Embed full workstation `/nix/store` closure in `nix build .#install-iso`
   };
 
   # 2. System Identity, CPU Vendor, Bootloader & Account Hashes, Keymap & Hardened Networking
   system = {
     hostName             = "kikko";
-    cpuVendor            = "intel";            # "intel" or "amd" — gates CPU microcode & kvm-intel/kvm-amd
+    cpuVendor            = "intel";            # "intel", "amd", or "auto" (enables dual microcode + dynamic KVM; implied by `storage.portable = true`)
+    machineId            = null;               # Optional Whonix-style static `/etc/machine-id`: `null` (systemd persistent) | `"whonix"` (`b08dfa6083e7567a1921a715000001fb`) | `"<32-hex>"`
     # GRUB2 bootloader superuser username & PBKDF2-SHA512 hash (REQUIRED when `storage.boot.loader = "grub"`;
     # unused when `storage.boot.loader = "limine"` since Limine locks editing via `limine.enableEditor = false`):
     #   Generate locally without trusting Kikko with your cleartext passphrase:
@@ -244,6 +253,8 @@ in
     xkbVariant           = "";                 # Optional XKB variant (e.g. "dvorak", "colemak")
     xkbOptions           = "caps:backspace";   # XKB options (binds CapsLock -> Backspace everywhere from Stage-1 initrd/VTs to Hyprland)
     inetInterface        = "wlan0";            # Primary network interface for nftables
+    enableWifi           = true;               # Set `false` on wired-only Hosts (strips `wpa_supplicant`, `iw`, Wi-Fi Kconfig & kernel modules)
+    airgap               = false;              # Set `true` for permanently air-gapped Hosts (implies `enableWifi = false`, disables dhcpcd/chrony/dnscrypt, loopback-only nftables output)
     sshPort              = 22;
     sshAutoStart         = false;              # Default-closed airlock; open full SSH+SFTP (`kikko-ssh up`), strict SFTP-only dropbox (`kikko-sftp up`), or via `kikko-ctl`
     sshPasswordAuth      = false;
@@ -277,9 +288,27 @@ in
     faillockIntervalSec = 900;     # 15-minute failure counting window
     faillockUnlockSec   = 900;     # 15-minute automatic unlock (set `0` to require `sudo faillock --user <u > --reset`)
     failDelayMicros     = 2000000; # 2-second delay after failed password authentication (`pam_faildelay.so`)
-    umask               = "0027";  # Default session file-creation mask (`pam_umask.so`)
-    u2fEnable           = false;   # Enable hardware FIDO2/U2F token PAM auth (`pam_u2f.so`) on Host `login` / `sudo` / `hyprlock`
+    umask               = "0027";     # Default session file-creation mask (`pam_umask.so` & `/etc/login.defs`)
+    u2fEnable           = false;      # Enable hardware FIDO2/U2F token PAM auth (`pam_u2f.so`) on Host `login` / `sudo` / `hyprlock`
     u2fControl          = "required"; # "required" (2FA: password + FIDO2 touch) or "sufficient" (touch-only)
+    passwordHash        = "yescrypt"; # `/etc/pam.d/passwd` & `/etc/login.defs` algorithm: "yescrypt" (default) | "sha512"
+    passwordRounds      = null;       # Optional cost/rounds (`1..11` for yescrypt, `5000..10000000` for sha512, e.g. 700000)
+    passwordMaxDays     = 99999;      # Maximum password age (`99999` = never expire by default)
+    passwordMinDays     = 0;          # Minimum days between password changes (`PASS_MIN_DAYS`)
+    passwordWarnAge     = 7;          # Days before expiry to warn (`PASS_WARN_AGE`)
+    pwqualityEnable     = false;      # Opt-in `pam_pwquality.so` password length/entropy rules (`/etc/security/pwquality.conf`)
+    pwquality = {
+      minlen         = 14;            # Minimum password length
+      minclass       = 3;             # Minimum character classes (0..4: lower/upper/digit/other)
+      dcredit        = 0;             # Digit credit (< 0 requires at least |n| digits)
+      ucredit        = 0;             # Uppercase credit
+      lcredit        = 0;             # Lowercase credit
+      ocredit        = 0;             # Symbol/other credit
+      maxrepeat      = 3;             # Max consecutive identical characters (0 = disabled)
+      difok          = 4;             # Min characters differing from previous password
+      retry          = 3;             # Prompts before failing `passwd`
+      enforceForRoot = true;          # Apply complexity policy to `root` password changes too
+    };
   };
 
   # 2c. Physical / Emulated UART Serial Console Policy (Host and/or Guest VMs, or Neither)
@@ -317,9 +346,28 @@ in
   };
 
   # 3. Host Hypervisor Customization (Minimal Hyprland Desktop, Zero Host GUI Bloat)
+  #    For a stripped-down Voidvault-style headless deployment, set `minimal = true`
+  #    (or append `// vmLib.hostPresets.voidvault` / `// vmLib.hostPresets.voidvaultVm` to this file).
   host = vmLib.defineHost {
-    kernel            = "hardened-lts"; # Linux 6.18 LTS + linux-hardened + PlagueOS-style whittled Host Kconfig
+    kernel            = "hardened-lts"; # "hardened-lts" (strict default) | "balanced" (KSPP + ftrace/kprobes/webcams) | "6.18" (stock cache.nixos.org LTS)
+    minimal           = false;          # `true` omits Hyprland, XWayland, PipeWire, seatd, Qt6/QuickShell, fcitx5, extra shells, and desktop UX (also permits `vms = {}`)
+    enableXwayland    = true;           # Set `false` for a pure-Wayland Host with zero X11 compatibility bridge (ignored when `minimal = true`)
     windowsKvm        = false;          # Set `true` to enable `kikko-win-vm` (licensed Windows 10/11 KVM + OVMF SecureBoot + swtpm TPM 2.0 + virtio-win.iso + loopback FreeRDP)
+    disableSmt        = false;          # Opt-in SMT/Hyper-Threading disable (`nosmt=force`, `mds=full,nosmt`, `tsx_async_abort=full,nosmt`)
+    gpu = {
+      driver                = "auto";   # "auto" | "modesetting" | "intel" | "amd" | "nvidia" | "nvidia-open" | "none"
+      hardwareVideoAccel    = true;     # Wire VA-API / Intel media driver (`intel-media-driver`, `vpl-gpu-rt`) / AMD Mesa VA-API / Nvidia VA-API
+      nvidiaPackage         = "stable"; # "stable" | "beta" | "production" (resolved under `boot.kernelPackages.nvidiaPackages`)
+      nvidiaSettings        = false;    # X11 `nvidia-settings` GUI (default false on Wayland)
+      nvidiaPowerManagement = false;    # Nvidia suspend/resume VRAM preservation
+      prime = {
+        enable      = false;
+        mode        = "offload";        # "offload" | "sync" | "reverse-sync"
+        nvidiaBusId = "";               # e.g. "PCI:1:0:0"
+        intelBusId  = "";               # e.g. "PCI:0:2:0"
+        amdgpuBusId = "";               # e.g. "PCI:5:0:0"
+      };
+    };
     kernelPatches     = [];
     extraKernelParams = [];
     extraSysctl       = {};

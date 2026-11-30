@@ -86,20 +86,20 @@ let
     "herdr" "hey" "htop" "httpx" "hugo" "hunspell" "hurl" "hwdata" "hyperfine" "hyprcursor" "hyprgraphics" "hypridle" "hyprland"
     "hyprland-qt-support" "hyprland-qtutils" "hyprlang" "hyprlock" "hyprls"
     "hyprpaper" "hyprpicker" "hyprsunset" "hyprutils" "hyprwayland-scanner" "iaito" "ibm-plex" "icdiff" "icoutils" "icu"
-    "ideviceinstaller" "ifuse" "imagemagick" "imhex" "imv" "include-what-you-use" "inkscape" "intelephense" "ipcalc" "iperf3" "iproute2" "iputils"
+    "ideviceinstaller" "ifuse" "imagemagick" "imhex" "imv" "include-what-you-use" "inkscape" "intel-media-driver" "intel-vaapi-driver" "intelephense" "ipcalc" "iperf3" "iproute2" "iputils"
     "iw" "janet" "janet-lsp" "janet-spork" "jank" "jdk25" "jdt-language-server" "jetbrains-mono" "john" "jolt" "jq" "julia"
     "julia-bin" "just" "k6" "kbd" "keyutils" "kikko-ipc-helpers" "kikko-webdev-templates" "kismet" "kitty" "kmod" "krita" "kwt" "lapack" "lazysql" "ldc" "ldns"
     "leiningen" "less" "let-go" "libGL" "libavif" "libdisplay-info" "libdrm" "libev" "libevent" "libffi" "libfido2"
     "libgit2" "libglvnd" "libimobiledevice" "libinput" "libliftoff"
-    "libmpc" "libnotify" "libobjc" "libplist" "libreoffice-fresh" "libresprite" "libtool"
-    "libuv" "libwebp" "libxcb" "libxcb-errors" "libxcb-render-util" "libxcb-util" "libxcb-wm" "libxkbcommon" "libxml2" "libxslt" "libyaml" "lighthouse" "limine" "linux-firmware" "linux-pam" "linuxHeaders"
+    "libmpc" "libnotify" "libobjc" "libplist" "libpwquality" "libreoffice-fresh" "libresprite" "libtool"
+    "libuv" "libva-vdpau-driver" "libvdpau-va-gl" "libwebp" "libxcb" "libxcb-errors" "libxcb-render-util" "libxcb-util" "libxcb-wm" "libxkbcommon" "libxml2" "libxslt" "libyaml" "lighthouse" "limine" "linux-firmware" "linux-pam" "linuxHeaders"
     "linuxquota" "litecli" "live-server" "lklug-sinhala" "llama-cpp" "lld" "lldb" "llvm" "lm_sensors" "localsend" "love" "lowdown" "lsof" "lua" "lua5_4"
     "lua5_5" "luajit" "lua-language-server" "luarocks" "lunarml" "lvm2" "lychee" "lz4" "mailpit" "makeInitrdNGTool" "mako" "mandrel"
     "man-pages" "man-pages-posix" "mariadb" "masscan" "maven" "mediainfo" "mesa" "meson" "metals" "metasploit" "microcode-amd" "microcode-intel" "mill" "millet"
-    "minicom" "mise" "mitmproxy" "mkvtoolnix" "mlton" "mold" "moreutils" "mpfr" "mpv" "msitools" "msmtp" "mtr" "mujoco" "multipath-tools"
+    "minicom" "minisign" "mise" "mitmproxy" "mkvtoolnix" "mlton" "mold" "moreutils" "mpfr" "mpv" "msitools" "msmtp" "mtr" "mujoco" "multipath-tools"
     "musl" "mycli" "nasm" "nbb" "ncurses" "neil" "neko" "neovim" "net-snmp" "netcat-gnu" "netexec" "nftables" "nginx" "nim"
-    "nimble" "nimlangserver" "nimlsp" "ninja" "nlohmann_json" "nmap" "nodejs_22" "noto-fonts" "noto-fonts-cjk-sans" "noto-fonts-cjk-serif" "noto-fonts-monochrome-emoji" "nrepl-janet"
-    "nsis" "nuclei" "nushell" "nvme-cli" "obs-studio" "obsidian" "ocaml" "ollama" "omnisharp-roslyn" "oniguruma"
+    "nimble" "nimlangserver" "nimlsp" "ninja" "nixos-facter" "nlohmann_json" "nmap" "nodejs_22" "noto-fonts" "noto-fonts-cjk-sans" "noto-fonts-cjk-serif" "noto-fonts-monochrome-emoji" "nrepl-janet"
+    "nsis" "nuclei" "nushell" "nvidia-vaapi-driver" "nvme-cli" "obs-studio" "obsidian" "ocaml" "ollama" "omnisharp-roslyn" "oniguruma"
     "opam" "opencv" "openocd" "openresolv" "openresty" "openssh" "openssl" "osslsigncode" "ouch" "p7zip"
     "pam" "pam_u2f" "pamixer" "pandoc" "pango" "parinfer-rust" "parted" "passt" "patch" "patchelf" "pciutils" "pcl" "pcre2" "pdfarranger" "perl" "perlnavigator" "peru"
     "pev" "pgcli" "php" "php84" "phpactor" "phpstan" "picocom" "picotool" "pinentry-tty" "pinta" "pipewire" "pixman" "pkg-config" "platformio-core" "playerctl" "playwright-test" "pnpm" "polyml"
@@ -115,7 +115,7 @@ let
     "thc-hydra" "thin-provisioning-tools" "tibetan-machine" "tiled" "tinymist" "tio" "tldr-pages" "tmux" "tomlplusplus" "tree" "tree-sitter" "trippy" "trivy" "tshark" "ty" "typescript"
     "typescript-go" "typescript-language-server" "typst" "ubootTools" "udev" "units" "unzip" "uptime-kuma" "urdfdom" "urh" "usage"
     "usbmuxd" "usbutils" "usql" "util-linux" "uv" "v-analyzer" "v4l-utils" "valgrind" "valkey" "vazir-fonts" "vegeta" "vim"
-    "virtiofsd" "virglrenderer" "vkd3d" "vlang" "vscode-langservers-extracted" "vtsls" "vulkan-headers"
+    "virtiofsd" "virglrenderer" "vkd3d" "vlang" "vpl-gpu-rt" "vscode-langservers-extracted" "vtsls" "vulkan-headers"
     "vulkan-loader" "vulkan-tools" "wabt" "wasmer" "wasmtime" "watchexec" "waybar" "wayland" "wayland-proxy-virtwl"
     "wayland-protocols" "wayland-scanner" "waypipe" "wezterm" "wf-recorder" "wget" "which"
     "whois" "winetricks" "wireguard-tools" "wireless-regdb" "wireplumber" "wireshark" "wl-clipboard" "wlvncc"
@@ -130,6 +130,11 @@ let
     };
     bcachefs = mkDrv "bcachefs-kmod" { version = kver; };
     zfs = mkDrv "zfs-kmod" { version = kver; };
+    nvidiaPackages = {
+      stable     = mkDrv "nvidia-x11-stable" { version = "570.124.04"; };
+      beta       = mkDrv "nvidia-x11-beta" { version = "570.124.04"; };
+      production = mkDrv "nvidia-x11-production" { version = "570.124.04"; };
+    };
     extend = _overlay: mkKernelPackages kver;
   };
 

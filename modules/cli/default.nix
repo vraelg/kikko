@@ -30,6 +30,7 @@ let
   storageLib        = vmLib.storage or (import (repoRoot + "/lib/storage.nix") { inherit lib; });
   storagePlan       = storageLib.resolveStoragePlan kikkoVars;
   enableWindowsKvm  = (kikkoVars.host or {}).windowsKvm or false;
+  hostMinimal       = (kikkoVars.host or {}).minimal or false;
   defaultHostTheme  = (kikkoVars.host or {}).theme or "preto";
   vmCgroupCpuWeight     = kikkoVars.vmCgroupCpuWeight     or 100;
   vmCgroupMemoryHigh    = kikkoVars.vmCgroupMemoryHigh    or "70%";
@@ -64,7 +65,7 @@ let
   };
 
   adminClis = import ./admin.nix {
-    inherit pkgs lib;
+    inherit pkgs lib repoRoot;
   };
 
   vmRuntime = import ./vm-runtime.nix {
@@ -117,7 +118,11 @@ let
     kikkoDoctorCli
     kikkoCtlCli
     aiVmAdminCli
-    kikkoWgCli;
+    kikkoWgCli
+    kikkoKernelCli
+    kikkoSyncBundleCli;
+
+  hasAnyVm = (normalizedVms ++ normalizedAppVms) != [] || enableWindowsKvm;
 
   inherit (vmRuntime)
     vmSlotEtcEntries
@@ -160,35 +165,45 @@ in
       waybarDesktopStatusCli
       alignmentValidatorCli
       kikkoDoctorCli
-      kikkoWgCli;
+      kikkoWgCli
+      kikkoKernelCli
+      kikkoSyncBundleCli;
   };
 
   environment.etc  = vmSlotEtcEntries;
   systemd.services = vmRuntime.systemdServices;
 
-  environment.systemPackages = [
-    alignmentValidatorCli
-    kikkoBrokerCli
-    kikkoCaffeineCli
-    kikkoCaptureCli
-    kikkoClipCli
-    kikkoCtlCli
-    kikkoDoctorCli
-    kikkoHyprCli
-    kikkoKeybindingsCli
-    kikkoMenuCli
-    kikkoNightlightCli
-    kikkoOsdCli
-    kikkoThemeCli
-    kikkoVmCompletions
-    kikkoWgCli
-    kikkoWinVmCli
-    vmfindCli
-    vmshellCli
-    waybarDesktopStatusCli
-    waybarVmStatusCli
-  ] ++ lib.optionals hostEnableGuiForwarding [
-    pkgs.waypipe
-    vmguiCli
-  ];
+  environment.systemPackages =
+    [
+      alignmentValidatorCli
+      kikkoCtlCli
+      kikkoDoctorCli
+      kikkoKernelCli
+      kikkoSyncBundleCli
+      kikkoWgCli
+    ]
+    ++ lib.optionals hasAnyVm [
+      kikkoVmCompletions
+      kikkoWinVmCli
+      vmfindCli
+      vmshellCli
+    ]
+    ++ lib.optionals (!hostMinimal) [
+      kikkoBrokerCli
+      kikkoCaffeineCli
+      kikkoCaptureCli
+      kikkoClipCli
+      kikkoHyprCli
+      kikkoKeybindingsCli
+      kikkoMenuCli
+      kikkoNightlightCli
+      kikkoOsdCli
+      kikkoThemeCli
+      waybarDesktopStatusCli
+      waybarVmStatusCli
+    ]
+    ++ lib.optionals (hostEnableGuiForwarding && !hostMinimal && hasAnyVm) [
+      pkgs.waypipe
+      vmguiCli
+    ];
 }

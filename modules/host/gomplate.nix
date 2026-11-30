@@ -72,6 +72,54 @@ let
         if builtins.isAttrs v then sanitizeForJson v else v
     ) (lib.filterAttrs (_k: isJsonSafeValue) attrs);
 
+  facterReportPath = repoRoot + "/hardware-facter.json";
+  rawFacterData =
+    if (!(storagePlan.portable or false)) && builtins.pathExists facterReportPath then
+      let
+        parsed = builtins.tryEval (builtins.fromJSON (builtins.readFile facterReportPath));
+      in
+      if parsed.success && builtins.isAttrs parsed.value then parsed.value else null
+    else
+      null;
+
+  safeFacterStr = fallback: v:
+    if builtins.isString v && v != "" then v
+    else if builtins.isAttrs v && builtins.isString (v.name or null) && v.name != "" then v.name
+    else if builtins.isList v && v != [] && builtins.isString (builtins.head v) then builtins.head v
+    else fallback;
+
+  hardwareReportSummary =
+    if rawFacterData == null then {
+      hasFacter    = false;
+      gpus         = [];
+      blockDevices = [];
+      cpuVendor    = if (storagePlan.portable or false) then "auto" else (kikkoVars.cpuVendor or "intel");
+    } else
+      let
+        hw = if builtins.isAttrs (rawFacterData.hardware or null) then rawFacterData.hardware else {};
+        rawGpus = if builtins.isList (hw.graphics_card or null) then hw.graphics_card else [];
+        rawDisks = if builtins.isList (hw.disk or null) then hw.disk else [];
+        rawCpus = if builtins.isList (hw.cpu or null) then hw.cpu else [];
+        firstCpuVendor =
+          if rawCpus != [] && builtins.isAttrs (builtins.head rawCpus) then
+            safeFacterStr (kikkoVars.cpuVendor or "intel") ((builtins.head rawCpus).vendor_name or null)
+          else
+            (kikkoVars.cpuVendor or "intel");
+      in {
+        hasFacter = true;
+        cpuVendor = firstCpuVendor;
+        gpus = map (g: {
+          vendor = safeFacterStr "unknown" (g.vendor_name or (g.vendor or null));
+          model  = safeFacterStr "unknown" (g.device_name or (g.model or null));
+          driver = safeFacterStr "unknown" (g.driver or (g.driver_modules or null));
+        }) (builtins.filter builtins.isAttrs rawGpus);
+        blockDevices = map (d: {
+          vendor = safeFacterStr "unknown" (d.vendor_name or (d.vendor or null));
+          model  = safeFacterStr "unknown" (d.device_name or (d.model or null));
+          driver = safeFacterStr "unknown" (d.driver or (d.driver_modules or null));
+        }) (builtins.filter builtins.isAttrs rawDisks);
+      };
+
   /**
     Sanitized JSON-serializable `kikkoVars` context passed into `gomplate` renderers
     (stripping derivations, functors, and password hashes / SSH key lists).
@@ -102,6 +150,7 @@ let
     inherit privCmd grubUser tmpNoexec;
     inherit (storagePlan)
       targetDisk
+      portable
       rootPartitionSize
       filesystem
       luksBootType
@@ -109,9 +158,15 @@ let
       luksRootPayloadOffset
       avoidDoublePassword
       enableWorkspaceQuota;
-    storageSummary = storagePlan.ctlSummary;
-    pam            = pamCfg;
-    serialConsole  = serialConsoleCfg;
+    storageSummary     = storagePlan.ctlSummary;
+    pam                = pamCfg;
+    serialConsole      = serialConsoleCfg;
+    airgap             = kikkoVars.airgap or false;
+    enableWifi         = (kikkoVars.enableWifi or true) && !(kikkoVars.airgap or false);
+    hostMinimal        = (kikkoVars.host or {}).minimal or false;
+    hostGpu            = sanitizeForJson ((kikkoVars.host or {}).gpu or {});
+    effectiveCpuVendor = if (storagePlan.portable or false) then "auto" else (kikkoVars.cpuVendor or "intel");
+    hardwareReport     = hardwareReportSummary;
   };
 
   /**

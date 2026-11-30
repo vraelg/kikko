@@ -296,8 +296,13 @@
   (when (not (or (= luks-sec 512) (= luks-sec 4096)))
     (break [:err (string "ctl.jdn invalid luksRootSectorSize: " (describe luks-sec))]))
 
+  (def minimal-host? (truthy? (get raw :minimal false)))
+  (def has-vms?
+    (if (boolean? (get raw :hasVms))
+      (get raw :hasVms)
+      (not minimal-host?)))
   (def raw-vms (get raw :vms))
-  (when (not (and (indexed? raw-vms) (>= (length raw-vms) 1)))
+  (when (not (and (indexed? raw-vms) (or (not has-vms?) minimal-host? (>= (length raw-vms) 1))))
     (break [:err "ctl.jdn :vms must be a non-empty tuple"]))
 
   (def vms @[])
@@ -364,6 +369,10 @@
          :ssh-port (string port)
          :ssh-port-num port
          :ssh-use-pam (truthy? (get raw :sshUsePam false))
+         :enableWifi (if (boolean? (get raw :enableWifi)) (get raw :enableWifi) true)
+         :airgap (truthy? (get raw :airgap false))
+         :minimal minimal-host?
+         :hasVms has-vms?
          :tmp-noexec (if (nil? (get raw :tmpNoexec)) true (truthy? (get raw :tmpNoexec)))
          :disable-ipv6 (get raw :disableIpv6)
          :isolate-vm-uids (truthy? (get raw :isolateVmUids false))
@@ -3157,6 +3166,10 @@
 (defn- handle-wifi
   "User-controlled Wi-Fi helper wrapping `wpa_cli` (`/run/wpa_supplicant`)."
   [cfg args]
+  (when (or (truthy? (get cfg :airgap false))
+            (not (truthy? (get cfg :enableWifi true))))
+    (eprint "kikko-ctl wifi: Wi-Fi is disabled on this Host (system.enableWifi = false or system.airgap = true).")
+    (os/exit 1))
   (def wpa-cli-bin (bin-of cfg "wpaCli" "/run/current-system/sw/bin/wpa_cli"))
   (def has-sock-access?
     (or (root?)

@@ -16,6 +16,7 @@
 */
 { pkgs
 , lib
+, repoRoot ? ../..
 }:
 
 let
@@ -108,6 +109,37 @@ let
     ln -s "${pkgs.kikko-ipc-helpers}/bin/kikko-sys-cli" "$out/bin/kikko-wg-server-up"
     ln -s "${pkgs.kikko-ipc-helpers}/bin/kikko-sys-cli" "$out/bin/kikko-wg-server-down"
   '';
+
+  /**
+    Custom kernel advisor, algorithmic Kconfig differ, and binary-cache matrix
+    publisher CLI (`kikko-kernel`), invoking `./resources/bin/kikko-kernel.janet`.
+
+    # Type
+
+    ```nix
+    Derivation
+    ```
+  */
+  kikkoKernelCli = pkgs.writeShellScriptBin "kikko-kernel" ''
+    export PATH="${lib.makeBinPath [ pkgs.coreutils pkgs.git ]}:$PATH"
+    exec ${pkgs.janet}/bin/janet ${repoRoot}/resources/bin/kikko-kernel.janet "$@"
+  '';
+
+  /**
+    Air-gapped sneakernet USB update bundle export, fail-closed signature/SHA-256
+    verification, and offline apply CLI (`kikko-sync-bundle`), invoking
+    `./resources/bin/kikko-sync-bundle.janet`.
+
+    # Type
+
+    ```nix
+    Derivation
+    ```
+  */
+  kikkoSyncBundleCli = pkgs.writeShellScriptBin "kikko-sync-bundle" ''
+    export PATH="${lib.makeBinPath ([ pkgs.coreutils pkgs.openssh pkgs.git ] ++ lib.optional ((pkgs ? minisign) && (builtins.tryEval pkgs.minisign).success) pkgs.minisign)}:$PATH"
+    exec ${pkgs.janet}/bin/janet ${repoRoot}/resources/bin/kikko-sync-bundle.janet "$@"
+  '';
 in
 {
   inherit
@@ -115,5 +147,7 @@ in
     kikkoDoctorCli
     kikkoCtlCli
     aiVmAdminCli
-    kikkoWgCli;
+    kikkoWgCli
+    kikkoKernelCli
+    kikkoSyncBundleCli;
 }

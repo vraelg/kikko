@@ -48,6 +48,7 @@ let
   */
   engine    = import ./engine.nix { inherit lib pkgs; };
   storage   = engine.storageLib;
+  kernels   = import ./kernels.nix { inherit lib; };
   mixins    = import ./mixins.nix { inherit lib engine; };
   templates = import ./templates.nix { inherit engine; };
 
@@ -105,6 +106,19 @@ let
       ```
     */
     storage = storage;
+
+    /**
+      Pure-Nix kernel hardening tier catalog, Kconfig option pitch registry,
+      algorithmic Kconfig diff engine, and `packages.x86_64-linux.kernel-*`
+      binary-cache matrix builder (`./kernels.nix`).
+
+      # Type
+
+      ```nix
+      kernels :: AttrSet
+      ```
+    */
+    kernels = kernels;
   };
 
   /**
@@ -173,11 +187,12 @@ let
     { vmsInput
     , baseVmDict ? engine.defaultVmDict
     , rootfs ? null
+    , allowEmpty ? false
     , defaultSerialConsole ? true
     , defaultGitPager ? "delta"
     }:
     engine.normalizeFleet {
-      inherit vmsInput baseVmDict rootfs defaultSerialConsole defaultGitPager;
+      inherit vmsInput baseVmDict rootfs allowEmpty defaultSerialConsole defaultGitPager;
       presets = presetSet;
       roles   = roleSet;
     };
@@ -250,6 +265,53 @@ baseVmLib // {
     ```
   */
   presets = presetSet;
+
+  /**
+    Top-level Host + Fleet profile presets for Voidvault-style headless/minimal
+    deployments (`voidvault`: pure hardened NixOS base with zero VMs/desktop;
+    `voidvaultVm`: minimal headless hypervisor Host paired with one Sandbox VM).
+
+    # Type
+
+    ```nix
+    hostPresets :: { voidvault :: AttrSet, voidvaultVm :: AttrSet }
+    ```
+
+    # Examples
+
+    ```nix
+    # Inside kikko.nix:
+    { ... } // vmLib.hostPresets.voidvault
+    # Or with a single Sandbox VM:
+    { ... } // vmLib.hostPresets.voidvaultVm
+    ```
+  */
+  hostPresets = {
+    voidvault = {
+      host = engine.defineHost {
+        minimal = true;
+      };
+      i18n = {
+        enable      = false;
+        inputMethod = false;
+      };
+      appVms = {};
+      vms    = {};
+    };
+    voidvaultVm = {
+      host = engine.defineHost {
+        minimal = true;
+      };
+      i18n = {
+        enable      = false;
+        inputMethod = false;
+      };
+      appVms = {};
+      vms = {
+        main = roleSet.sandbox;
+      };
+    };
+  };
 
   # Top-level preset & role shortcuts (`vmLib.classic`, `vmLib.lazy`, `vmLib.solo`, etc.)
 

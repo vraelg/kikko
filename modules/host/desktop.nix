@@ -321,6 +321,7 @@ let
   mkHjemUserConfig =
     { isHost ? false
     , isDesktopUser ? isHost
+    , isMinimalHost ? false
     , pkgsSet ? pkgs
     , profileTag ? (if isHost then "host" else "guest")
     , nvimPluginPack ? null
@@ -334,7 +335,8 @@ let
     }:
     let
       renderedDotfiles = mkRenderedDotfilesDir {
-        inherit isHost pkgsSet profileTag vmLanguages vmLsp vmHelix vmGui vmCross vmGitPager;
+        inherit isHost pkgsSet profileTag vmLanguages vmLsp vmHelix vmGui vmCross;
+        vmGitPager     = if isMinimalHost then "less" else vmGitPager;
         pluginPackPath = if nvimPluginPack != null then "${nvimPluginPack}" else "";
       };
       compiledNvimConfig =
@@ -342,6 +344,7 @@ let
           mkCompiledNvimConfig { inherit renderedDotfiles profileTag; }
         else
           null;
+      effectiveDesktop = isHost && isDesktopUser && !isMinimalHost;
     in
     {
       enable = true;
@@ -352,15 +355,17 @@ let
             "vim/vimrc".source                = "${renderedDotfiles}/vim/vimrc";
             "vim/colors/preto.vim".source     = "${renderedDotfiles}/vim/colors/preto.vim";
             "tmux/tmux.conf".source           = "${renderedDotfiles}/tmux/tmux.conf";
-            "zellij/config.kdl".source        = "${renderedDotfiles}/zellij/config.kdl";
-
-            "fish/config.fish".source         = "${renderedDotfiles}/fish/config.fish";
             "bash/bashrc".source              = "${renderedDotfiles}/bash/bashrc";
             "bash/aliases.sh".source          = "${renderedDotfiles}/bash/aliases.sh";
+            "readline/inputrc".source         = "${renderedDotfiles}/readline/inputrc";
+            "git/config".source               = "${renderedDotfiles}/git/config";
+          }
+          // (lib.optionalAttrs (!isMinimalHost) {
+            "zellij/config.kdl".source        = "${renderedDotfiles}/zellij/config.kdl";
+            "fish/config.fish".source         = "${renderedDotfiles}/fish/config.fish";
             "nushell/env.nu".source           = "${renderedDotfiles}/nushell/env.nu";
             "nushell/config.nu".source        = "${renderedDotfiles}/nushell/config.nu";
             "elvish/rc.elv".source            = "${renderedDotfiles}/elvish/rc.elv";
-            "readline/inputrc".source         = "${renderedDotfiles}/readline/inputrc";
 
             "bat/config".source               = "${renderedDotfiles}/bat/config";
             "bottom/bottom.toml".source       = "${renderedDotfiles}/bottom/bottom.toml";
@@ -368,14 +373,13 @@ let
             "eza/theme.yml".source            = "${renderedDotfiles}/eza/theme.yml";
             "fd/ignore".source                = "${renderedDotfiles}/fd/ignore";
             "fzf/fzfrc".source                = "${renderedDotfiles}/fzf/fzfrc";
-            "git/config".source               = "${renderedDotfiles}/git/config";
             "glow/glow.yml".source            = "${renderedDotfiles}/glow/glow.yml";
             "glow/preto.json".source          = "${renderedDotfiles}/glow/preto.json";
             "procs/config.toml".source        = "${renderedDotfiles}/procs/config.toml";
             "ripgrep/ripgreprc".source        = "${renderedDotfiles}/ripgrep/ripgreprc";
             "tealdeer/config.toml".source     = "${renderedDotfiles}/tealdeer/config.toml";
             "wget/wgetrc".source              = "${renderedDotfiles}/wget/wgetrc";
-          }
+          })
           // (lib.optionalAttrs (!isHost) (
             {
               "zellij/layouts/ante-kwt.kdl".source      = "${renderedDotfiles}/zellij/layouts/ante-kwt.kdl";
@@ -395,7 +399,7 @@ let
             "helix/init.scm".source          = "${renderedDotfiles}/helix/init.scm";
             "helix/themes/preto.toml".source = "${renderedDotfiles}/helix/themes/preto.toml";
           })
-          // (lib.optionalAttrs (isHost && isDesktopUser) {
+          // (lib.optionalAttrs effectiveDesktop {
             "hypr/hyprland.lua".source    = "${renderedDotfiles}/hypr/hyprland.lua";
             "hypr/hyprlock.conf".source   = "${renderedDotfiles}/hypr/hyprlock.conf";
             "hypr/hypridle.conf".source   = "${renderedDotfiles}/hypr/hypridle.conf";
@@ -419,11 +423,11 @@ let
           "nvim/nix-plugins".source = nvimPluginPack;
         };
 
-        cache.files = {
+        cache.files = lib.optionalAttrs (!isMinimalHost) {
           "tealdeer/pages".source      = "${tealdeerOfflineCache}/pages";
           "tealdeer/tldr-pages".source = "${tealdeerOfflineCache}/pages";
         };
-      } // lib.optionalAttrs (isHost && isDesktopUser) {
+      } // lib.optionalAttrs effectiveDesktop {
         mime-apps.default-applications = {
           "application/pdf" = [ "org.pwmt.zathura.desktop" ];
           "image/png"       = [ "imv.desktop" ];
@@ -433,7 +437,7 @@ let
           "image/svg+xml"   = [ "imv.desktop" ];
         };
       };
-    } // lib.optionalAttrs (isHost && isDesktopUser) {
+    } // lib.optionalAttrs effectiveDesktop {
       systemd = hostDesktopUserSystemd;
     };
 in

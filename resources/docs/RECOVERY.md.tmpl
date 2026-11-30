@@ -31,7 +31,7 @@ modprobe dm-mod dm-crypt 2>/dev/null || true
 
 # 2. Unlock encrypted volumes (when active)
 <% if and (eq .storageSummary.bootLayout "split") (ne .storageSummary.bootEncryption "none") -%>
-cryptsetup open /dev/disk/by-partlabel/<% .bootDiskLabelPrefix %>-luks_boot crypted-boot
+cryptsetup open /dev/disk/by-partlabel/<% .bootDiskLabelPrefix %>-luks_boot <% .luksBootMapperName %>
 <% end -%>
 <% if .hasLuks -%>
 <% if .storageSummary.detachedHeader -%>
@@ -39,14 +39,14 @@ mkdir -p /run/kikko-boot-hdr
 <% if eq .storageSummary.bootLoader "limine" -%>
 mount -t vfat -o ro,nodev,nosuid,noexec,fmask=0077,dmask=0077 /dev/disk/by-partlabel/<% .bootDiskLabelPrefix %>-esp /run/kikko-boot-hdr
 <% else if ne .storageSummary.bootEncryption "none" -%>
-mount -t ext4 -o ro,nodev,nosuid,noexec /dev/mapper/crypted-boot /run/kikko-boot-hdr
+mount -t ext4 -o ro,nodev,nosuid,noexec /dev/mapper/<% .luksBootMapperName %> /run/kikko-boot-hdr
 <% else -%>
 mount -t ext4 -o ro,nodev,nosuid,noexec /dev/disk/by-partlabel/<% .bootDiskLabelPrefix %>-boot /run/kikko-boot-hdr
 <% end -%>
-cryptsetup open --header /run/kikko-boot-hdr/kikko-root-luks.hdr <% .targetDisk %> crypted-root
+cryptsetup open --header /run/kikko-boot-hdr/kikko-root-luks.hdr <% .targetDisk %> <% .luksRootMapperName %>
 umount /run/kikko-boot-hdr
 <% else -%>
-cryptsetup open /dev/disk/by-partlabel/disk-main-luks_root crypted-root
+cryptsetup open /dev/disk/by-partlabel/disk-main-luks_root <% .luksRootMapperName %>
 <% end -%>
 <% end -%>
 
@@ -74,10 +74,10 @@ do
 done
 <% else -%>
 <% if and (eq .storageSummary.filesystem "bcachefs") .hasNativeEncryption -%>
-bcachefs unlock -k session <% if .hasLuks %>/dev/mapper/crypted-root<% else %>/dev/disk/by-partlabel/disk-main-root<% end %>
+bcachefs unlock -k session <% if .hasLuks %>/dev/mapper/<% .luksRootMapperName %><% else %>/dev/disk/by-partlabel/disk-main-root<% end %>
 keyctl link @u @s 2>/dev/null || true
 <% end -%>
-mount -t <% .storageSummary.filesystem %> -o noatime <% if .hasLuks %>/dev/mapper/crypted-root<% else %>/dev/disk/by-partlabel/disk-main-root<% end %> /mnt
+mount -t <% .storageSummary.filesystem %> -o noatime <% if .hasLuks %>/dev/mapper/<% .luksRootMapperName %><% else %>/dev/disk/by-partlabel/disk-main-root<% end %> /mnt
 <% end -%>
 
 # 4. Mount /boot and/or UEFI ESP
@@ -88,7 +88,7 @@ mount -o nodev,nosuid,noexec,fmask=0077,dmask=0077,flush /dev/disk/by-partlabel/
 <% if eq .storageSummary.bootLayout "split" -%>
 mkdir -p /mnt/boot
 <% if ne .storageSummary.bootEncryption "none" -%>
-mount /dev/mapper/crypted-boot /mnt/boot
+mount /dev/mapper/<% .luksBootMapperName %> /mnt/boot
 <% else -%>
 mount /dev/disk/by-partlabel/<% .bootDiskLabelPrefix %>-boot /mnt/boot
 <% end -%>
@@ -143,8 +143,8 @@ Run offline filesystem checks **only while `/mnt` is unmounted**:
 ```bash
 umount -R /mnt
 <% if eq .storageSummary.filesystem "bcachefs" -%>
-bcachefs fsck -y <% if .hasLuks %>/dev/mapper/crypted-root<% else %>/dev/disk/by-partlabel/disk-main-root<% end %>
-bcachefs show-super <% if .hasLuks %>/dev/mapper/crypted-root<% else %>/dev/disk/by-partlabel/disk-main-root<% end %>
+bcachefs fsck -y <% if .hasLuks %>/dev/mapper/<% .luksRootMapperName %><% else %>/dev/disk/by-partlabel/disk-main-root<% end %>
+bcachefs show-super <% if .hasLuks %>/dev/mapper/<% .luksRootMapperName %><% else %>/dev/disk/by-partlabel/disk-main-root<% end %>
 <% else if eq .storageSummary.filesystem "zfs" -%>
 zpool status -v <% .zfsPoolName %>
 zpool scrub <% .zfsPoolName %>
@@ -154,14 +154,14 @@ zfs list -t snapshot -r <% .zfsPoolName %>
 xfs_repair /dev/<% .lvmVgName %>/root
 xfs_repair /dev/<% .lvmVgName %>/ai-vms
 <% else -%>
-xfs_repair <% if .hasLuks %>/dev/mapper/crypted-root<% else %>/dev/disk/by-partlabel/disk-main-root<% end %>
+xfs_repair <% if .hasLuks %>/dev/mapper/<% .luksRootMapperName %><% else %>/dev/disk/by-partlabel/disk-main-root<% end %>
 <% end -%>
 <% else -%>
 <% if .storageSummary.lvm -%>
 e2fsck -fy /dev/<% .lvmVgName %>/root
 e2fsck -fy /dev/<% .lvmVgName %>/ai-vms
 <% else -%>
-e2fsck -fy <% if .hasLuks %>/dev/mapper/crypted-root<% else %>/dev/disk/by-partlabel/disk-main-root<% end %>
+e2fsck -fy <% if .hasLuks %>/dev/mapper/<% .luksRootMapperName %><% else %>/dev/disk/by-partlabel/disk-main-root<% end %>
 <% end -%>
 <% end -%>
 ```
@@ -196,10 +196,10 @@ zpool export <% .zfsPoolName %>
 vgchange -an <% .lvmVgName %>
 <% end -%>
 <% if and (eq .storageSummary.bootLayout "split") (ne .storageSummary.bootEncryption "none") -%>
-cryptsetup close crypted-boot
+cryptsetup close <% .luksBootMapperName %>
 <% end -%>
 <% if .hasLuks -%>
-cryptsetup close crypted-root
+cryptsetup close <% .luksRootMapperName %>
 <% end -%>
 reboot
 ```

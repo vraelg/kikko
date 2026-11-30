@@ -441,6 +441,10 @@ EOF
           ++ lib.optional (kikkoVars.disableIpv6 or true) "ipv6.disable=1"
           ++ (vmSpec.extraKernelParams or []);
         boot.kernel.sysctl = vmSpec.extraSysctl or {};
+        boot.initrd.systemd = {
+          enable = true;
+          emergencyAccess = false;
+        };
         boot.initrd.availableKernelModules =
           [
             "virtio_blk" "virtio_pci" "virtio_mmio" "virtio_balloon" "vmw_vsock_virtio_transport"
@@ -451,16 +455,17 @@ EOF
           ++ lib.optional isCrosvmGpu "virtio_gpu"
           ++ lib.optionals needsVirtioFsInitrd [ "fuse" "virtiofs" ]
           ++ lib.optionals (!isVirtioFsGuest) [ "9p" "9pnet_virtio" ];
-        boot.initrd.kernelModules =
+        boot.initrd.kernelModules = lib.mkForce (
           [
-            "virtio_blk" "virtio_pci" "virtio_mmio" "virtio_balloon" "vmw_vsock_virtio_transport"
-            "overlay"
+            "virtio_blk" "virtio_pci" "virtio_mmio" "virtio_balloon" "virtio_console" "virtio_rng"
+            "vmw_vsock_virtio_transport" "ext4" "overlay"
           ]
           ++ lib.optional (storeBackend == "squashfs") "squashfs"
           ++ lib.optional (storeBackend == "erofs") "erofs"
           ++ lib.optional isCrosvmGpu "virtio_gpu"
           ++ lib.optionals needsVirtioFsInitrd [ "fuse" "virtiofs" ]
-          ++ lib.optionals (!isVirtioFsGuest) [ "9p" "9pnet_virtio" ];
+          ++ lib.optionals (!isVirtioFsGuest) [ "9p" "9pnet_virtio" ]
+        );
         boot.kernelModules =
           lib.optional isCrosvmGpu "virtio_gpu"
           ++ lib.optional enableGuestFido2 "uhid";
@@ -581,16 +586,19 @@ EOF
               device = "kikko_ro_store";
               fsType = "virtiofs";
               options = [ "ro" ];
+              noCheck = true;
               neededForBoot = true;
             } else if storeBackend == "erofs" then {
               device = "/dev/disk/by-id/virtio-kikko-ro-store";
               fsType = "erofs";
               options = [ "ro" ];
+              noCheck = true;
               neededForBoot = true;
             } else {
               device = "/dev/disk/by-id/virtio-kikko-ro-store";
               fsType = "squashfs";
               options = [ "ro" ];
+              noCheck = true;
               neededForBoot = true;
             };
           "/home/${devUser}/workspace" =

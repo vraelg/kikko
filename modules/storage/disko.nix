@@ -33,7 +33,10 @@ let
   sftpChrootDir      = kikkoVars.sftpChrootDir      or "/var/lib/sftp";
   vmWorkspaceQuotaGiB = kikkoVars.vmWorkspaceQuotaGiB or 64;
 
-  storagePlan = storageLib.resolveStoragePlan kikkoVars;
+  storagePlan  = storageLib.resolveStoragePlan kikkoVars;
+  bootMapper   = storagePlan.luksBoot.mapperName or "crypted-boot";
+  rootMapper   = storagePlan.luksRoot.mapperName or "crypted-root";
+  thinPoolName = storagePlan.lvm.thinPoolName    or "kikko_thinpool";
 
   normalizedVms = kikkoVars.normalizedVms or (map (id: {
     inherit id;
@@ -142,7 +145,7 @@ let
         let
           bcachefsRootDev =
             if storagePlan.encryption.hasLuks then
-              "/dev/mapper/crypted-root"
+              "/dev/mapper/${rootMapper}"
             else
               "/dev/disk/by-partlabel/disk-main-root";
         in ''
@@ -303,7 +306,7 @@ let
       };
     } // lib.optionalAttrs isThinAiVms {
       lvm_type = "thinlv";
-      pool     = "kikko_thinpool";
+      pool     = thinPoolName;
     };
 
   lvmVgDevices = lib.optionalAttrs storagePlan.lvm.enable (
@@ -314,7 +317,7 @@ let
         value = mkLvmLvEntry lv;
       }) storagePlan.lvm.resolvedVolumes);
       thinPoolEntry = lib.optionalAttrs storagePlan.lvm.thinPool {
-        kikko_thinpool = {
+        ${thinPoolName} = {
           size     = aiVmsLv.size;
           lvm_type = "thin-pool";
         };
@@ -454,7 +457,7 @@ let
     if storagePlan.boot.isLimine then
       "/dev/disk/by-partlabel/disk-boot-esp"
     else if storagePlan.boot.hasGrubLuks then
-      "/dev/mapper/crypted-boot"
+      "/dev/mapper/${bootMapper}"
     else
       "/dev/disk/by-partlabel/disk-boot-boot";
   detachedBootFsType = if storagePlan.boot.isLimine then "vfat" else "ext4";
@@ -466,6 +469,7 @@ let
 
   mkDetachedHeaderBootHooks = fsType: rwOpts: {
     postCreateHook = ''
+      ${pkgs.systemd}/bin/udevadm settle --timeout=15 2>/dev/null || true
       ${pkgs.coreutils}/bin/mkdir -p "${detachedHdrStagingMount}"
       if ! ${pkgs.util-linux}/bin/mountpoint -q "${detachedHdrStagingMount}"; then
         ${pkgs.util-linux}/bin/mount -t ${fsType} -o ${rwOpts} "${detachedBootDevPath}" "${detachedHdrStagingMount}"
@@ -504,7 +508,7 @@ let
         inherit priority;
         content = {
           type = "luks";
-          name = "crypted-boot";
+          name = bootMapper;
           extraFormatArgs =
             (if storagePlan.luksBoot.type == "luks1" then [
               "--type" "luks1"
@@ -539,7 +543,7 @@ let
 
   mkLuksRootContent = innerContent: {
     type = "luks";
-    name = "crypted-root";
+    name = rootMapper;
     extraFormatArgs =
       (if storagePlan.encryption.luksVersion == "luks1" then [
         "--type" "luks1"
@@ -595,14 +599,15 @@ let
       fi
     '';
     preMountHook = ''
-      if [ ! -e /dev/mapper/crypted-root ] && ! ${pkgs.util-linux}/bin/mountpoint -q "${detachedHdrStagingMount}"; then
+      ${pkgs.systemd}/bin/udevadm settle --timeout=15 2>/dev/null || true
+      if [ ! -e "/dev/mapper/${rootMapper}" ] && ! ${pkgs.util-linux}/bin/mountpoint -q "${detachedHdrStagingMount}"; then
         ${pkgs.coreutils}/bin/mkdir -p "${detachedHdrStagingMount}"
         ${lib.optionalString storagePlan.boot.hasGrubLuks ''
-        if [ ! -b /dev/mapper/crypted-boot ] && [ -b /dev/disk/by-partlabel/disk-boot-luks_boot ]; then
+        if [ ! -b "/dev/mapper/${bootMapper}" ] && [ -b /dev/disk/by-partlabel/disk-boot-luks_boot ]; then
           if [ -r /dev/tty ]; then
-            cryptsetup open /dev/disk/by-partlabel/disk-boot-luks_boot crypted-boot </dev/tty
+            cryptsetup open /dev/disk/by-partlabel/disk-boot-luks_boot "${bootMapper}" </dev/tty
           else
-            cryptsetup open /dev/disk/by-partlabel/disk-boot-luks_boot crypted-boot
+            cryptsetup open /dev/disk/by-partlabel/disk-boot-luks_boot "${bootMapper}"
           fi
         fi
         ''}

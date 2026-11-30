@@ -274,17 +274,28 @@
   (os/rename tmp p))
 
 (defn build-guest-cmdline
-  "Purely construct the Linux kernel command line for a Sandbox or App VM."
+  "Purely construct the Linux kernel command line for a Sandbox or App VM.
+  Includes `root=fstab` for NixOS `boot.initrd.systemd` Stage-1 mounting and
+  optional Guest `boot.kernelParams` from `<toplevel>/kernel-params` when present."
   [vm rt is-app?]
+  (def toplevel (get vm :toplevel))
+  (def extra-kparams
+    (if (and (string? toplevel) (file-exists? (string toplevel "/kernel-params")))
+      (let [s (string/trim (try (slurp (string toplevel "/kernel-params")) ([_] "")))]
+        (if (not= s "") (string " " s) ""))
+      ""))
   (def serial-str (if (get vm :serialConsole true) "console=ttyS0,115200n8" "quiet loglevel=0"))
-  (def ipv6-str (if (get rt :disableIpv6 true) " ipv6.disable=1" ""))
+  (def ipv6-str (if (and (get rt :disableIpv6 true)
+                         (not (string/find "ipv6.disable=1" extra-kparams)))
+                  " ipv6.disable=1"
+                  ""))
   (def vm-id (if is-app? (get vm :appKey) (get vm :id)))
   (def vm-role (if is-app? (get vm :appKey) (get vm :role "sandbox")))
   (def def-audio (if is-app? 6200 110001))
   (def def-fido  (if is-app? 7200 210001))
   (def def-clip  (if is-app? 8200 310001))
-  (string "init=" (get vm :toplevel) "/init "
-          serial-str ipv6-str
+  (string "root=fstab init=" toplevel "/init "
+          serial-str ipv6-str extra-kparams
           " kikko.vm_id=" vm-id
           " kikko.vm_role=" vm-role
           " kikko.vsock_port=" (get vm :vsockPort)
@@ -969,6 +980,7 @@
              :serialConsole false :fwdTcp "8080" :fwdUdp "53317"}
             {:disableIpv6 true}
             false))
+  (assert (truthy? (string/find "root=fstab init=/nix/store/x-sys/init" cl)) "root=fstab systemd Stage-1 cmdline missing")
   (assert (truthy? (string/find "quiet loglevel=0 ipv6.disable=1" cl)) "no-serial + ipv6.disable=1 cmdline failed")
   (assert (truthy? (string/find "kikko.vm_id=dev.rust" cl)) "vm_id cmdline failed")
   (assert (truthy? (string/find "kikko.fwd_udp=53317" cl)) "fwd_udp cmdline failed")

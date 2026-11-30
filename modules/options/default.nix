@@ -58,7 +58,8 @@ let
       sftpUser              = mkReadOnlyOpt types.str "Chrooted SFTP dropbox account name.";
       grubUser              = mkReadOnlyOpt types.str "GRUB2 superuser identifier.";
       hostName              = mkReadOnlyOpt types.str "Workstation hostname.";
-      cpuVendor             = mkReadOnlyOpt (types.enum [ "intel" "amd" ]) "Host x86_64 CPU vendor.";
+      cpuVendor             = mkReadOnlyOpt (types.enum [ "intel" "amd" "auto" ]) "Host x86_64 CPU vendor (\"auto\" enables dual Intel+AMD microcode & dynamic KVM).";
+      machineId             = mkReadOnlyOpt (types.nullOr types.str) "Optional Whonix-style anti-fingerprinting static /etc/machine-id (\"whonix\" or 32-hex).";
       targetDisk            = mkReadOnlyOpt types.str "Primary target block device path.";
       bootDisk              = mkReadOnlyOpt (types.nullOr types.str) "Optional separate `/boot` / detached-header disk.";
       luksRootSectorSize    = mkReadOnlyOpt types.int "Root LUKS2 sector size in bytes.";
@@ -74,6 +75,8 @@ let
       disableIpv6           = mkReadOnlyOpt types.bool "Whether IPv6 is disabled at runtime via `ipv6.disable=1` and sysctls.";
       disableThunderbolt    = mkReadOnlyOpt types.bool "Whether Thunderbolt / USB4 DMA modules are disabled.";
       disableBluetooth      = mkReadOnlyOpt types.bool "Whether Bluetooth HCI/profile drivers are disabled.";
+      enableWifi            = mkReadOnlyOpt types.bool "Whether Host Wi-Fi (`wpa_supplicant`, `iw`, wireless Kconfig/modules) is enabled.";
+      airgap                = mkReadOnlyOpt types.bool "Whether the Host operates in permanently air-gapped mode (loopback-only nftables output, no dhcpcd/chrony/dnscrypt/Wi-Fi, `nix.settings.substitute = false`).";
       enableClassicIfnames  = mkReadOnlyOpt types.bool "Whether classic `eth0`/`wlan0` interface names are used.";
       enableNftIncludes     = mkReadOnlyOpt types.bool "Whether dynamic `/etc/nftables/includes/*` globs are enabled.";
       strictOvercommit      = mkReadOnlyOpt types.bool "Whether `vm.overcommit_memory = 2` is enforced.";
@@ -183,6 +186,8 @@ in
         "Constructor for the shared Host/Guest CLI & scripting quartet package list.";
       commonPackages = mkReadOnlyOpt (types.listOf types.package)
         "Shared Host/Guest CLI & scripting quartet packages resolved against Host `pkgs`.";
+      minimalHostPackages = mkReadOnlyOpt (types.listOf types.package)
+        "Stripped-down Voidvault-minimal Host CLI package set active when `host.minimal = true`.";
       hostFhsBinFarm = mkReadOnlyOpt types.package
         "Immutable `/bin` and `/usr/bin` symlink farm derivation synced onto the FUSE-free Host.";
       commonMonochromeCliEnv = mkReadOnlyOpt (types.attrsOf types.str)
@@ -280,6 +285,10 @@ in
         "Read-only 9-point Host security, alignment, and flake verification CLI (`kikko-doctor`).";
       kikkoWgCli = mkReadOnlyOpt types.package
         "Voidvault-ported Host WireGuard server `PostUp`/`PostDown` helpers (`kikko-wg-server-up`, `kikko-wg-server-down`).";
+      kikkoKernelCli = mkReadOnlyOpt types.package
+        "Custom kernel advisor, algorithmic Kconfig differ, and binary-cache matrix publisher (`kikko-kernel`).";
+      kikkoSyncBundleCli = mkReadOnlyOpt types.package
+        "Air-gapped sneakernet USB update bundle export/verify/apply CLI (`kikko-sync-bundle`).";
     };
   };
 }

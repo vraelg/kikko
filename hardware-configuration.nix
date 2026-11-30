@@ -13,12 +13,18 @@
 { config, lib, modulesPath, kikkoVars ? {}, ... }:
 
 let
-  cpuVendor = kikkoVars.cpuVendor or "intel";
+  isPortable         = ((kikkoVars.storagePlan or {}).portable or ((kikkoVars.storage or {}).portable or false));
+  cpuVendor          = kikkoVars.cpuVendor or "intel";
+  effectiveCpuVendor = if isPortable then "auto" else cpuVendor;
+  hasAnyVm =
+    ((kikkoVars.normalizedVms or [ 1 ]) != [])
+    || ((kikkoVars.normalizedAppVms or []) != [])
+    || ((kikkoVars.host or {}).windowsKvm or false);
 in
 {
   imports = [
     (modulesPath + "/installer/scan/not-detected.nix")
-  ] ++ lib.optional (builtins.pathExists ./hardware-probed.nix) ./hardware-probed.nix;
+  ] ++ lib.optional (!isPortable && builtins.pathExists ./hardware-probed.nix) ./hardware-probed.nix;
 
   boot.initrd.availableKernelModules = [
     "xhci_pci"
@@ -27,10 +33,13 @@ in
     "sd_mod"
     "rtsx_pci_sdmmc"
   ];
-  boot.kernelModules = [ (if cpuVendor == "amd" then "kvm-amd" else "kvm-intel") ];
+  boot.kernelModules = lib.optionals hasAnyVm (
+    lib.optional (effectiveCpuVendor == "amd") "kvm-amd"
+    ++ lib.optional (effectiveCpuVendor == "intel") "kvm-intel"
+  );
   boot.extraModulePackages = [ ];
 
   nixpkgs.hostPlatform = lib.mkDefault "x86_64-linux";
-  hardware.cpu.intel.updateMicrocode = lib.mkDefault (cpuVendor == "intel" && config.hardware.enableRedistributableFirmware);
-  hardware.cpu.amd.updateMicrocode = lib.mkDefault (cpuVendor == "amd" && config.hardware.enableRedistributableFirmware);
+  hardware.cpu.intel.updateMicrocode = lib.mkDefault ((effectiveCpuVendor == "intel" || effectiveCpuVendor == "auto") && config.hardware.enableRedistributableFirmware);
+  hardware.cpu.amd.updateMicrocode = lib.mkDefault ((effectiveCpuVendor == "amd" || effectiveCpuVendor == "auto") && config.hardware.enableRedistributableFirmware);
 }

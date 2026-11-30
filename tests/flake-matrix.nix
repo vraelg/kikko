@@ -193,6 +193,141 @@ in
       };
     }).config.system.build.toplevel.drvPath;
 
+  airgapCustomCacheAndMapper =
+    (flake.lib.mkWorkstation {
+      bootstrap = {
+        extraSubstituters          = [ "https://cache.corp.internal" ];
+        extraTrustedPublicKeys     = [ "corp-cache-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" ];
+        ignoreUpstreamSubstituters = true;
+        augment                    = true;
+      };
+      system = {
+        enableWifi       = false;
+        airgap           = true;
+        grubPasswordHash = testGrubHash;
+      };
+      pam = {
+        passwordHash    = "sha512";
+        passwordRounds  = 700000;
+        passwordMaxDays = 99999;
+      };
+      host = {
+        disableSmt = true;
+      };
+      storage = {
+        filesystem = "xfs";
+        lvm = {
+          enable       = true;
+          vgName       = "vg_corp";
+          thinPool     = true;
+          thinPoolName = "corp_thin";
+        };
+        luksBoot.mapperName = "bootvault";
+        luksRoot.mapperName = "vault";
+      };
+    }).config.system.build.toplevel.drvPath;
+
+  voidvaultMinimalNoVms =
+    (flake.lib.mkWorkstation (
+      flake.lib.hostPresets.voidvault // {
+        system = {
+          grubPasswordHash = testGrubHash;
+          airgap           = true;
+          enableWifi       = false;
+          machineId        = "whonix";
+        };
+        pam = {
+          pwqualityEnable = true;
+          pwquality = {
+            minlen   = 16;
+            minclass = 3;
+          };
+        };
+      }
+    )).config.system.build.toplevel.drvPath;
+
+  voidvaultMinimalWithVm =
+    (flake.lib.mkWorkstation (
+      flake.lib.hostPresets.voidvaultVm // {
+        system.grubPasswordHash = testGrubHash;
+      }
+    )).config.system.build.toplevel.drvPath;
+
+  portableAutoCpuNvidiaOpenBalanced =
+    (flake.lib.mkWorkstation {
+      system = {
+        cpuVendor        = "auto";
+        grubPasswordHash = testGrubHash;
+      };
+      storage = {
+        portable = true;
+      };
+      host = {
+        kernel         = "balanced";
+        enableXwayland = false;
+        gpu = {
+          driver = "nvidia-open";
+          prime = {
+            enable      = true;
+            mode        = "offload";
+            nvidiaBusId = "PCI:1:0:0";
+            intelBusId  = "PCI:0:2:0";
+          };
+        };
+      };
+    }).config.system.build.toplevel.drvPath;
+
+  kernelMatrixCacheHitParity =
+    let
+      ws = flake.lib.mkWorkstation {
+        system.grubPasswordHash = testGrubHash;
+      };
+      wsHostKernelDrv = ws.config.boot.kernelPackages.kernel.drvPath;
+      matHostKernelDrv = flake.packages.x86_64-linux.kernel-host-bcachefs.drvPath;
+      firstProfile = builtins.head (builtins.attrValues ws.config.kikko.guest.uniqueVmProfiles);
+      wsGuestKernelDrv = firstProfile.guestConfig.boot.kernelPackages.kernel.drvPath;
+      matGuestKernelDrv = flake.packages.x86_64-linux.kernel-guest.drvPath;
+      guestSystemdInitrd = firstProfile.guestConfig.boot.initrd.systemd.enable;
+    in
+    if wsHostKernelDrv != matHostKernelDrv then
+      throw "Host kernel cache-hit drift: workstation=${wsHostKernelDrv} vs matrix=${matHostKernelDrv}"
+    else if wsGuestKernelDrv != matGuestKernelDrv then
+      throw "Guest kernel cache-hit drift: workstation=${wsGuestKernelDrv} vs matrix=${matGuestKernelDrv}"
+    else if !guestSystemdInitrd then
+      throw "Expected Guest VM boot.initrd.systemd.enable == true!"
+    else
+      matHostKernelDrv;
+
+  kernelHostBalancedBcachefs =
+    flake.packages.x86_64-linux.kernel-host-balanced-bcachefs.drvPath;
+
+  kernelHostBcachefsBundle =
+    flake.packages.x86_64-linux.kernel-host-bcachefs-bundle.drvPath;
+
+  kernelHostBcachefsNoWifi =
+    flake.packages.x86_64-linux.kernel-host-bcachefs-nowifi.drvPath;
+
+  kernelHostXfsLvm =
+    flake.packages.x86_64-linux.kernel-host-xfs-lvm.drvPath;
+
+  kernelGuestCan =
+    flake.packages.x86_64-linux.kernel-guest-can.drvPath;
+
+  kernelGuestGpu =
+    flake.packages.x86_64-linux.kernel-guest-gpu.drvPath;
+
+  kikkoKernelX86 =
+    flake.packages.x86_64-linux.kikko-kernel.drvPath;
+
+  kikkoKernelAarch64 =
+    flake.packages.aarch64-linux.kikko-kernel.drvPath;
+
+  kikkoSyncBundleX86 =
+    flake.packages.x86_64-linux.kikko-sync-bundle.drvPath;
+
+  kikkoSyncBundleAarch64 =
+    flake.packages.aarch64-linux.kikko-sync-bundle.drvPath;
+
   installIso =
     flake.packages.x86_64-linux.install-iso.drvPath;
 

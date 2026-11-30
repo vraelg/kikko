@@ -249,6 +249,8 @@ let
       hasNativeEncryption        = storagePlan.encryption.hasNativeEncryption;
       zfsPoolName                = storagePlan.zfs.poolName;
       lvmVgName                  = storagePlan.lvm.vgName;
+      luksBootMapperName         = storagePlan.luksBoot.mapperName or "crypted-boot";
+      luksRootMapperName         = storagePlan.luksRoot.mapperName or "crypted-root";
       bootPassphrasePrompts      = storagePlan.promptCount;
       luksRootPayloadOffsetBytes = luksOffsetSectors * 512;
       consoleKeyMapDisplay =

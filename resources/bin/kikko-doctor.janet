@@ -328,6 +328,7 @@
   {:host-name             (or (get raw :hostName) "kikko")
    :priv-cmd              (or (get raw :privCmd) "sudo")
    :disable-ipv6          (if (boolean? (get raw :disableIpv6)) (get raw :disableIpv6) true)
+   :has-vms               (if (boolean? (get raw :hasVms)) (get raw :hasVms) (> (length vm-ids) 0))
    :tmp-noexec            (if (nil? (get raw :tmpNoexec)) true (truthy? (get raw :tmpNoexec)))
    :target-disk           (or (get raw :targetDisk) "/dev/nvme0n1")
    :luks-root-sector-size (or (get st-obj :luksRootSectorSize) (get raw :luksRootSectorSize) 4096)
@@ -767,10 +768,12 @@ Read-only Kikko Host runtime security, 4K alignment, and flake health audit:
     (record-pass "nftables" "nftables.service firewall active")
     (record-fail "nftables" "nftables.service is not active"))
 
-  # 5. vhost-vsock transport device
-  (if (= (file-type "/dev/vhost-vsock") :char)
-    (record-pass "vhost-vsock" "/dev/vhost-vsock character device ready for Guest AF_VSOCK transport")
-    (record-fail "vhost-vsock" "/dev/vhost-vsock missing (vhost_vsock kernel module not loaded)"))
+  # 5. vhost-vsock transport device (skipped on zero-VM pure Voidvault Hosts)
+  (if (not (get cfg :has-vms true))
+    (record-pass "vhost-vsock" "Zero-VM Voidvault Host (vhost-vsock intentionally omitted)")
+    (if (= (file-type "/dev/vhost-vsock") :char)
+      (record-pass "vhost-vsock" "/dev/vhost-vsock character device ready for Guest AF_VSOCK transport")
+      (record-fail "vhost-vsock" "/dev/vhost-vsock missing (vhost_vsock kernel module not loaded)")))
 
   # 6. Storage 4096-byte alignment & root filesystem block size
   (def fs-name (get-in cfg [:storage :filesystem] "bcachefs"))

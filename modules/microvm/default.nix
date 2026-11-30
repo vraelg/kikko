@@ -429,5 +429,5 @@ in
       ) normalizedAppVms
     );
 
-  environment.systemPackages = [ kikkoAppCli ] ++ appDesktopItems;
+  environment.systemPackages = lib.optionals (normalizedAppVms != []) ([ kikkoAppCli ] ++ appDesktopItems);
 }

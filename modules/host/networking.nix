@@ -26,12 +26,31 @@
 }:
 
 let
-  sshPort         = kikkoVars.sshPort or 22;
-  sshPasswordAuth = kikkoVars.sshPasswordAuth or false;
-  disableIpv6     = kikkoVars.disableIpv6 or true;
-  adminUser       = kikkoVars.adminUser or "admin";
-  sftpUser        = kikkoVars.sftpUser or "sftp";
-  sftpChrootDir   = kikkoVars.sftpChrootDir or "/var/lib/sftp";
+  sshPort             = kikkoVars.sshPort or 22;
+  sshPasswordAuth     = kikkoVars.sshPasswordAuth or false;
+  disableIpv6         = kikkoVars.disableIpv6 or true;
+  airgapHost          = kikkoVars.airgap or false;
+  effectiveEnableWifi = (kikkoVars.enableWifi or true) && !airgapHost;
+  adminUser           = kikkoVars.adminUser or "admin";
+  sftpUser            = kikkoVars.sftpUser or "sftp";
+  sftpChrootDir       = kikkoVars.sftpChrootDir or "/var/lib/sftp";
+
+  /**
+    Build-time filtered `/etc/ssh/moduli` derivation retaining strictly DH primes
+    with bit length `> 4095` (>= 4096 bits; Voidvault `/etc/ssh/moduli` parity),
+    installed via `services.openssh.moduliFile` as defense-in-depth alongside
+    `KexAlgorithms` restricting key exchange to modern PQ/ECDH/group16/group18.
+
+    # Type
+
+    ```nix
+    Derivation
+    ```
+  */
+  filteredSshModuli = pkgs.runCommand "kikko-ssh-moduli" {} ''
+    ${pkgs.gawk}/bin/awk '$5 > 4095' "${pkgs.openssh}/etc/ssh/moduli" > "$out"
+    test -s "$out"
+  '';
 
   /**
     Netlink `kikko-sys-cli` (raw `AF_NETLINK` `NETLINK_NETFILTER` + Janet TLV codec)
@@ -186,14 +205,15 @@ let
     };
 
     wireless = {
-      enable = true;
+      enable = effectiveEnableWifi;
+    } // lib.optionalAttrs effectiveEnableWifi {
       userControlled = true;
       allowAuxiliaryImperativeNetworks = true;
       extraConfig = "update_config=1";
     };
 
     dhcpcd = {
-      enable = true;
+      enable = !airgapHost;
       IPv6rs = !disableIpv6;
       extraConfig = ''
         noarp
@@ -221,7 +241,7 @@ let
   };
 
   chronyConfig = {
-    enable = true;
+    enable = !airgapHost;
     servers = [
       "162.159.200.1"
       "162.159.200.123"
@@ -234,7 +254,7 @@ let
   };
 
   dnscryptProxyConfig = {
-    enable = true;
+    enable = !airgapHost;
     settings = dnscryptProxySettings;
   };
 
@@ -242,6 +262,7 @@ let
     enable = true;
     startWhenNeeded = false;
     openFirewall = false;
+    moduliFile = filteredSshModuli;
     ports = [ sshPort ];
     listenAddresses =
       [ { addr = "0.0.0.0"; port = sshPort; } ]

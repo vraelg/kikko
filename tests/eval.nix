@@ -3399,6 +3399,402 @@ let
         flakeMatrixAndReadmeWired       = true;
       };
     };
+
+    voidvaultParityWave1 = {
+      expr =
+        let
+          hasSubstr = needle: hay:
+            builtins.length (lib.splitString needle hay) > 1;
+          installSh   = builtins.readFile ../resources/bin/kikko-install.sh;
+          nftTmpl     = builtins.readFile ../resources/etc/nftables.conf.tmpl;
+          recTmpl     = builtins.readFile ../resources/docs/RECOVERY.md.tmpl;
+          ctlJanet    = builtins.readFile ../resources/bin/kikko-ctl.janet;
+
+          customVars = kikkoVars // {
+            enableWifi = false;
+            airgap     = true;
+            bootstrap  = (kikkoVars.bootstrap or {}) // {
+              extraSubstituters          = [ "https://cache.corp.internal" ];
+              extraTrustedPublicKeys     = [ "corp-cache-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" ];
+              ignoreUpstreamSubstituters = true;
+              persistSubstitutersToHost  = true;
+              augment                    = true;
+            };
+            pam = vmLib.defaultPamDict // {
+              passwordHash    = "sha512";
+              passwordRounds  = 700000;
+              passwordMaxDays = 99999;
+            };
+            host = vmLib.defineHost {
+              disableSmt = true;
+            };
+            storage = {
+              filesystem = "xfs";
+              lvm = {
+                enable       = true;
+                vgName       = "vg_corp";
+                thinPool     = true;
+                thinPoolName = "corp_thin";
+              };
+              luksBoot = {
+                mapperName = "bootvault";
+              };
+              luksRoot = {
+                mapperName = "vault";
+              };
+            };
+          };
+          customHost = import ../modules/host {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = customVars;
+            hjem      = mockHjem;
+          };
+          customKernel = import ../modules/kernel {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = customVars;
+          };
+          customDisko = import ../modules/storage/disko.nix {
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = customVars;
+          };
+
+          badIgnoreSubsErrs = vmLib.validateStorageAndAuthConfig (kikkoVars // {
+            bootstrap = (kikkoVars.bootstrap or {}) // {
+              ignoreUpstreamSubstituters = true;
+              extraSubstituters          = [];
+            };
+          });
+          badIgnoreNoKeyErrs = vmLib.validateStorageAndAuthConfig (kikkoVars // {
+            bootstrap = (kikkoVars.bootstrap or {}) // {
+              ignoreUpstreamSubstituters = true;
+              extraSubstituters          = [ "https://cache.corp.internal" ];
+              extraTrustedPublicKeys     = [];
+              allowUnsignedSubstituters  = false;
+            };
+          });
+          badSameMapperErrs = (vmLib.storage.compileStoragePlan {
+            storage = {
+              luksBoot.mapperName = "vault";
+              luksRoot.mapperName = "vault";
+            };
+          }).errors;
+          badPamRoundsErrs = vmLib.validateStorageAndAuthConfig (kikkoVars // {
+            pam = vmLib.defaultPamDict // {
+              passwordHash   = "yescrypt";
+              passwordRounds = 99;
+            };
+          });
+          badPamExpiryErrs = vmLib.validateStorageAndAuthConfig (kikkoVars // {
+            pam = vmLib.defaultPamDict // {
+              passwordMaxDays = 5;
+              passwordMinDays = 10;
+            };
+          });
+        in
+        {
+          strictSubstitutersAndFailClosedValidation =
+            (customHost.nix.settings.substituters.content or customHost.nix.settings.substituters) == [ "https://cache.corp.internal" ]
+            && (customHost.nix.settings.trusted-public-keys.content or customHost.nix.settings.trusted-public-keys) == [ "corp-cache-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" ]
+            && (customHost.nix.settings.substitute.content or customHost.nix.settings.substitute) == false
+            && builtins.length badIgnoreSubsErrs > 0
+            && builtins.length badIgnoreNoKeyErrs > 0
+            && hasSubstr "--ignore-upstream-caches" installSh
+            && hasSubstr "substituters = \${subs}" installSh;
+
+          augmentAndUsbRereadptWired =
+            hasSubstr "--augment" installSh
+            && hasSubstr "nixos-enter --root /mnt" installSh
+            && hasSubstr "blockdev --rereadpt" installSh
+            && hasSubstr "udevadm settle --timeout=15" installSh;
+
+          customMapperAndThinPoolNamesWired =
+            (customKernel.boot.initrd.luks.devices ? bootvault)
+            && (customKernel.boot.initrd.luks.devices ? vault)
+            && !(customKernel.boot.initrd.luks.devices ? "crypted-root")
+            && (customDisko.disko.devices.lvm_vg.vg_corp.lvs ? corp_thin)
+            && customDisko.disko.devices.lvm_vg.vg_corp.lvs.ai-vms.pool == "corp_thin"
+            && builtins.length badSameMapperErrs > 0
+            && hasSubstr "<% .luksRootMapperName %>" recTmpl
+            && hasSubstr "<% .luksBootMapperName %>" recTmpl;
+
+          pamPasswdLoginDefsModuliAndTtyCursor =
+            hostMod.security.loginDefs.settings.ENCRYPT_METHOD == "YESCRYPT"
+            && hostMod.security.loginDefs.settings.PASS_MAX_DAYS == 99999
+            && customHost.security.loginDefs.settings.ENCRYPT_METHOD == "SHA512"
+            && customHost.security.loginDefs.settings.SHA_CRYPT_MIN_ROUNDS == 700000
+            && (customHost.security.pam.services.passwd.rules.password.unix.settings.sha512.content or false) == true
+            && customHost.security.pam.services.passwd.rules.password.unix.settings.rounds == 700000
+            && (hostMod.security.pam.services.passwd.rules.password.unix.settings.nullok.content or true) == false
+            && (hostMod.services.openssh ? moduliFile)
+            && hasSubstr "awk '$5 > 4095'" hostMod.services.openssh.moduliFile.buildCommand
+            && builtins.elem "w /sys/class/graphics/fbcon/cursor_blink - - - - 0" hostMod.systemd.tmpfiles.rules
+            && hasSubstr "ATTR{cursor_blink}=\"0\"" hostMod.services.udev.extraRules
+            && hasSubstr "ATTR{queue/scheduler}=\"bfq\"" hostMod.services.udev.extraRules
+            && builtins.length badPamRoundsErrs > 0
+            && builtins.length badPamExpiryErrs > 0;
+
+          wifiOptOutAirgapAndDefensiveKernelParams =
+            customHost.networking.wireless.enable == false
+            && customHost.networking.dhcpcd.enable == false
+            && customHost.services.chrony.enable == false
+            && customHost.services.dnscrypt-proxy.enable == false
+            && !(builtins.elem "wpa_supplicant" customHost.users.users.admin.extraGroups)
+            && hasSubstr "blacklist iwlwifi" customKernel.boot.extraModprobeConfig
+            && (customKernel.kikko.kernel.hostHardenedKconfig ? WLAN)
+            && hasSubstr "if .airgap" nftTmpl
+            && hasSubstr "kikko-ctl wifi: Wi-Fi is disabled" ctlJanet
+            && builtins.elem "debugfs=off" kernelMod.boot.kernelParams
+            && builtins.elem "iommu=force" kernelMod.boot.kernelParams
+            && builtins.elem "efi=disable_early_pci_dma" kernelMod.boot.kernelParams
+            && builtins.elem "zswap.enabled=0" kernelMod.boot.kernelParams
+            && !(builtins.elem "nosmt=force" kernelMod.boot.kernelParams)
+            && builtins.elem "nosmt=force" customKernel.boot.kernelParams
+            && builtins.elem "mds=full,nosmt" customKernel.boot.kernelParams;
+        };
+      expected = {
+        strictSubstitutersAndFailClosedValidation = true;
+        augmentAndUsbRereadptWired                = true;
+        customMapperAndThinPoolNamesWired         = true;
+        pamPasswdLoginDefsModuliAndTtyCursor      = true;
+        wifiOptOutAirgapAndDefensiveKernelParams  = true;
+      };
+    };
+
+    epic2KernelsAndWave2Hardening = {
+      expr =
+        let
+          hasSubstr = needle: hay:
+            builtins.length (lib.splitString needle hay) > 1;
+          installSh = builtins.readFile ../resources/bin/kikko-install.sh;
+
+          # 1. Epic 2 Kernel Advisor, Tiers & Algorithmic Kconfig Diff Engine
+          recDefault = vmLib.kernels.recommendForConfig kikkoVars;
+          diffSB     = recDefault.diffs.strictToBalanced;
+          diffHG     = recDefault.diffs.hostToGuest;
+          matrixPkgs = vmLib.kernels.mkKernelMatrixPackages mockPkgs;
+
+          # 2. Pure Voidvault zero-VM minimal Host + Whonix machine-id + pwquality + airgap firmware
+          voidvaultVars = kikkoVars // {
+            airgap        = true;
+            enableWifi    = false;
+            machineId     = "whonix";
+            vmIds         = [];
+            normalizedVms = [];
+            normalizedAppVms = [];
+            vms           = {};
+            appVms        = {};
+            pam = vmLib.defaultPamDict // {
+              pwqualityEnable = true;
+              pwquality = vmLib.defaultPamDict.pwquality // {
+                minlen   = 16;
+                minclass = 4;
+              };
+            };
+            host = vmLib.defineHost {
+              minimal = true;
+              gpu = {
+                driver = "none";
+              };
+            };
+          };
+          voidvaultHost = import ../modules/host {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = voidvaultVars;
+            hjem      = mockHjem;
+          };
+          voidvaultPkgNames = map (p: p.pname or p.name) voidvaultHost.environment.systemPackages;
+
+          # 3. Portable removable-media mode + cpuVendor = "auto" + Nvidia Open PRIME + balanced kernel + XWayland off
+          portableVars = kikkoVars // {
+            cpuVendor = "auto";
+            storage = {
+              portable = true;
+            };
+            host = vmLib.defineHost {
+              kernel         = "balanced";
+              enableXwayland = false;
+              gpu = {
+                driver = "nvidia-open";
+                prime = {
+                  enable      = true;
+                  mode        = "offload";
+                  nvidiaBusId = "PCI:1:0:0";
+                  intelBusId  = "PCI:0:2:0";
+                };
+              };
+            };
+          };
+          portableHost = import ../modules/host {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = portableVars;
+            hjem      = mockHjem;
+          };
+          portableKernel = import ../modules/kernel {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = portableVars;
+          };
+          portableHw = import ../hardware-configuration.nix {
+            config    = evalConfig;
+            modulesPath = "/mock-nixpkgs/nixos/modules";
+            inherit lib;
+            kikkoVars = portableVars;
+          };
+          portablePkgNames = map (p: p.pname or p.name) portableHost.environment.systemPackages;
+
+          # 4. Guest VM systemd Stage-1 initrd check
+          sandboxProfile = kikkoGuest.mkGuestVmProfile (builtins.head normalizedDefaultFleet);
+          guestInitrdMods = sandboxProfile.guestConfig.boot.initrd.kernelModules.content or sandboxProfile.guestConfig.boot.initrd.kernelModules;
+          guestInitrdSystemdOn =
+            (sandboxProfile.guestConfig.boot.initrd.systemd.enable or false) == true
+            && (sandboxProfile.guestConfig.boot.initrd.systemd.emergencyAccess or true) == false
+            && (sandboxProfile.guestConfig.fileSystems."/nix/.ro-store".noCheck or false) == true
+            && !(builtins.elem "virtio_gpu" guestInitrdMods)
+            && !(builtins.elem "dm_mod" guestInitrdMods);
+
+          # 5. Fail-closed validators
+          badPortableTpmErrs = (vmLib.storage.compileStoragePlan {
+            storage = {
+              portable = true;
+              unlock = {
+                policy = "cryptenroll";
+                cryptenroll.method = "tpm2+pin";
+              };
+            };
+          }).errors;
+          okPortableFidoErrs = (vmLib.storage.compileStoragePlan {
+            storage = {
+              portable = true;
+              unlock = {
+                policy = "cryptenroll";
+                cryptenroll.method = "fido2";
+              };
+            };
+          }).errors;
+          badPortableDetachedVolatile = (vmLib.storage.compileStoragePlan {
+            storage = {
+              portable       = true;
+              targetDisk     = "/dev/sda";
+              bootDisk       = "/dev/sdb";
+              detachedHeader = true;
+            };
+          }).errors;
+          badMachineIdZeroErrs = vmLib.validateStorageAndAuthConfig (kikkoVars // {
+            machineId = "00000000000000000000000000000000";
+          });
+          badPrimeNoBusErrs = vmLib.validateStorageAndAuthConfig (kikkoVars // {
+            host = vmLib.defineHost {
+              gpu = {
+                driver = "nvidia-open";
+                prime.enable = true;
+              };
+            };
+          });
+          badPwqMinlenErrs = vmLib.validateStorageAndAuthConfig (kikkoVars // {
+            pam = vmLib.defaultPamDict // {
+              pwqualityEnable = true;
+              pwquality = vmLib.defaultPamDict.pwquality // { minlen = 3; };
+            };
+          });
+          emptyFleetPreset = vmLib.normalizeFleet {
+            vmsInput   = vmLib.hostPresets.voidvault.vms;
+            allowEmpty = true;
+          };
+          oneVmPreset = vmLib.normalizeFleet {
+            vmsInput = vmLib.hostPresets.voidvaultVm.vms;
+          };
+        in
+        {
+          epic2KernelAdvisorMatrixAndDiffs =
+            recDefault.host.matrixTarget == "kernel-host-bcachefs"
+            && builtins.elem "kernel-guest" recDefault.guests.matrixTargets
+            && builtins.length recDefault.tiers == 3
+            && builtins.length (builtins.attrNames vmLib.kernels.kernelMatrixSpecs) == 12
+            && builtins.length (builtins.attrNames matrixPkgs) == 12
+            && builtins.any (e: e.symbol == "DEBUG_FS" && e.from == "n" && e.to == "y") diffSB.changed
+            && builtins.any (e: e.symbol == "MEDIA_SUPPORT" && e.from == "n" && e.to == "m") diffSB.changed
+            && builtins.any (e: e.symbol == "VIRTIO_BLK") diffHG.added
+            && builtins.pathExists ../resources/bin/kikko-kernel.janet
+            && builtins.pathExists ../resources/bin/kikko-sync-bundle.janet;
+
+          voidvaultMinimalPresetsPwqualityAirgapFirmwareAndMachineId =
+            emptyFleetPreset == []
+            && builtins.length oneVmPreset == 1
+            && voidvaultHost.programs.hyprland.enable == false
+            && voidvaultHost.services.pipewire.enable == false
+            && voidvaultHost.services.seatd.enable == false
+            && voidvaultHost.programs.fish.enable == false
+            && voidvaultHost.hardware.graphics.enable == false
+            && voidvaultHost.hardware.enableAllFirmware == false
+            && voidvaultHost.hardware.enableRedistributableFirmware == false
+            && voidvaultHost.hardware.wirelessRegulatoryDatabase == false
+            && voidvaultHost.hardware.firmware.condition == true
+            && !(builtins.elem "hyprland" voidvaultPkgNames)
+            && !(builtins.elem "qemu_kvm" voidvaultPkgNames)
+            && !(builtins.elem "fish" voidvaultPkgNames)
+            && builtins.elem "vim" voidvaultPkgNames
+            && builtins.elem "libpwquality" voidvaultPkgNames
+            && !(builtins.elem "seat" voidvaultHost.users.users.admin.extraGroups)
+            && !(hasSubstr ":fzf \"\"" voidvaultHost.environment.etc."kikko/ctl.jdn".text)
+            && !(hasSubstr ":dnscryptProxy \"\"" voidvaultHost.environment.etc."kikko/ctl.jdn".text)
+            && voidvaultHost.security.pam.services.passwd.rules.password.pwquality.condition == true
+            && builtins.elem "minlen=16" voidvaultHost.security.pam.services.passwd.rules.password.pwquality.content.args
+            && builtins.elem "minclass=4" voidvaultHost.security.pam.services.passwd.rules.password.pwquality.content.args
+            && hasSubstr "minlen = 16" voidvaultHost.environment.etc."security/pwquality.conf".text
+            && voidvaultHost.environment.etc."machine-id".text == "b08dfa6083e7567a1921a715000001fb\n"
+            && builtins.length badMachineIdZeroErrs > 0
+            && builtins.length badPwqMinlenErrs > 0;
+
+          portableAutoCpuNvidiaOpenAndBalancedKernel =
+            portableHost.hardware.cpu.intel.updateMicrocode == true
+            && portableHost.hardware.cpu.amd.updateMicrocode == true
+            && builtins.elem "microcode-intel" portablePkgNames
+            && builtins.elem "microcode-amd" portablePkgNames
+            && !(builtins.elem "kvm-intel" portableHost.boot.kernelModules)
+            && !(builtins.elem "kvm-amd" portableHost.boot.kernelModules)
+            && (portableHost.systemd.services ? kikko-kvm-autoload)
+            && builtins.elem "kikko-app-vm@.service" portableHost.systemd.services.kikko-kvm-autoload.before
+            && !(builtins.elem "kvm-intel" portableHw.boot.kernelModules)
+            && !(builtins.elem "kvm-amd" portableHw.boot.kernelModules)
+            && builtins.elem "usb_storage" portableKernel.boot.initrd.availableKernelModules
+            && builtins.elem "vmd" portableKernel.boot.initrd.availableKernelModules
+            && builtins.elem "intel_iommu=on" portableKernel.boot.kernelParams
+            && builtins.elem "amd_iommu=on" portableKernel.boot.kernelParams
+            && !(builtins.elem "debugfs=off" portableKernel.boot.kernelParams)
+            && !(hasSubstr "blacklist uvcvideo" portableKernel.boot.extraModprobeConfig)
+            && portableHost.programs.hyprland.xwayland.enable == false
+            && portableHost.services.xserver.videoDrivers.condition == true
+            && portableHost.hardware.nvidia.condition == true
+            && portableHost.hardware.nvidia.content.open == true
+            && portableHost.hardware.nvidia.content.modesetting.enable == true
+            && portableHost.hardware.nvidia.content.prime.offload.enable == true
+            && builtins.any (p: (p.pname or p.name) == "intel-media-driver") portableHost.hardware.graphics.extraPackages
+            && builtins.length badPortableTpmErrs > 0
+            && okPortableFidoErrs == []
+            && builtins.length badPortableDetachedVolatile > 0
+            && builtins.length badPrimeNoBusErrs > 0
+            && hasSubstr "--portable" installSh
+            && hasSubstr "nixos-facter" installSh;
+
+          guestInitrdSystemdEnabled = guestInitrdSystemdOn;
+        };
+      expected = {
+        epic2KernelAdvisorMatrixAndDiffs                           = true;
+        voidvaultMinimalPresetsPwqualityAirgapFirmwareAndMachineId = true;
+        portableAutoCpuNvidiaOpenAndBalancedKernel                 = true;
+        guestInitrdSystemdEnabled                                  = true;
+      };
+    };
   };
 
   failures = lib.runTests assertions;

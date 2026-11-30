@@ -26,8 +26,14 @@
   ```nix
   { lib :: AttrSet } -> {
     commonHardenedKconfig :: AttrSet,
+    mkHostHardenedKconfig :: AttrSet -> AttrSet,
     hostHardenedKconfig :: AttrSet,
+    mkHostBalancedKconfig :: AttrSet -> AttrSet,
+    balancedHostKconfig :: AttrSet,
+    mkGuestVirtioHardenedKconfig :: AttrSet -> AttrSet,
     guestVirtioHardenedKconfig :: AttrSet,
+    guestVirtioCanHardenedKconfig :: AttrSet,
+    guestVirtioGpuHardenedKconfig :: AttrSet,
   }
   ```
 
@@ -247,6 +253,7 @@ let
       usesCryptenroll    = (storagePlan.unlock or {}).usesCryptenroll or false;
       disableBluetooth   = storagePlan.disableBluetooth or true;
       disableThunderbolt = storagePlan.disableThunderbolt or true;
+      enableWifi         = storagePlan.enableWifi or true;
       needsExt4          = fs == "ext4" || (!isUnified && !isLimine);
       needsDm         = hasLuks || hasGrubLuks || lvmEnable;
       needsDmCrypt    = hasLuks || hasGrubLuks;
@@ -282,6 +289,15 @@ let
       BT                             = if disableBluetooth then lib.mkForce no else module;
       THUNDERBOLT                    = if disableThunderbolt then lib.mkForce no else module;
       USB4                           = if disableThunderbolt then lib.mkForce no else module;
+    }
+    // lib.optionalAttrs (!enableWifi) {
+      # Strip wireless radio stack completely on wired-only / air-gapped Hosts
+      WLAN                           = lib.mkForce no;
+      WIRELESS                       = lib.mkForce no;
+      CFG80211                       = lib.mkForce no;
+      MAC80211                       = lib.mkForce no;
+    }
+    // {
       NETFILTER                      = yes;
       NF_CONNTRACK                   = yes;
       NF_TABLES                      = yes;
@@ -390,6 +406,51 @@ let
     ```
   */
   hostHardenedKconfig = mkHostHardenedKconfig {};
+
+  /**
+    Constructs Kikko's `"balanced"` Host Kconfig tier atop `mkHostHardenedKconfig`:
+    preserves all KSPP slab/page/stack/KASLR protections, confidentiality lockdown,
+    and compile-time legacy protocol/filesystem/DMA stripping while retaining
+    `DEBUG_FS`, `FTRACE`, `KPROBES`, `UPROBES`, `PROFILING`, `MAGIC_SYSRQ`, and
+    USB webcam (`MEDIA_SUPPORT` / `USB_VIDEO_CLASS`) support for observability
+    and conferencing workstations.
+
+    # Type
+
+    ```nix
+    AttrSet -> AttrSet
+    ```
+
+    # Inputs
+
+    `storagePlan`
+    : Compiled storage plan from `lib/storage.nix` (empty `{}` selects Kikko's default `bcachefs` + LUKS2 profile).
+  */
+  mkHostBalancedKconfig = storagePlan:
+    (mkHostHardenedKconfig storagePlan)
+    // {
+      DEBUG_FS        = yes;
+      FTRACE          = yes;
+      FUNCTION_TRACER = yes;
+      KPROBES         = yes;
+      UPROBES         = yes;
+      PROFILING       = yes;
+      KALLSYMS_ALL    = yes;
+      MAGIC_SYSRQ     = yes;
+      MEDIA_SUPPORT   = module;
+      USB_VIDEO_CLASS = module;
+    };
+
+  /**
+    Default `"balanced"` Host hypervisor structured Kconfig (`mkHostBalancedKconfig {}`).
+
+    # Type
+
+    ```nix
+    AttrSet
+    ```
+  */
+  balancedHostKconfig = mkHostBalancedKconfig {};
 
   #############################################################################
   # 3. WHITTLED `virtio`-ONLY GUEST VM KCONFIG (`mkGuestVirtioHardenedKconfig`)
@@ -562,6 +623,8 @@ in
     commonHardenedKconfig
     mkHostHardenedKconfig
     hostHardenedKconfig
+    mkHostBalancedKconfig
+    balancedHostKconfig
     mkGuestVirtioHardenedKconfig
     guestVirtioHardenedKconfig
     guestVirtioCanHardenedKconfig

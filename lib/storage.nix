@@ -118,6 +118,7 @@ let
     ```
   */
   defaultLuksBootDict = {
+    mapperName    = "crypted-boot";   # Device-mapper name under `/dev/mapper/<mapperName>`
     type          = "luks1";          # Derived from `boot.encryption` ("grub-luks1" -> "luks1", "grub-luks2" -> "luks2")
     cipher        = "aes-xts-plain64";
     keySize       = 512;              # 512-bit XTS = AES-256 + 256-bit XTS tweak
@@ -138,6 +139,7 @@ let
     ```
   */
   defaultLuksRootDict = {
+    mapperName     = "crypted-root";  # Device-mapper name under `/dev/mapper/<mapperName>`
     cipher         = "aes-xts-plain64";
     keySize        = 512;
     pbkdf          = "argon2id";      # "argon2id" (default), "argon2i", or "pbkdf2"
@@ -307,6 +309,7 @@ let
   defaultStorageSpec = {
     targetDisk           = "/dev/nvme0n1";
     bootDisk             = null;          # Optional distinct block device for `/boot` + optional detached LUKS root header
+    portable             = false;         # Removable-media mode: universal x86_64 initrd modules, Intel+AMD microcode & dynamic KVM, skip live-host probe & Wi-Fi copy
     espPartitionSize     = "550M";
     bootPartitionSize    = "2G";
     rootPartitionSize    = "100%";
@@ -315,10 +318,11 @@ let
 
     filesystem = "bcachefs";              # "bcachefs" | "zfs" | "xfs" | "ext4"
     lvm = {
-      enable   = false;                   # Supported on "ext4" and "xfs"
-      vgName   = "vg0";
-      thinPool = false;                   # Optional dm-thin pool (`kikko_thinpool`) for `ai-vms` thin provisioning & `lvcreate -s` pool snapshots (live per-VM checkpoints use XFS `FICLONE`)
-      volumes  = {};                      # Per-LV size overrides (`{ nix = "120G"; ai-vms = "256G"; }`)
+      enable       = false;               # Supported on "ext4" and "xfs"
+      vgName       = "vg0";
+      thinPool     = false;               # Optional dm-thin pool for `ai-vms` thin provisioning & `lvcreate -s` pool snapshots (live per-VM checkpoints use XFS `FICLONE`)
+      thinPoolName = "kikko_thinpool";    # Custom LVM dm-thin pool name inside `vgName`
+      volumes      = {};                  # Per-LV size overrides (`{ nix = "120G"; ai-vms = "256G"; }`)
     };
 
     encryption = {
@@ -390,6 +394,7 @@ let
 
       targetDisk           = raw.targetDisk           or defaultStorageSpec.targetDisk;
       bootDisk             = raw.bootDisk             or defaultStorageSpec.bootDisk;
+      portable             = raw.portable             or defaultStorageSpec.portable;
       espPartitionSize     = raw.espPartitionSize     or defaultStorageSpec.espPartitionSize;
       bootPartitionSize    = raw.bootPartitionSize    or defaultStorageSpec.bootPartitionSize;
       rootPartitionSize    = raw.rootPartitionSize    or defaultStorageSpec.rootPartitionSize;
@@ -691,8 +696,12 @@ let
         else 4;
 
       # Validation helpers:
-      isMultipleOf8 = n: builtins.isInt n && (n - (n / 8) * 8 == 0);
-      validDiskPath = p: builtins.isString p && lib.hasPrefix "/dev/" p && builtins.stringLength p > 5;
+      isMultipleOf8   = n: builtins.isInt n && (n - (n / 8) * 8 == 0);
+      validDiskPath   = p: builtins.isString p && lib.hasPrefix "/dev/" p && builtins.stringLength p > 5;
+      validMapperName = s:
+        builtins.isString s
+        && builtins.match "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$" s != null
+        && s != "control";
       lbIsXts = builtins.isString (luksBoot.cipher or "") && builtins.match ".*-xts-.*" luksBoot.cipher != null;
       lrIsXts = builtins.isString (luksRoot.cipher or "") && builtins.match ".*-xts-.*" luksRoot.cipher != null;
 
@@ -781,6 +790,8 @@ let
           "storage.lvm.thinPool = true requires storage.lvm.enable = true."
         ++ lib.optional (rawLvm.enable && (!(builtins.isString (rawLvm.vgName or "")) || builtins.match "^[a-zA-Z0-9_.-]{1,63}$" rawLvm.vgName == null))
           "storage.lvm.vgName ('${toString (rawLvm.vgName or "")}') must match ^[a-zA-Z0-9_.-]{1,63}$."
+        ++ lib.optional (rawLvm.enable && rawLvm.thinPool && (!validMapperName (rawLvm.thinPoolName or "kikko_thinpool") || lib.any (lv: lv.name == (rawLvm.thinPoolName or "kikko_thinpool")) baseLvs))
+          "storage.lvm.thinPoolName ('${toString (rawLvm.thinPoolName or "")}') must match ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$ and not collide with an LV name."
         ++ lib.optional (rawLvm.enable && unknownLvNames != [])
           "storage.lvm.volumes contains unknown logical volume key(s): ${lib.concatStringsSep ", " unknownLvNames}."
         ++ lib.optional (rawLvm.enable && invalidLvEntries != [])
@@ -856,6 +867,14 @@ let
           "storage.bootDisk ('${toString bootDisk}') conflicts with storage.boot.layout = \"unified\": unified /boot lives inside the root LUKS container on targetDisk (set bootDisk = null or boot.layout = \"split\")."
         ++ lib.optional (!(builtins.isBool detachedHeader))
           "storage.detachedHeader must be a boolean."
+        ++ lib.optional (!(builtins.isBool portable))
+          "storage.portable must be a boolean."
+        ++ lib.optional (portable == true && usesCryptenroll && (cryptenrollMethod == "tpm2" || cryptenrollMethod == "tpm2+pin"))
+          "storage.portable = true forbids host-bound TPM2 unlock ('${cryptenrollMethod}'): portable removable media must boot across arbitrary x86_64 hosts (use \"fido2\", \"single-prompt\", or \"two-prompts\")."
+        ++ lib.optional (portable == true && detachedHeader && (!(builtins.isString targetDisk) || !(lib.hasPrefix "/dev/disk/by-" targetDisk)))
+          "storage.portable = true with storage.detachedHeader = true forbids volatile kernel path '${toString targetDisk}': use a stable /dev/disk/by-id/... or /dev/disk/by-partuuid/... path."
+        ++ lib.optional (portable == true && usesSeparateBootDisk && (!(builtins.isString bootDisk) || !(lib.hasPrefix "/dev/disk/by-" bootDisk)))
+          "storage.portable = true with storage.bootDisk forbids volatile kernel path '${toString bootDisk}': use a stable /dev/disk/by-id/... or /dev/disk/by-partuuid/... path."
         ++ lib.optional (detachedHeader && (!hasLuks || isUnified || !usesSeparateBootDisk))
           "storage.detachedHeader = true requires LUKS root encryption, storage.boot.layout = \"split\", and a second distinct block device in storage.bootDisk."
         ++ lib.optional (filesystem == "zfs" && (!(builtins.isString (rawZfs.hostId or null)) || builtins.match "^[0-9a-fA-F]{8}$" rawZfs.hostId == null))
@@ -918,6 +937,12 @@ let
           "storage.luksRoot.payloadOffset (${toString (luksRoot.payloadOffset or "")}) must be 0 or >= 32768 (16 MiB, leaving room for dual LUKS2 headers) and a multiple of 8 (512B sectors) for 4096B alignment."
         ++ lib.optional (hasLuks && !detachedHeader && luksVersion == "luks1" && (!(builtins.isInt (luksRoot.payloadOffset or null)) || !(isMultipleOf8 luksRoot.payloadOffset) || luksRoot.payloadOffset < 0))
           "storage.luksRoot.payloadOffset (${toString (luksRoot.payloadOffset or "")}) must be 0 or a non-negative multiple of 8 (512B sectors) for 4096B alignment."
+        ++ lib.optional (!isUnified && hasGrubLuks && !validMapperName (luksBoot.mapperName or ""))
+          "storage.luksBoot.mapperName ('${toString (luksBoot.mapperName or "")}') must match ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$ (and not be \"control\")."
+        ++ lib.optional (hasLuks && !validMapperName (luksRoot.mapperName or ""))
+          "storage.luksRoot.mapperName ('${toString (luksRoot.mapperName or "")}') must match ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$ (and not be \"control\")."
+        ++ lib.optional (hasLuks && !isUnified && hasGrubLuks && (luksBoot.mapperName or "crypted-boot") == (luksRoot.mapperName or "crypted-root"))
+          "storage.luksBoot.mapperName ('${toString (luksBoot.mapperName or "")}') and storage.luksRoot.mapperName must be distinct device-mapper names."
         ++ lib.optional (hasLuks && detachedHeader && (!(builtins.isInt (luksRoot.payloadOffset or null)) || !(isMultipleOf8 luksRoot.payloadOffset) || luksRoot.payloadOffset < 0))
           "storage.luksRoot.payloadOffset (${toString (luksRoot.payloadOffset or "")}) must be 0 (recommended for detached headers) or a non-negative multiple of 8.";
 
@@ -943,12 +968,15 @@ let
         ++ lib.optional effectiveNativeNoop
           "Filesystem '${filesystem}' has no whole-filesystem native encryption; `encryption.mode = \"native\"` is acting as an explicit no-op (`allowUnencryptedNative = true`) and deploying an unencrypted root volume."
         ++ lib.optional (detachedHeader && builtins.isString targetDisk && builtins.match "^/dev/(sd[a-z]+|nvme[0-9]+n[0-9]+|vd[a-z]+)$" targetDisk != null)
-          "Detached LUKS header (`storage.detachedHeader = true`) targets a volatile kernel device path (`${targetDisk}`): on dual-disk setups, kernel probe order can shift across reboots. Use a persistent `/dev/disk/by-id/...` path for `storage.targetDisk`.";
+          "Detached LUKS header (`storage.detachedHeader = true`) targets a volatile kernel device path (`${targetDisk}`): on dual-disk setups, kernel probe order can shift across reboots. Use a persistent `/dev/disk/by-id/...` path for `storage.targetDisk`."
+        ++ lib.optional (portable == true && isLimine && limineSecBoot)
+          "Portable removable-media mode (`storage.portable = true`) with Limine UEFI Secure Boot (`secureBoot = true`) requires enrolling `sbctl` keys (or disabling Secure Boot) on every host machine that boots this drive.";
     in
     {
       inherit
         targetDisk
         bootDisk
+        portable
         espPartitionSize
         bootPartitionSize
         rootPartitionSize
@@ -983,6 +1011,7 @@ let
         enable          = rawLvm.enable;
         vgName          = rawLvm.vgName;
         thinPool        = rawLvm.thinPool;
+        thinPoolName    = rawLvm.thinPoolName or "kikko_thinpool";
         volumes         = userLvOverrides;
         resolvedVolumes = resolvedVolumes;
         fixedLvSumMiB   = fixedLvSumMiB;
@@ -1045,6 +1074,7 @@ let
       ctlSummary = {
         inherit
           filesystem
+          portable
           detachedHeader
           expectedGptPartitions
           expectedBootDiskGptPartitions
@@ -1063,6 +1093,9 @@ let
         bootDisk           = if usesSeparateBootDisk then bootDisk else "";
         luksBootPartIndex  = if luksBootPartIndex == null then 0 else luksBootPartIndex;
         luksRootPartIndex  = if luksRootPartIndex == null then 0 else luksRootPartIndex;
+        luksBootMapperName = luksBoot.mapperName;
+        luksRootMapperName = luksRoot.mapperName;
+        lvmThinPoolName    = rawLvm.thinPoolName or "kikko_thinpool";
         luksRootSectorSize = effectiveRootSectorSize;
         zfsRootDataset     = if filesystem == "zfs" then "${rawZfs.poolName or "rpool"}/root" else "";
       };
@@ -1095,7 +1128,7 @@ let
         else
           baseStorage;
       directStorageKeys = [
-        "targetDisk" "bootDisk" "espPartitionSize" "bootPartitionSize" "rootPartitionSize"
+        "targetDisk" "bootDisk" "portable" "espPartitionSize" "bootPartitionSize" "rootPartitionSize"
         "tmpNoexec" "enableWorkspaceQuota" "filesystem" "lvm" "encryption" "boot" "unlock"
         "detachedHeader" "luksBoot" "luksRoot" "zfs"
       ];

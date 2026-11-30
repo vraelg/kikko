@@ -958,6 +958,72 @@ let
   */
   commonPackages = mkCommonPackages pkgs;
 
+  /**
+    Stripped-down Voidvault-minimal Host CLI package set active when `host.minimal = true`
+    (omits extra shells, modern CLI UX wrappers, and desktop utilities while preserving
+    standalone Vim, core POSIX/crypto/storage/network/airlock tooling, and Janet).
+
+    # Type
+
+    ```nix
+    [Package]
+    ```
+  */
+  minimalHostPackages =
+    (with pkgs; [
+      cacert
+      coreutils
+      cryptsetup
+      curl
+      diffutils
+      dosfstools
+      e2fsprogs
+      efibootmgr
+      ethtool
+      file
+      findutils
+      gawk
+      git
+      gnugrep
+      gnupg
+      gnused
+      gnutar
+      gptfdisk
+      gzip
+      iproute2
+      iputils
+      janet
+      jq
+      kbd
+      (mkKikkoDocsCli pkgs)
+      kmod
+      less
+      linuxquota
+      ncurses
+      nftables
+      nvme-cli
+      openresolv
+      openssh
+      openssl
+      parted
+      pciutils
+      pinentry-tty
+      procps
+      psmisc
+      rsync
+      smartmontools
+      spleen
+      tmux
+      usbutils
+      util-linux
+      vim
+      which
+      wireguard-tools
+      xz
+      zstd
+    ])
+    ++ lib.optionals (useDoas && enableDoasSudoShim) [ pkgs.doas-sudo-shim ];
+
   hostSysPath =
     if (config ? system) && (config.system ? path) then config.system.path else null;
 
@@ -1047,6 +1113,7 @@ in
     hostResolvedExtraPackages
     mkCommonPackages
     commonPackages
+    minimalHostPackages
     hostFhsBinFarm
     hostFhsActivationScript;
 }

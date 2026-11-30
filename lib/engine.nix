@@ -773,7 +773,24 @@ let
   defaultHostDict = {
     kernel            = "hardened-lts";
     theme             = "preto"; # Default cross-application Host desktop theme (`kikko-theme`: `preto`, `tokyo-night`, `catppuccin`, `gruvbox`, `kanagawa`, `nord`, ...)
-    windowsKvm        = false; # Enable Polkit-free licensed Windows 10/11 QEMU/KVM + OVMF SecureBoot + TPM 2.0 + VirtIO + loopback FreeRDP (`kikko-win-vm`)
+    minimal           = false;   # Stripped-down Voidvault-minimal Host mode (omits Hyprland, XWayland, PipeWire, seatd, Qt6/QuickShell, fcitx5, extra shells, desktop UX)
+    enableXwayland    = true;    # Enable rootless XWayland legacy X11 bridge on Hyprland (ignored when `minimal = true`; set `false` for pure Wayland Host)
+    windowsKvm        = false;   # Enable Polkit-free licensed Windows 10/11 QEMU/KVM + OVMF SecureBoot + TPM 2.0 + VirtIO + loopback FreeRDP (`kikko-win-vm`)
+    disableSmt        = false;   # Opt-in SMT/Hyper-Threading disable (`nosmt=force`, `mds=full,nosmt`, `tsx_async_abort=full,nosmt` Voidvault parity)
+    gpu = {
+      driver                = "auto";   # "auto" | "modesetting" | "intel" | "amd" | "nvidia" | "nvidia-open" | "none"
+      hardwareVideoAccel    = true;     # Wire VA-API / Intel media driver (`intel-media-driver`, `vpl-gpu-rt`) / AMD Mesa VA-API / Nvidia VA-API
+      nvidiaPackage         = "stable"; # "stable" | "beta" | "production" (resolved under `boot.kernelPackages.nvidiaPackages`)
+      nvidiaSettings        = false;    # X11 `nvidia-settings` GUI (default false on Wayland)
+      nvidiaPowerManagement = false;    # Nvidia suspend/resume VRAM preservation (`hardware.nvidia.powerManagement.enable`)
+      prime = {
+        enable      = false;
+        mode        = "offload"; # "offload" | "sync" | "reverse-sync"
+        nvidiaBusId = "";        # e.g. "PCI:1:0:0"
+        intelBusId  = "";        # e.g. "PCI:0:2:0"
+        amdgpuBusId = "";        # e.g. "PCI:5:0:0"
+      };
+    };
     kernelPatches     = [];
     extraKernelParams = [];
     extraSysctl       = {};
@@ -823,8 +840,13 @@ let
           throw "vmLib.defineHost: Unsupported Host attribute(s) [${lib.concatStringsSep ", " unknownKeys}] (allowed: ${lib.concatStringsSep ", " (builtins.attrNames defaultHostDict)}; Guest-only options belong on Guest VMs and root overlays belong in top-level `rootfs`)."
         else
           null;
+      rawGpu = if builtins.isAttrs (spec.gpu or null) then spec.gpu else {};
+      rawPrime = if builtins.isAttrs (rawGpu.prime or null) then rawGpu.prime else {};
     in
     builtins.seq _checkType (builtins.seq _checkKeys (defaultHostDict // spec // {
+      gpu = defaultHostDict.gpu // rawGpu // {
+        prime = defaultHostDict.gpu.prime // rawPrime;
+      };
       packagePatches = mergePackagePatches defaultHostDict.packagePatches (spec.packagePatches or {});
     }));
 
@@ -859,17 +881,35 @@ let
     ```
   */
   defaultPamDict = {
-    sshUsePam           = false;   # Voidvault posture: `UsePAM no` in `/etc/ssh/sshd_config` (set `true` for PAM `session`/`faillock`/`u2f` on SSH)
-    denyRootConsole     = true;    # Enforce `/etc/securetty` (`pam_securetty.so noconsole`) + `/etc/security/access.conf` (`pam_access.so`)
-    wheelOnlySu         = true;    # Restrict `su` strictly to `:wheel` (`pam_wheel.so`)
-    faillockEnable      = true;    # Enable `pam_faillock.so` brute-force lockout (`/etc/security/faillock.conf`)
+    sshUsePam           = false;      # Voidvault posture: `UsePAM no` in `/etc/ssh/sshd_config` (set `true` for PAM `session`/`faillock`/`u2f` on SSH)
+    denyRootConsole     = true;       # Enforce `/etc/securetty` (`pam_securetty.so noconsole`) + `/etc/security/access.conf` (`pam_access.so`)
+    wheelOnlySu         = true;       # Restrict `su` strictly to `:wheel` (`pam_wheel.so`)
+    faillockEnable      = true;       # Enable `pam_faillock.so` brute-force lockout (`/etc/security/faillock.conf`)
     faillockDeny        = 5;
     faillockIntervalSec = 900;
     faillockUnlockSec   = 900;
-    failDelayMicros     = 2000000; # 2s delay on failed authentication (`pam_faildelay.so`)
-    umask               = "0027";  # Session file-creation mask (`pam_umask.so`)
-    u2fEnable           = false;   # Optional hardware FIDO2/U2F PAM login/sudo authentication (`pam_u2f.so`)
+    failDelayMicros     = 2000000;    # 2s delay on failed authentication (`pam_faildelay.so`)
+    umask               = "0027";     # Session file-creation mask (`pam_umask.so` & `/etc/login.defs`)
+    u2fEnable           = false;      # Optional hardware FIDO2/U2F PAM login/sudo authentication (`pam_u2f.so`)
     u2fControl          = "required";
+    passwordHash        = "yescrypt"; # Password hash algorithm in `/etc/pam.d/passwd` & `/etc/login.defs`: "yescrypt" | "sha512"
+    passwordRounds      = null;       # Optional cost/rounds (`1..11` for yescrypt, `5000..10000000` for sha512, e.g. 700000)
+    passwordMaxDays     = 99999;      # Maximum password age in days (`99999` = never expire by default)
+    passwordMinDays     = 0;          # Minimum days between password changes (`PASS_MIN_DAYS`)
+    passwordWarnAge     = 7;          # Days before expiry to warn (`PASS_WARN_AGE`)
+    pwqualityEnable     = false;      # Opt-in `pam_pwquality.so` password length/entropy rules (`/etc/security/pwquality.conf`)
+    pwquality = {
+      minlen         = 14;            # Minimum password length
+      minclass       = 3;             # Minimum character classes (0..4: lower/upper/digit/other)
+      dcredit        = 0;             # Digit credit (< 0 requires at least |n| digits)
+      ucredit        = 0;             # Uppercase credit
+      lcredit        = 0;             # Lowercase credit
+      ocredit        = 0;             # Symbol/other credit
+      maxrepeat      = 3;             # Max consecutive identical characters (0 = unlimited)
+      difok          = 4;             # Min characters differing from previous password
+      retry          = 3;             # Prompts before failing `passwd`
+      enforceForRoot = true;          # Apply complexity policy to `root` password changes too
+    };
   };
 
   /**
@@ -927,7 +967,10 @@ let
       sftpU  = cfg.sftpUser  or "sftp";
       grubU  = cfg.grubUser  or "grub";
 
-      pamCfg = defaultPamDict // (cfg.pam or {});
+      rawPam = if builtins.isAttrs (cfg.pam or null) then cfg.pam else {};
+      pamCfg = defaultPamDict // rawPam // {
+        pwquality = defaultPamDict.pwquality // (if builtins.isAttrs (rawPam.pwquality or null) then rawPam.pwquality else {});
+      };
       scCfg  =
         if builtins.isBool (cfg.serialConsole or null) then
           defaultSerialConsoleDict // { host = cfg.serialConsole; guests = cfg.serialConsole; }
@@ -943,8 +986,9 @@ let
       allowedBootstrapKeys = [
         "maxRetries" "retryInitialDelaySec" "retryMaxDelaySec" "netProbeTimeoutSec"
         "netProbeUrl" "fileTransferRetries" "stalledDownloadTimeout" "connectTimeout"
-        "flakyNet" "extraSubstituters" "extraTrustedPublicKeys" "disableWifiPowerSave"
-        "pauseOnExhaustion" "bakeIsoWorkstationStore"
+        "flakyNet" "extraSubstituters" "extraTrustedPublicKeys"
+        "ignoreUpstreamSubstituters" "persistSubstitutersToHost" "allowUnsignedSubstituters"
+        "augment" "disableWifiPowerSave" "pauseOnExhaustion" "bakeIsoWorkstationStore"
       ];
       allowedPamKeys    = builtins.attrNames defaultPamDict;
       allowedSerialKeys = builtins.attrNames defaultSerialConsoleDict;
@@ -952,11 +996,12 @@ let
         "enable" "source" "targets" "rsyncFlags" "autoPatchelf" "compileScdoc" "build" "routes"
       ];
       allowedSystemKeys = [
-        "hostName" "cpuVendor" "grubUser" "grubPasswordHash"
+        "hostName" "cpuVendor" "machineId" "grubUser" "grubPasswordHash"
         "adminUser" "adminPasswordHash" "devUser" "devPasswordHash"
         "sftpUser" "sftpPasswordHash" "rootPasswordHash" "sshAuthorizedKeys"
         "pam" "serialConsole" "i18n" "gitPager" "timeZone" "locale" "consoleKeyMap"
         "xkbLayout" "xkbVariant" "xkbOptions" "inetInterface"
+        "enableWifi" "airgap"
         "sshPort" "sshAutoStart" "sshPasswordAuth" "useDoas" "enableDoasSudoShim"
         "disableIpv6" "disableThunderbolt" "disableBluetooth"
         "enableClassicIfnames" "enableNftIncludes" "strictOvercommit"
@@ -972,6 +1017,46 @@ let
         ++ allowedSystemKeys
         ++ (builtins.attrNames defaultStorageSpec)
         ++ [ "avoidDoublePassword" "luksBootType" "luksRootSectorSize" "luksRootPayloadOffset" ];
+
+      bootCfg          = if builtins.isAttrs (cfg.bootstrap or null) then cfg.bootstrap else {};
+      extraSubs        = bootCfg.extraSubstituters or [];
+      extraKeys        = bootCfg.extraTrustedPublicKeys or [];
+      ignoreUpstream   = bootCfg.ignoreUpstreamSubstituters or false;
+      persistSubs      = bootCfg.persistSubstitutersToHost or true;
+      allowUnsigned    = bootCfg.allowUnsignedSubstituters or false;
+      augmentMode      = bootCfg.augment or false;
+      hasHttpSub       = builtins.isList extraSubs && builtins.any (u: builtins.isString u && (lib.hasPrefix "http://" u || lib.hasPrefix "https://" u)) extraSubs;
+      hostCfg          = if builtins.isAttrs (cfg.host or null) then cfg.host else {};
+      hostDisableSmt   = hostCfg.disableSmt or false;
+      hostMinimal      = hostCfg.minimal or false;
+      hostEnableXway   = hostCfg.enableXwayland or true;
+      rawHostGpu       = if builtins.isAttrs (hostCfg.gpu or null) then hostCfg.gpu else {};
+      rawHostPrime     = if builtins.isAttrs (rawHostGpu.prime or null) then rawHostGpu.prime else {};
+      hostGpu          = defaultHostDict.gpu // rawHostGpu // {
+        prime = defaultHostDict.gpu.prime // rawHostPrime;
+      };
+      allowedGpuKeys   = builtins.attrNames defaultHostDict.gpu;
+      allowedPrimeKeys = builtins.attrNames defaultHostDict.gpu.prime;
+      allowedPwqKeys   = builtins.attrNames defaultPamDict.pwquality;
+      badGpuKeys       = unknownFromSet allowedGpuKeys rawHostGpu;
+      badPrimeKeys     = unknownFromSet allowedPrimeKeys rawHostPrime;
+      badPwqKeys       = if builtins.isAttrs (rawPam.pwquality or null) then unknownFromSet allowedPwqKeys rawPam.pwquality else [];
+      pwqCfg           = pamCfg.pwquality;
+      cpuVendorVal     = cfg.cpuVendor or "intel";
+      machineIdVal     = cfg.machineId or null;
+      validMachineId   =
+        machineIdVal == null
+        || machineIdVal == "whonix"
+        || (
+          builtins.isString machineIdVal
+          && builtins.match "^[0-9a-f]{32}$" machineIdVal != null
+          && machineIdVal != "00000000000000000000000000000000"
+        );
+      pamHash          = pamCfg.passwordHash or "yescrypt";
+      pamRounds        = pamCfg.passwordRounds or null;
+      pamMaxDays       = pamCfg.passwordMaxDays or 99999;
+      pamMinDays       = pamCfg.passwordMinDays or 0;
+      pamWarnAge       = pamCfg.passwordWarnAge or 7;
 
       rawUserCfg       = cfg._rawUserConfig or {};
       rawI18n          =
@@ -1043,6 +1128,62 @@ let
       "pam.faillockUnlockSec (${toString (pamCfg.faillockUnlockSec or "")}) must be >= 0 seconds (0 = until admin `faillock --reset`)."
     ++ lib.optional (!(builtins.isInt (pamCfg.failDelayMicros or null)) || pamCfg.failDelayMicros < 0 || pamCfg.failDelayMicros > 30000000)
       "pam.failDelayMicros (${toString (pamCfg.failDelayMicros or "")}) must be between 0 and 30000000 microseconds."
+    ++ lib.optional (!(builtins.elem pamHash [ "yescrypt" "sha512" ]))
+      "pam.passwordHash ('${toString pamHash}') must be \"yescrypt\" or \"sha512\"."
+    ++ lib.optional (pamRounds != null && (!(builtins.isInt pamRounds) || (pamHash == "yescrypt" && (pamRounds < 1 || pamRounds > 11)) || (pamHash == "sha512" && (pamRounds < 5000 || pamRounds > 10000000))))
+      "pam.passwordRounds (${toString pamRounds}) must be null, 1..11 for \"yescrypt\" cost factor, or 5000..10000000 for \"sha512\"."
+    ++ lib.optional (!(builtins.isInt pamMaxDays) || !(builtins.isInt pamMinDays) || !(builtins.isInt pamWarnAge) || pamMinDays < 0 || pamMaxDays < pamMinDays || pamWarnAge < 0)
+      "pam.{passwordMaxDays,passwordMinDays,passwordWarnAge} must be non-negative integers with passwordMaxDays >= passwordMinDays."
+    ++ lib.optional (!(builtins.isBool ignoreUpstream) || !(builtins.isBool persistSubs) || !(builtins.isBool allowUnsigned) || !(builtins.isBool augmentMode))
+      "bootstrap.{ignoreUpstreamSubstituters,persistSubstitutersToHost,allowUnsignedSubstituters,augment} must be booleans."
+    ++ lib.optional (!(builtins.isList extraSubs) || !(builtins.all (u: builtins.isString u && u != "") extraSubs))
+      "bootstrap.extraSubstituters must be a list of non-empty substituter URI strings."
+    ++ lib.optional (!(builtins.isList extraKeys) || !(builtins.all (k: builtins.isString k && k != "") extraKeys))
+      "bootstrap.extraTrustedPublicKeys must be a list of non-empty public-key strings."
+    ++ lib.optional (ignoreUpstream && builtins.isList extraSubs && extraSubs == [])
+      "bootstrap.ignoreUpstreamSubstituters = true requires at least one custom binary cache in bootstrap.extraSubstituters (cannot disable cache.nixos.org with zero replacements)."
+    ++ lib.optional (ignoreUpstream && hasHttpSub && !allowUnsigned && builtins.isList extraKeys && extraKeys == [])
+      "bootstrap.ignoreUpstreamSubstituters = true with HTTP(S) substituters requires bootstrap.extraTrustedPublicKeys (or set bootstrap.allowUnsignedSubstituters = true explicitly)."
+    ++ lib.optional (!(builtins.isBool (cfg.enableWifi or true)) || !(builtins.isBool (cfg.airgap or false)))
+      "system.{enableWifi,airgap} must be booleans."
+    ++ lib.optional (!(builtins.elem cpuVendorVal [ "intel" "amd" "auto" ]))
+      "system.cpuVendor ('${toString cpuVendorVal}') must be \"intel\", \"amd\", or \"auto\"."
+    ++ lib.optional (!validMachineId)
+      "system.machineId ('${toString machineIdVal}') must be null, \"whonix\", or a non-zero 32-character lowercase hexadecimal string."
+    ++ lib.optional (!(builtins.isBool hostDisableSmt) || !(builtins.isBool hostMinimal) || !(builtins.isBool hostEnableXway))
+      "host.{disableSmt,minimal,enableXwayland} must be booleans."
+    ++ lib.optional (badGpuKeys != [])
+      "host.gpu contains unknown option(s): ${lib.concatStringsSep ", " badGpuKeys}."
+    ++ lib.optional (badPrimeKeys != [])
+      "host.gpu.prime contains unknown option(s): ${lib.concatStringsSep ", " badPrimeKeys}."
+    ++ lib.optional (!(builtins.elem (hostGpu.driver or "") [ "auto" "modesetting" "intel" "amd" "nvidia" "nvidia-open" "none" ]))
+      "host.gpu.driver ('${toString (hostGpu.driver or "")}') must be one of: auto, modesetting, intel, amd, nvidia, nvidia-open, none."
+    ++ lib.optional (!(builtins.isBool (hostGpu.hardwareVideoAccel or null)) || !(builtins.isBool (hostGpu.nvidiaSettings or null)) || !(builtins.isBool (hostGpu.nvidiaPowerManagement or null)))
+      "host.gpu.{hardwareVideoAccel,nvidiaSettings,nvidiaPowerManagement} must be booleans."
+    ++ lib.optional (!(builtins.elem (hostGpu.nvidiaPackage or "") [ "stable" "beta" "production" ]))
+      "host.gpu.nvidiaPackage ('${toString (hostGpu.nvidiaPackage or "")}') must be \"stable\", \"beta\", or \"production\"."
+    ++ lib.optional (!(builtins.isBool (hostGpu.prime.enable or null)))
+      "host.gpu.prime.enable must be a boolean."
+    ++ lib.optional (!(builtins.elem (hostGpu.prime.mode or "") [ "offload" "sync" "reverse-sync" ]))
+      "host.gpu.prime.mode ('${toString (hostGpu.prime.mode or "")}') must be \"offload\", \"sync\", or \"reverse-sync\"."
+    ++ lib.optional ((hostGpu.prime.enable or false) && !(builtins.elem (hostGpu.driver or "") [ "nvidia" "nvidia-open" ]))
+      "host.gpu.prime.enable = true requires host.gpu.driver = \"nvidia\" or \"nvidia-open\"."
+    ++ lib.optional ((hostGpu.prime.enable or false) && ((hostGpu.prime.nvidiaBusId or "") == "" || ((hostGpu.prime.intelBusId or "") == "" && (hostGpu.prime.amdgpuBusId or "") == "") || ((hostGpu.prime.intelBusId or "") != "" && (hostGpu.prime.amdgpuBusId or "") != "")))
+      "host.gpu.prime.enable = true requires non-empty nvidiaBusId and exactly one of intelBusId or amdgpuBusId (e.g. \"PCI:1:0:0\")."
+    ++ lib.optional (!(builtins.isBool (pamCfg.pwqualityEnable or null)))
+      "pam.pwqualityEnable must be a boolean."
+    ++ lib.optional (badPwqKeys != [])
+      "pam.pwquality contains unknown option(s): ${lib.concatStringsSep ", " badPwqKeys}."
+    ++ lib.optional (!(builtins.isInt (pwqCfg.minlen or null)) || pwqCfg.minlen < 6 || pwqCfg.minlen > 128)
+      "pam.pwquality.minlen (${toString (pwqCfg.minlen or "")}) must be an integer between 6 and 128."
+    ++ lib.optional (!(builtins.isInt (pwqCfg.minclass or null)) || pwqCfg.minclass < 0 || pwqCfg.minclass > 4)
+      "pam.pwquality.minclass (${toString (pwqCfg.minclass or "")}) must be an integer between 0 and 4."
+    ++ lib.optional (!(builtins.isInt (pwqCfg.dcredit or null)) || !(builtins.isInt (pwqCfg.ucredit or null)) || !(builtins.isInt (pwqCfg.lcredit or null)) || !(builtins.isInt (pwqCfg.ocredit or null)))
+      "pam.pwquality.{dcredit,ucredit,lcredit,ocredit} must be integers."
+    ++ lib.optional (!(builtins.isInt (pwqCfg.maxrepeat or null)) || pwqCfg.maxrepeat < 0 || !(builtins.isInt (pwqCfg.difok or null)) || pwqCfg.difok < 0 || !(builtins.isInt (pwqCfg.retry or null)) || pwqCfg.retry < 1 || pwqCfg.retry > 10)
+      "pam.pwquality.{maxrepeat,difok} must be >= 0 and pam.pwquality.retry must be between 1 and 10."
+    ++ lib.optional (!(builtins.isBool (pwqCfg.enforceForRoot or null)))
+      "pam.pwquality.enforceForRoot must be a boolean."
     ++ lib.optional (!(builtins.isBool (scCfg.host or null)) || !(builtins.isBool (scCfg.guests or null)))
       "serialConsole.{host,guests} must be booleans."
     ++ lib.optional (!(builtins.isString (scCfg.hostPort or "")) || builtins.match "^tty(S[0-9]+|USB[0-9]+|AMA[0-9]+|ACM[0-9]+)$" scCfg.hostPort == null)
@@ -2532,6 +2673,7 @@ let
     , presets ? {}
     , roles ? {}
     , allowAppVmBackends ? false
+    , allowEmpty ? false
     , defaultSerialConsole ? true
     , defaultGitPager ? "delta"
     }:
@@ -2704,7 +2846,7 @@ let
 
       totalCount = builtins.length expandedEntries;
       _checkNonEmpty =
-        if totalCount < 1 then
+        if (!allowEmpty) && totalCount < 1 then
           throw "kikkoVars.vms: At least 1 Guest VM must be defined in `kikkoVars.vms` (got 0)."
         else null;
 

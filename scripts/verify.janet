@@ -68,6 +68,8 @@
                 "resources/bin/kikko-guest-ipc.janet"
                 "resources/bin/kikko-theme.janet"
                 "resources/bin/kikko-menu.janet"
+                "resources/bin/kikko-kernel.janet"
+                "resources/bin/kikko-sync-bundle.janet"
                 "scripts/check-gomplate.janet"]
     (when (common/file-exists? (common/path-join repo-root st-rel))
       (def bres (common/run-proc ["janet" st-rel "--self-test"] :cwd repo-root))
@@ -519,7 +521,14 @@
         (def expected-drv-keys
           ["bcachefsGrub" "limineSecBoot" "zfsNative" "xfsThinLvmCryptenroll"
            "detachedHeaderDualDisk" "omniRoboticsAndCrosvmGpu"
-           "ext4LvmDoasPamWindowsKvm" "lanAppVms"
+           "ext4LvmDoasPamWindowsKvm" "lanAppVms" "airgapCustomCacheAndMapper"
+           "voidvaultMinimalNoVms" "voidvaultMinimalWithVm"
+           "portableAutoCpuNvidiaOpenBalanced" "kernelMatrixCacheHitParity"
+           "kernelHostBalancedBcachefs" "kernelHostBcachefsBundle"
+           "kernelHostBcachefsNoWifi" "kernelHostXfsLvm"
+           "kernelGuestCan" "kernelGuestGpu"
+           "kikkoKernelX86" "kikkoKernelAarch64"
+           "kikkoSyncBundleX86" "kikkoSyncBundleAarch64"
            "installIso" "installIsoOffline" "kikkoInstaller" "disko"
            "nvimConfigCheck" "helixConfigCheck"
            "devToolsX86" "verifyToolsX86" "devToolsAarch64" "verifyToolsAarch64"
