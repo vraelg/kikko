@@ -258,72 +258,172 @@
    :changed changed
    :unchangedCount unchanged})
 
+(defn- strip-trailing-slash
+  [s]
+  (var res (string/trim (string s)))
+  (while (and (> (length res) 1) (string/has-suffix? "/" res))
+    (set res (string/slice res 0 (- (length res) 1))))
+  res)
+
+(defn parse-attic-config-endpoint
+  "Parse `[servers.<name>].endpoint` (and optional `default-server`) from Attic
+  `config.toml` text, returning the resolved endpoint URL string or `nil`."
+  [toml-text &opt wanted-server]
+  (when (and toml-text (not= toml-text ""))
+    (var default-srv nil)
+    (var cur-srv nil)
+    (def endpoints @{})
+    (each raw-line (string/split "\n" toml-text)
+      (def line (string/trim raw-line))
+      (cond
+        (or (= line "") (string/has-prefix? "#" line))
+        nil
+
+        (and (string/has-prefix? "[servers." line) (string/has-suffix? "]" line))
+        (do
+          (def inner (string/slice line 9 (- (length line) 1)))
+          (set cur-srv (string/trim inner "\"' ")))
+
+        (string/has-prefix? "[" line)
+        (set cur-srv nil)
+
+        (string/find "=" line)
+        (let [eq (string/find "=" line)
+              k  (string/trim (string/slice line 0 eq))
+              v0 (string/trim (string/slice line (+ eq 1)))
+              # Strip inline comments outside quotes only when trailing
+              v1 (if (string/has-prefix? "\"" v0)
+                   (let [q2 (string/find "\"" v0 1)]
+                     (if q2 (string/slice v0 1 q2) (string/trim v0 "\"")))
+                   (if (string/has-prefix? "'" v0)
+                     (let [q2 (string/find "'" v0 1)]
+                       (if q2 (string/slice v0 1 q2) (string/trim v0 "'")))
+                     (string/trim v0)))]
+          (cond
+            (and (nil? cur-srv) (= k "default-server") (not= v1 ""))
+            (set default-srv v1)
+
+            (and cur-srv (= k "endpoint") (not= v1 ""))
+            (put endpoints cur-srv (strip-trailing-slash v1))))))
+    (def srv (or (when (and wanted-server (not= wanted-server "")) wanted-server)
+                 default-srv
+                 (when (= (length endpoints) 1) (first (keys endpoints)))))
+    (when srv (get endpoints srv))))
+
+(defn- read-attic-config-endpoint
+  [&opt wanted-server]
+  (def cfg-root (or (os/getenv "XDG_CONFIG_HOME")
+                    (when-let [h (os/getenv "HOME")] (string h "/.config"))))
+  (when cfg-root
+    (def path (string cfg-root "/attic/config.toml"))
+    (when (file-exists? path)
+      (try
+        (parse-attic-config-endpoint (slurp path) wanted-server)
+        ([_] nil)))))
+
 (defn classify-cache-target
-  "Classify a cache URI or local filesystem path into `{:backend :uri :display :substituter}`."
-  [raw-cache &opt push-override sign-key]
+  "Classify a cache URI or local filesystem path into `{:backend :target :display :substituter :is-local}`."
+  [raw-cache &opt push-override sign-key substituter-override attic-toml-override]
   (def raw (string/trim (string raw-cache)))
-  (cond
-    (or (= push-override "attic") (string/has-prefix? "attic://" raw))
-    (let [name (if (string/has-prefix? "attic://" raw) (string/slice raw 8) raw)]
-      {:backend :attic
-       :target name
-       :display (string "attic://" name)
-       :substituter (string "https://<your-attic-host>/" name)
-       :is-local false})
+  (def sub-ov (when (and substituter-override (not= (string/trim (string substituter-override)) ""))
+                (string/trim (string substituter-override))))
+  (def base
+    (cond
+      (or (= push-override "attic") (string/has-prefix? "attic://" raw))
+      (let [spec (if (string/has-prefix? "attic://" raw) (string/slice raw 8) raw)]
+        (cond
+          # Full HTTP(S) URL inside attic://, e.g. attic://https://cache.corp.internal/kikko
+          (or (string/has-prefix? "https://" spec) (string/has-prefix? "http://" spec))
+          (let [clean (strip-trailing-slash spec)
+                parts (string/split "/" clean)
+                cache-name (if (> (length parts) 3) (last parts) clean)]
+            {:backend :attic
+             :target cache-name
+             :display (string "attic://" clean)
+             :substituter clean
+             :is-local false})
 
-    (or (= push-override "cachix") (string/has-prefix? "cachix://" raw))
-    (let [name (if (string/has-prefix? "cachix://" raw) (string/slice raw 9) raw)]
-      {:backend :cachix
-       :target name
-       :display (string "cachix://" name)
-       :substituter (string "https://" name ".cachix.org")
-       :is-local false})
+          # Hostname + path, e.g. attic://cache.corp.internal/kikko (or attic://cache.corp.internal:8080/kikko)
+          (and (string/find "/" spec)
+               (let [slash (string/find "/" spec)
+                     host  (string/slice spec 0 slash)]
+                 (or (string/find "." host) (string/find ":" host))))
+          (let [clean (strip-trailing-slash spec)
+                parts (string/split "/" clean)
+                cache-name (last parts)]
+            {:backend :attic
+             :target cache-name
+             :display (string "attic://" clean)
+             :substituter (string "https://" clean)
+             :is-local false})
 
-    (or (string/has-prefix? "s3://" raw)
-        (string/has-prefix? "ssh://" raw)
-        (string/has-prefix? "ssh-ng://" raw))
-    {:backend :nix-copy
-     :target raw
-     :display raw
-     :substituter raw
-     :is-local false}
+          # Attic CLI shorthand: `attic://server:cache` or `attic://cache`
+          (let [colon (string/find ":" spec)
+                srv   (when colon (string/slice spec 0 colon))
+                cname (if colon (string/slice spec (+ colon 1)) spec)
+                ep    (if attic-toml-override
+                        (parse-attic-config-endpoint attic-toml-override srv)
+                        (read-attic-config-endpoint srv))]
+            {:backend :attic
+             :target spec
+             :display (string "attic://" spec)
+             :substituter (when (and ep (not= cname "")) (string ep "/" cname))
+             :is-local false})))
 
-    (string/has-prefix? "file://" raw)
-    (let [qpos (string/find "?" raw)
-          path-uri (if qpos (string/slice raw 0 qpos) raw)
-          local-dir (string/slice path-uri 7)
-          sep1 (if qpos "&" "?")
-          with-comp (if (string/find "compression=" raw) raw (string raw sep1 "compression=zstd"))
-          sep2 (if (string/find "?" with-comp) "&" "?")
-          final-uri (if (and sign-key (not= sign-key "")) (string with-comp sep2 "secret-key=" sign-key) with-comp)
-          sub-sep (if qpos "&" "?")
-          sub-uri (if (string/find "priority=" raw)
-                    (if (string/find "trusted=" raw) raw (string raw "&trusted=1"))
-                    (string raw sub-sep "priority=10&trusted=1"))]
+      (or (= push-override "cachix") (string/has-prefix? "cachix://" raw))
+      (let [name (if (string/has-prefix? "cachix://" raw) (string/slice raw 9) raw)]
+        {:backend :cachix
+         :target name
+         :display (string "cachix://" name)
+         :substituter (string "https://" name ".cachix.org")
+         :is-local false})
+
+      (or (string/has-prefix? "s3://" raw)
+          (string/has-prefix? "ssh://" raw)
+          (string/has-prefix? "ssh-ng://" raw))
       {:backend :nix-copy
-       :target final-uri
-       :display path-uri
-       :substituter sub-uri
-       :is-local true
-       :local-dir local-dir})
+       :target raw
+       :display raw
+       :substituter raw
+       :is-local false}
 
-    (or (string/has-prefix? "/" raw) (string/has-prefix? "./" raw) (string/has-prefix? "../" raw) (= raw "."))
-    (let [abs (abs-path raw)
-          base-uri (string "file://" abs)
-          with-comp (string base-uri "?compression=zstd")
-          final-uri (if (and sign-key (not= sign-key "")) (string with-comp "&secret-key=" sign-key) with-comp)]
+      (string/has-prefix? "file://" raw)
+      (let [qpos (string/find "?" raw)
+            path-uri (if qpos (string/slice raw 0 qpos) raw)
+            local-dir (string/slice path-uri 7)
+            sep1 (if qpos "&" "?")
+            with-comp (if (string/find "compression=" raw) raw (string raw sep1 "compression=zstd"))
+            sep2 (if (string/find "?" with-comp) "&" "?")
+            final-uri (if (and sign-key (not= sign-key "")) (string with-comp sep2 "secret-key=" sign-key) with-comp)
+            sub-sep (if qpos "&" "?")
+            sub-uri (if (string/find "priority=" raw)
+                      (if (string/find "trusted=" raw) raw (string raw "&trusted=1"))
+                      (string raw sub-sep "priority=10&trusted=1"))]
+        {:backend :nix-copy
+         :target final-uri
+         :display path-uri
+         :substituter sub-uri
+         :is-local true
+         :local-dir local-dir})
+
+      (or (string/has-prefix? "/" raw) (string/has-prefix? "./" raw) (string/has-prefix? "../" raw) (= raw "."))
+      (let [abs (abs-path raw)
+            base-uri (string "file://" abs)
+            with-comp (string base-uri "?compression=zstd")
+            final-uri (if (and sign-key (not= sign-key "")) (string with-comp "&secret-key=" sign-key) with-comp)]
+        {:backend :nix-copy
+         :target final-uri
+         :display base-uri
+         :substituter (string base-uri "?priority=10&trusted=1")
+         :is-local true
+         :local-dir abs})
+
       {:backend :nix-copy
-       :target final-uri
-       :display base-uri
-       :substituter (string base-uri "?priority=10&trusted=1")
-       :is-local true
-       :local-dir abs})
-
-    {:backend :nix-copy
-     :target raw
-     :display raw
-     :substituter raw
-     :is-local false}))
+       :target raw
+       :display raw
+       :substituter raw
+       :is-local false}))
+  (if sub-ov (merge base {:substituter sub-ov}) base))
 
 (defn normalize-profile-alias
   "Resolve user-friendly profile names (e.g. `host-bcachefs`, `guest`, `strict-hardened`)
@@ -371,22 +471,29 @@
   (def pub (if (and public-key (not= public-key "")) public-key nil))
   (def buf @"")
   (buffer/push-string buf "\n=== Handoff: Wire This Kernel Cache Into kikko.nix & LiveUSB Bootstrap ===\n")
-  (buffer/push-string buf "1) Copy into kikko.nix (`bootstrap = { ... };`):\n")
-  (buffer/push-string buf "     bootstrap = {\n")
-  (buffer/push-string buf (string "       extraSubstituters = [ \"" sub "\" ];\n"))
-  (if pub
-    (buffer/push-string buf (string "       extraTrustedPublicKeys = [ \"" pub "\" ];\n"))
-    (when (not (get cache-info :is-local))
-      (buffer/push-string buf "       extraTrustedPublicKeys = [ \"<your-cache-public-key>\" ];\n")))
-  (buffer/push-string buf "     };\n\n")
-  (buffer/push-string buf "2) Or pass directly on the LiveUSB installer CLI:\n")
-  (def cli-cache (if (get cache-info :is-local) (get cache-info :display) sub))
-  (if pub
-    (buffer/push-string buf (string "     sudo nix --experimental-features \"nix-command flakes\" run .#install -- \\\n"
-                                    "       --cache \"" cli-cache "\" \\\n"
-                                    "       --trusted-public-key \"" pub "\"\n"))
-    (buffer/push-string buf (string "     sudo nix --experimental-features \"nix-command flakes\" run .#install -- \\\n"
-                                    "       --cache \"" cli-cache "\"\n")))
+  (if (or (nil? sub) (= sub ""))
+    (do
+      (buffer/push-string buf
+        (string "Could not infer an HTTPS substituter URL for '" (get cache-info :display) "'.\n"
+                "Run `attic cache info " (get cache-info :target) "` to inspect its endpoint URL & public key,\n"
+                "or re-run with `--substituter-url https://<endpoint>/" (get cache-info :target) "` (or `--cache attic://https://<endpoint>/" (get cache-info :target) "`).\n")))
+    (do
+      (buffer/push-string buf "1) Copy into kikko.nix (`bootstrap = { ... };`):\n")
+      (buffer/push-string buf "     bootstrap = {\n")
+      (buffer/push-string buf (string "       extraSubstituters = [ \"" sub "\" ];\n"))
+      (if pub
+        (buffer/push-string buf (string "       extraTrustedPublicKeys = [ \"" pub "\" ];\n"))
+        (when (not (get cache-info :is-local))
+          (buffer/push-string buf "       extraTrustedPublicKeys = [ \"<your-cache-public-key>\" ];\n")))
+      (buffer/push-string buf "     };\n\n")
+      (buffer/push-string buf "2) Or pass directly on the LiveUSB installer CLI:\n")
+      (def cli-cache (if (get cache-info :is-local) (get cache-info :display) sub))
+      (if pub
+        (buffer/push-string buf (string "     sudo nix --experimental-features \"nix-command flakes\" run .#install -- \\\n"
+                                        "       --cache \"" cli-cache "\" \\\n"
+                                        "       --trusted-public-key \"" pub "\"\n"))
+        (buffer/push-string buf (string "     sudo nix --experimental-features \"nix-command flakes\" run .#install -- \\\n"
+                                        "       --cache \"" cli-cache "\"\n")))))
   (string buf))
 
 # -----------------------------------------------------------------------------
@@ -468,11 +575,18 @@
           (print "Host Cache   : custom flags active — build exact workstation kernel via `kikko-kernel build`")
           (print "Host Cache   : upstream cache.nixos.org stock LTS kernel")))
       (def gtargets (or (get guests "matrixTargets") @[]))
+      (def gexact (or (get guests "exactFlakeRefs") @[]))
       (printf "Guest VMs    : %d configured -> %s"
               (get guests "vmCount")
-              (if (> (length gtargets) 0)
-                (string/join (map |(string ".#" $) gtargets) ", ")
-                (if (= (get guests "vmCount") 0) "none (zero-VM Voidvault mode)" "upstream/custom")))
+              (cond
+                (> (+ (length gtargets) (length gexact)) 0)
+                (string/join
+                  (array/concat @[]
+                    (map |(string ".#" $) gtargets)
+                    (map |(string "exact:" $) gexact))
+                  ", ")
+                (= (get guests "vmCount") 0) "none (zero-VM minimal mode)"
+                "upstream cache.nixos.org"))
 
       (print "\n--- Available Host Kconfig Tiers ---")
       (each t tiers
@@ -507,8 +621,9 @@
       (print "Canonical lazy `packages.x86_64-linux.kernel-*` matrix targets:")
       (each k (sorted (keys matrix))
         (def m (get matrix k))
-        (printf "  %-30s [%s / %s]  %s"
-                k (get m "role") (get m "tier") (get m "description"))))))
+        (def tag (if (= (get m "defaultPublish") false) "combined" "default"))
+        (printf "  %-30s [%s / %s / %s]  %s"
+                k (get m "role") (get m "tier") tag (get m "description"))))))
 
 (defn- cmd-diff
   [flake-dir name-a name-b as-json?]
@@ -525,12 +640,12 @@
     (print-diff (get pa :name) (get pb :name) diff-rec)))
 
 (defn- build-and-push
-  [flake-dir flake-refs cache-raw sign-key pub-key push-mode dry-run? manifest-path]
+  [flake-dir flake-refs cache-raw sign-key pub-key push-mode substituter-url dry-run? manifest-path]
   (def abs-dir (abs-path flake-dir))
   (when (= (length flake-refs) 0)
     (print "No custom kernel targets need compilation for this configuration (stock upstream cache.nixos.org applies).")
     (break))
-  (def cache-info (when (and cache-raw (not= cache-raw "")) (classify-cache-target cache-raw push-mode sign-key)))
+  (def cache-info (when (and cache-raw (not= cache-raw "")) (classify-cache-target cache-raw push-mode sign-key substituter-url)))
   (def built-paths @[])
   (each ref flake-refs
     (def full-ref (string "path:" abs-dir "#" ref))
@@ -585,7 +700,7 @@
        :targets flake-refs
        :storePaths built-paths
        :cache (if cache-info (get cache-info :display) :null)
-       :substituter (if cache-info (get cache-info :substituter) :null)
+       :substituter (if (and cache-info (get cache-info :substituter)) (get cache-info :substituter) :null)
        :dryRun dry-run?})
     (if dry-run?
       (printf "[DRY-RUN] Would write publication manifest to %s:\n%s" manifest-path (json-encode manifest))
@@ -594,7 +709,7 @@
         (printf "==> Wrote publication manifest: %s" manifest-path)))))
 
 (defn- cmd-build
-  [flake-dir targets-csv cache-raw sign-key pub-key push-mode include-kmods? dry-run? manifest-path]
+  [flake-dir targets-csv cache-raw sign-key pub-key push-mode substituter-url include-kmods? dry-run? manifest-path]
   (def rep (eval-recommendation flake-dir))
   (def matrix (or (get rep "matrix") @{}))
   (def flake-refs @[])
@@ -613,8 +728,9 @@
             "bcachefs" (array/push flake-refs "nixosConfigurations.workstation.config.boot.kernelPackages.bcachefs")
             "zfs"      (array/push flake-refs "nixosConfigurations.workstation.config.boot.kernelPackages.zfs")
             nil)))
-      (when (get (or (get rep "guests") @{}) "hasCustomGuest")
-        (eprint "NOTE: One or more Guest VMs combine orthogonal capabilities (e.g. robotics+wine); build exact Guest closure via `nixosConfigurations.workstation` or `nix build .#nixosConfigurations.workstation.config.kikko.guest.uniqueVmProfiles.<key>.guestConfig.boot.kernelPackages.kernel`.")))
+      (each gref (or (get (or (get rep "guests") @{}) "exactFlakeRefs") @[])
+        (when (and (string? gref) (not= gref ""))
+          (array/push flake-refs gref))))
     (each raw-tok (string/split "," targets-csv)
       (def tok (string/trim raw-tok))
       (when (not= tok "")
@@ -624,17 +740,22 @@
         (array/push flake-refs (string "packages.x86_64-linux." full))
         (when (and include-kmods? (> (length (or (get (get matrix full) "extraKmods") @[])) 0))
           (array/push flake-refs (string "packages.x86_64-linux." full "-bundle"))))))
-  (build-and-push flake-dir flake-refs cache-raw sign-key pub-key push-mode dry-run? manifest-path))
+  (build-and-push flake-dir flake-refs cache-raw sign-key pub-key push-mode substituter-url dry-run? manifest-path))
 
 (defn- cmd-publish-matrix
-  [flake-dir targets-csv cache-raw sign-key pub-key push-mode include-kmods? dry-run? manifest-path]
+  [flake-dir targets-csv cache-raw sign-key pub-key push-mode substituter-url include-kmods? dry-run? manifest-path]
   (when (or (nil? cache-raw) (= cache-raw ""))
     (error "publish-matrix requires --cache <file:///...|/path|s3://...|attic://...|cachix://...>"))
   (def rep (eval-recommendation flake-dir))
   (def matrix (or (get rep "matrix") @{}))
   (def selected
-    (if (or (nil? targets-csv) (= targets-csv "") (= targets-csv "all"))
+    (cond
+      (or (nil? targets-csv) (= targets-csv "") (= targets-csv "default"))
+      (filter |(not= (get (get matrix $) "defaultPublish") false) (sorted (keys matrix)))
+
+      (= targets-csv "all")
       (sorted (keys matrix))
+
       (map (fn [t]
              (def tok (string/trim t))
              (def full (if (string/has-prefix? "kernel-" tok) tok (string "kernel-" tok)))
@@ -647,7 +768,7 @@
     (array/push flake-refs (string "packages.x86_64-linux." full))
     (when (and include-kmods? (> (length (or (get (get matrix full) "extraKmods") @[])) 0))
       (array/push flake-refs (string "packages.x86_64-linux." full "-bundle"))))
-  (build-and-push flake-dir flake-refs cache-raw sign-key pub-key push-mode dry-run? manifest-path))
+  (build-and-push flake-dir flake-refs cache-raw sign-key pub-key push-mode substituter-url dry-run? manifest-path))
 
 # -----------------------------------------------------------------------------
 # Deterministic Offline Self-Test Suite (wired into scripts/verify.janet)
@@ -669,16 +790,38 @@
   (assert (= (get (first (get d :changed)) :to) "y") "expected DEBUG_FS to y")
   (assert (= (get (first (get d :changed)) :pitch) "Debugfs pitch") "expected custom pitch")
 
-  # 2. Cache backend classifier
+  # 2. Cache backend classifier (including full Attic endpoint resolution)
   (def c-dir (classify-cache-target "/tmp/kikko-cache" nil "/etc/nix/secret.key"))
   (assert (= (get c-dir :backend) :nix-copy) "local path -> nix-copy")
   (assert (truthy? (string/find "file:///tmp/kikko-cache?compression=zstd&secret-key=/etc/nix/secret.key" (get c-dir :target)))
           "local path should include compression & secret-key")
   (assert (= (get c-dir :substituter) "file:///tmp/kikko-cache?priority=10&trusted=1") "local substituter")
 
-  (def c-attic (classify-cache-target "attic://kikko-kernels"))
-  (assert (= (get c-attic :backend) :attic) "attic:// -> :attic")
-  (assert (= (get c-attic :target) "kikko-kernels") "attic target name")
+  (def c-attic-url (classify-cache-target "attic://https://attic.corp.internal/kikko"))
+  (assert (= (get c-attic-url :backend) :attic) "attic://https:// -> :attic")
+  (assert (= (get c-attic-url :target) "kikko") "attic full URL extracts cache name")
+  (assert (= (get c-attic-url :substituter) "https://attic.corp.internal/kikko") "attic full URL substituter")
+
+  (def c-attic-host (classify-cache-target "attic://cache.example.org/kikko-kernels"))
+  (assert (= (get c-attic-host :target) "kikko-kernels") "attic host/cache extracts cache name")
+  (assert (= (get c-attic-host :substituter) "https://cache.example.org/kikko-kernels") "attic host/cache substituter")
+
+  (def sample-attic-toml
+    "default-server = \"corp\"\n[servers.corp]\nendpoint = \"https://cache.corp.test/\"\n")
+  (def c-attic-cfg (classify-cache-target "attic://corp:kikko" nil nil nil sample-attic-toml))
+  (assert (= (get c-attic-cfg :target) "corp:kikko") "attic server:cache keeps push target")
+  (assert (= (get c-attic-cfg :substituter) "https://cache.corp.test/kikko") "attic config.toml resolves endpoint")
+
+  (def c-attic-ov (classify-cache-target "attic://kikko-kernels" nil nil "https://attic.lan/kikko-kernels" ""))
+  (assert (= (get c-attic-ov :substituter) "https://attic.lan/kikko-kernels") "--substituter-url overrides attic endpoint")
+
+  (def c-attic-unresolved (classify-cache-target "attic://kikko-kernels" nil nil nil ""))
+  (assert (nil? (get c-attic-unresolved :substituter)) "unresolved attic:// should not fabricate fake host URL")
+  (def unresolved-handoff (format-handoff-instructions c-attic-unresolved))
+  (assert (truthy? (string/find "attic cache info kikko-kernels" unresolved-handoff))
+          "unresolved attic handoff should advise `attic cache info`")
+  (assert (not (string/find "<your-attic-host>" unresolved-handoff))
+          "unresolved attic handoff must never emit fake <your-attic-host> URL")
 
   (def c-cachix (classify-cache-target "cachix://kikko"))
   (assert (= (get c-cachix :backend) :cachix) "cachix:// -> :cachix")
@@ -703,7 +846,7 @@
   (assert (= (get rt "ok") true) "json bool")
   (assert (= (length (get rt "targets")) 2) "json array")
 
-  (print "[PASS] kikko-kernel --self-test: Kconfig diff, cache backends, handoff, and JSON checks passed."))
+  (print "[PASS] kikko-kernel --self-test: Kconfig diff, cache backends, Attic endpoints, handoff, and JSON checks passed."))
 
 # -----------------------------------------------------------------------------
 # Usage & CLI Argument Parser
@@ -721,21 +864,26 @@ Commands:
       Algorithmically diff two Kconfig profiles (+ / - / ~) with per-option pitches.
       Profiles: strict-hardened, balanced, active-host, host-bcachefs,
       host-bcachefs-nowifi, host-ext4, host-ext4-lvm, host-xfs, host-xfs-lvm,
-      host-zfs, host-balanced-bcachefs, guest, guest-can, guest-gpu, guest-wine.
+      host-zfs, host-balanced-bcachefs, guest, guest-can, guest-gpu, guest-wine,
+      guest-can-wine, guest-can-gpu, guest-gpu-wine, guest-can-gpu-wine.
 
   list [--flake <dir>] [--json]
       List all lazy packages.x86_64-linux.kernel-* binary-cache matrix targets.
 
   build [--flake <dir>] [--targets <csv|auto>] [--cache <uri|path>]
-        [--sign-key <path>] [--public-key <key>] [--push <auto|nix-copy|attic|cachix>]
-        [--no-kmods] [--manifest <path>] [--dry-run]
-      Compile recommended (or explicit) kernels via nix build, optionally sign and
-      push to a local/USB/S3/SSH/Attic/Cachix cache, and emit kikko.nix handoff.
+        [--substituter-url <url>] [--sign-key <path>] [--public-key <key>]
+        [--push <auto|nix-copy|attic|cachix>] [--no-kmods] [--manifest <path>] [--dry-run]
+      Compile recommended (or explicit) Host & Guest kernels (including combined
+      Guest capabilities and patched/custom Guest VMs) via nix build, optionally
+      sign and push to a local/USB/S3/SSH/Attic/Cachix cache, and emit handoff.
+      For Attic caches, pass attic://<host>/<cache>, attic://https://<host>/<cache>,
+      or attic://<server>:<cache> (resolved via ~/.config/attic/config.toml or --substituter-url).
 
-  publish-matrix --cache <uri|path> [--flake <dir>] [--targets <csv|all>]
-        [--sign-key <path>] [--public-key <key>] [--push <auto|nix-copy|attic|cachix>]
-        [--no-kmods] [--manifest <path>] [--dry-run]
-      Build & publish the canonical average-case kernel-* matrix (CI/self-hosting).
+  publish-matrix --cache <uri|path> [--flake <dir>] [--targets <default|all|csv>]
+        [--substituter-url <url>] [--sign-key <path>] [--public-key <key>]
+        [--push <auto|nix-copy|attic|cachix>] [--no-kmods] [--manifest <path>] [--dry-run]
+      Build & publish the canonical average-case kernel-* matrix (default: 12 core
+      targets; --targets all: all 16 including combined Guest capability variants).
 
   --self-test
       Run offline deterministic unit tests.`))
@@ -758,6 +906,7 @@ Commands:
   (var as-json? false)
   (var targets-csv nil)
   (var cache-raw nil)
+  (var substituter-url nil)
   (var sign-key nil)
   (var pub-key nil)
   (var push-mode nil)
@@ -776,19 +925,20 @@ Commands:
       (++ i)
       (get cli-args i))
     (case a
-      "--flake"      (set flake-dir (need-next a))
-      "-f"           (set flake-dir (need-next a))
-      "--json"       (set as-json? true)
-      "--targets"    (set targets-csv (need-next a))
-      "--cache"      (set cache-raw (need-next a))
-      "--sign-key"   (set sign-key (need-next a))
-      "--public-key" (set pub-key (need-next a))
-      "--push"       (set push-mode (need-next a))
-      "--no-kmods"   (set include-kmods? false)
-      "--dry-run"    (set dry-run? true)
-      "--manifest"   (set manifest-path (need-next a))
-      "-h"           (do (print-usage) (os/exit 0))
-      "--help"       (do (print-usage) (os/exit 0))
+      "--flake"           (set flake-dir (need-next a))
+      "-f"                (set flake-dir (need-next a))
+      "--json"            (set as-json? true)
+      "--targets"         (set targets-csv (need-next a))
+      "--cache"           (set cache-raw (need-next a))
+      "--substituter-url" (set substituter-url (need-next a))
+      "--sign-key"        (set sign-key (need-next a))
+      "--public-key"      (set pub-key (need-next a))
+      "--push"            (set push-mode (need-next a))
+      "--no-kmods"        (set include-kmods? false)
+      "--dry-run"         (set dry-run? true)
+      "--manifest"        (set manifest-path (need-next a))
+      "-h"                (do (print-usage) (os/exit 0))
+      "--help"            (do (print-usage) (os/exit 0))
       (if (string/has-prefix? "-" a)
         (do (eprintf "ERROR: Unknown flag '%s'." a) (os/exit 1))
         (array/push positional a)))
@@ -804,9 +954,9 @@ Commands:
           (error "diff requires two profile arguments: `kikko-kernel diff <profile-a> <profile-b>`"))
         (cmd-diff flake-dir (get positional 0) (get positional 1) as-json?))
       "build"
-      (cmd-build flake-dir targets-csv cache-raw sign-key pub-key push-mode include-kmods? dry-run? manifest-path)
+      (cmd-build flake-dir targets-csv cache-raw sign-key pub-key push-mode substituter-url include-kmods? dry-run? manifest-path)
       "publish-matrix"
-      (cmd-publish-matrix flake-dir targets-csv cache-raw sign-key pub-key push-mode include-kmods? dry-run? manifest-path)
+      (cmd-publish-matrix flake-dir targets-csv cache-raw sign-key pub-key push-mode substituter-url include-kmods? dry-run? manifest-path)
       (error (string "Unknown command '" cmd "' (run with --help).")))
     ([err]
       (eprintf "ERROR: %s" err)

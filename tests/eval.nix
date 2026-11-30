@@ -3571,11 +3571,25 @@ let
             builtins.length (lib.splitString needle hay) > 1;
           installSh = builtins.readFile ../resources/bin/kikko-install.sh;
 
-          # 1. Epic 2 Kernel Advisor, Tiers & Algorithmic Kconfig Diff Engine
+          # 1. Epic 2 Kernel Advisor, Tiers, Complete 2^3 Guest Matrix & Custom Guest Auto-Build
           recDefault = vmLib.kernels.recommendForConfig kikkoVars;
           diffSB     = recDefault.diffs.strictToBalanced;
           diffHG     = recDefault.diffs.hostToGuest;
           matrixPkgs = vmLib.kernels.mkKernelMatrixPackages mockPkgs;
+          recCombinedAndPatched = vmLib.kernels.recommendForConfig (kikkoVars // {
+            normalizedVms = vmLib.normalizeFleet {
+              vmsInput = {
+                omni       = guests.omni;
+                allThree   = guests.omni [ vmLib.mixins.crosvmGpu ];
+                patchedBox = guests.sandbox { kernelPatches = [ ./mini-lib.nix ]; };
+              };
+            };
+            normalizedAppVms = vmLib.normalizeAppVms {
+              appVmsInput = {
+                patchedApp = guests.app-firefox { kernelPatches = [ ./mini-lib.nix ]; };
+              };
+            };
+          });
 
           # 2. Pure minimal zero-VM Host + Whonix machine-id (Stage-1 + Stage-2) + pwquality + airgap firmware
           minimalVars = kikkoVars // {
@@ -3726,14 +3740,95 @@ let
           sourceOnlySandboxPkgs = map (p: p.pname or p.name) sourceOnlySandbox.guestConfig.environment.systemPackages;
           okSourceOnlyErrs = vmLib.validateStorageAndAuthConfig (kikkoVars // { allowPrebuiltBinaries = false; });
           badSourceOnlyErrs = vmLib.validateStorageAndAuthConfig (kikkoVars // { allowPrebuiltBinaries = "no"; });
+
+          # 7. `hardware-facter.json` -> `host.gpu.driver = "auto"` + `RECOVERY.md.tmpl` wiring
+          facterAmdOnIntelHost = import ../modules/host {
+            config = evalConfig;
+            pkgs   = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // {
+              cpuVendor = "intel";
+              _facterReportOverride = {
+                hardware = {
+                  cpu = [ { vendor_name = "GenuineIntel"; } ];
+                  graphics_card = [
+                    {
+                      vendor_name  = "Advanced Micro Devices, Inc. [AMD/ATI]";
+                      vendor_id    = 4098;
+                      device_name  = "Radeon RX 7900 XT";
+                      driver       = "amdgpu";
+                      sysfs_bus_id = "0000:03:00.0";
+                    }
+                  ];
+                  disk = [
+                    { vendor_name = "Samsung"; device_name = "NVMe SSD"; driver = "nvme"; }
+                  ];
+                };
+              };
+            };
+            hjem = mockHjem;
+          };
+          facterHybridHost = import ../modules/host {
+            config = evalConfig;
+            pkgs   = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // {
+              cpuVendor = "intel";
+              _facterReportOverride = {
+                hardware = {
+                  cpu = [ { vendor_name = "GenuineIntel"; } ];
+                  graphics_card = [
+                    {
+                      vendor_name  = "Intel Corporation";
+                      vendor_id    = 32902;
+                      device_name  = "Alder Lake-P Integrated Graphics";
+                      driver       = "i915";
+                      sysfs_bus_id = "0000:00:02.0";
+                    }
+                    {
+                      vendor_name  = "NVIDIA Corporation";
+                      vendor_id    = 4318;
+                      device_name  = "GA106M [GeForce RTX 3060 Mobile]";
+                      driver       = "nouveau";
+                      sysfs_bus_id = "0000:01:00.0";
+                    }
+                  ];
+                };
+              };
+            };
+            hjem = mockHjem;
+          };
+          facterPortableIgnoredHost = import ../modules/host {
+            config = evalConfig;
+            pkgs   = mockPkgs;
+            inherit lib;
+            kikkoVars = portableVars // {
+              _facterReportOverride = {
+                hardware.graphics_card = [
+                  { vendor_name = "NVIDIA Corporation"; vendor_id = 4318; driver = "nouveau"; sysfs_bus_id = "0000:01:00.0"; }
+                ];
+              };
+            };
+            hjem = mockHjem;
+          };
+          facterAmdExtraPkgs    = map (p: p.pname or p.name) facterAmdOnIntelHost.hardware.graphics.extraPackages;
+          facterHybridExtraPkgs = map (p: p.pname or p.name) facterHybridHost.hardware.graphics.extraPackages;
+          facterHybridRep       = facterHybridHost.kikko.host.gomplateBaseContext.hardwareReport;
+          recoveryTmpl          = builtins.readFile ../resources/docs/RECOVERY.md.tmpl;
         in
         {
           epic2KernelAdvisorMatrixAndDiffs =
             recDefault.host.matrixTarget == "kernel-host-bcachefs"
             && builtins.elem "kernel-guest" recDefault.guests.matrixTargets
             && builtins.length recDefault.tiers == 3
-            && builtins.length (builtins.attrNames vmLib.kernels.kernelMatrixSpecs) == 12
-            && builtins.length (builtins.attrNames matrixPkgs) == 12
+            && builtins.length (builtins.attrNames vmLib.kernels.kernelMatrixSpecs) == 16
+            && builtins.length (builtins.attrNames matrixPkgs) == 16
+            && builtins.elem "kernel-guest-can-wine" recCombinedAndPatched.guests.matrixTargets
+            && builtins.elem "kernel-guest-can-gpu-wine" recCombinedAndPatched.guests.matrixTargets
+            && recCombinedAndPatched.guests.hasCustomGuest == true
+            && builtins.length recCombinedAndPatched.guests.exactFlakeRefs == 2
+            && builtins.any (r: hasSubstr "kikko.guest.uniqueVmProfiles." r) recCombinedAndPatched.guests.exactFlakeRefs
+            && builtins.any (r: hasSubstr "kikko.microvm.appVmProfiles." r) recCombinedAndPatched.guests.exactFlakeRefs
             && builtins.any (e: e.symbol == "DEBUG_FS" && e.from == "n" && e.to == "y") diffSB.changed
             && builtins.any (e: e.symbol == "MEDIA_SUPPORT" && e.from == "n" && e.to == "m") diffSB.changed
             && builtins.any (e: e.symbol == "VIRTIO_BLK") diffHG.added
@@ -3817,6 +3912,20 @@ let
             && builtins.elem "herdr" sourceOnlySandboxPkgs
             && builtins.elem "kwt" sourceOnlySandboxPkgs
             && sourceOnlySandbox.guestConfig.environment.sessionVariables.AI_AGENT == "herdr";
+
+          facterGpuAutoAndRecoveryWired =
+            !(builtins.elem "intel-media-driver" facterAmdExtraPkgs)
+            && builtins.elem "libva-vdpau-driver" facterAmdExtraPkgs
+            && builtins.elem "intel-media-driver" facterHybridExtraPkgs
+            && facterHybridHost.hardware.nvidia.condition == false
+            && facterHybridRep.hasFacter == true
+            && facterHybridRep.detectedGpuSummary == "hybrid-intel-nvidia"
+            && facterHybridRep.isHybridGpu == true
+            && facterHybridRep.nvidiaPrimeBusId == "PCI:1:0:0"
+            && facterHybridRep.intelPrimeBusId == "PCI:0:2:0"
+            && facterPortableIgnoredHost.kikko.host.gomplateBaseContext.hardwareReport.hasFacter == false
+            && hasSubstr ".hardwareReport.hasFacter" recoveryTmpl
+            && hasSubstr ".hardwareReport.detectedGpuSummary" recoveryTmpl;
         };
       expected = {
         epic2KernelAdvisorMatrixAndDiffs                      = true;
@@ -3824,6 +3933,7 @@ let
         portableAutoCpuNvidiaOpenAndBalancedKernel            = true;
         guestInitrdSystemdEnabled                             = true;
         sourceOnlyPrebuiltBinaryPolicy                        = true;
+        facterGpuAutoAndRecoveryWired                         = true;
       };
     };
   };

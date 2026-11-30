@@ -15,6 +15,28 @@
 | **Filesystem & Topology** | `<% .storageSummary.filesystem %>` (LVM: `<% .storageSummary.lvm %>`, encryption: `<% .storageSummary.encryptionMode %>`/`<% .storageSummary.luksVersion %>`, bootloader: `<% .storageSummary.bootLoader %>`, `/boot` layout: `<% .storageSummary.bootLayout %>`/`<% .storageSummary.bootEncryption %>`, detached header: `<% .storageSummary.detachedHeader %>`) |
 | **Root Volume** | `<% .luksRootPartExample %>` (`<% .luksRootSectorSize %>B` sectors, payload offset `<% .luksRootPayloadOffset %>` 512B-sectors / `<% .luksRootPayloadOffsetBytes %>B`) |
 | **Initrd Keyfile & Unlock** | `<% .bootPassphrasePrompts %>` boot prompt(s) (`storage.unlock.policy = "<% .storageSummary.unlockPolicy %>"`, systemd Stage-1 initrd) |
+| **Host Hardware & Graphics** | CPU: `<% .effectiveCpuVendor %>` (portable: `<% .portable %>`), GPU policy: `<% .hostGpu.driver %>` (VA-API: `<% .hostGpu.hardwareVideoAccel %>`<% if .hardwareReport.hasFacter %>, facter GPU topology: `<% .hardwareReport.detectedGpuSummary %>`<% end %>) |
+<% if .hardwareReport.hasFacter -%>
+
+### Probed Hardware Summary (`hardware-facter.json`)
+
+- **Detected CPU Vendor**: `<% .hardwareReport.cpuVendor %>`
+<% if gt (len .hardwareReport.gpus) 0 -%>
+- **Detected Graphics Adapter(s)**:
+<% range .hardwareReport.gpus -%>
+  - `<% .vendor %>` — `<% .model %>` (driver: `<% .driver %>`<% if ne .primeBusId "" %>, NixOS PRIME bus: `<% .primeBusId %>`<% end %>)
+<% end -%>
+<% if and .hardwareReport.hasNvidiaGpu (eq .hostGpu.driver "auto") -%>
+  - *Note*: Nvidia GPU detected while `host.gpu.driver = "auto"` (safe open-source KMS active). For proprietary acceleration, set `host.gpu.driver = "nvidia-open"` (Turing+) or `"nvidia"` in `/etc/nixos/kikko.nix`<% if .hardwareReport.isHybridGpu %> with `host.gpu.prime = { enable = true; nvidiaBusId = "<% .hardwareReport.nvidiaPrimeBusId %>";<% if ne .hardwareReport.intelPrimeBusId "" %> intelBusId = "<% .hardwareReport.intelPrimeBusId %>";<% else if ne .hardwareReport.amdPrimeBusId "" %> amdgpuBusId = "<% .hardwareReport.amdPrimeBusId %>";<% end %> }`<% end %>.
+<% end -%>
+<% end -%>
+<% if gt (len .hardwareReport.blockDevices) 0 -%>
+- **Detected Block Device(s)**:
+<% range .hardwareReport.blockDevices -%>
+  - `<% .vendor %>` — `<% .model %>` (driver: `<% .driver %>`)
+<% end -%>
+<% end -%>
+<% end -%>
 
 ---
 

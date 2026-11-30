@@ -99,43 +99,55 @@ in
     }).config.system.build.toplevel.drvPath;
 
   omniRoboticsAndCrosvmGpu =
-    (flake.lib.mkWorkstation {
-      system = {
-        isolateVmUids = true;
-        gitPager      = "comview";
-      };
-      storage = {
-        boot = {
-          loader     = "limine";
-          layout     = "split";
-          encryption = "none";
+    let
+      ws = flake.lib.mkWorkstation {
+        system = {
+          isolateVmUids = true;
+          gitPager      = "comview";
         };
-        unlock.policy = "single-prompt";
-      };
-      vms = {
-        omni     = guests.omni {
-          lsp.providers = {
-            c          = "ccls";
-            clojure    = "clojure-lsp";
-            csharp     = "roslyn";
-            elixir     = "expert";
-            html       = "superhtml";
-            javascript = "tsgo";
-            lua        = "emmylua-ls";
-            nim        = "nimlsp";
-            perl       = "perl-languageserver";
-            php        = "intelephense";
-            python     = "ty";
-            ruby       = "solargraph";
+        storage = {
+          boot = {
+            loader     = "limine";
+            layout     = "split";
+            encryption = "none";
           };
+          unlock.policy = "single-prompt";
         };
-        robotics = guests.robotics [ mixins.gitPagerDifftastic ];
+        vms = {
+          omni     = guests.omni {
+            lsp.providers = {
+              c          = "ccls";
+              clojure    = "clojure-lsp";
+              csharp     = "roslyn";
+              elixir     = "expert";
+              html       = "superhtml";
+              javascript = "tsgo";
+              lua        = "emmylua-ls";
+              nim        = "nimlsp";
+              perl       = "perl-languageserver";
+              php        = "intelephense";
+              python     = "ty";
+              ruby       = "solargraph";
+            };
+          };
+          robotics = guests.robotics [ mixins.gitPagerDifftastic ];
+        };
+        appVms = {
+          firefox = guests.app-firefox [ mixins.crosvmGpu mixins.erofsStore ];
+          office  = guests.app-libreoffice mixins.hardlinkVirtiofsStore;
+        };
       };
-      appVms = {
-        firefox = guests.app-firefox [ mixins.crosvmGpu mixins.erofsStore ];
-        office  = guests.app-libreoffice mixins.hardlinkVirtiofsStore;
-      };
-    }).config.system.build.toplevel.drvPath;
+      omniVm = builtins.head (builtins.filter (v: v.id == "omni") ws.config.kikko.vars.normalizedVms);
+      ffApp  = builtins.head (builtins.filter (v: v.shortAlias == "firefox") ws.config.kikko.microvm.normalizedAppVms);
+      omniKernelDrv = ws.config.kikko.guest.uniqueVmProfiles.${omniVm.profileKey}.guestConfig.boot.kernelPackages.kernel.drvPath;
+      ffKernelDrv   = ws.config.kikko.microvm.appVmProfiles.${ffApp.profileKey}.guestConfig.boot.kernelPackages.kernel.drvPath;
+    in
+    if omniKernelDrv != flake.packages.x86_64-linux.kernel-guest-can-wine.drvPath then
+      throw "guests.omni Guest kernel diverged from packages.x86_64-linux.kernel-guest-can-wine!"
+    else if ffKernelDrv != flake.packages.x86_64-linux.kernel-guest-gpu.drvPath then
+      throw "crosvm-gpu App VM kernel diverged from packages.x86_64-linux.kernel-guest-gpu!"
+    else
+      ws.config.system.build.toplevel.drvPath;
 
   ext4LvmDoasPamWindowsKvm =
     (flake.lib.mkWorkstation {

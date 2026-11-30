@@ -514,6 +514,50 @@ let
       kconfigAttr = kconfig.mkGuestVirtioHardenedKconfig { enableWineLdt = true; };
       extraKmods  = [];
     };
+    kernel-guest-can-wine = {
+      role           = "guest-can-wine";
+      tier           = "strict-hardened";
+      filesystem     = "ext4";
+      lvm            = false;
+      enableWifi     = false;
+      defaultPublish = false;
+      description    = "Guest VM whittled VirtIO + SocketCAN + Wine LDT kernel (exact match for guests.omni / robotics + Windows Wine)";
+      kconfigAttr    = kconfig.mkGuestVirtioHardenedKconfig { enableCan = true; enableWineLdt = true; };
+      extraKmods     = [];
+    };
+    kernel-guest-can-gpu = {
+      role           = "guest-can-gpu";
+      tier           = "strict-hardened";
+      filesystem     = "ext4";
+      lvm            = false;
+      enableWifi     = false;
+      defaultPublish = false;
+      description    = "Guest VM whittled VirtIO + SocketCAN + VirtIO-GPU kernel (domains.robotics + gui.accel = \"crosvm-gpu\")";
+      kconfigAttr    = kconfig.mkGuestVirtioHardenedKconfig { enableCan = true; enableGpu = true; };
+      extraKmods     = [];
+    };
+    kernel-guest-gpu-wine = {
+      role           = "guest-gpu-wine";
+      tier           = "strict-hardened";
+      filesystem     = "ext4";
+      lvm            = false;
+      enableWifi     = false;
+      defaultPublish = false;
+      description    = "Guest VM whittled VirtIO + VirtIO-GPU + Wine LDT kernel (gui.accel = \"crosvm-gpu\" + gui.windows.enable = true)";
+      kconfigAttr    = kconfig.mkGuestVirtioHardenedKconfig { enableGpu = true; enableWineLdt = true; };
+      extraKmods     = [];
+    };
+    kernel-guest-can-gpu-wine = {
+      role           = "guest-can-gpu-wine";
+      tier           = "strict-hardened";
+      filesystem     = "ext4";
+      lvm            = false;
+      enableWifi     = false;
+      defaultPublish = false;
+      description    = "Guest VM whittled VirtIO + SocketCAN + VirtIO-GPU + Wine LDT kernel (all 3 Guest capability bits enabled)";
+      kconfigAttr    = kconfig.mkGuestVirtioHardenedKconfig { enableCan = true; enableGpu = true; enableWineLdt = true; };
+      extraKmods     = [];
+    };
   };
 
   /**
@@ -529,6 +573,7 @@ let
   kernelMatrixMetadata = lib.mapAttrs (name: spec: {
     inherit name;
     inherit (spec) role tier filesystem lvm enableWifi description extraKmods;
+    defaultPublish = spec.defaultPublish or true;
     kconfig = serializeKconfig spec.kconfigAttr;
   }) kernelMatrixSpecs;
 
@@ -688,31 +733,52 @@ let
         if isBalancedSpec then kconfig.mkHostBalancedKconfig hostKconfigInput
         else kconfig.mkHostHardenedKconfig hostKconfigInput;
 
-      allVms = (kikkoVars.normalizedVms or []) ++ (kikkoVars.normalizedAppVms or []);
-      classifyGuestVm = vm:
+      sandboxVms = kikkoVars.normalizedVms or [];
+      appVmsList = kikkoVars.normalizedAppVms or [];
+      classifyGuestVm = isApp: vm:
         let
           ks = vm.kernel or "hardened-lts";
+          vmPatches = vm.kernelPatches or [];
           can = (vm.domains or {}).robotics or false;
           gpu = ((vm.gui or {}).accel or "waypipe") == "crosvm-gpu";
           wineLdt = ((vm.gui or {}).windows or {}).enable or false;
-          usesWhittled = ks == null || ks == "hardened-lts" || ks == "default";
-          target =
-            if !usesWhittled then null
+          isFunc = builtins.isFunction ks;
+          usesWhittled = !isFunc && (ks == null || ks == "hardened-lts" || ks == "default");
+          isStockGuest = !isFunc && builtins.elem ks [ "6.18" "lts" "6.12" "6.6" "latest" "mainline" "zen" "xanmod" "rt" "hardened" "linux-hardened" ];
+          hasPatches = vmPatches != [];
+          matrixTarget =
+            if !usesWhittled || hasPatches then null
             else if !can && !gpu && !wineLdt then "kernel-guest"
             else if can && !gpu && !wineLdt then "kernel-guest-can"
             else if !can && gpu && !wineLdt then "kernel-guest-gpu"
             else if !can && !gpu && wineLdt then "kernel-guest-wine"
-            else "custom-guest";
+            else if can && !gpu && wineLdt then "kernel-guest-can-wine"
+            else if can && gpu && !wineLdt then "kernel-guest-can-gpu"
+            else if !can && gpu && wineLdt then "kernel-guest-gpu-wine"
+            else "kernel-guest-can-gpu-wine";
+          needsExactBuild = hasPatches || isFunc || (!usesWhittled && !isStockGuest);
+          profileKey = vm.profileKey or "";
+          exactFlakeRef =
+            if needsExactBuild && profileKey != "" then
+              if isApp then
+                "nixosConfigurations.workstation.config.kikko.microvm.appVmProfiles.${profileKey}.guestConfig.boot.kernelPackages.kernel"
+              else
+                "nixosConfigurations.workstation.config.kikko.guest.uniqueVmProfiles.${profileKey}.guestConfig.boot.kernelPackages.kernel"
+            else
+              null;
         in
         {
           id = vm.appKey or vm.id;
-          kernelSpec = if ks == null then "hardened-lts" else toString ks;
-          inherit can gpu wineLdt target;
+          inherit isApp profileKey can gpu wineLdt hasPatches;
+          kernelSpec = if isFunc then "custom-fn" else if ks == null then "hardened-lts" else toString ks;
+          target = matrixTarget;
+          inherit exactFlakeRef;
         };
 
-      guestVmEntries = map classifyGuestVm allVms;
-      guestTargets = lib.unique (builtins.filter (t: t != null && t != "custom-guest") (map (g: g.target) guestVmEntries));
-      hasCustomGuest = lib.any (g: g.target == "custom-guest") guestVmEntries;
+      guestVmEntries = (map (classifyGuestVm false) sandboxVms) ++ (map (classifyGuestVm true) appVmsList);
+      guestTargets = lib.unique (builtins.filter (t: t != null) (map (g: g.target) guestVmEntries));
+      exactGuestFlakeRefs = lib.unique (builtins.filter (r: r != null) (map (g: g.exactFlakeRef) guestVmEntries));
+      hasCustomGuest = exactGuestFlakeRefs != [];
 
       strictHostSer   = serializeKconfig (kconfig.mkHostHardenedKconfig hostKconfigInput);
       balancedHostSer = serializeKconfig (kconfig.mkHostBalancedKconfig hostKconfigInput);
@@ -738,8 +804,9 @@ let
         activeKconfig   = if isStockSpec then {} else serializeKconfig activeHostKconfig;
       };
       guests = {
-        vmCount         = builtins.length allVms;
+        vmCount         = builtins.length guestVmEntries;
         matrixTargets   = guestTargets;
+        exactFlakeRefs  = exactGuestFlakeRefs;
         hasCustomGuest  = hasCustomGuest;
         vms             = guestVmEntries;
       };

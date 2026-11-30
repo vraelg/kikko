@@ -74,7 +74,11 @@ let
 
   facterReportPath = repoRoot + "/hardware-facter.json";
   rawFacterData =
-    if (!(storagePlan.portable or false)) && builtins.pathExists facterReportPath then
+    if (storagePlan.portable or false) then
+      null
+    else if builtins.isAttrs (kikkoVars._facterReportOverride or null) then
+      kikkoVars._facterReportOverride
+    else if builtins.pathExists facterReportPath then
       let
         parsed = builtins.tryEval (builtins.fromJSON (builtins.readFile facterReportPath));
       in
@@ -88,15 +92,57 @@ let
     else if builtins.isList v && v != [] && builtins.isString (builtins.head v) then builtins.head v
     else fallback;
 
-  hardwareReportSummary =
-    if rawFacterData == null then {
-      hasFacter    = false;
-      gpus         = [];
-      blockDevices = [];
-      cpuVendor    = if (storagePlan.portable or false) then "auto" else (kikkoVars.cpuVendor or "intel");
+  hexDigitVal = {
+    "0" = 0; "1" = 1; "2" = 2; "3" = 3; "4" = 4; "5" = 5; "6" = 6; "7" = 7;
+    "8" = 8; "9" = 9; "a" = 10; "b" = 11; "c" = 12; "d" = 13; "e" = 14; "f" = 15;
+  };
+
+  hexToInt = s:
+    builtins.foldl' (acc: ch: acc * 16 + (hexDigitVal.${ch} or 0)) 0
+      (lib.stringToCharacters (lib.toLower s));
+
+  sysfsBusIdToPrime = raw:
+    if !(builtins.isString raw) || raw == "" then ""
+    else
+      let
+        m = builtins.match "^([0-9A-Fa-f]{4}:)?([0-9A-Fa-f]{1,2}):([0-9A-Fa-f]{1,2})\\.([0-9A-Fa-f])$" raw;
+      in
+      if m == null then ""
+      else "PCI:${toString (hexToInt (builtins.elemAt m 1))}:${toString (hexToInt (builtins.elemAt m 2))}:${toString (hexToInt (builtins.elemAt m 3))}";
+
+  /**
+    Parse a raw `nixos-facter` JSON report attribute set (or `null`) into a
+    deterministic, JSON-safe hardware summary consumed by both Host GPU auto-selection
+    (`modules/host/default.nix`) and Gomplate templates (`RECOVERY.md.tmpl`).
+
+    # Type
+
+    ```nix
+    (AttrSet | null) -> AttrSet
+    ```
+
+    # Inputs
+
+    `report`
+    : Parsed `hardware-facter.json` attribute set, or `null` when absent / portable mode.
+  */
+  parseFacterReport = report:
+    if report == null || !(builtins.isAttrs report) then {
+      hasFacter          = false;
+      cpuVendor          = if (storagePlan.portable or false) then "auto" else (kikkoVars.cpuVendor or "intel");
+      hasIntelGpu        = false;
+      hasAmdGpu          = false;
+      hasNvidiaGpu       = false;
+      isHybridGpu        = false;
+      detectedGpuSummary = "unknown";
+      nvidiaPrimeBusId   = "";
+      intelPrimeBusId    = "";
+      amdPrimeBusId      = "";
+      gpus               = [];
+      blockDevices       = [];
     } else
       let
-        hw = if builtins.isAttrs (rawFacterData.hardware or null) then rawFacterData.hardware else {};
+        hw = if builtins.isAttrs (report.hardware or null) then report.hardware else {};
         rawGpus = if builtins.isList (hw.graphics_card or null) then hw.graphics_card else [];
         rawDisks = if builtins.isList (hw.disk or null) then hw.disk else [];
         rawCpus = if builtins.isList (hw.cpu or null) then hw.cpu else [];
@@ -105,20 +151,85 @@ let
             safeFacterStr (kikkoVars.cpuVendor or "intel") ((builtins.head rawCpus).vendor_name or null)
           else
             (kikkoVars.cpuVendor or "intel");
+
+        classifyGpu = g:
+          let
+            vendor     = safeFacterStr "unknown" (g.vendor_name or (g.vendor or null));
+            model      = safeFacterStr "unknown" (g.device_name or (g.model or null));
+            driver     = safeFacterStr "unknown" (g.driver or (g.driver_modules or null));
+            busId      = safeFacterStr "" (g.sysfs_bus_id or (g.bus_id or null));
+            primeBusId = sysfsBusIdToPrime busId;
+            vendorId   = if builtins.isInt (g.vendor_id or null) then g.vendor_id else 0;
+            vLow       = lib.toLower vendor;
+            dLow       = lib.toLower driver;
+            isIntel =
+              vendorId == 32902
+              || lib.hasInfix "intel" vLow
+              || builtins.elem dLow [ "i915" "xe" ];
+            isAmd =
+              vendorId == 4098
+              || lib.hasInfix "amd" vLow
+              || lib.hasInfix "advanced micro devices" vLow
+              || lib.hasInfix "ati technologies" vLow
+              || builtins.elem dLow [ "amdgpu" "radeon" ];
+            isNvidia =
+              vendorId == 4318
+              || lib.hasInfix "nvidia" vLow
+              || builtins.elem dLow [ "nvidia" "nouveau" ];
+            vendorClass =
+              if isNvidia then "nvidia"
+              else if isAmd then "amd"
+              else if isIntel then "intel"
+              else "other";
+          in {
+            inherit vendor model driver busId primeBusId vendorClass;
+          };
+
+        gpus = map classifyGpu (builtins.filter builtins.isAttrs rawGpus);
+        hasIntelGpu  = builtins.any (g: g.vendorClass == "intel") gpus;
+        hasAmdGpu    = builtins.any (g: g.vendorClass == "amd") gpus;
+        hasNvidiaGpu = builtins.any (g: g.vendorClass == "nvidia") gpus;
+        isHybridGpu  =
+          (hasNvidiaGpu && (hasIntelGpu || hasAmdGpu))
+          || (hasIntelGpu && hasAmdGpu);
+        detectedGpuSummary =
+          if hasNvidiaGpu && hasIntelGpu then "hybrid-intel-nvidia"
+          else if hasNvidiaGpu && hasAmdGpu then "hybrid-amd-nvidia"
+          else if hasIntelGpu && hasAmdGpu then "hybrid-intel-amd"
+          else if hasNvidiaGpu then "nvidia"
+          else if hasAmdGpu then "amd"
+          else if hasIntelGpu then "intel"
+          else "unknown";
+        firstPrimeFor = cls:
+          let
+            matches = builtins.filter (g: g.vendorClass == cls && g.primeBusId != "") gpus;
+          in
+          if matches != [] then (builtins.head matches).primeBusId else "";
       in {
-        hasFacter = true;
-        cpuVendor = firstCpuVendor;
-        gpus = map (g: {
-          vendor = safeFacterStr "unknown" (g.vendor_name or (g.vendor or null));
-          model  = safeFacterStr "unknown" (g.device_name or (g.model or null));
-          driver = safeFacterStr "unknown" (g.driver or (g.driver_modules or null));
-        }) (builtins.filter builtins.isAttrs rawGpus);
+        hasFacter          = true;
+        cpuVendor          = firstCpuVendor;
+        inherit hasIntelGpu hasAmdGpu hasNvidiaGpu isHybridGpu detectedGpuSummary gpus;
+        nvidiaPrimeBusId   = firstPrimeFor "nvidia";
+        intelPrimeBusId    = firstPrimeFor "intel";
+        amdPrimeBusId      = firstPrimeFor "amd";
         blockDevices = map (d: {
           vendor = safeFacterStr "unknown" (d.vendor_name or (d.vendor or null));
           model  = safeFacterStr "unknown" (d.device_name or (d.model or null));
           driver = safeFacterStr "unknown" (d.driver or (d.driver_modules or null));
         }) (builtins.filter builtins.isAttrs rawDisks);
       };
+
+  /**
+    Active parsed `hardware-facter.json` summary for this workstation (`hasFacter = false`
+    in portable mode or when no facter report is present).
+
+    # Type
+
+    ```nix
+    AttrSet
+    ```
+  */
+  hardwareReportSummary = parseFacterReport rawFacterData;
 
   /**
     Sanitized JSON-serializable `kikkoVars` context passed into `gomplate` renderers
@@ -146,6 +257,7 @@ let
     "sftpPasswordHash"
     "rootPasswordHash"
     "sshAuthorizedKeys"
+    "_facterReportOverride"
   ])) // {
     inherit privCmd grubUser tmpNoexec;
     inherit (storagePlan)
@@ -164,7 +276,7 @@ let
     airgap             = kikkoVars.airgap or false;
     enableWifi         = (kikkoVars.enableWifi or true) && !(kikkoVars.airgap or false);
     hostMinimal        = (kikkoVars.host or {}).minimal or false;
-    hostGpu            = sanitizeForJson ((kikkoVars.host or {}).gpu or {});
+    hostGpu            = { driver = "auto"; hardwareVideoAccel = true; } // sanitizeForJson ((kikkoVars.host or {}).gpu or {});
     effectiveCpuVendor = if (storagePlan.portable or false) then "auto" else (kikkoVars.cpuVendor or "intel");
     hardwareReport     = hardwareReportSummary;
   };
@@ -351,6 +463,8 @@ in
   inherit
     isJsonSafeValue
     sanitizeForJson
+    parseFacterReport
+    hardwareReportSummary
     gomplateBaseContext
     renderGomplateTree
     etcGomplateContext

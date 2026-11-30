@@ -218,6 +218,7 @@ in
   kikko.microvm = {
     inherit
       normalizedAppVms
+      appVmProfiles
       startKikkoAppVmInstance
       kikkoAppCli;
   };

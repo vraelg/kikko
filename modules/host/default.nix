@@ -454,30 +454,54 @@ in
   );
   hardware.cpu.intel.updateMicrocode = effectiveCpuVendor == "intel" || effectiveCpuVendor == "auto";
   hardware.cpu.amd.updateMicrocode   = effectiveCpuVendor == "amd"   || effectiveCpuVendor == "auto";
-  hardware.graphics = {
-    enable = enableHostGraphics;
-    extraPackages = lib.optionals (enableHostGraphics && (hostGpu.hardwareVideoAccel or true)) (
-      lib.optionals (
-        hostGpu.driver == "intel"
-        || (hostGpu.driver == "auto" && (effectiveCpuVendor == "intel" || effectiveCpuVendor == "auto"))
-        || (isNvidiaGpu && (hostGpu.prime.enable or false) && (hostGpu.prime.intelBusId or "") != "")
-      ) (
-        optPkg pkgs "intel-media-driver"
-        ++ optPkg pkgs "vpl-gpu-rt"
-        ++ optPkg pkgs "intel-vaapi-driver"
-        ++ optPkg pkgs "libva-vdpau-driver"
-        ++ optPkg pkgs "libvdpau-va-gl"
-      )
-      ++ lib.optionals (hostGpu.driver == "amd" || (hostGpu.driver == "auto" && (effectiveCpuVendor == "amd" || effectiveCpuVendor == "auto"))) (
-        optPkg pkgs "libva-vdpau-driver"
-        ++ optPkg pkgs "libvdpau-va-gl"
-      )
-      ++ lib.optionals isNvidiaGpu (
-        optPkg pkgs "nvidia-vaapi-driver"
-        ++ optPkg pkgs "libva-vdpau-driver"
-      )
-    );
-  };
+  hardware.graphics =
+    let
+      hwReport = gomplateLib.hardwareReportSummary;
+      autoNeedsIntelVaapi =
+        hostGpu.driver == "auto"
+        && (
+          if hwReport.hasFacter then
+            hwReport.hasIntelGpu
+          else
+            (effectiveCpuVendor == "intel" || effectiveCpuVendor == "auto")
+        );
+      autoNeedsAmdVaapi =
+        hostGpu.driver == "auto"
+        && (
+          if hwReport.hasFacter then
+            hwReport.hasAmdGpu
+          else
+            (effectiveCpuVendor == "amd" || effectiveCpuVendor == "auto")
+        );
+    in
+    {
+      enable = enableHostGraphics;
+      extraPackages = lib.optionals (enableHostGraphics && (hostGpu.hardwareVideoAccel or true)) (
+        lib.optionals (
+          hostGpu.driver == "intel"
+          || autoNeedsIntelVaapi
+          || (isNvidiaGpu && (hostGpu.prime.enable or false) && (hostGpu.prime.intelBusId or "") != "")
+        ) (
+          optPkg pkgs "intel-media-driver"
+          ++ optPkg pkgs "vpl-gpu-rt"
+          ++ optPkg pkgs "intel-vaapi-driver"
+          ++ optPkg pkgs "libva-vdpau-driver"
+          ++ optPkg pkgs "libvdpau-va-gl"
+        )
+        ++ lib.optionals (
+          hostGpu.driver == "amd"
+          || autoNeedsAmdVaapi
+          || (isNvidiaGpu && (hostGpu.prime.enable or false) && (hostGpu.prime.amdgpuBusId or "") != "")
+        ) (
+          optPkg pkgs "libva-vdpau-driver"
+          ++ optPkg pkgs "libvdpau-va-gl"
+        )
+        ++ lib.optionals isNvidiaGpu (
+          optPkg pkgs "nvidia-vaapi-driver"
+          ++ optPkg pkgs "libva-vdpau-driver"
+        )
+      );
+    };
   services.xserver.videoDrivers = lib.mkIf isNvidiaGpu [ "nvidia" ];
   hardware.nvidia = lib.mkIf isNvidiaGpu ({
     modesetting.enable     = true;

@@ -229,6 +229,8 @@ in
     microvm = {
       normalizedAppVms = mkReadOnlyOpt (types.listOf types.attrs)
         "Normalized list of compartmentalized desktop GUI App VM specifications.";
+      appVmProfiles = mkReadOnlyOpt (types.lazyAttrsOf types.raw)
+        "Content-addressed map from `profileKey` to deduplicated App VM build artifacts.";
       startKikkoAppVmInstance = mkReadOnlyOpt types.package
         "Systemd launcher script (`start-kikko-app-vm`) supporting `qemu-kvm`, `microvm`, `cloud-hypervisor`, and `crosvm`.";
       kikkoAppCli = mkReadOnlyOpt types.package

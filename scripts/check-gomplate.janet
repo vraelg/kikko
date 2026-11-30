@@ -123,6 +123,12 @@
     (string/has-suffix? "appVms" raw-path)
     {"shortAlias" "firefox" "appKey" "app-firefox" "description" "Firefox" "networkMode" "slirp"}
 
+    (string/has-suffix? "gpus" raw-path)
+    {"vendor" "Intel" "model" "UHD Graphics" "driver" "i915" "busId" "0000:00:02.0" "primeBusId" "PCI:0:2:0" "vendorClass" "intel"}
+
+    (string/has-suffix? "blockDevices" raw-path)
+    {"vendor" "NVMe" "model" "SSD" "driver" "nvme"}
+
     (map-like? val)
     val
 
