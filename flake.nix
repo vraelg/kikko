@@ -284,6 +284,8 @@
               disableWifiPowerSave       = true;
               pauseOnExhaustion          = true;
               bakeIsoWorkstationStore    = false;
+              fallbackStockKernels       = false;
+              fallbackBinaryFriendly     = false;
             };
             hostName              = "kikko";
             cpuVendor             = "intel";
@@ -404,12 +406,27 @@
             else
               baseDefaults.serialConsole // (mergedUserConfig.serialConsole or {});
 
+          effectiveBootstrap = baseDefaults.bootstrap // (mergedUserConfig.bootstrap or {});
+          fbStockKernels     = (effectiveBootstrap.fallbackStockKernels or false) == true;
+          fbBinaryFriendly   = (effectiveBootstrap.fallbackBinaryFriendly or false) == true;
+          baseHostSpec       = vmLib.defineHost (mergedUserConfig.host or baseDefaults.host);
+          effectiveHostSpec  =
+            baseHostSpec
+            // lib.optionalAttrs fbStockKernels {
+              kernel        = "6.18";
+              kernelPatches = [];
+            }
+            // lib.optionalAttrs fbBinaryFriendly {
+              packagePatches = {};
+            };
+
           rawKikkoVars = baseDefaults // mergedUserConfig // {
             _rawUserConfig        = rawCfgInput;
             storage               = effectiveStorageSpec;
             storagePlan           = compiledStoragePlan;
-            host                  = vmLib.defineHost (mergedUserConfig.host or baseDefaults.host);
-            bootstrap             = baseDefaults.bootstrap         // (mergedUserConfig.bootstrap or {});
+            host                  = effectiveHostSpec;
+            bootstrap             = effectiveBootstrap;
+            allowPrebuiltBinaries = if fbBinaryFriendly then true else (mergedUserConfig.allowPrebuiltBinaries or baseDefaults.allowPrebuiltBinaries);
             targetDisk            = compiledStoragePlan.targetDisk;
             bootDisk              = compiledStoragePlan.bootDisk;
             espPartitionSize      = compiledStoragePlan.espPartitionSize;
@@ -440,18 +457,22 @@
           };
 
           normalizedVms = vmLib.normalizeFleet {
-            vmsInput             = rawKikkoVars.vms;
-            baseVmDict           = rawKikkoVars.defaultVm;
-            allowEmpty           = rawKikkoVars.host.minimal or false;
-            defaultSerialConsole = rawKikkoVars.serialConsole.guests;
-            defaultGitPager      = rawKikkoVars.gitPager;
+            vmsInput               = rawKikkoVars.vms;
+            baseVmDict             = rawKikkoVars.defaultVm;
+            allowEmpty             = rawKikkoVars.host.minimal or false;
+            defaultSerialConsole   = rawKikkoVars.serialConsole.guests;
+            defaultGitPager        = rawKikkoVars.gitPager;
+            fallbackStockKernels   = fbStockKernels;
+            fallbackBinaryFriendly = fbBinaryFriendly;
             inherit (rawKikkoVars) rootfs;
           };
           normalizedAppVms = vmLib.normalizeAppVms {
-            appVmsInput          = rawKikkoVars.appVms or {};
-            baseVmDict           = rawKikkoVars.defaultVm;
-            defaultSerialConsole = rawKikkoVars.serialConsole.guests;
-            defaultGitPager      = rawKikkoVars.gitPager;
+            appVmsInput            = rawKikkoVars.appVms or {};
+            baseVmDict             = rawKikkoVars.defaultVm;
+            defaultSerialConsole   = rawKikkoVars.serialConsole.guests;
+            defaultGitPager        = rawKikkoVars.gitPager;
+            fallbackStockKernels   = fbStockKernels;
+            fallbackBinaryFriendly = fbBinaryFriendly;
             inherit (rawKikkoVars) rootfs;
           };
           vmIds     = map (v: v.id) normalizedVms;
@@ -460,10 +481,12 @@
               builtins.head normalizedVms
             else
               builtins.head (vmLib.normalizeFleet {
-                vmsInput             = { _default = rawKikkoVars.defaultVm; };
-                baseVmDict           = rawKikkoVars.defaultVm;
-                defaultSerialConsole = rawKikkoVars.serialConsole.guests;
-                defaultGitPager      = rawKikkoVars.gitPager;
+                vmsInput               = { _default = rawKikkoVars.defaultVm; };
+                baseVmDict             = rawKikkoVars.defaultVm;
+                defaultSerialConsole   = rawKikkoVars.serialConsole.guests;
+                defaultGitPager        = rawKikkoVars.gitPager;
+                fallbackStockKernels   = fbStockKernels;
+                fallbackBinaryFriendly = fbBinaryFriendly;
                 inherit (rawKikkoVars) rootfs;
               });
         in
@@ -589,21 +612,32 @@
         name: drv: lib.nameValuePair "${name}-bundle" drv
       ) (vmLib.kernels.mkKernelMatrixBundles pkgs);
 
-      # Lazy top-level `packages.x86_64-linux.{*-source,source-overlay-bundle}` outputs
-      # sharing exact `.drvPath` hashes with `system.allowPrebuiltBinaries = false` workstations
-      # so CI / build hosts can compile once from audited source and publish to any Nix binary cache.
+      # Lazy top-level `packages.x86_64-linux.{*-source,source-overlay-bundle,guest-source-bundle}`
+      # outputs sharing exact `.drvPath` hashes with `nixosConfigurations.workstation`
+      # so CI / build hosts can pre-compile all source-built packages once and publish to any Nix cache.
       sourceOverlayPackages = {
         kwt-source       = pkgsSourceOnly.kwt;
         comview-source   = pkgsSourceOnly.comview;
         clj-pulse-source = pkgsSourceOnly.clj-pulse;
         zigdoc-source    = pkgsSourceOnly.zigdoc;
         let-go-source    = pkgsSourceOnly.let-go;
+        carp-source      = pkgs.carp;
+        jank-source      = pkgs.jank;
+        jolt-source      = pkgs.jolt;
         source-overlay-bundle = pkgsSourceOnly.linkFarm "kikko-source-overlay-bundle" [
           { name = "kwt";       path = pkgsSourceOnly.kwt; }
           { name = "comview";   path = pkgsSourceOnly.comview; }
           { name = "clj-pulse"; path = pkgsSourceOnly.clj-pulse; }
           { name = "zigdoc";    path = pkgsSourceOnly.zigdoc; }
           { name = "let-go";    path = pkgsSourceOnly.let-go; }
+        ];
+        guest-source-bundle = pkgs.linkFarm "kikko-guest-source-bundle" [
+          { name = "herdr";                 path = pkgs.herdr; }
+          { name = "steel-helix";           path = pkgs.steel-helix; }
+          { name = "helix-steel";           path = pkgs.helix-steel; }
+          { name = "hx-nrepl-dylib";        path = pkgs.hx-nrepl-dylib; }
+          { name = "hx-file-watcher-dylib"; path = pkgs.hx-file-watcher-dylib; }
+          { name = "hx-scooter-dylib";      path = pkgs.hx-scooter-dylib; }
         ];
       };
 

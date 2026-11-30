@@ -3815,6 +3815,67 @@ let
           facterHybridExtraPkgs = map (p: p.pname or p.name) facterHybridHost.hardware.graphics.extraPackages;
           facterHybridRep       = facterHybridHost.kikko.host.gomplateBaseContext.hardwareReport;
           recoveryTmpl          = builtins.readFile ../resources/docs/RECOVERY.md.tmpl;
+
+          # 8. Uncached-build preflight, source-build recommendations & fast-bootstrap fallbacks
+          recOmniSourceOnly = vmLib.kernels.recommendForConfig (kikkoVars // {
+            allowPrebuiltBinaries = false;
+            normalizedVms = vmLib.normalizeFleet {
+              vmsInput = { omni = guests.omni; };
+            };
+          });
+          omniNormalSpec = builtins.head (vmLib.normalizeFleet {
+            vmsInput = {
+              omni = guests.omni {
+                kernelPatches  = [ ./mini-lib.nix ];
+                packagePatches = { waypipe = [ ./mini-lib.nix ]; };
+              };
+            };
+          });
+          omniFallbackSpec = builtins.head (vmLib.normalizeFleet {
+            vmsInput = {
+              omni = guests.omni {
+                kernelPatches  = [ ./mini-lib.nix ];
+                packagePatches = { waypipe = [ ./mini-lib.nix ]; };
+              };
+            };
+            fallbackStockKernels   = true;
+            fallbackBinaryFriendly = true;
+          });
+          fbGuestMod = import ../modules/guest {
+            config      = evalConfig;
+            pkgs        = mockPkgs;
+            inherit lib;
+            modulesPath = "/mock-nixpkgs/nixos/modules";
+            kikkoVars   = kikkoVars // {
+              bootstrap = (kikkoVars.bootstrap or {}) // {
+                fallbackStockKernels   = true;
+                fallbackBinaryFriendly = true;
+              };
+            };
+            hjem        = mockHjem;
+          };
+          fbSandboxSpec = builtins.head (vmLib.normalizeFleet {
+            vmsInput               = { sandbox = guests.sandbox; };
+            fallbackStockKernels   = true;
+            fallbackBinaryFriendly = true;
+          });
+          fbSandboxPkgs = map (p: p.pname or p.name) (fbGuestMod.kikko.guest.mkGuestVmProfile fbSandboxSpec).guestConfig.environment.systemPackages;
+          okBootstrapFbErrs = vmLib.validateStorageAndAuthConfig (kikkoVars // {
+            bootstrap = (kikkoVars.bootstrap or {}) // {
+              fallbackStockKernels   = true;
+              fallbackBinaryFriendly = true;
+            };
+          });
+          badBootstrapFbKernelErrs = vmLib.validateStorageAndAuthConfig (kikkoVars // {
+            bootstrap = (kikkoVars.bootstrap or {}) // {
+              fallbackStockKernels = "yes";
+            };
+          });
+          badBootstrapFbBinaryErrs = vmLib.validateStorageAndAuthConfig (kikkoVars // {
+            bootstrap = (kikkoVars.bootstrap or {}) // {
+              fallbackBinaryFriendly = 1;
+            };
+          });
         in
         {
           epic2KernelAdvisorMatrixAndDiffs =
@@ -3833,7 +3894,8 @@ let
             && builtins.any (e: e.symbol == "MEDIA_SUPPORT" && e.from == "n" && e.to == "m") diffSB.changed
             && builtins.any (e: e.symbol == "VIRTIO_BLK") diffHG.added
             && builtins.pathExists ../resources/bin/kikko-kernel.janet
-            && builtins.pathExists ../resources/bin/kikko-sync-bundle.janet;
+            && builtins.pathExists ../resources/bin/kikko-sync-bundle.janet
+            && builtins.pathExists ../docs/kernels.md;
 
           minimalHostPresetsPwqualityAirgapFirmwareAndMachineId =
             (vmLib.hostPresets ? minimal)
@@ -3926,6 +3988,32 @@ let
             && facterPortableIgnoredHost.kikko.host.gomplateBaseContext.hardwareReport.hasFacter == false
             && hasSubstr ".hardwareReport.hasFacter" recoveryTmpl
             && hasSubstr ".hardwareReport.detectedGpuSummary" recoveryTmpl;
+
+          uncachedBuildPreflightAndFallbacks =
+            recDefault.sourceBuilds.hasHeavySources == true
+            && builtins.elem "guest-source-bundle" recDefault.sourceBuilds.recommendedTargets
+            && builtins.elem "source-overlay-bundle" recOmniSourceOnly.sourceBuilds.recommendedTargets
+            && builtins.elem "carp-source" recOmniSourceOnly.sourceBuilds.recommendedTargets
+            && builtins.elem "jank-source" recOmniSourceOnly.sourceBuilds.recommendedTargets
+            && builtins.elem "jolt-source" recOmniSourceOnly.sourceBuilds.recommendedTargets
+            && omniFallbackSpec.kernel == "6.18"
+            && omniFallbackSpec.kernelPatches == []
+            && omniFallbackSpec.helix.enable == false
+            && omniFallbackSpec.languages.carp == false
+            && omniFallbackSpec.languages.jank == false
+            && omniFallbackSpec.languages.jolt == false
+            && omniFallbackSpec.packagePatches == {}
+            && omniFallbackSpec.profileKey != omniNormalSpec.profileKey
+            && !(builtins.elem "herdr" fbSandboxPkgs)
+            && !(builtins.elem "helix-steel" fbSandboxPkgs)
+            && okBootstrapFbErrs == []
+            && builtins.length badBootstrapFbKernelErrs > 0
+            && builtins.length badBootstrapFbBinaryErrs > 0
+            && hasSubstr "--on-uncached-build" installSh
+            && hasSubstr "--bootstrap-fast" installSh
+            && hasSubstr "check_uncached_heavy_builds" installSh
+            && hasSubstr "fallbackStockKernels" installSh
+            && hasSubstr "fallbackBinaryFriendly" installSh;
         };
       expected = {
         epic2KernelAdvisorMatrixAndDiffs                      = true;
@@ -3934,6 +4022,7 @@ let
         guestInitrdSystemdEnabled                             = true;
         sourceOnlyPrebuiltBinaryPolicy                        = true;
         facterGpuAutoAndRecoveryWired                         = true;
+        uncachedBuildPreflightAndFallbacks                    = true;
       };
     };
   };

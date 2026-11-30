@@ -207,6 +207,8 @@ in
     disableWifiPowerSave       = true;  # Run `iw dev <iface> set power_save off` during install to prevent TLS drops
     pauseOnExhaustion          = true;  # Interactive `[r]etry / [f]laky-net / [o]ffline / [s]hell / [a]bort` on TTY
     bakeIsoWorkstationStore    = false; # Embed full workstation `/nix/store` closure in `nix build .#install-iso`
+    fallbackStockKernels       = false; # Temporary fast-bootstrap override: substitute stock `"6.18"` LTS kernels from `cache.nixos.org` (auto-toggled via `kikko-bootstrap.json` on Option [2])
+    fallbackBinaryFriendly     = false; # Temporary fast-bootstrap override: skip uncached heavy source builds (`helix-steel`, `herdr`, `carp`/`jank`/`jolt`, source-only overlays, patches) during LiveUSB bootstrap
   };
 
   # 2. System Identity, CPU Vendor, Bootloader & Account Hashes, Keymap & Hardened Networking

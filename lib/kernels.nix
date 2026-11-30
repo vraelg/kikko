@@ -787,6 +787,29 @@ let
       recommendedTargets =
         (lib.optional (matchedHostMatrixTarget != null) matchedHostMatrixTarget)
         ++ guestTargets;
+
+      allowPrebuiltBinaries  = kikkoVars.allowPrebuiltBinaries or true;
+      fallbackBinaryFriendly = ((kikkoVars.bootstrap or {}).fallbackBinaryFriendly or false) == true;
+      hostMinimal            = hostCfg.minimal or false;
+      allActiveVms           = sandboxVms ++ appVmsList;
+      hasSandboxVms          = sandboxVms != [];
+      anyHelixEnabled        = builtins.any (v: ((v.helix or {}).enable or true)) sandboxVms;
+      anyCarpEnabled         = builtins.any (v: ((v.languages or {}).carp or false)) sandboxVms;
+      anyJankEnabled         = builtins.any (v: ((v.languages or {}).jank or false)) sandboxVms;
+      anyJoltEnabled         = builtins.any (v: ((v.languages or {}).jolt or false)) sandboxVms;
+      hasPatchedPkgs =
+        (!fallbackBinaryFriendly)
+        && (
+          ((hostCfg.packagePatches or {}) != {})
+          || builtins.any (v: ((v.packagePatches or {}) != {})) allActiveVms
+        );
+
+      recommendedSourceTargets =
+        lib.optional (!fallbackBinaryFriendly && (hasSandboxVms || anyHelixEnabled)) "guest-source-bundle"
+        ++ lib.optional (!allowPrebuiltBinaries && !fallbackBinaryFriendly && (hasSandboxVms || !hostMinimal)) "source-overlay-bundle"
+        ++ lib.optional (!fallbackBinaryFriendly && anyCarpEnabled) "carp-source"
+        ++ lib.optional (!fallbackBinaryFriendly && anyJankEnabled) "jank-source"
+        ++ lib.optional (!fallbackBinaryFriendly && anyJoltEnabled) "jolt-source";
     in
     {
       schemaVersion = 1;
@@ -809,6 +832,13 @@ let
         exactFlakeRefs  = exactGuestFlakeRefs;
         hasCustomGuest  = hasCustomGuest;
         vms             = guestVmEntries;
+      };
+      sourceBuilds = {
+        allowPrebuiltBinaries  = allowPrebuiltBinaries;
+        fallbackBinaryFriendly = fallbackBinaryFriendly;
+        hasPatchedPackages     = hasPatchedPkgs;
+        recommendedTargets     = recommendedSourceTargets;
+        hasHeavySources        = recommendedSourceTargets != [] || hasPatchedPkgs;
       };
       recommendedTargets = recommendedTargets;
       tiers = [

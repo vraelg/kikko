@@ -524,6 +524,7 @@
            "ext4LvmDoasPamWindowsKvm" "lanAppVms" "airgapCustomCacheAndMapper"
            "minimalHostNoVms" "minimalHostHypervisor"
            "sourceOnlyWorkstation" "sourceOverlayBundle"
+           "guestSourceBundle" "fastBootstrapFallback"
            "portableAutoCpuNvidiaOpenBalanced" "kernelMatrixCacheHitParity"
            "kernelHostBalancedBcachefs" "kernelHostBcachefsBundle"
            "kernelHostBcachefsNoWifi" "kernelHostXfsLvm"

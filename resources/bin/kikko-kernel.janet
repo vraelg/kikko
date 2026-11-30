@@ -470,7 +470,7 @@
   (def sub (get cache-info :substituter))
   (def pub (if (and public-key (not= public-key "")) public-key nil))
   (def buf @"")
-  (buffer/push-string buf "\n=== Handoff: Wire This Kernel Cache Into kikko.nix & LiveUSB Bootstrap ===\n")
+  (buffer/push-string buf "\n=== Handoff: Wire This Binary Cache Into kikko.nix & LiveUSB Bootstrap ===\n")
   (if (or (nil? sub) (= sub ""))
     (do
       (buffer/push-string buf
@@ -587,6 +587,19 @@
                   ", ")
                 (= (get guests "vmCount") 0) "none (zero-VM minimal mode)"
                 "upstream cache.nixos.org"))
+      (def srcb (or (get rep "sourceBuilds") @{}))
+      (def srctargets (or (get srcb "recommendedTargets") @[]))
+      (def has-patched? (truthy? (get srcb "hasPatchedPackages")))
+      (printf "Source Builds: %s"
+              (cond
+                (and (> (length srctargets) 0) has-patched?)
+                (string (string/join (map |(string ".#" $) srctargets) ", ")
+                        " (+ custom packagePatches)")
+                (> (length srctargets) 0)
+                (string/join (map |(string ".#" $) srctargets) ", ")
+                has-patched?
+                "custom packagePatches (pre-build workstation closure)"
+                "none (binary-cached only)"))
 
       (print "\n--- Available Host Kconfig Tiers ---")
       (each t tiers
@@ -607,9 +620,10 @@
         (print-diff "strict-hardened (Host)" "kernel-guest (VirtIO Guest)" d2 16 "strict-hardened" "guest"))
 
       (print "\n--- Next Steps ---")
-      (print "  Inspect full Kconfig diff : kikko-kernel diff host-bcachefs guest")
-      (print "  Pre-build & cache locally : kikko-kernel build --cache /mnt/usb-cache")
-      (print "  Publish CI kernel matrix  : kikko-kernel publish-matrix --cache attic://kikko"))))
+      (print "  Inspect full Kconfig diff   : kikko-kernel diff host-bcachefs guest")
+      (print "  Pre-build kernels & sources : kikko-kernel build --include-sources --cache /mnt/usb-cache")
+      (print "  Pre-build sources only      : kikko-kernel build-sources --cache /mnt/usb-cache")
+      (print "  Publish CI kernel matrix    : kikko-kernel publish-matrix --cache attic://cache.example.org/kikko"))))
 
 (defn- cmd-list
   [flake-dir as-json?]
@@ -640,10 +654,11 @@
     (print-diff (get pa :name) (get pb :name) diff-rec)))
 
 (defn- build-and-push
-  [flake-dir flake-refs cache-raw sign-key pub-key push-mode substituter-url dry-run? manifest-path]
+  [flake-dir flake-refs cache-raw sign-key pub-key push-mode substituter-url dry-run? manifest-path &opt build-kind]
+  (default build-kind "kernel")
   (def abs-dir (abs-path flake-dir))
   (when (= (length flake-refs) 0)
-    (print "No custom kernel targets need compilation for this configuration (stock upstream cache.nixos.org applies).")
+    (printf "No %s targets need compilation for this configuration (stock upstream cache.nixos.org applies)." build-kind)
     (break))
   (def cache-info (when (and cache-raw (not= cache-raw "")) (classify-cache-target cache-raw push-mode sign-key substituter-url)))
   (def built-paths @[])
@@ -671,7 +686,7 @@
       (printf "[DRY-RUN] %s <built-store-paths>" (string/join sign-argv " "))
       (do
         (array/concat sign-argv built-paths)
-        (print "==> Signing built kernel store closures...")
+        (printf "==> Signing built %s store closures..." build-kind)
         (def rc (run-passthrough sign-argv))
         (when (not= rc 0) (error (string "nix store sign exited with status " rc))))))
 
@@ -709,7 +724,7 @@
         (printf "==> Wrote publication manifest: %s" manifest-path)))))
 
 (defn- cmd-build
-  [flake-dir targets-csv cache-raw sign-key pub-key push-mode substituter-url include-kmods? dry-run? manifest-path]
+  [flake-dir targets-csv cache-raw sign-key pub-key push-mode substituter-url include-kmods? dry-run? manifest-path &opt include-sources?]
   (def rep (eval-recommendation flake-dir))
   (def matrix (or (get rep "matrix") @{}))
   (def flake-refs @[])
@@ -740,10 +755,43 @@
         (array/push flake-refs (string "packages.x86_64-linux." full))
         (when (and include-kmods? (> (length (or (get (get matrix full) "extraKmods") @[])) 0))
           (array/push flake-refs (string "packages.x86_64-linux." full "-bundle"))))))
-  (build-and-push flake-dir flake-refs cache-raw sign-key pub-key push-mode substituter-url dry-run? manifest-path))
+  (when include-sources?
+    (each st (or (get (or (get rep "sourceBuilds") @{}) "recommendedTargets") @[])
+      (array/push flake-refs (string "packages.x86_64-linux." st))))
+  (build-and-push flake-dir flake-refs cache-raw sign-key pub-key push-mode substituter-url dry-run? manifest-path
+                  (if include-sources? "kernel/source" "kernel")))
+
+(defn- cmd-build-sources
+  [flake-dir targets-csv cache-raw sign-key pub-key push-mode substituter-url dry-run? manifest-path]
+  (def rep (eval-recommendation flake-dir))
+  (def allowed-sources
+    {"guest-source-bundle"   true
+     "source-overlay-bundle" true
+     "kwt-source"            true
+     "comview-source"        true
+     "clj-pulse-source"      true
+     "zigdoc-source"         true
+     "let-go-source"         true
+     "carp-source"           true
+     "jank-source"           true
+     "jolt-source"           true})
+  (def selected
+    (if (or (nil? targets-csv) (= targets-csv "") (= targets-csv "auto"))
+      (or (get (or (get rep "sourceBuilds") @{}) "recommendedTargets") @[])
+      (if (= targets-csv "all")
+        ["guest-source-bundle" "source-overlay-bundle" "carp-source" "jank-source" "jolt-source"]
+        (map (fn [t]
+               (def tok (string/trim t))
+               (when (not (has-key? allowed-sources tok))
+                 (error (string "Unknown source-build target '" tok "' (allowed: "
+                                (string/join (sorted (keys allowed-sources)) ", ") ").")))
+               tok)
+             (filter |(not= (string/trim $) "") (string/split "," targets-csv))))))
+  (def flake-refs (map |(string "packages.x86_64-linux." $) selected))
+  (build-and-push flake-dir flake-refs cache-raw sign-key pub-key push-mode substituter-url dry-run? manifest-path "source-build"))
 
 (defn- cmd-publish-matrix
-  [flake-dir targets-csv cache-raw sign-key pub-key push-mode substituter-url include-kmods? dry-run? manifest-path]
+  [flake-dir targets-csv cache-raw sign-key pub-key push-mode substituter-url include-kmods? dry-run? manifest-path &opt include-sources?]
   (when (or (nil? cache-raw) (= cache-raw ""))
     (error "publish-matrix requires --cache <file:///...|/path|s3://...|attic://...|cachix://...>"))
   (def rep (eval-recommendation flake-dir))
@@ -768,7 +816,11 @@
     (array/push flake-refs (string "packages.x86_64-linux." full))
     (when (and include-kmods? (> (length (or (get (get matrix full) "extraKmods") @[])) 0))
       (array/push flake-refs (string "packages.x86_64-linux." full "-bundle"))))
-  (build-and-push flake-dir flake-refs cache-raw sign-key pub-key push-mode substituter-url dry-run? manifest-path))
+  (when include-sources?
+    (each st ["guest-source-bundle" "source-overlay-bundle" "carp-source" "jank-source" "jolt-source"]
+      (array/push flake-refs (string "packages.x86_64-linux." st))))
+  (build-and-push flake-dir flake-refs cache-raw sign-key pub-key push-mode substituter-url dry-run? manifest-path
+                  (if include-sources? "kernel/source matrix" "kernel matrix")))
 
 # -----------------------------------------------------------------------------
 # Deterministic Offline Self-Test Suite (wired into scripts/verify.janet)
@@ -872,12 +924,21 @@ Commands:
 
   build [--flake <dir>] [--targets <csv|auto>] [--cache <uri|path>]
         [--substituter-url <url>] [--sign-key <path>] [--public-key <key>]
-        [--push <auto|nix-copy|attic|cachix>] [--no-kmods] [--manifest <path>] [--dry-run]
+        [--push <auto|nix-copy|attic|cachix>] [--no-kmods] [--include-sources]
+        [--manifest <path>] [--dry-run]
       Compile recommended (or explicit) Host & Guest kernels (including combined
       Guest capabilities and patched/custom Guest VMs) via nix build, optionally
-      sign and push to a local/USB/S3/SSH/Attic/Cachix cache, and emit handoff.
+      also compiling required heavy source-built packages (--include-sources),
+      signing and pushing to a local/USB/S3/SSH/Attic/Cachix cache, and emitting handoff.
       For Attic caches, pass attic://<host>/<cache>, attic://https://<host>/<cache>,
       or attic://<server>:<cache> (resolved via ~/.config/attic/config.toml or --substituter-url).
+
+  build-sources [--flake <dir>] [--targets <auto|all|csv>] [--cache <uri|path>]
+        [--substituter-url <url>] [--sign-key <path>] [--public-key <key>]
+        [--push <auto|nix-copy|attic|cachix>] [--manifest <path>] [--dry-run]
+      Compile & publish required heavy source-built software (guest-source-bundle,
+      source-overlay-bundle, carp-source, jank-source, jolt-source) to a cache
+      before running kikko-install on a LiveUSB.
 
   publish-matrix --cache <uri|path> [--flake <dir>] [--targets <default|all|csv>]
         [--substituter-url <url>] [--sign-key <path>] [--public-key <key>]
@@ -911,6 +972,7 @@ Commands:
   (var pub-key nil)
   (var push-mode nil)
   (var include-kmods? true)
+  (var include-sources? false)
   (var dry-run? false)
   (var manifest-path nil)
   (def positional @[])
@@ -935,6 +997,7 @@ Commands:
       "--public-key"      (set pub-key (need-next a))
       "--push"            (set push-mode (need-next a))
       "--no-kmods"        (set include-kmods? false)
+      "--include-sources" (set include-sources? true)
       "--dry-run"         (set dry-run? true)
       "--manifest"        (set manifest-path (need-next a))
       "-h"                (do (print-usage) (os/exit 0))
@@ -954,9 +1017,11 @@ Commands:
           (error "diff requires two profile arguments: `kikko-kernel diff <profile-a> <profile-b>`"))
         (cmd-diff flake-dir (get positional 0) (get positional 1) as-json?))
       "build"
-      (cmd-build flake-dir targets-csv cache-raw sign-key pub-key push-mode substituter-url include-kmods? dry-run? manifest-path)
+      (cmd-build flake-dir targets-csv cache-raw sign-key pub-key push-mode substituter-url include-kmods? dry-run? manifest-path include-sources?)
+      "build-sources"
+      (cmd-build-sources flake-dir targets-csv cache-raw sign-key pub-key push-mode substituter-url dry-run? manifest-path)
       "publish-matrix"
-      (cmd-publish-matrix flake-dir targets-csv cache-raw sign-key pub-key push-mode substituter-url include-kmods? dry-run? manifest-path)
+      (cmd-publish-matrix flake-dir targets-csv cache-raw sign-key pub-key push-mode substituter-url include-kmods? dry-run? manifest-path include-sources?)
       (error (string "Unknown command '" cmd "' (run with --help).")))
     ([err]
       (eprintf "ERROR: %s" err)

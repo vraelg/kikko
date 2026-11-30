@@ -305,6 +305,62 @@ in
   sourceOverlayBundle =
     flake.packages.x86_64-linux.source-overlay-bundle.drvPath;
 
+  guestSourceBundle =
+    let
+      ws = flake.nixosConfigurations.workstation;
+      bundle = flake.packages.x86_64-linux.guest-source-bundle;
+      ctxDrvs = builtins.attrNames (builtins.getContext bundle.buildCommand);
+    in
+    if !(builtins.elem ws.pkgs.herdr.drvPath ctxDrvs) then
+      throw "guest-source-bundle missing exact pkgs.herdr.drvPath!"
+    else if !(builtins.elem ws.pkgs.helix-steel.drvPath ctxDrvs) then
+      throw "guest-source-bundle missing exact pkgs.helix-steel.drvPath!"
+    else if !(builtins.elem ws.pkgs.steel-helix.drvPath ctxDrvs) then
+      throw "guest-source-bundle missing exact pkgs.steel-helix.drvPath!"
+    else if flake.packages.x86_64-linux.carp-source.drvPath != ws.pkgs.carp.drvPath then
+      throw "carp-source diverged from workstation pkgs.carp.drvPath!"
+    else if flake.packages.x86_64-linux.jank-source.drvPath != ws.pkgs.jank.drvPath then
+      throw "jank-source diverged from workstation pkgs.jank.drvPath!"
+    else if flake.packages.x86_64-linux.jolt-source.drvPath != ws.pkgs.jolt.drvPath then
+      throw "jolt-source diverged from workstation pkgs.jolt.drvPath!"
+    else
+      bundle.drvPath;
+
+  fastBootstrapFallback =
+    let
+      ws = flake.lib.mkWorkstation {
+        system = {
+          grubPasswordHash      = testGrubHash;
+          allowPrebuiltBinaries = false;
+        };
+        bootstrap = {
+          fallbackStockKernels   = true;
+          fallbackBinaryFriendly = true;
+        };
+        vms = {
+          omni = guests.omni;
+        };
+      };
+      stockKernelDrv = ws.pkgs.linuxPackages_6_18.kernel.drvPath;
+      hostKernelDrv  = ws.config.boot.kernelPackages.kernel.drvPath;
+      omniVm         = builtins.head (builtins.filter (v: v.id == "omni") ws.config.kikko.vars.normalizedVms);
+      omniProfile    = ws.config.kikko.guest.uniqueVmProfiles.${omniVm.profileKey};
+      omniKernelDrv  = omniProfile.guestConfig.boot.kernelPackages.kernel.drvPath;
+      omniPkgNames   = map (p: p.pname or p.name or "") omniProfile.guestConfig.environment.systemPackages;
+    in
+    if hostKernelDrv != stockKernelDrv then
+      throw "fastBootstrapFallback Host kernel diverged from stock 6.18 (${hostKernelDrv} != ${stockKernelDrv})!"
+    else if omniKernelDrv != stockKernelDrv then
+      throw "fastBootstrapFallback Guest omni kernel diverged from stock 6.18 (${omniKernelDrv} != ${stockKernelDrv})!"
+    else if omniVm.helix.enable || omniVm.languages.carp || omniVm.languages.jank || omniVm.languages.jolt then
+      throw "fastBootstrapFallback did not disable heavy source-built Guest components on omni!"
+    else if builtins.elem "herdr" omniPkgNames then
+      throw "fastBootstrapFallback did not omit herdr from Guest omni systemPackages!"
+    else if ws.config.kikko.vars.allowPrebuiltBinaries != true then
+      throw "fastBootstrapFallback did not relax system.allowPrebuiltBinaries to true!"
+    else
+      ws.config.system.build.toplevel.drvPath;
+
   portableAutoCpuNvidiaOpenBalanced =
     (flake.lib.mkWorkstation {
       system = {

@@ -190,9 +190,11 @@ let
     , allowEmpty ? false
     , defaultSerialConsole ? true
     , defaultGitPager ? "delta"
+    , fallbackStockKernels ? false
+    , fallbackBinaryFriendly ? false
     }:
     engine.normalizeFleet {
-      inherit vmsInput baseVmDict rootfs allowEmpty defaultSerialConsole defaultGitPager;
+      inherit vmsInput baseVmDict rootfs allowEmpty defaultSerialConsole defaultGitPager fallbackStockKernels fallbackBinaryFriendly;
       presets = presetSet;
       roles   = roleSet;
     };
@@ -223,9 +225,11 @@ let
     , rootfs ? null
     , defaultSerialConsole ? true
     , defaultGitPager ? "delta"
+    , fallbackStockKernels ? false
+    , fallbackBinaryFriendly ? false
     }:
     engine.normalizeAppVms {
-      inherit appVmsInput baseVmDict rootfs defaultSerialConsole defaultGitPager;
+      inherit appVmsInput baseVmDict rootfs defaultSerialConsole defaultGitPager fallbackStockKernels fallbackBinaryFriendly;
       presets = presetSet;
       roles   = roleSet;
     };

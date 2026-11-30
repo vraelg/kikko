@@ -32,6 +32,9 @@ ALLOW_UNSIGNED_CACHE="${KIKKO_DEFAULT_ALLOW_UNSIGNED_CACHE:-0}"
 AUGMENT_MODE="${KIKKO_DEFAULT_AUGMENT:-0}"
 PORTABLE_MODE="${KIKKO_DEFAULT_PORTABLE:-0}"
 PORTABLE_OVERRIDDEN=0
+ON_UNCACHED_BUILD="${KIKKO_ON_UNCACHED_BUILD:-prompt}"
+APPLIED_FALLBACK_STOCK_KERNELS=0
+APPLIED_FALLBACK_BINARY_FRIENDLY=0
 
 RAW_EXTRA_CACHES=()
 if [ -n "${KIKKO_DEFAULT_EXTRA_CACHES:-}" ]; then
@@ -148,6 +151,35 @@ while [ "$#" -gt 0 ]; do
       PORTABLE_OVERRIDDEN=1
       shift
       ;;
+    --on-uncached-build|--on-uncached-build=*)
+      if [[ "$1" == *=* ]]; then
+        uncached_mode="${1#*=}"
+        shift
+      else
+        require_arg "$1" "${2:-}"
+        uncached_mode="$2"
+        shift 2
+      fi
+      case "$uncached_mode" in
+        prompt|abort|fallback|compile) ON_UNCACHED_BUILD="$uncached_mode" ;;
+        *)
+          echo "ERROR: --on-uncached-build expects 'prompt', 'abort', 'fallback', or 'compile', got '$uncached_mode'." >&2
+          exit 1
+          ;;
+      esac
+      ;;
+    --require-cached-builds)
+      ON_UNCACHED_BUILD="abort"
+      shift
+      ;;
+    --bootstrap-fast)
+      ON_UNCACHED_BUILD="fallback"
+      shift
+      ;;
+    --allow-local-builds)
+      ON_UNCACHED_BUILD="compile"
+      shift
+      ;;
     --offline)
       OFFLINE_MODE=1
       shift
@@ -178,6 +210,14 @@ Options:
   --allow-unsigned-cache       Allow unsigned HTTP LAN substituters (sets require-sigs = false)
   --augment                    Drop into interactive root chroot (`nixos-enter --root /mnt`) before finishing
   --portable                   Portable removable-media install (universal x86_64 initrd, Intel+AMD microcode, skip host probe & Wi-Fi copy)
+  --on-uncached-build <mode>   Policy when custom kernels or heavy source-built software are missing from caches:
+                                 prompt   (default on TTY: ask [1] Abort / [2] Fast cache fallback / [3] Compile locally)
+                                 abort    (fail closed before touching disk and print exact pre-build commands)
+                                 fallback (temporarily use stock 6.18 LTS & binary-friendly overrides via kikko-bootstrap.json)
+                                 compile  (allow local compilation on LiveUSB with RAM / /tmp advisory)
+  --require-cached-builds      Alias for --on-uncached-build abort
+  --bootstrap-fast             Alias for --on-uncached-build fallback
+  --allow-local-builds         Alias for --on-uncached-build compile
   --offline                    100% air-gapped install using LiveISO /nix/store + local --cache only
   --no-pause                   Exit on retry exhaustion instead of prompting interactively on TTY
 
@@ -603,54 +643,471 @@ if [ "$DISK_OVERRIDDEN" -eq 1 ] || [ "$BOOT_DISK_OVERRIDDEN" -eq 1 ] || [ "$PORT
   log_msg "          Pinned bootstrap overrides in $BOOTSTRAP_JSON for Disko & workstation closure."
 fi
 
+run_preflight_eval() {
+  local pf_out
+  pf_out="$(mktemp /tmp/kikko-preflight.XXXXXX)"
+  CLEANUP_TMP_PATHS+=("$pf_out")
+  supervise_net_cmd "$pf_out" "Step [0/9] Preflight flake evaluation" \
+    nix --experimental-features "nix-command flakes" "${NIX_OFFLINE_ARGS[@]+"${NIX_OFFLINE_ARGS[@]}"}" \
+    eval --json "path:$FLAKE_DIR#nixosConfigurations.workstation" \
+    --apply 'ws:
+      let
+        kv = ws.config.kikko.vars;
+        sp = ws.config.kikko.host.storagePlan;
+        hp = ws.config.boot.kernelPackages;
+        p  = ws.pkgs;
+        hasAttrOk = set: k: builtins.isAttrs set && (set ? ${k}) && (builtins.tryEval set.${k}).success;
+        resolveAttrPath = set: pathStr:
+          builtins.foldl'\'' (acc: part:
+            if acc != null && hasAttrOk acc part then acc.${part} else null
+          ) set (builtins.filter builtins.isString (builtins.split "\\." pathStr));
+        dedupByDrv = xs: builtins.foldl'\'' (acc: item:
+          if builtins.any (a: a.drvPath == item.drvPath) acc then acc else acc ++ [ item ]
+        ) [] xs;
+        hostKernelLabel =
+          if builtins.isString (kv.host.kernel or null) then kv.host.kernel else "custom-fn";
+        zfsAttr =
+          if hasAttrOk p "zfs" && builtins.isAttrs p.zfs && (p.zfs ? kernelModuleAttribute) then
+            p.zfs.kernelModuleAttribute
+          else "zfs";
+        stockKp          = if hasAttrOk p "linuxPackages_6_18" then p.linuxPackages_6_18 else {};
+        stockKernelDrv   = if hasAttrOk stockKp "kernel" then stockKp.kernel.drvPath else "";
+        stockBcachefsDrv = if hasAttrOk stockKp "bcachefs" then stockKp.bcachefs.drvPath else "";
+        stockZfsDrv      = if hasAttrOk stockKp zfsAttr then stockKp.${zfsAttr}.drvPath else "";
+        hostKernelProbes = [
+          {
+            label    = "host-kernel (${hostKernelLabel})";
+            drvPath  = hp.kernel.drvPath;
+            isCustom = hp.kernel.drvPath != stockKernelDrv;
+          }
+        ] ++ (
+          if sp.filesystem == "bcachefs" && hasAttrOk hp "bcachefs" then
+            [ { label = "host-kmod (bcachefs)"; drvPath = hp.bcachefs.drvPath; isCustom = hp.bcachefs.drvPath != stockBcachefsDrv; } ]
+          else if sp.filesystem == "zfs" && hasAttrOk hp zfsAttr then
+            [ { label = "host-kmod (zfs)"; drvPath = hp.${zfsAttr}.drvPath; isCustom = hp.${zfsAttr}.drvPath != stockZfsDrv; } ]
+          else []
+        );
+        guestProfSet = ws.config.kikko.guest.uniqueVmProfiles or {};
+        appProfSet   = ws.config.kikko.microvm.appVmProfiles or {};
+        guestKernelProbes =
+          (map (k:
+            let d = guestProfSet.${k}.guestConfig.boot.kernelPackages.kernel.drvPath; in
+            { label = "guest-kernel (sandbox:${k})"; drvPath = d; isCustom = d != stockKernelDrv; }
+          ) (builtins.attrNames guestProfSet))
+          ++ (map (k:
+            let d = appProfSet.${k}.guestConfig.boot.kernelPackages.kernel.drvPath; in
+            { label = "guest-kernel (app:${k})"; drvPath = d; isCustom = d != stockKernelDrv; }
+          ) (builtins.attrNames appProfSet));
+        sandboxVms    = kv.normalizedVms or [];
+        allVms        = sandboxVms ++ (kv.normalizedAppVms or []);
+        hasSandboxVms = sandboxVms != [];
+        hostMinimal   = (kv.host or {}).minimal or false;
+        anyHelix      = builtins.any (v: ((v.helix or {}).enable or true)) sandboxVms;
+        fbBin         = ((kv.bootstrap or {}).fallbackBinaryFriendly or false) == true;
+        fbStock       = ((kv.bootstrap or {}).fallbackStockKernels or false) == true;
+        allowPre      = kv.allowPrebuiltBinaries or true;
+        optProbe = label: cat: pkgSet: attr:
+          let v = resolveAttrPath pkgSet attr; in
+          if v != null && builtins.isAttrs v && (v ? drvPath) then
+            [ { inherit label; category = cat; drvPath = v.drvPath; } ]
+          else [];
+        hostPatchedProbes =
+          if !fbBin && ((kv.host.packagePatches or {}) != {}) then
+            builtins.concatLists (map (k: optProbe "patched-host:${k}" "workstation-closure" p k) (builtins.attrNames kv.host.packagePatches))
+          else [];
+        guestPatchedProbes =
+          if !fbBin then
+            builtins.concatLists (map (vm:
+              let
+                pNames = builtins.attrNames (vm.packagePatches or {});
+                profSet = if vm.isAppVm or false then appProfSet else guestProfSet;
+                prof = profSet.${vm.profileKey or ""} or null;
+                sysPkgs = if prof != null then (prof.guestConfig.environment.systemPackages or []) else [];
+              in
+              if pNames == [] then []
+              else map (pkg: { label = "patched-guest:${pkg.pname or pkg.name}"; category = "workstation-closure"; drvPath = pkg.drvPath; })
+                (builtins.filter (pkg: (pkg ? drvPath) && builtins.elem (pkg.pname or "") pNames) sysPkgs)
+            ) allVms)
+          else [];
+        sourceBuildProbes = dedupByDrv (
+          (if !fbBin && hasSandboxVms then optProbe "herdr (Zig)" "guest-source-bundle" p "herdr" else [])
+          ++ (if !fbBin && anyHelix then
+               optProbe "steel-helix (Rust)" "guest-source-bundle" p "steel-helix"
+               ++ optProbe "helix-steel (Rust)" "guest-source-bundle" p "helix-steel"
+               ++ optProbe "hx-nrepl-dylib (Rust)" "guest-source-bundle" p "hx-nrepl-dylib"
+               ++ optProbe "hx-file-watcher-dylib (Rust)" "guest-source-bundle" p "hx-file-watcher-dylib"
+               ++ optProbe "hx-scooter-dylib (Rust)" "guest-source-bundle" p "hx-scooter-dylib"
+             else [])
+          ++ (if !allowPre && !fbBin then
+               (if hasSandboxVms then optProbe "kwt (Go)" "source-overlay-bundle" p "kwt" else [])
+               ++ (if hasSandboxVms || !hostMinimal then optProbe "comview (Go)" "source-overlay-bundle" p "comview" else [])
+               ++ (if builtins.any (v: (v.languages or {}).zig or false) sandboxVms then optProbe "zigdoc (Zig)" "source-overlay-bundle" p "zigdoc" else [])
+               ++ (if builtins.any (v:
+                    ((v.lsp or {}).enable or true)
+                    && ((((v.lsp or {}).providers or {}).clojure or "clj-pulse") == "clj-pulse")
+                    && (((v.languages or {}).clojure or false) || ((v.languages or {}).clojurescript or false) || ((v.languages or {}).letgo or false) || ((v.languages or {}).carp or false) || ((v.languages or {}).clojuredart or false) || ((v.languages or {}).jank or false) || ((v.languages or {}).jolt or false))
+                  ) sandboxVms then optProbe "clj-pulse (Rust)" "source-overlay-bundle" p "clj-pulse" else [])
+               ++ (if builtins.any (v: (v.languages or {}).letgo or false) sandboxVms then optProbe "let-go (Go)" "source-overlay-bundle" p "let-go" else [])
+             else [])
+          ++ (if !fbBin && builtins.any (v: (v.languages or {}).carp or false) sandboxVms then optProbe "carp (Haskell)" "carp-source" p "carp" else [])
+          ++ (if !fbBin && builtins.any (v: (v.languages or {}).jank or false) sandboxVms then optProbe "jank (C++/LLVM)" "jank-source" p "jank" else [])
+          ++ (if !fbBin && builtins.any (v: (v.languages or {}).jolt or false) sandboxVms then optProbe "jolt (Scheme/C)" "jolt-source" p "jolt" else [])
+          ++ hostPatchedProbes
+          ++ guestPatchedProbes
+        );
+      in
+      {
+        drvPath = ws.config.system.build.toplevel.drvPath;
+        targetDisk = sp.targetDisk;
+        bootDisk = if sp.usesSeparateBootDisk then sp.bootDisk else "";
+        portable = sp.portable or false;
+        enableWifi = (kv.enableWifi or true) && !(kv.airgap or false);
+        airgap = kv.airgap or false;
+        ignoreUpstreamSubstituters = (kv.bootstrap or {}).ignoreUpstreamSubstituters or false;
+        fallbackStockKernels = fbStock;
+        fallbackBinaryFriendly = fbBin;
+        allowPrebuiltBinaries = allowPre;
+        filesystem = sp.filesystem;
+        lvmEnable = sp.lvm.enable;
+        lvmThin = sp.lvm.thinPool;
+        encMode = sp.encryption.mode;
+        bootLoader = sp.boot.loader;
+        bootLayout = sp.boot.layout;
+        bootEncryption = sp.boot.encryption;
+        unlockPolicy = sp.unlock.policy;
+        limineSecBoot = sp.boot.isLimine && sp.boot.limine.secureBoot;
+        minDiskMiB = sp.minDiskMiB;
+        minBootDiskMiB = sp.minBootDiskMiB;
+        needsInitrdKeyfile = sp.unlock.needsInitrdKeyfile;
+        usesCryptenroll = sp.unlock.usesCryptenroll;
+        cryptenrollMethod = sp.unlock.cryptenroll.method;
+        cryptenrollPcrs = sp.unlock.cryptenroll.tpm2Pcrs;
+        detachedHeader = sp.detachedHeader;
+        headerPathOnBoot = sp.headerPathOnBoot;
+        bootMapper = sp.luksBoot.mapperName or "crypted-boot";
+        rootMapper = sp.luksRoot.mapperName or "crypted-root";
+        zfsPoolName = sp.zfs.poolName;
+        zfsHostId = if sp.zfs.hostId != null then sp.zfs.hostId else "8425e349";
+        warnings = sp.warnings;
+        hostName = kv.hostName;
+        luksBootType = sp.luksBootType;
+        luksRootSectorSize = sp.luksRootSectorSize;
+        luksRootPayloadOffset = sp.luksRootPayloadOffset;
+        avoidDoublePassword = sp.avoidDoublePassword;
+        vmIds = kv.vmIds;
+        adminUser = kv.adminUser;
+        devUser = kv.devUser;
+        sftpUser = kv.sftpUser;
+        hasAdminHash = (kv.adminPasswordHash or null) != null;
+        hasDevHash = (kv.devPasswordHash or null) != null;
+        hasSftpHash = (kv.sftpPasswordHash or null) != null;
+        kernelBuildProbes = dedupByDrv (hostKernelProbes ++ guestKernelProbes);
+        inherit sourceBuildProbes;
+      }'
+
+  PREFLIGHT_DRV="$(jq -r '.drvPath' "$pf_out")"
+  CFG_TARGET_DISK="$(jq -r '.targetDisk' "$pf_out")"
+  CFG_BOOT_DISK="$(jq -r '.bootDisk' "$pf_out")"
+  LIVE_PORTABLE="$(jq -c '.portable' "$pf_out")"
+  LIVE_ENABLE_WIFI="$(jq -c '.enableWifi' "$pf_out")"
+  LIVE_AIRGAP="$(jq -c '.airgap' "$pf_out")"
+  LIVE_IGNORE_UPSTREAM="$(jq -c '.ignoreUpstreamSubstituters' "$pf_out")"
+  LIVE_FB_STOCK_KERNELS="$(jq -c '.fallbackStockKernels' "$pf_out")"
+  LIVE_FB_BINARY_FRIENDLY="$(jq -c '.fallbackBinaryFriendly' "$pf_out")"
+  LIVE_FILESYSTEM="$(jq -r '.filesystem' "$pf_out")"
+  LIVE_LVM_ENABLE="$(jq -c '.lvmEnable' "$pf_out")"
+  LIVE_LVM_THIN="$(jq -c '.lvmThin' "$pf_out")"
+  LIVE_ENC_MODE="$(jq -r '.encMode' "$pf_out")"
+  LIVE_BOOT_LOADER="$(jq -r '.bootLoader' "$pf_out")"
+  LIVE_BOOT_LAYOUT="$(jq -r '.bootLayout' "$pf_out")"
+  LIVE_BOOT_ENC="$(jq -r '.bootEncryption' "$pf_out")"
+  LIVE_UNLOCK_POLICY="$(jq -r '.unlockPolicy' "$pf_out")"
+  LIVE_LIMINE_SECBOOT="$(jq -r '.limineSecBoot' "$pf_out")"
+  LIVE_MIN_DISK_MIB="$(jq -r '.minDiskMiB' "$pf_out")"
+  LIVE_MIN_BOOT_DISK_MIB="$(jq -r '.minBootDiskMiB' "$pf_out")"
+  LIVE_NEEDS_KEYFILE="$(jq -r '.needsInitrdKeyfile' "$pf_out")"
+  LIVE_USES_CRYPTENROLL="$(jq -r '.usesCryptenroll' "$pf_out")"
+  LIVE_CRYPTENROLL_METHOD="$(jq -r '.cryptenrollMethod' "$pf_out")"
+  LIVE_CRYPTENROLL_PCRS="$(jq -r '.cryptenrollPcrs' "$pf_out")"
+  LIVE_DETACHED_HDR="$(jq -r '.detachedHeader' "$pf_out")"
+  LIVE_HDR_PATH_ON_BOOT="$(jq -r '.headerPathOnBoot' "$pf_out")"
+  LIVE_BOOT_MAPPER="$(jq -r '.bootMapper' "$pf_out")"
+  LIVE_ROOT_MAPPER="$(jq -r '.rootMapper' "$pf_out")"
+  LIVE_ZFS_POOL="$(jq -r '.zfsPoolName' "$pf_out")"
+  LIVE_ZFS_HOST_ID="$(jq -r '.zfsHostId' "$pf_out")"
+  LIVE_WARNINGS="$(jq -r '.warnings[]?' "$pf_out")"
+  LIVE_HOST_NAME="$(jq -r '.hostName' "$pf_out")"
+  LIVE_LUKS_BOOT_TYPE="$(jq -r '.luksBootType' "$pf_out")"
+  LIVE_LUKS_ROOT_SEC="$(jq -c '.luksRootSectorSize' "$pf_out")"
+  LIVE_LUKS_ROOT_OFF="$(jq -c '.luksRootPayloadOffset' "$pf_out")"
+  LIVE_AVOID_DOUBLE="$(jq -c '.avoidDoublePassword' "$pf_out")"
+  LIVE_VM_IDS_JSON="$(jq -c '.vmIds' "$pf_out")"
+  LIVE_ADMIN_USER="$(jq -r '.adminUser' "$pf_out")"
+  LIVE_DEV_USER="$(jq -r '.devUser' "$pf_out")"
+  LIVE_SFTP_USER="$(jq -r '.sftpUser' "$pf_out")"
+  LIVE_HAS_ADMIN_HASH="$(jq -r '.hasAdminHash' "$pf_out")"
+  LIVE_HAS_DEV_HASH="$(jq -r '.hasDevHash' "$pf_out")"
+  LIVE_HAS_SFTP_HASH="$(jq -r '.hasSftpHash' "$pf_out")"
+  LIVE_KERNEL_PROBES_JSON="$(jq -c '.kernelBuildProbes' "$pf_out")"
+  LIVE_SOURCE_PROBES_JSON="$(jq -c '.sourceBuildProbes' "$pf_out")"
+  rm -f "$pf_out"
+}
+
+probe_uncached_drvs() {
+  local out_kernels_var="$1"
+  local out_sources_var="$2"
+  local probe_drvs=()
+  local d=""
+  while IFS= read -r d; do
+    [ -n "$d" ] && probe_drvs+=("${d}^out")
+  done < <(jq -rn --argjson k "$LIVE_KERNEL_PROBES_JSON" --argjson s "$LIVE_SOURCE_PROBES_JSON" '($k + $s) | map(.drvPath) | unique[]')
+
+  if [ "${#probe_drvs[@]}" -eq 0 ]; then
+    printf -v "$out_kernels_var" '[]'
+    printf -v "$out_sources_var" '[]'
+    return 0
+  fi
+
+  local dry_out will_build_file
+  dry_out="$(mktemp /tmp/kikko-dryrun.XXXXXX)"
+  will_build_file="$(mktemp /tmp/kikko-willbuild.XXXXXX)"
+  CLEANUP_TMP_PATHS+=("$dry_out" "$will_build_file")
+
+  if ! nix --experimental-features "nix-command flakes" "${NIX_OFFLINE_ARGS[@]+"${NIX_OFFLINE_ARGS[@]}"}" \
+       build --dry-run "${probe_drvs[@]}" >"$dry_out" 2>&1; then
+    local dry_err
+    dry_err="$(tail -n 12 "$dry_out" | sed 's/^/            /')"
+    rm -f "$dry_out" "$will_build_file"
+    log_msg "          WARNING: Cache dry-run probe failed:"
+    printf '%s\n' "$dry_err" | tee -a "$ACTIVE_LOG_FILE" >&2
+    return 2
+  fi
+
+  # Write full transitive build list to a temp file (avoids x86_64 128 KiB MAX_ARG_STRLEN E2BIG).
+  awk '
+    /^this derivation will be built:/ || /^these [0-9]+ derivations will be built:/ { in_b=1; next }
+    /^  \/nix\/store\/.*\.drv$/ { if (in_b) print $1; next }
+    { in_b=0 }
+  ' "$dry_out" | jq -Rsc 'split("\n") | map(select(length > 0))' > "$will_build_file"
+  rm -f "$dry_out"
+
+  local uk us
+  uk="$(jq -cn --argjson probes "$LIVE_KERNEL_PROBES_JSON" --slurpfile built "$will_build_file" \
+    '($built[0] // []) as $b | [ $probes[] | select(.drvPath as $p | ($b | index($p)) != null) ]')"
+  us="$(jq -cn --argjson probes "$LIVE_SOURCE_PROBES_JSON" --slurpfile built "$will_build_file" \
+    '($built[0] // []) as $b | [ $probes[] | select(.drvPath as $p | ($b | index($p)) != null) ]')"
+  rm -f "$will_build_file"
+
+  printf -v "$out_kernels_var" '%s' "$uk"
+  printf -v "$out_sources_var" '%s' "$us"
+  return 0
+}
+
+check_uncached_heavy_builds() {
+  local probe_count
+  probe_count="$(jq -rn --argjson k "$LIVE_KERNEL_PROBES_JSON" --argjson s "$LIVE_SOURCE_PROBES_JSON" '($k + $s) | map(.drvPath) | unique | length')"
+  if [ "$probe_count" -eq 0 ]; then
+    return 0
+  fi
+
+  local is_interactive=0
+  if [ "$PAUSE_ON_EXHAUSTION" -eq 1 ] && [ -t 0 ] && [ -t 2 ]; then
+    is_interactive=1
+  fi
+
+  wait_for_network
+  log_msg "==> [0b/9] Checking binary caches for ${probe_count} kernel / heavy source derivation(s)..."
+
+  local uncached_kernels_json="[]" uncached_sources_json="[]"
+  local probe_rc=0
+  probe_uncached_drvs uncached_kernels_json uncached_sources_json || probe_rc=$?
+  if [ "$probe_rc" -ne 0 ]; then
+    if [ "$ON_UNCACHED_BUILD" = "abort" ] || { [ "$ON_UNCACHED_BUILD" = "prompt" ] && [ "$is_interactive" -eq 0 ]; }; then
+      log_msg "ERROR: Refusing to proceed after failed binary-cache dry-run probe under fail-closed policy (ON_UNCACHED_BUILD=$ON_UNCACHED_BUILD)."
+      log_msg "       Check network/substituters or pass --allow-local-builds (--on-uncached-build compile) to override."
+      rm -f "$LIVE_LOG"
+      exit 1
+    fi
+    log_msg "          Continuing with standard Step [7a/9] retry supervisor."
+    return 0
+  fi
+
+  local nk nk_custom nk_stock ns ns_patched
+  nk="$(jq 'length' <<< "$uncached_kernels_json")"
+  nk_custom="$(jq '[ .[] | select(.isCustom == true) ] | length' <<< "$uncached_kernels_json")"
+  nk_stock="$((nk - nk_custom))"
+  ns="$(jq 'length' <<< "$uncached_sources_json")"
+  ns_patched="$(jq '[ .[] | select(.category == "workstation-closure") ] | length' <<< "$uncached_sources_json")"
+
+  if [ "$nk" -eq 0 ] && [ "$ns" -eq 0 ]; then
+    log_msg "          All requested kernels and heavy source-built packages are cached (zero heavy local builds)."
+    return 0
+  fi
+
+  local can_fallback=0
+  if [ "$nk_custom" -gt 0 ] || { [ "$ns" -gt 0 ] && [ "$LIVE_FB_BINARY_FRIENDLY" != "true" ]; }; then
+    can_fallback=1
+  fi
+
+  local mem_avail_mib tmp_free_mib
+  mem_avail_mib="$(awk '/^MemAvailable:/ { printf "%d", $2/1024; exit }' /proc/meminfo 2>/dev/null || echo 0)"
+  tmp_free_mib="$(df -Pm /tmp 2>/dev/null | awk 'NR==2 { print $4 }' || echo 0)"
+
+  echo "" >&2
+  log_msg "WARNING: Uncached local source compilation detected BEFORE disk mutation:"
+  if [ "$nk_custom" -gt 0 ]; then
+    echo "  Uncached Custom Linux Kernels ($nk_custom):" >&2
+    jq -r '.[] | select(.isCustom == true) | "    - \(.label)  [\(.drvPath)]"' <<< "$uncached_kernels_json" >&2
+  fi
+  if [ "$nk_stock" -gt 0 ]; then
+    echo "  Uncached Stock 6.18 LTS Kernels ($nk_stock — check network / --cache):" >&2
+    jq -r '.[] | select(.isCustom != true) | "    - \(.label)  [\(.drvPath)]"' <<< "$uncached_kernels_json" >&2
+  fi
+  if [ "$ns" -gt 0 ]; then
+    echo "  Uncached Heavy Source-Compiled Software ($ns):" >&2
+    jq -r '.[] | if .category == "workstation-closure" then "    - \(.label)  (custom packagePatches — pre-build workstation closure)" else "    - \(.label)  (cache target: .#\(.category))" end' <<< "$uncached_sources_json" >&2
+  fi
+  echo "  LiveUSB headroom: MemAvailable=${mem_avail_mib} MiB, /tmp free=${tmp_free_mib} MiB" >&2
+  if [ "$mem_avail_mib" -lt 8192 ] || [ "$tmp_free_mib" -lt 8192 ]; then
+    echo "  CAUTION: < 8192 MiB RAM or /tmp free — compiling Linux kernels / Rust / C++ on a LiveUSB may OOM or exhaust tmpfs!" >&2
+  fi
+
+  local prebuild_cmd=""
+  if [ "$nk_custom" -gt 0 ] && [ "$ns" -gt 0 ] && [ "$ns" -gt "$ns_patched" ]; then
+    prebuild_cmd='nix --experimental-features "nix-command flakes" run .#kikko-kernel -- build --include-sources --cache /mnt/usb-cache'
+  elif [ "$nk_custom" -gt 0 ]; then
+    prebuild_cmd='nix --experimental-features "nix-command flakes" run .#kikko-kernel -- build --cache /mnt/usb-cache'
+  elif [ "$ns" -gt "$ns_patched" ]; then
+    prebuild_cmd='nix --experimental-features "nix-command flakes" run .#kikko-kernel -- build-sources --cache /mnt/usb-cache'
+  else
+    prebuild_cmd='nix --experimental-features "nix-command flakes" copy --to file:///mnt/usb-cache?compression=zstd .#nixosConfigurations.workstation.config.system.build.toplevel'
+  fi
+
+  local decision="$ON_UNCACHED_BUILD"
+  if [ "$decision" = "prompt" ]; then
+    if [ "$is_interactive" -eq 1 ]; then
+      echo "" >&2
+      echo "  Choose how to handle these uncached source builds:" >&2
+      echo "    [1] Abort now (recommended) — pre-build on a faster machine or USB/Attic cache first" >&2
+      if [ "$can_fallback" -eq 1 ]; then
+        echo "    [2] Fast cache-backed bootstrap fallback — temporarily use stock 6.18 LTS / binary-friendly" >&2
+        echo "        overrides in kikko-bootstrap.json (promote back to custom builds after first boot)" >&2
+      else
+        echo "    [2] (Unavailable — stock 6.18 / binary-friendly fallback is already active)" >&2
+      fi
+      echo "    [3] Proceed with local compilation on this LiveUSB" >&2
+      local ans=""
+      while true; do
+        printf '  Select option [1/2/3] (default 1): ' >&2
+        read -r ans </dev/tty || ans="1"
+        case "$ans" in
+          ""|1) decision="abort"; break ;;
+          2)
+            if [ "$can_fallback" -eq 1 ]; then
+              decision="fallback"
+              break
+            else
+              echo "  Option 2 is unavailable because stock 6.18 / binary-friendly fallback is already active; choose 1 or 3." >&2
+            fi
+            ;;
+          3)    decision="compile"; break ;;
+          *)    echo "  Please enter 1, 2, or 3." >&2 ;;
+        esac
+      done
+    else
+      log_msg "ERROR: Uncached kernel / heavy source builds detected in non-interactive mode."
+      log_msg "       Pre-build first with: $prebuild_cmd"
+      log_msg "       Or pass --on-uncached-build fallback (--bootstrap-fast) or --on-uncached-build compile (--allow-local-builds)."
+      rm -f "$LIVE_LOG"
+      exit 1
+    fi
+  fi
+
+  case "$decision" in
+    abort)
+      echo "" >&2
+      log_msg "Aborting before disk mutation so you can pre-build and cache these artifacts in advance:"
+      echo "  1) On any Nix workstation or CI builder, run:" >&2
+      echo "       $prebuild_cmd" >&2
+      echo "     (Supports /mnt/usb-cache, file://..., attic://<host>/<cache>, cachix://<name>, or s3://...)" >&2
+      echo "  2) Re-run the Kikko LiveUSB installer pointing at that cache:" >&2
+      echo "       sudo nix --experimental-features \"nix-command flakes\" run .#install -- --cache /mnt/usb-cache" >&2
+      if [ "$can_fallback" -eq 1 ]; then
+        echo "  3) Or bootstrap immediately with stock 6.18 LTS & binary-friendly fallbacks:" >&2
+        echo "       sudo nix --experimental-features \"nix-command flakes\" run .#install -- --bootstrap-fast" >&2
+      fi
+      rm -f "$LIVE_LOG"
+      exit 1
+      ;;
+    fallback)
+      if [ "$can_fallback" -eq 0 ]; then
+        log_msg "ERROR: Fast bootstrap fallback cannot eliminate these uncached builds (stock 6.18 / binary-friendly overrides are already active)."
+        log_msg "       Verify network/cache access (or pass --cache <path> or --allow-local-builds)."
+        rm -f "$LIVE_LOG"
+        exit 1
+      fi
+      if [ ! -w "$FLAKE_DIR" ]; then
+        log_msg "ERROR: Fast bootstrap fallback needs a writable flake directory ('$FLAKE_DIR') to update kikko-bootstrap.json."
+        rm -f "$LIVE_LOG"
+        exit 1
+      fi
+      if [ "$LIVE_AIRGAP" = "true" ] || [ "$LIVE_IGNORE_UPSTREAM" = "true" ] || [ "$OFFLINE_MODE" -eq 1 ]; then
+        log_msg "          NOTE: Airgap / ignore-upstream / offline mode is active; stock 6.18 LTS substitution requires a configured custom/local cache."
+      fi
+      local bs_json="$FLAKE_DIR/kikko-bootstrap.json"
+      local bs_tmp
+      bs_tmp="$(mktemp /tmp/kikko-bootstrap-fb.XXXXXX)"
+      CLEANUP_TMP_PATHS+=("$bs_tmp" "${bs_tmp}.next")
+      if [ -f "$bs_json" ]; then
+        cp -f "$bs_json" "$bs_tmp"
+      else
+        printf '{}\n' > "$bs_tmp"
+      fi
+      if [ "$nk_custom" -gt 0 ]; then
+        jq '.bootstrap = ((.bootstrap // {}) + {fallbackStockKernels: true})' "$bs_tmp" > "${bs_tmp}.next"
+        mv -f "${bs_tmp}.next" "$bs_tmp"
+        APPLIED_FALLBACK_STOCK_KERNELS=1
+      fi
+      if [ "$ns" -gt 0 ] && [ "$LIVE_FB_BINARY_FRIENDLY" != "true" ]; then
+        jq '.bootstrap = ((.bootstrap // {}) + {fallbackBinaryFriendly: true})' "$bs_tmp" > "${bs_tmp}.next"
+        mv -f "${bs_tmp}.next" "$bs_tmp"
+        APPLIED_FALLBACK_BINARY_FRIENDLY=1
+      fi
+      mv -f "$bs_tmp" "$bs_json"
+      chmod 0644 "$bs_json"
+      if [ -e "$FLAKE_DIR/.git" ]; then
+        git -c safe.directory="$FLAKE_DIR" -C "$FLAKE_DIR" add -f --intent-to-add kikko-bootstrap.json 2>/dev/null || true
+      fi
+      log_msg "          Pinned temporary fast-bootstrap fallback(s) in $bs_json (stockKernels=$APPLIED_FALLBACK_STOCK_KERNELS, binaryFriendly=$APPLIED_FALLBACK_BINARY_FRIENDLY)."
+      log_msg "          Re-evaluating Step [0/9] workstation closure under fast-bootstrap fallback..."
+      run_preflight_eval
+
+      local post_k="[]" post_s="[]" post_rc=0
+      probe_uncached_drvs post_k post_s || post_rc=$?
+      if [ "$post_rc" -eq 0 ]; then
+        local post_nk post_ns
+        post_nk="$(jq 'length' <<< "$post_k")"
+        post_ns="$(jq 'length' <<< "$post_s")"
+        if [ "$post_nk" -gt 0 ] || [ "$post_ns" -gt 0 ]; then
+          log_msg "ERROR: Even after applying fast-bootstrap fallback, $post_nk kernel(s) and $post_ns source build(s) remain uncached!"
+          jq -r '.[] | "    - \(.label)  [\(.drvPath)]"' <<< "$post_k" >&2
+          jq -r '.[] | "    - \(.label)  [\(.drvPath)]"' <<< "$post_s" >&2
+          log_msg "       Verify cache.nixos.org / --cache reachability, or pass --allow-local-builds to authorize local compilation."
+          rm -f "$LIVE_LOG"
+          exit 1
+        fi
+      fi
+      log_msg "          Fast-bootstrap closure verified cached: $PREFLIGHT_DRV"
+      ;;
+    compile)
+      log_msg "          Proceeding with local compilation on this LiveUSB (--allow-local-builds / option [3])."
+      ;;
+  esac
+}
+
 log_msg "==> [0/9] Preflight-validating kikko.nix & full NixOS workstation closure before disk mutation..."
-PREFLIGHT_OUT="$(mktemp /tmp/kikko-preflight.XXXXXX)"
-CLEANUP_TMP_PATHS+=("$PREFLIGHT_OUT")
-supervise_net_cmd "$PREFLIGHT_OUT" "Step [0/9] Preflight flake evaluation" \
-  nix --experimental-features "nix-command flakes" "${NIX_OFFLINE_ARGS[@]+"${NIX_OFFLINE_ARGS[@]}"}" \
-  eval --json "path:$FLAKE_DIR#nixosConfigurations.workstation" \
-  --apply 'ws: let kv = ws.config.kikko.vars; sp = ws.config.kikko.host.storagePlan; in { drvPath = ws.config.system.build.toplevel.drvPath; targetDisk = sp.targetDisk; bootDisk = if sp.usesSeparateBootDisk then sp.bootDisk else ""; portable = sp.portable or false; enableWifi = (kv.enableWifi or true) && !(kv.airgap or false); airgap = kv.airgap or false; filesystem = sp.filesystem; lvmEnable = sp.lvm.enable; lvmThin = sp.lvm.thinPool; encMode = sp.encryption.mode; bootLoader = sp.boot.loader; bootLayout = sp.boot.layout; bootEncryption = sp.boot.encryption; unlockPolicy = sp.unlock.policy; limineSecBoot = sp.boot.isLimine && sp.boot.limine.secureBoot; minDiskMiB = sp.minDiskMiB; minBootDiskMiB = sp.minBootDiskMiB; needsInitrdKeyfile = sp.unlock.needsInitrdKeyfile; usesCryptenroll = sp.unlock.usesCryptenroll; cryptenrollMethod = sp.unlock.cryptenroll.method; cryptenrollPcrs = sp.unlock.cryptenroll.tpm2Pcrs; detachedHeader = sp.detachedHeader; headerPathOnBoot = sp.headerPathOnBoot; bootMapper = sp.luksBoot.mapperName or "crypted-boot"; rootMapper = sp.luksRoot.mapperName or "crypted-root"; zfsPoolName = sp.zfs.poolName; zfsHostId = if sp.zfs.hostId != null then sp.zfs.hostId else "8425e349"; warnings = sp.warnings; hostName = kv.hostName; luksBootType = sp.luksBootType; luksRootSectorSize = sp.luksRootSectorSize; luksRootPayloadOffset = sp.luksRootPayloadOffset; avoidDoublePassword = sp.avoidDoublePassword; vmIds = kv.vmIds; adminUser = kv.adminUser; devUser = kv.devUser; sftpUser = kv.sftpUser; hasAdminHash = (kv.adminPasswordHash or null) != null; hasDevHash = (kv.devPasswordHash or null) != null; hasSftpHash = (kv.sftpPasswordHash or null) != null; }'
-PREFLIGHT_DRV="$(jq -r '.drvPath' "$PREFLIGHT_OUT")"
-CFG_TARGET_DISK="$(jq -r '.targetDisk' "$PREFLIGHT_OUT")"
-CFG_BOOT_DISK="$(jq -r '.bootDisk' "$PREFLIGHT_OUT")"
-LIVE_PORTABLE="$(jq -c '.portable' "$PREFLIGHT_OUT")"
-LIVE_ENABLE_WIFI="$(jq -c '.enableWifi' "$PREFLIGHT_OUT")"
-LIVE_AIRGAP="$(jq -c '.airgap' "$PREFLIGHT_OUT")"
-LIVE_FILESYSTEM="$(jq -r '.filesystem' "$PREFLIGHT_OUT")"
-LIVE_LVM_ENABLE="$(jq -c '.lvmEnable' "$PREFLIGHT_OUT")"
-LIVE_LVM_THIN="$(jq -c '.lvmThin' "$PREFLIGHT_OUT")"
-LIVE_ENC_MODE="$(jq -r '.encMode' "$PREFLIGHT_OUT")"
-LIVE_BOOT_LOADER="$(jq -r '.bootLoader' "$PREFLIGHT_OUT")"
-LIVE_BOOT_LAYOUT="$(jq -r '.bootLayout' "$PREFLIGHT_OUT")"
-LIVE_BOOT_ENC="$(jq -r '.bootEncryption' "$PREFLIGHT_OUT")"
-LIVE_UNLOCK_POLICY="$(jq -r '.unlockPolicy' "$PREFLIGHT_OUT")"
-LIVE_LIMINE_SECBOOT="$(jq -r '.limineSecBoot' "$PREFLIGHT_OUT")"
-LIVE_MIN_DISK_MIB="$(jq -r '.minDiskMiB' "$PREFLIGHT_OUT")"
-LIVE_MIN_BOOT_DISK_MIB="$(jq -r '.minBootDiskMiB' "$PREFLIGHT_OUT")"
-LIVE_NEEDS_KEYFILE="$(jq -r '.needsInitrdKeyfile' "$PREFLIGHT_OUT")"
-LIVE_USES_CRYPTENROLL="$(jq -r '.usesCryptenroll' "$PREFLIGHT_OUT")"
-LIVE_CRYPTENROLL_METHOD="$(jq -r '.cryptenrollMethod' "$PREFLIGHT_OUT")"
-LIVE_CRYPTENROLL_PCRS="$(jq -r '.cryptenrollPcrs' "$PREFLIGHT_OUT")"
-LIVE_DETACHED_HDR="$(jq -r '.detachedHeader' "$PREFLIGHT_OUT")"
-LIVE_HDR_PATH_ON_BOOT="$(jq -r '.headerPathOnBoot' "$PREFLIGHT_OUT")"
-LIVE_BOOT_MAPPER="$(jq -r '.bootMapper' "$PREFLIGHT_OUT")"
-LIVE_ROOT_MAPPER="$(jq -r '.rootMapper' "$PREFLIGHT_OUT")"
-LIVE_ZFS_POOL="$(jq -r '.zfsPoolName' "$PREFLIGHT_OUT")"
-LIVE_ZFS_HOST_ID="$(jq -r '.zfsHostId' "$PREFLIGHT_OUT")"
-LIVE_WARNINGS="$(jq -r '.warnings[]?' "$PREFLIGHT_OUT")"
-LIVE_HOST_NAME="$(jq -r '.hostName' "$PREFLIGHT_OUT")"
-LIVE_LUKS_BOOT_TYPE="$(jq -r '.luksBootType' "$PREFLIGHT_OUT")"
-LIVE_LUKS_ROOT_SEC="$(jq -c '.luksRootSectorSize' "$PREFLIGHT_OUT")"
-LIVE_LUKS_ROOT_OFF="$(jq -c '.luksRootPayloadOffset' "$PREFLIGHT_OUT")"
-LIVE_AVOID_DOUBLE="$(jq -c '.avoidDoublePassword' "$PREFLIGHT_OUT")"
-LIVE_VM_IDS_JSON="$(jq -c '.vmIds' "$PREFLIGHT_OUT")"
-LIVE_ADMIN_USER="$(jq -r '.adminUser' "$PREFLIGHT_OUT")"
-LIVE_DEV_USER="$(jq -r '.devUser' "$PREFLIGHT_OUT")"
-LIVE_SFTP_USER="$(jq -r '.sftpUser' "$PREFLIGHT_OUT")"
-LIVE_HAS_ADMIN_HASH="$(jq -r '.hasAdminHash' "$PREFLIGHT_OUT")"
-LIVE_HAS_DEV_HASH="$(jq -r '.hasDevHash' "$PREFLIGHT_OUT")"
-LIVE_HAS_SFTP_HASH="$(jq -r '.hasSftpHash' "$PREFLIGHT_OUT")"
-rm -f "$PREFLIGHT_OUT"
+run_preflight_eval
+check_uncached_heavy_builds
 
 if [ -n "$LIVE_WARNINGS" ]; then
   while IFS= read -r wline; do
@@ -1042,6 +1499,8 @@ jq -n \
   --argjson avoidDoublePassword "$LIVE_AVOID_DOUBLE" \
   --argjson offlineMode "$( [ "$OFFLINE_MODE" -eq 1 ] && echo true || echo false )" \
   --argjson flakyNet "$( [ "$FLAKY_NET" -eq 1 ] && echo true || echo false )" \
+  --argjson fallbackStockKernels "$LIVE_FB_STOCK_KERNELS" \
+  --argjson fallbackBinaryFriendly "$LIVE_FB_BINARY_FRIENDLY" \
   --argjson extraCaches "$CACHES_JSON" \
   --argjson configuredVmIds "$LIVE_VM_IDS_JSON" \
   '{
@@ -1059,6 +1518,8 @@ jq -n \
     bootstrap: {
       offlineMode: $offlineMode,
       flakyNet: $flakyNet,
+      fallbackStockKernels: $fallbackStockKernels,
+      fallbackBinaryFriendly: $fallbackBinaryFriendly,
       extraCaches: $extraCaches
     },
     storage: {
@@ -1125,6 +1586,16 @@ if [ "$AUGMENT_MODE" -eq 1 ]; then
 fi
 
 log_msg "==> Kikko installation complete! System closure: $SYSTEM_CLOSURE"
+if [ "$LIVE_FB_STOCK_KERNELS" = "true" ] || [ "$LIVE_FB_BINARY_FRIENDLY" = "true" ]; then
+  echo "" >&2
+  echo "==> NOTE: Temporary fast-bootstrap fallback(s) were active during LiveUSB install" >&2
+  echo "          (fallbackStockKernels=$LIVE_FB_STOCK_KERNELS, fallbackBinaryFriendly=$LIVE_FB_BINARY_FRIENDLY)." >&2
+  echo "          After booting into your installed Kikko workstation, promote back to your full" >&2
+  echo "          kikko.nix custom kernels & source-built software by clearing those flags:" >&2
+  echo "            sudo sh -c 'tmp=\$(mktemp /etc/nixos/.kikko-bootstrap.XXXXXX) && jq \"del(.bootstrap.fallbackStockKernels, .bootstrap.fallbackBinaryFriendly)\" /etc/nixos/kikko-bootstrap.json > \"\$tmp\" && chmod 0644 \"\$tmp\" && mv \"\$tmp\" /etc/nixos/kikko-bootstrap.json'" >&2
+  echo "            sudo nixos-rebuild switch --flake /etc/nixos#workstation" >&2
+  echo "          (If you set those flags directly in kikko.nix instead, set them to false there first.)" >&2
+fi
 chmod 0600 "$TARGET_LOG"
 rm -f /tmp/luks.key /tmp/kikko-bcachefs-mode
 if [ "$LIVE_FILESYSTEM" = "zfs" ]; then

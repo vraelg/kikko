@@ -407,10 +407,10 @@ Both `verify-tools` and `dev-tools` intentionally omit host desktop utilities (`
 janet ./scripts/verify.janet
 just verify                       # Aliases: `just check`, `just test`
 
-# Real-Nixpkgs flake evaluation matrix (verifies 39 real-Nixpkgs `.drvPath` closures across
-# all storage/bootloader/VM/minimal/hypervisor/portable/Nvidia/source-only topologies, kernel
-# cache-hit parity, ISO images, checks & multi-arch dev-tools/devShells in tests/flake-matrix.nix —
-# evaluates natively on both x86_64-linux and aarch64-linux):
+# Real-Nixpkgs flake evaluation matrix (verifies 41 real-Nixpkgs `.drvPath` closures across
+# all storage/bootloader/VM/minimal/hypervisor/portable/Nvidia/source-only/fallback topologies,
+# kernel & source-bundle cache-hit parity, ISO images, checks & multi-arch dev-tools/devShells
+# in tests/flake-matrix.nix — evaluates natively on both x86_64-linux and aarch64-linux):
 janet ./scripts/verify.janet --flake
 
 # Individual verifiers & optional Git pre-commit enforcement:
@@ -433,6 +433,7 @@ See **[docs/agentic-workflow.md](./docs/agentic-workflow.md)** for a breakdown o
 | Guide | Contents |
 | :--- | :--- |
 | **[docs/vm-profiles.md](./docs/vm-profiles.md)** | Pure-Nix VM schema, 47 `./guests` blueprints, 15 VM-isolated `domains.*` stacks, 23 vendored `/usr/share/kikko/templates/webdev` starter projects (`cp -R --no-preserve=mode`), `guests.wine-app` / `guests.ux-wine` & `kikko-win-vm` licensed Windows KVM workflow + live QMP checkpoints, bidirectional `kikko-lan` Netlink port airlock, presets, mixins, `./rootfs`, `vmTemplate` + `install*`, and `./patches/`. |
+| **[docs/kernels.md](./docs/kernels.md)** | Custom Host & $2^3 = 8$ VirtIO Guest kernel tiers (`strict-hardened`, `balanced`, `stock-6.18`), source-built software bundles (`guest-source-bundle`, `source-overlay-bundle`), `kikko-kernel` pre-build & cache publishing (`file://`, Attic, Cachix, S3), Step `[0b/9]` LiveUSB uncached-build preflight gate (`--bootstrap-fast` / `fallbackStockKernels` / `fallbackBinaryFriendly`), and air-gapped `kikko-sync-bundle` updates. |
 | **[docs/languages-and-editor.md](./docs/languages-and-editor.md)** | 50 gated language toolchains (including `zig` + `zigdoc` + `ziglint` and 5 Clojure dialects: `carp`, `clojuredart`, `jank`, `jolt`, `letgo`), 49 LSPs with configurable competing providers (`clj-pulse`/`clojure-lsp`, `ty`/`pyright`, `tsgo`/`vtsls`/`tsserver`, `expert`/`elixir-ls`, `ccls`/`clangd`, etc.), configurable CLI Git pagers (`delta`, `comview`, `difftastic`, ...), multilingual Asian/Hebrew/Arabic/Russian `i18n` fonts/locales/Wayland `fcitx5` IME, AOT `nfnl` Fennel Neovim + Steel-enabled Helix (`hx`, 15 Steel plugins), and `tmux`/`zellij`. |
 | **[docs/nix-and-hjem.md](./docs/nix-and-hjem.md)** | NixOS vs. Hjem separation of concerns, zero-clutter pure XDG Base Directory layout, Tier-1 Fish + Bash/Nushell/Elvish multi-shell suite, and Polkit-free `systemd --user` Hyprland desktop architecture. |
 | **[docs/cross-compilation.md](./docs/cross-compilation.md)** | Threat model, `gui` vs. `cross` gating, `waypipe` over `AF_VSOCK`, headless PNG capture, MinGW + official Windows 11 MSVC SDK (`cargo-xwin`/`xwin`), Authenticode/MSI packaging, `qemu-user-static` `binfmt_misc`, and per-language cross recipes. |

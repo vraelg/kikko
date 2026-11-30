@@ -1,0 +1,140 @@
+# Custom Linux Kernels, Source-Built Software & Binary-Cache Pipeline
+
+Kikko treats custom Linux kernel compilation and heavy source-built software (`helix-steel`, `herdr`, native Clojure dialects, `system.allowPrebuiltBinaries = false` overlays, and patched packages) as a **pre-build & signed Nix binary-cache workflow** decoupled from LiveUSB bare-metal installation.
+
+In the normal workflow, you pre-compile once on a workstation or CI builder using [`kikko-kernel`](../resources/bin/kikko-kernel.janet), publish the signed derivations to a USB drive (`file:///...`), LAN/cloud Attic (`attic://...`), Cachix (`cachix://...`), or S3 (`s3://...`) binary cache, and let [`kikko-install`](../resources/bin/kikko-install.sh) substitute them in seconds during bootstrap. If any custom kernel or heavy source-compiled package is **not** cached when you run `nix run .#install`, Step `[0b/9]` catches it **before touching any disks** and asks how to proceed.
+
+---
+
+## 1. Host & Guest Kernel Tiers
+
+Kikko's kernel catalog is defined purely in [`lib/kernels.nix`](../lib/kernels.nix) over [`modules/kernel/kconfig.nix`](../modules/kernel/kconfig.nix) and realized in [`modules/kernel/default.nix`](../modules/kernel/default.nix).
+
+### Host Kernels (`host.kernel` in [`kikko.nix`](../kikko.nix))
+
+| Selector | Tier | Kconfig Posture | Cache Behavior |
+| :--- | :--- | :--- | :--- |
+| `"hardened-lts"` *(default)* | `strict-hardened` | Linux 6.18 LTS + PlagueOS/KSPP hardening; compiles out `debugfs`, `kprobes`, `ftrace`, `kexec`, hibernation, `/dev/mem`, FireWire/Thunderbolt, Intel MEI, UVC webcams, and optional Wi-Fi (`system.enableWifi = false` / `system.airgap = true`). | Matches lazy `packages.x86_64-linux.kernel-host-*` (+ `-bundle` for out-of-tree `bcachefs`/`zfs` kmods) with byte-identical `.drvPath` hashes. |
+| `"balanced"` | `balanced` | Retains KSPP memory/DMA/lockdown hardening while re-enabling `debugfs`, `ftrace`, `kprobes`, `perf`, and UVC webcams (`MEDIA_SUPPORT` / `USB_VIDEO_CLASS`). | Matches `packages.x86_64-linux.kernel-host-balanced-bcachefs` (or exact `workstation` build on other filesystems). |
+| `"6.18"` / `"lts"` | `stock-6.18` | Unmodified upstream NixOS 6.18 LTS kernel. | Substitutes directly from `https://cache.nixos.org` (**zero compilation**). |
+
+### Guest VM Kernels (`kernel` on Sandbox & App VMs)
+
+Guest VMs default to a whittled **VirtIO-only** `"hardened-lts"` kernel (`modules/kernel/kconfig.nix`: zero physical GPU, USB, NVMe, SATA, Wi-Fi, Ethernet, or sound drivers, paired with `boot.initrd.systemd.enable = true`). Three orthogonal compile-time capability flags extend it cleanly:
+
+- `enableCan`: `domains.robotics = true` (virtual SocketCAN `vcan`/`can_raw`)
+- `enableGpu`: `gui.accel = "crosvm-gpu"` (`DRM_VIRTIO_GPU`, `UDMABUF`, `SYNC_FILE`)
+- `enableWineLdt`: `gui.windows.enable = true` (`MODIFY_LDT_SYSCALL` for legacy 16/32-bit Wine bottles)
+
+All $2^3 = 8$ combinations are exported lazily from [`flake.nix`](../flake.nix) so **every** VM capability combination (including `guests.omni` -> `kernel-guest-can-wine`) hits an exact top-level matrix target without evaluating the full workstation closure:
+
+| Lazy Flake Output (`packages.x86_64-linux.*`) | Capability Bits (`can` / `gpu` / `wine`) | `publish-matrix` Default |
+| :--- | :---: | :---: |
+| `kernel-guest` | `0 / 0 / 0` (standard sandbox & Waypipe App VMs) | Yes (`default`) |
+| `kernel-guest-can` | `1 / 0 / 0` (`guests.robotics`) | Yes (`default`) |
+| `kernel-guest-gpu` | `0 / 1 / 0` (`crosvm-gpu` App VMs) | Yes (`default`) |
+| `kernel-guest-wine` | `0 / 0 / 1` (`guests.windows-gui`) | Yes (`default`) |
+| `kernel-guest-can-wine` | `1 / 0 / 1` (`guests.omni`) | `--targets all` / `auto` |
+| `kernel-guest-can-gpu` | `1 / 1 / 0` | `--targets all` / `auto` |
+| `kernel-guest-gpu-wine` | `0 / 1 / 1` | `--targets all` / `auto` |
+| `kernel-guest-can-gpu-wine` | `1 / 1 / 1` | `--targets all` / `auto` |
+
+Any Sandbox VM or App VM with custom `kernelPatches` or a custom `kernel = pkgs: ...` function is also discovered automatically via `guests.exactFlakeRefs` (`uniqueVmProfiles.<key>` / `appVmProfiles.<key>`).
+
+---
+
+## 2. Source-Built Software & `system.allowPrebuiltBinaries`
+
+Alongside custom kernels, several Guest/Host packages compile from upstream source rather than substituting from `cache.nixos.org`:
+
+| Lazy Bundle / Target (`packages.x86_64-linux.*`) | Included Source-Compiled Packages | When Required |
+| :--- | :--- | :--- |
+| **`guest-source-bundle`** | `herdr` (Zig), `steel-helix` (Rust), `helix-steel` (Rust), `hx-nrepl-dylib`, `hx-file-watcher-dylib`, `hx-scooter-dylib` | Any workstation with Sandbox Guest VMs (`herdr` is included even when `helix.enable = false`). |
+| **`source-overlay-bundle`** *(and `*-source`)* | `kwt` (Go 1.27), `comview` (Go), `clj-pulse` (Rust), `zigdoc` (Zig 0.16), `let-go` (Go 1.27) | Only when `system.allowPrebuiltBinaries = false` in [`kikko.nix`](../kikko.nix). |
+| **`carp-source`**, **`jank-source`**, **`jolt-source`** | `carp` (Haskell), `jank` (C++/LLVM), `jolt` (Chez/Gambit Scheme) | Only when a VM enables `languages.{carp,jank,jolt}`. |
+| **Patched packages** (`packagePatches`) | Any derivation patched via `host.packagePatches` or VM `packagePatches` | Only when custom `./patches/` overrides are configured. |
+
+Every bundle above is built against the exact same `flake.lock` inputs and overlay as `nixosConfigurations.workstation`, guaranteeing byte-identical `.drvPath` cache hits.
+
+---
+
+## 3. Recommended Pre-Build Workflow (`kikko-kernel`)
+
+Run `kikko-kernel` on any `x86_64-linux` Nix workstation or CI runner **before** booting the LiveUSB:
+
+```bash
+# 1. Inspect your kikko.nix: see exact Host kernels, Guest kernels, source bundles,
+#    hardening tier pitches, and algorithmic Kconfig diffs:
+nix --experimental-features "nix-command flakes" run .#kikko-kernel -- recommend
+
+# 2. Inspect full Kconfig diffs between any two tiers or matrix profiles:
+nix --experimental-features "nix-command flakes" run .#kikko-kernel -- diff strict-hardened balanced
+nix --experimental-features "nix-command flakes" run .#kikko-kernel -- diff host-bcachefs guest
+
+# 3. List all 16 lazy `packages.x86_64-linux.kernel-*` matrix outputs:
+nix --experimental-features "nix-command flakes" run .#kikko-kernel -- list
+
+# 4. Pre-build & push ONLY the kernels + heavy source bundles required by your kikko.nix:
+#    (Local USB drive / on-disk cache — Nix equivalent of an Arch local pkg repo)
+nix --experimental-features "nix-command flakes" run .#kikko-kernel -- \
+  build --include-sources --cache /mnt/usb-cache
+
+#    Or pre-build only heavy source-compiled software:
+nix --experimental-features "nix-command flakes" run .#kikko-kernel -- \
+  build-sources --cache /mnt/usb-cache
+
+#    Or publish to a self-hosted Attic, Cachix, or S3 binary cache with signing:
+nix --experimental-features "nix-command flakes" run .#kikko-kernel -- \
+  build --include-sources \
+  --cache attic://cache.corp.internal/kikko \
+  --public-key "kikko-1:..."
+
+# 5. CI / project-hosted matrix publisher (default: 12 core targets; `--targets all`: all 16):
+nix --experimental-features "nix-command flakes" run .#kikko-kernel -- \
+  publish-matrix --cache attic://cache.corp.internal/kikko --targets default
+```
+
+At the end of `build` / `build-sources` / `publish-matrix`, `kikko-kernel` prints copy-pasteable `bootstrap.extraSubstituters` + `bootstrap.extraTrustedPublicKeys` lines for [`kikko.nix`](../kikko.nix) and the exact `nix run .#install -- --cache ...` command.
+
+> **Attic Endpoint Resolution**: Pass `attic://<host>/<cache>`, `attic://https://<host>/<cache>`, or `--substituter-url https://<endpoint>/<cache>`. For shorthand `attic://<server>:<cache>`, `kikko-kernel` automatically reads `[servers.<server>].endpoint` from `~/.config/attic/config.toml` when present.
+
+---
+
+## 4. LiveUSB Bootstrap Preflight Gate (`kikko-install` Step `[0b/9]`)
+
+To prevent accidental multi-kernel or Rust/LLVM compilation on a RAM-constrained LiveUSB, [`kikko-install.sh`](../resources/bin/kikko-install.sh) runs a fast `nix build --dry-run` probe in **Step `[0b/9]`** against all active custom kernel `.drvPath`s and heavy source-compiled derivations **before mutating any disks**:
+
+- **All artifacts cached** (in a configured `--cache`, `bootstrap.extraSubstituters`, `cache.nixos.org`, or an `install-iso-offline` baked store): proceeds silently with zero friction.
+- **One or more uncached kernels or heavy source builds detected**: displays every uncached derivation alongside LiveUSB `MemAvailable` and `/tmp` free MiB, and offers three explicit choices:
+  1. **`[1] Abort now (recommended)`** (`--require-cached-builds` / `--on-uncached-build abort`): exits before touching disks and prints the exact `kikko-kernel build [--include-sources]` command to populate a cache first.
+  2. **`[2] Fast cache-backed bootstrap fallback`** (`--bootstrap-fast` / `--on-uncached-build fallback`): writes temporary overrides into `kikko-bootstrap.json` (leaving `kikko.nix` untouched) and re-evaluates the closure:
+     - `bootstrap.fallbackStockKernels = true` — temporarily substitutes stock `"6.18"` LTS kernels (+ stock `bcachefs`/`zfs` kmods) from `cache.nixos.org`.
+     - `bootstrap.fallbackBinaryFriendly = true` — temporarily disables `helix.enable`, omits `herdr` and heavy source Clojure dialects (`carp`/`jank`/`jolt`), relaxes `allowPrebuiltBinaries = true`, and skips `packagePatches` during initial LiveUSB provisioning.
+  3. **`[3] Proceed with local compilation on this LiveUSB`** (`--allow-local-builds` / `--on-uncached-build compile`): explicitly authorizes compiling on the LiveUSB (warning if `< 8192 MiB` RAM or `/tmp` free).
+
+In non-interactive mode (no TTY attached, or `--non-interactive` / `--no-pause`), Step `[0b/9]` fails closed unless `--on-uncached-build fallback` or `--on-uncached-build compile` is passed explicitly.
+
+### Promoting to Full Custom Builds After a Fast Fallback Install
+
+When Option `[2]` (`--bootstrap-fast`) was used, `/var/log/kikko-install/install-manifest.json` records `bootstrap.fallbackStockKernels` / `bootstrap.fallbackBinaryFriendly`. Once booted onto your encrypted NVMe workstation, clear those temporary flags (preserving `root:root 0644` permissions and any `storage.*` overrides in `kikko-bootstrap.json`) and switch to your full `kikko.nix` configuration:
+
+```bash
+sudo sh -c 'tmp=$(mktemp /etc/nixos/.kikko-bootstrap.XXXXXX) && jq "del(.bootstrap.fallbackStockKernels, .bootstrap.fallbackBinaryFriendly)" /etc/nixos/kikko-bootstrap.json > "$tmp" && chmod 0644 "$tmp" && mv "$tmp" /etc/nixos/kikko-bootstrap.json'
+sudo nixos-rebuild switch --flake /etc/nixos#workstation
+```
+
+*(If you enabled `bootstrap.fallbackStockKernels` or `bootstrap.fallbackBinaryFriendly` directly inside `kikko.nix` instead, set them back to `false` there before rebuilding.)*
+
+---
+
+## 5. Offline Air-Gapped USB Updates (`kikko-sync-bundle`)
+
+For permanently air-gapped hosts (`system.airgap = true`), pair pre-built kernels/sources with [`kikko-sync-bundle`](../resources/bin/kikko-sync-bundle.janet) to export, sign (`minisign` or `ssh-keygen -Y`), verify, and apply full workstation closures from sneakernet USB media without network access:
+
+```bash
+# On an internet-connected build host:
+nix run .#kikko-sync-bundle -- export --dest /mnt/usb-bundle --ssh-sign-key ~/.ssh/kikko_sync_ed25519
+
+# On the air-gapped Kikko workstation (fail-closed signature verification):
+sudo kikko-sync-bundle apply --src /mnt/usb-bundle --allowed-signers /etc/kikko/allowed-signers
+```

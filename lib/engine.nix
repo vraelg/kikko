@@ -988,6 +988,7 @@ let
         "flakyNet" "extraSubstituters" "extraTrustedPublicKeys"
         "ignoreUpstreamSubstituters" "persistSubstitutersToHost" "allowUnsignedSubstituters"
         "augment" "disableWifiPowerSave" "pauseOnExhaustion" "bakeIsoWorkstationStore"
+        "fallbackStockKernels" "fallbackBinaryFriendly"
       ];
       allowedPamKeys    = builtins.attrNames defaultPamDict;
       allowedSerialKeys = builtins.attrNames defaultSerialConsoleDict;
@@ -1024,6 +1025,8 @@ let
       persistSubs      = bootCfg.persistSubstitutersToHost or true;
       allowUnsigned    = bootCfg.allowUnsignedSubstituters or false;
       augmentMode      = bootCfg.augment or false;
+      fbStockKernels   = bootCfg.fallbackStockKernels or false;
+      fbBinaryFriendly = bootCfg.fallbackBinaryFriendly or false;
       hasHttpSub       = builtins.isList extraSubs && builtins.any (u: builtins.isString u && (lib.hasPrefix "http://" u || lib.hasPrefix "https://" u)) extraSubs;
       hostCfg          = if builtins.isAttrs (cfg.host or null) then cfg.host else {};
       hostDisableSmt   = hostCfg.disableSmt or false;
@@ -1133,8 +1136,8 @@ let
       "pam.passwordRounds (${toString pamRounds}) must be null, 1..11 for \"yescrypt\" cost factor, or 5000..10000000 for \"sha512\"."
     ++ lib.optional (!(builtins.isInt pamMaxDays) || !(builtins.isInt pamMinDays) || !(builtins.isInt pamWarnAge) || pamMinDays < 0 || pamMaxDays < pamMinDays || pamWarnAge < 0)
       "pam.{passwordMaxDays,passwordMinDays,passwordWarnAge} must be non-negative integers with passwordMaxDays >= passwordMinDays."
-    ++ lib.optional (!(builtins.isBool ignoreUpstream) || !(builtins.isBool persistSubs) || !(builtins.isBool allowUnsigned) || !(builtins.isBool augmentMode))
-      "bootstrap.{ignoreUpstreamSubstituters,persistSubstitutersToHost,allowUnsignedSubstituters,augment} must be booleans."
+    ++ lib.optional (!(builtins.isBool ignoreUpstream) || !(builtins.isBool persistSubs) || !(builtins.isBool allowUnsigned) || !(builtins.isBool augmentMode) || !(builtins.isBool fbStockKernels) || !(builtins.isBool fbBinaryFriendly))
+      "bootstrap.{ignoreUpstreamSubstituters,persistSubstitutersToHost,allowUnsignedSubstituters,augment,fallbackStockKernels,fallbackBinaryFriendly} must be booleans."
     ++ lib.optional (!(builtins.isList extraSubs) || !(builtins.all (u: builtins.isString u && u != "") extraSubs))
       "bootstrap.extraSubstituters must be a list of non-empty substituter URI strings."
     ++ lib.optional (!(builtins.isList extraKeys) || !(builtins.all (k: builtins.isString k && k != "") extraKeys))
@@ -2675,6 +2678,8 @@ let
     , allowEmpty ? false
     , defaultSerialConsole ? true
     , defaultGitPager ? "delta"
+    , fallbackStockKernels ? false
+    , fallbackBinaryFriendly ? false
     }:
     let
       resolvedInput =
@@ -2879,7 +2884,24 @@ let
           projId          = 1000  + slotOffset;
           vmUid           = 10000 + uidOffsets.${id};
           vmUser          = "kikko-vm-${toString vmUid}";
-          merged          = mergeVmDicts baseVmDict spec;
+          rawMerged       = mergeVmDicts baseVmDict spec;
+          merged          =
+            rawMerged
+            // lib.optionalAttrs fallbackStockKernels {
+              kernel        = "6.18";
+              kernelPatches = [];
+            }
+            // lib.optionalAttrs fallbackBinaryFriendly {
+              helix = (rawMerged.helix or defaultVmDict.helix) // {
+                enable = false;
+              };
+              languages = (rawMerged.languages or defaultVmDict.languages) // {
+                carp = false;
+                jank = false;
+                jolt = false;
+              };
+              packagePatches = {};
+            };
           parsedProvision = parseProvisionDirectives (merged.provision or []);
 
           sourceFingerprint = src:
@@ -3213,6 +3235,8 @@ let
     , roles ? {}
     , defaultSerialConsole ? true
     , defaultGitPager ? "delta"
+    , fallbackStockKernels ? false
+    , fallbackBinaryFriendly ? false
     }:
     let
       rawNormalized =
@@ -3220,7 +3244,7 @@ let
         else normalizeFleet {
           vmsInput           = appVmsInput;
           allowAppVmBackends = true;
-          inherit baseVmDict rootfs presets roles defaultSerialConsole defaultGitPager;
+          inherit baseVmDict rootfs presets roles defaultSerialConsole defaultGitPager fallbackStockKernels fallbackBinaryFriendly;
         };
       appKeys = map (vm:
         let base = lib.removePrefix "app-" vm.id; in "app-${base}"

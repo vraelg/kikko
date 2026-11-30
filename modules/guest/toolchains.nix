@@ -209,16 +209,17 @@ let
           (optPkg pkgs "python3")
           ++ lib.concatMap (a: optPkg (pkgs.python3Packages or {}) a) pythonLibAttrs;
 
-      allowPrebuiltBinaries = kikkoVars.allowPrebuiltBinaries or true;
+      allowPrebuiltBinaries  = kikkoVars.allowPrebuiltBinaries or true;
+      fallbackBinaryFriendly = (kikkoVars.bootstrap or {}).fallbackBinaryFriendly or false;
 
       guestDevPackages =
         lib.optionals (!isAppVm) (
           lib.optional allowPrebuiltBinaries pkgs.ante
+          ++ lib.optional (!fallbackBinaryFriendly) pkgs.herdr
           ++ (with pkgs; [
             blas
             glib
             gmp
-            herdr
             icu
             kwt
             lapack
