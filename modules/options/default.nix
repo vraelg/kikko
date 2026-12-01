@@ -226,6 +226,8 @@ let
             sftpPasswordHash      = mkOption { type = types.nullOr types.str; default = null; };
             rootPasswordHash      = mkOption { type = types.nullOr types.str; default = null; };
             winVmUser             = mkOption { type = types.str; default = "kikko-win"; };
+            winVmUid              = mkOption { type = types.int; default = 20999; };
+            vmUserPrefix          = mkOption { type = types.str; default = "kikko-vm-"; };
             sshAuthorizedKeys     = mkOption { type = types.attrsOf (types.listOf types.str); default = { admin = []; sftp = []; }; };
             timeZone              = mkOption { type = types.str; default = "America/New_York"; };
             locale                = mkOption { type = types.str; default = "en_US.UTF-8"; };
@@ -387,6 +389,8 @@ let
       devUser               = mkReadOnlyOpt types.str "Unprivileged developer & VM account name.";
       sftpUser              = mkReadOnlyOpt types.str "Chrooted SFTP dropbox account name.";
       winVmUser             = mkReadOnlyOpt types.str "Locked system account name for isolated Windows KVM instances.";
+      winVmUid              = mkReadOnlyOpt types.int "Static UID/GID (20700..59999) for isolated Windows KVM instances.";
+      vmUserPrefix          = mkReadOnlyOpt types.str "Prefix for isolated per-VM hypervisor accounts (<prefix><vmUid>) and workspace traverse group (<prefix>ws).";
       grubUser              = mkReadOnlyOpt types.str "GRUB2 superuser identifier.";
       hostName              = mkReadOnlyOpt types.str "Workstation hostname.";
       cpuVendor             = mkReadOnlyOpt (types.enum [ "intel" "amd" "auto" ]) "Host x86_64 CPU vendor (\"auto\" enables dual Intel+AMD microcode & dynamic KVM).";
@@ -412,7 +416,7 @@ let
       enableClassicIfnames  = mkReadOnlyOpt types.bool "Whether classic `eth0`/`wlan0` interface names are used.";
       enableNftIncludes     = mkReadOnlyOpt types.bool "Whether dynamic `/etc/nftables/includes/*` globs are enabled.";
       strictOvercommit      = mkReadOnlyOpt types.bool "Whether `vm.overcommit_memory = 2` is enforced.";
-      isolateVmUids         = mkReadOnlyOpt types.bool "Whether each Sandbox and App VM runs under a dedicated deterministic static system UID (`kikko-vm-<uid>`).";
+      isolateVmUids         = mkReadOnlyOpt types.bool "Whether each Sandbox and App VM runs under a dedicated deterministic static system UID (`<vmUserPrefix><uid>`).";
       gitPager              = mkReadOnlyOpt (types.enum [ "delta" "comview" "difftastic" "diffr" "diff-so-fancy" "less" ]) "Default Host and Guest CLI Git pager / diff renderer.";
       i18n                  = mkReadOnlyOpt types.attrs "Normalized multilingual font, locale, fontconfig, and Wayland Fcitx5 IME configuration (`kikkoVars.i18n`).";
       fileMax               = mkReadOnlyOpt types.int "Kernel `fs.file-max` descriptor ceiling.";

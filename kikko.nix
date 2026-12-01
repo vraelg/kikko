@@ -245,10 +245,15 @@ in
     sftpUser             = "sftp";
     sftpPasswordHash     = null;
     rootPasswordHash     = null;
-    # Locked `nologin` system account (`isSystemUser = true`, UID/GID 959, no password)
-    # used to isolate `kikko-win-vm@.service` when both `isolateVmUids = true` and
-    # `host.windowsKvm = true`. Customizable to any valid non-colliding Unix username.
+    # Locked `nologin` system account (`isSystemUser = true`, no password) used to isolate
+    # `kikko-win-vm@.service` when both `isolateVmUids = true` and `host.windowsKvm = true`.
+    # `winVmUid` defaults to `20999` (disjoint from upstream Nixpkgs `<1000`, normal users
+    # `1000..9999`, Sandbox VMs `10000..19999`, App VMs `20000..20699`, and systemd `>=60000`).
     winVmUser            = "kikko-win";
+    winVmUid             = 20999;
+    # Prefix for per-VM isolated `nologin` system accounts (`<prefix><vmUid>`) and their
+    # workspace traversal group (`<prefix>ws`) when `isolateVmUids = true`.
+    vmUserPrefix         = "kikko-vm-";
     sshAuthorizedKeys = {
       admin = []; # e.g. [ "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI..." ]
       sftp  = [];
@@ -276,7 +281,7 @@ in
     enableClassicIfnames = true;
     enableNftIncludes    = false;
     strictOvercommit     = false;
-    # Static per-VM hypervisor UIDs (`kikko-vm-<uid>`: 10000..19999 Sandbox, 20000..20699 App VMs).
+    # Static per-VM hypervisor UIDs (`<vmUserPrefix><uid>`, default `kikko-vm-<uid>`: 10000..19999 Sandbox, 20000..20699 App VMs).
     # Global fleet setting: recommended to enable early before creating persistent VM state/workspaces
     # whenever running untrusted multi-tenant VMs; toggling later requires migrating ownership/ACLs
     # on existing `/var/lib/ai-vms/*` and `/home/dev/workspaces/*` directories.

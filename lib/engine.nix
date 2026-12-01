@@ -985,12 +985,23 @@ let
       devU   = cfg.devUser   or "dev";
       sftpU  = cfg.sftpUser  or "sftp";
       winVmU = cfg.winVmUser or "kikko-win";
+      winVmUidVal = cfg.winVmUid or 20999;
+      vmUserPref  = cfg.vmUserPrefix or "kikko-vm-";
+      validVmUserPref = builtins.isString vmUserPref && builtins.match "^[a-z_][a-z0-9_-]{0,19}$" vmUserPref != null;
+      vmWsGroupName = if validVmUserPref then "${vmUserPref}ws" else "kikko-vm-ws";
+      matchesPrefixUid = pref: s:
+        let plen = builtins.stringLength pref; slen = builtins.stringLength s; in
+        builtins.isString pref && builtins.isString s
+        && slen > plen
+        && builtins.substring 0 plen s == pref
+        && builtins.match "^[0-9]+$" (builtins.substring plen (slen - plen) s) != null;
       grubU  = cfg.grubUser  or "grub";
-      reservedWinVmNames = [
+      baseReservedNames = [
         "root" adminU devU sftpU
-        "proc" "kvm" "wheel" "users" "vmconsole" "fido" "kikko-vm-ws"
+        "proc" "kvm" "wheel" "users" "vmconsole" "fido"
         "seat" "video" "audio" "input" "render" "nobody"
       ];
+      reservedWinVmNames = baseReservedNames ++ [ vmWsGroupName ];
 
       rawPam = if builtins.isAttrs (cfg.pam or null) then cfg.pam else {};
       pamCfg = defaultPamDict // rawPam // {
@@ -1026,7 +1037,7 @@ let
       allowedSystemKeys = [
         "hostName" "cpuVendor" "machineId" "grubUser" "grubPasswordHash"
         "adminUser" "adminPasswordHash" "devUser" "devPasswordHash"
-        "sftpUser" "sftpPasswordHash" "winVmUser" "rootPasswordHash" "sshAuthorizedKeys"
+        "sftpUser" "sftpPasswordHash" "winVmUser" "winVmUid" "vmUserPrefix" "rootPasswordHash" "sshAuthorizedKeys"
         "pam" "serialConsole" "i18n" "gitPager" "timeZone" "locale" "consoleKeyMap"
         "xkbLayout" "xkbVariant" "xkbOptions" "inetInterface"
         "enableWifi" "airgap" "allowPrebuiltBinaries"
@@ -1135,8 +1146,12 @@ let
       "system.sftpUser ('${toString sftpU}') must be a valid non-root POSIX username."
     ++ lib.optional (adminU == devU || adminU == sftpU || devU == sftpU)
       "system.{adminUser,devUser,sftpUser} ('${adminU}', '${devU}', '${sftpU}') must be distinct account names."
-    ++ lib.optional (!validPosixUser winVmU || builtins.match "^kikko-vm-[0-9]+$" (if builtins.isString winVmU then winVmU else "") != null || builtins.elem winVmU reservedWinVmNames)
-      "system.winVmUser (${builtins.toJSON winVmU}) must be a valid POSIX username distinct from root, Host accounts, reserved system groups, and kikko-vm-<uid>."
+    ++ lib.optional (!validVmUserPref || builtins.elem vmWsGroupName baseReservedNames || builtins.any (u: matchesPrefixUid vmUserPref u) [ adminU devU sftpU ])
+      "system.vmUserPrefix (${builtins.toJSON vmUserPref}) must match ^[a-z_][a-z0-9_-]{0,19}$ and not collide with reserved system groups/accounts or Host accounts."
+    ++ lib.optional (!(builtins.isInt winVmUidVal) || winVmUidVal < 20700 || winVmUidVal > 59999)
+      "system.winVmUid (${builtins.toJSON winVmUidVal}) must be an integer in 20700..59999 (disjoint from Nixpkgs <1000, normal users, VM UIDs 10000..20699, and systemd >=60000)."
+    ++ lib.optional (!validPosixUser winVmU || (validVmUserPref && matchesPrefixUid vmUserPref winVmU) || builtins.elem winVmU reservedWinVmNames)
+      "system.winVmUser (${builtins.toJSON winVmU}) must be a valid POSIX username distinct from root, Host accounts, reserved system groups, and '${if validVmUserPref then vmUserPref else "kikko-vm-"}<uid>'."
     ++ lib.optional (!validCryptHash (cfg.adminPasswordHash or null))
       "system.adminPasswordHash must be null, \"*\", \"!\", or a salted crypt(3) hash starting with $y$, $6$, $5$, or $2b$ (generate via `mkpasswd -m yescrypt`; plaintext passwords are rejected)."
     ++ lib.optional (!validCryptHash (cfg.devPasswordHash or null))
@@ -2704,6 +2719,9 @@ let
 
     `roles`
     : Map of named Guest VM role definitions (`sandbox`, `systems`, etc.).
+
+    `vmUserPrefix`
+    : POSIX username prefix for isolated per-VM hypervisor accounts (`<vmUserPrefix><vmUid>`, default `"kikko-vm-"`).
   */
   normalizeFleet =
     { vmsInput
@@ -2717,6 +2735,7 @@ let
     , defaultGitPager ? "delta"
     , fallbackStockKernels ? false
     , fallbackBinaryFriendly ? false
+    , vmUserPrefix ? "kikko-vm-"
     }:
     let
       resolvedInput =
@@ -2920,7 +2939,7 @@ let
           vsockPort       = 10000 + slotOffset;
           projId          = 1000  + slotOffset;
           vmUid           = 10000 + uidOffsets.${id};
-          vmUser          = "kikko-vm-${toString vmUid}";
+          vmUser          = "${vmUserPrefix}${toString vmUid}";
           rawMerged       = mergeVmDicts baseVmDict spec;
           merged          =
             rawMerged
@@ -3263,6 +3282,9 @@ let
 
     `roles`
     : Map of named Guest VM role definitions forwarded to `normalizeFleet`.
+
+    `vmUserPrefix`
+    : POSIX username prefix for isolated per-VM hypervisor accounts (`<vmUserPrefix><vmUid>`, default `"kikko-vm-"`).
   */
   normalizeAppVms =
     { appVmsInput
@@ -3274,6 +3296,7 @@ let
     , defaultGitPager ? "delta"
     , fallbackStockKernels ? false
     , fallbackBinaryFriendly ? false
+    , vmUserPrefix ? "kikko-vm-"
     }:
     let
       rawNormalized =
@@ -3281,7 +3304,7 @@ let
         else normalizeFleet {
           vmsInput           = appVmsInput;
           allowAppVmBackends = true;
-          inherit baseVmDict rootfs presets roles defaultSerialConsole defaultGitPager fallbackStockKernels fallbackBinaryFriendly;
+          inherit baseVmDict rootfs presets roles defaultSerialConsole defaultGitPager fallbackStockKernels fallbackBinaryFriendly vmUserPrefix;
         };
       appKeys = map (vm:
         let base = lib.removePrefix "app-" vm.id; in "app-${base}"
@@ -3311,7 +3334,7 @@ let
         clipboardVsockPort = 8200  + offset;
         appProjId          = 60000 + offset;
         vmUid              = 20000 + offset;
-        vmUser             = "kikko-vm-${toString vmUid}";
+        vmUser             = "${vmUserPrefix}${toString vmUid}";
       in
       vm // {
         inherit

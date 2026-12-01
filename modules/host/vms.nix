@@ -25,6 +25,7 @@
 , adminUser
 , devUser
 , isolateVmUids ? false
+, vmWsGroup ? "kikko-vm-ws"
 , vmBaseStateDir
 , devWorkspacesDir
 , vmCgroupCpuWeight
@@ -208,9 +209,9 @@ let
             chmod 0700 "${vmBaseStateDir}/.checkpoints"
           fi
           if [ -d "/home/${devUser}" ] && [ ! -L "/home/${devUser}" ]; then
-            setfacl -m g:kikko-vm-ws:x "/home/${devUser}" || true
+            setfacl -m g:${vmWsGroup}:x "/home/${devUser}" || true
           fi
-          setfacl -m g:kikko-vm-ws:x "${devWorkspacesDir}" || true
+          setfacl -m g:${vmWsGroup}:x "${devWorkspacesDir}" || true
         ''}
         ${lib.optionalString (storagePlan.enableWorkspaceQuota && storagePlan.filesystem == "ext4") ''
           quotaon -P ${lib.escapeShellArg storagePlan.capabilities.workspaceQuotaMount} 2>/dev/null || true

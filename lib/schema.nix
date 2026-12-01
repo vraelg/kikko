@@ -204,7 +204,7 @@ let
   allowedSystemKeys = [
     "hostName" "cpuVendor" "machineId" "grubUser" "grubPasswordHash"
     "adminUser" "adminPasswordHash" "devUser" "devPasswordHash"
-    "sftpUser" "sftpPasswordHash" "rootPasswordHash" "winVmUser" "sshAuthorizedKeys"
+    "sftpUser" "sftpPasswordHash" "rootPasswordHash" "winVmUser" "winVmUid" "vmUserPrefix" "sshAuthorizedKeys"
     "timeZone" "locale" "gitPager" "consoleKeyMap"
     "xkbLayout" "xkbVariant" "xkbOptions"
     "inetInterface" "enableWifi" "airgap" "allowPrebuiltBinaries"
@@ -470,30 +470,56 @@ let
         else null;
       _winUser =
         let
-          wu =
-            if (cfg ? system) && builtins.isAttrs cfg.system && (cfg.system ? winVmUser) then
-              cfg.system.winVmUser
-            else if cfg ? winVmUser then
-              cfg.winVmUser
-            else
-              null;
+          sysCfg = if (cfg ? system) && builtins.isAttrs cfg.system then cfg.system else {};
+          getSys = k: if sysCfg ? ${k} then sysCfg.${k} else if cfg ? ${k} then cfg.${k} else null;
+          wu   = getSys "winVmUser";
+          wuid = getSys "winVmUid";
+          vup  = getSys "vmUserPrefix";
+          effPrefix = if vup != null then vup else "kikko-vm-";
           au = (cfg.system.adminUser or cfg.adminUser or "admin");
           du = (cfg.system.devUser or cfg.devUser or "dev");
           su = (cfg.system.sftpUser or cfg.sftpUser or "sftp");
-          reservedWinNames = [
+          baseReserved = [
             "root" au du su
-            "proc" "kvm" "wheel" "users" "vmconsole" "fido" "kikko-vm-ws"
+            "proc" "kvm" "wheel" "users" "vmconsole" "fido"
             "seat" "video" "audio" "input" "render" "nobody"
           ];
+          matchesPrefixUid = pref: s:
+            let plen = builtins.stringLength pref; slen = builtins.stringLength s; in
+            slen > plen
+            && builtins.substring 0 plen s == pref
+            && builtins.match "^[0-9]+$" (builtins.substring plen (slen - plen) s) != null;
+          _checkPrefix =
+            if vup != null then
+              if !(builtins.isString vup) || builtins.match "^[a-z_][a-z0-9_-]{0,19}$" vup == null then
+                throw "kikko.system.vmUserPrefix: Expected a valid POSIX prefix matching ^[a-z_][a-z0-9_-]{0,19}$, got ${builtins.toJSON vup}."
+              else if builtins.elem "${vup}ws" baseReserved then
+                throw "kikko.system.vmUserPrefix: Derived workspace group '${vup}ws' collides with a reserved system account or group."
+              else if builtins.any (u: builtins.isString u && matchesPrefixUid vup u) [ au du su ] then
+                throw "kikko.system.vmUserPrefix: Prefix '${vup}' collides with an existing Host account matching '${vup}<uid>'."
+              else
+                vup
+            else null;
+          _checkWinUid =
+            if wuid != null then
+              if !(builtins.isInt wuid) || wuid < 20700 || wuid > 59999 then
+                throw "kikko.system.winVmUid: Expected an integer in 20700..59999 (disjoint from Nixpkgs <1000, normal users, VM UIDs 10000..20699, and systemd >=60000), got ${builtins.toJSON wuid}."
+              else
+                wuid
+            else null;
+          effWsGroup = "${if builtins.isString effPrefix then effPrefix else "kikko-vm-"}ws";
+          reservedWinNames = baseReserved ++ [ effWsGroup ];
+          _checkWinUser =
+            if wu != null then
+              if !(builtins.isString wu) || builtins.match "^[a-z_][a-z0-9_-]{0,31}$" wu == null then
+                throw "kikko.system.winVmUser: Expected a valid POSIX username matching ^[a-z_][a-z0-9_-]{0,31}$, got ${builtins.toJSON wu}."
+              else if (builtins.isString effPrefix && matchesPrefixUid effPrefix wu) || builtins.elem wu reservedWinNames then
+                throw "kikko.system.winVmUser: '${wu}' collides with a reserved system account, group, or '${effPrefix}<uid>' VM user."
+              else
+                wu
+            else null;
         in
-        if wu != null then
-          if !(builtins.isString wu) || builtins.match "^[a-z_][a-z0-9_-]{0,31}$" wu == null then
-            throw "kikko.system.winVmUser: Expected a valid POSIX username matching ^[a-z_][a-z0-9_-]{0,31}$, got ${builtins.toJSON wu}."
-          else if builtins.match "^kikko-vm-[0-9]+$" wu != null || builtins.elem wu reservedWinNames then
-            throw "kikko.system.winVmUser: '${wu}' collides with a reserved system account, group, or kikko-vm-<uid> name."
-          else
-            wu
-        else null;
+        builtins.seq _checkPrefix (builtins.seq _checkWinUid _checkWinUser);
       _pam     = if cfg ? pam then validatePamSection cfg.pam else null;
       _serial  = if cfg ? serialConsole then validateSerialConsoleSection cfg.serialConsole else null;
       _i18n    = if cfg ? i18n then validateI18nSection cfg.i18n else null;

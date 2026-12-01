@@ -71,6 +71,9 @@ let
   isPortable          = storagePlan.portable or false;
   grubUser            = kikkoVars.grubUser          or "grub";
   winVmUser           = kikkoVars.winVmUser         or "kikko-win";
+  winVmUid            = kikkoVars.winVmUid          or 20999;
+  vmUserPrefix        = kikkoVars.vmUserPrefix      or "kikko-vm-";
+  vmWsGroup           = if builtins.isString vmUserPrefix then "${vmUserPrefix}ws" else "kikko-vm-ws";
   adminPasswordHash   = kikkoVars.adminPasswordHash or null;
   devPasswordHash     = kikkoVars.devPasswordHash   or null;
   sftpPasswordHash    = kikkoVars.sftpPasswordHash  or null;
@@ -118,6 +121,7 @@ let
     baseVmDict      = kikkoVars.defaultVm or vmLib.defaultVmDict;
     allowEmpty      = hostMinimal;
     defaultGitPager = kikkoVars.gitPager or "delta";
+    inherit vmUserPrefix;
   });
 
   normalizedAppVms = kikkoVars.normalizedAppVms or (vmLib.normalizeAppVms {
@@ -125,6 +129,7 @@ let
     baseVmDict      = kikkoVars.defaultVm or vmLib.defaultVmDict;
     defaultGitPager = kikkoVars.gitPager or "delta";
     inherit (kikkoVars) rootfs;
+    inherit vmUserPrefix;
   });
 
   totalVmCount = builtins.length normalizedVms;
@@ -288,6 +293,7 @@ let
       adminUser
       devUser
       isolateVmUids
+      vmWsGroup
       vmBaseStateDir
       devWorkspacesDir
       vmCgroupCpuWeight
@@ -422,15 +428,54 @@ in
     {
       assertion =
         let
+          baseReserved = [
+            "root" adminUser devUser sftpUser
+            "proc" "kvm" "wheel" "users" "vmconsole" "fido"
+            "seat" "video" "audio" "input" "render" "nobody"
+          ];
+          matchesPrefUid = s:
+            let
+              plen = builtins.stringLength vmUserPrefix;
+              slen = builtins.stringLength s;
+            in
+            builtins.isString s
+            && slen > plen
+            && builtins.substring 0 plen s == vmUserPrefix
+            && builtins.match "^[0-9]+$" (builtins.substring plen (slen - plen) s) != null;
+        in
+        builtins.isString vmUserPrefix
+        && builtins.match "^[a-z_][a-z0-9_-]{0,19}$" vmUserPrefix != null
+        && !(builtins.elem vmWsGroup baseReserved)
+        && !(builtins.any matchesPrefUid [ adminUser devUser sftpUser ]);
+      message = "system.vmUserPrefix (${builtins.toJSON vmUserPrefix}) must match ^[a-z_][a-z0-9_-]{0,19}$ and must not collide with reserved system accounts/groups or Host accounts.";
+    }
+    {
+      assertion =
+        builtins.isInt winVmUid
+        && winVmUid >= 20700
+        && winVmUid <= 59999;
+      message = "system.winVmUid (${builtins.toJSON winVmUid}) must be an integer in 20700..59999 (disjoint from Nixpkgs <1000, normal users, VM UIDs 10000..20699, and systemd >=60000).";
+    }
+    {
+      assertion =
+        let
+          plen = if builtins.isString vmUserPrefix then builtins.stringLength vmUserPrefix else 0;
+          slen = if builtins.isString winVmUser then builtins.stringLength winVmUser else 0;
+          matchesVmPrefixUid =
+            builtins.isString vmUserPrefix
+            && builtins.isString winVmUser
+            && slen > plen
+            && builtins.substring 0 plen winVmUser == vmUserPrefix
+            && builtins.match "^[0-9]+$" (builtins.substring plen (slen - plen) winVmUser) != null;
           reservedNames = [
             "root" adminUser devUser sftpUser
-            "proc" "kvm" "wheel" "users" "vmconsole" "fido" "kikko-vm-ws"
+            "proc" "kvm" "wheel" "users" "vmconsole" "fido" vmWsGroup
             "seat" "video" "audio" "input" "render" "nobody"
           ] ++ map (v: v.vmUser) (normalizedVms ++ normalizedAppVms);
         in
         builtins.isString winVmUser
         && builtins.match "^[a-z_][a-z0-9_-]{0,31}$" winVmUser != null
-        && builtins.match "^kikko-vm-[0-9]+$" winVmUser == null
+        && !matchesVmPrefixUid
         && !(builtins.elem winVmUser reservedNames);
       message = "system.winVmUser (${builtins.toJSON winVmUser}) must be a valid POSIX username distinct from root, Host accounts, reserved system groups (proc/kvm/fido/vmconsole/...), and VM UID users.";
     }
@@ -448,6 +493,8 @@ in
           && builtins.isInt s.bootstrap.maxRetries
           && builtins.isInt s.system.fileMax
           && builtins.isString s.system.winVmUser
+          && builtins.isInt s.system.winVmUid
+          && builtins.isString s.system.vmUserPrefix
           && builtins.isString s.pam.u2fControl
           && builtins.isInt s.pam.pwquality.minlen
           && builtins.isInt s.serialConsole.hostBaud
@@ -865,13 +912,13 @@ in
       ${sftpUser} = {};
     }
     // lib.optionalAttrs isolateVmUids (
-      { kikko-vm-ws = {}; }
+      { ${vmWsGroup} = {}; }
       // builtins.listToAttrs (map (vm: {
         name = vm.vmUser;
         value = { gid = vm.vmUid; };
       }) (normalizedVms ++ normalizedAppVms))
       // lib.optionalAttrs (hostConfig.windowsKvm or false) {
-        ${winVmUser}.gid = 959;
+        ${winVmUser}.gid = winVmUid;
       }
     );
 
@@ -1504,7 +1551,7 @@ in
           uid = vm.vmUid;
           group = vm.vmUser;
           extraGroups =
-            [ "kvm" "kikko-vm-ws" ]
+            [ "kvm" vmWsGroup ]
             ++ lib.optionals ((vm.gui.accel or "waypipe") == "crosvm-gpu") [ "video" "render" ];
           description = "Isolated Kikko hypervisor account for VM ${vm.appKey or vm.id}";
         };
@@ -1512,7 +1559,7 @@ in
       // lib.optionalAttrs (hostConfig.windowsKvm or false) {
         ${winVmUser} = {
           isSystemUser = true;
-          uid = 959;
+          uid = winVmUid;
           group = winVmUser;
           extraGroups = [ "kvm" ];
           description = "Isolated Kikko hypervisor account for Windows KVM VMs";
@@ -1687,8 +1734,8 @@ in
     "z /etc/wpa_supplicant/imperative.conf 0660 wpa_supplicant wpa_supplicant -"
   ]
   ++ lib.optionals isolateVmUids [
-    "a+ /home/${devUser} - - - - g:kikko-vm-ws:x"
-    "a+ ${devWorkspacesDir} - - - - g:kikko-vm-ws:x"
+    "a+ /home/${devUser} - - - - g:${vmWsGroup}:x"
+    "a+ ${devWorkspacesDir} - - - - g:${vmWsGroup}:x"
   ]
   ++ lib.optionals kikkoVars.enableNftIncludes [
     "d /etc/nftables/includes/constants 0750 root root -"

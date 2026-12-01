@@ -4572,11 +4572,36 @@ let
           badExtraGroupProcAssert = builtins.head (builtins.filter (a: hasSubstr "must never belong to the 'proc' group" (a.message or "")) (badDevProcExtraGroupHost.assertions or []));
           badMembersProcAssert    = builtins.head (builtins.filter (a: hasSubstr "must never belong to the 'proc' group" (a.message or "")) (badDevProcMembersHost.assertions or []));
 
-          # 2. Customizable `system.winVmUser` (propagation + locked system user + schema rejection)
+          # 2. Customizable `system.winVmUser`, `system.winVmUid` (default 20999), & `system.vmUserPrefix`
+          defaultWinHost = import ../modules/host {
+            config = evalConfig;
+            pkgs   = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // {
+              isolateVmUids = true;
+              host = (kikkoVars.host or {}) // { windowsKvm = true; };
+            };
+          };
+          customBoxVms = vmLib.normalizeFleet {
+            vmsInput     = kikkoVars.vms;
+            baseVmDict   = kikkoVars.defaultVm;
+            inherit (userConfig) rootfs;
+            vmUserPrefix = "box-";
+          };
+          customBoxAppVms = vmLib.normalizeAppVms {
+            appVmsInput  = kikkoVars.appVms;
+            baseVmDict   = kikkoVars.defaultVm;
+            inherit (userConfig) rootfs;
+            vmUserPrefix = "box-";
+          };
           customWinVars = kikkoVars // {
-            winVmUser     = "win-sandbox";
-            isolateVmUids = true;
-            host          = (kikkoVars.host or {}) // { windowsKvm = true; };
+            winVmUser        = "win-sandbox";
+            winVmUid         = 21500;
+            vmUserPrefix     = "box-";
+            isolateVmUids    = true;
+            normalizedVms    = customBoxVms;
+            normalizedAppVms = customBoxAppVms;
+            host             = (kikkoVars.host or {}) // { windowsKvm = true; };
           };
           customWinHost = import ../modules/host {
             config    = evalConfig;
@@ -4584,18 +4609,55 @@ let
             inherit lib;
             kikkoVars = customWinVars;
           };
-          customWinCli = import ../modules/cli {
+          # Also verify modules/{host,microvm} fallback normalization respects vmUserPrefix
+          customWinHostFallback = import ../modules/host {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = builtins.removeAttrs customWinVars [ "normalizedVms" "normalizedAppVms" ];
+          };
+          customWinMicrovm = import ../modules/microvm {
             config    = evalConfig;
             pkgs      = mockPkgs;
             inherit lib;
             kikkoVars = customWinVars;
           };
+          customWinCli = import ../modules/cli {
+            config = evalConfig // {
+              kikko = evalConfig.kikko // {
+                host = customWinHost.kikko.host;
+              };
+            };
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = customWinVars;
+          };
+          firstBoxVm      = builtins.head customBoxVms;
+          firstBoxAppVm   = builtins.head customBoxAppVms;
           customWinSvcCfg = customWinCli.systemd.services."kikko-win-vm@".content.serviceConfig;
+          customHostInit  = customWinHost.systemd.services."kikko-storage-init".script;
+          customAppInit   = customWinMicrovm.systemd.services."kikko-app-vm-storage".content.script;
           badWinRoot      = builtins.tryEval (vmLib.validateUserConfig { system.winVmUser = "root"; });
           badWinCollide   = builtins.tryEval (vmLib.validateUserConfig { system.devUser = "dev"; system.winVmUser = "dev"; });
           badWinProc      = builtins.tryEval (vmLib.validateUserConfig { system.winVmUser = "proc"; });
           badWinVmUid     = builtins.tryEval (vmLib.validateUserConfig { system.winVmUser = "kikko-vm-10001"; });
+          badWinCustomPfx = builtins.tryEval (vmLib.validateUserConfig { system.vmUserPrefix = "box-"; system.winVmUser = "box-10001"; });
+          badWinCustomWs  = builtins.tryEval (vmLib.validateUserConfig { system.vmUserPrefix = "box-"; system.winVmUser = "box-ws"; });
           badWinSyntax    = builtins.tryEval (vmLib.validateUserConfig { system.winVmUser = "BAD USER"; });
+          badUidLow       = builtins.tryEval (vmLib.validateUserConfig { system.winVmUid = 959; });
+          badUidSandbox   = builtins.tryEval (vmLib.validateUserConfig { system.winVmUid = 10500; });
+          badUidApp       = builtins.tryEval (vmLib.validateUserConfig { system.winVmUid = 20050; });
+          badUidHigh      = builtins.tryEval (vmLib.validateUserConfig { system.winVmUid = 61000; });
+          badUidType      = builtins.tryEval (vmLib.validateUserConfig { system.winVmUid = "20999"; });
+          badPfxUpper     = builtins.tryEval (vmLib.validateUserConfig { system.vmUserPrefix = "BAD-"; });
+          badPfxEmpty     = builtins.tryEval (vmLib.validateUserConfig { system.vmUserPrefix = ""; });
+          badPfxTooLong   = builtins.tryEval (vmLib.validateUserConfig { system.vmUserPrefix = "this-prefix-is-way-too-long-"; });
+          badPfxCollideWs = builtins.tryEval (vmLib.validateUserConfig { system.devUser = "box-ws"; system.vmUserPrefix = "box-"; });
+          badPfxCollideU  = builtins.tryEval (vmLib.validateUserConfig { system.devUser = "box-10001"; system.vmUserPrefix = "box-"; });
+          engBadUidLow    = vmLib.validateStorageAndAuthConfig { winVmUid = 959; };
+          engBadPfxUpper  = vmLib.validateStorageAndAuthConfig { vmUserPrefix = "BAD-"; };
+          engBadWinCustom = vmLib.validateStorageAndAuthConfig { vmUserPrefix = "box-"; winVmUser = "box-10001"; };
+          engBadWinWs     = vmLib.validateStorageAndAuthConfig { vmUserPrefix = "box-"; winVmUser = "box-ws"; };
         in {
           allTwelveRustCratesPresent =
             builtins.pathExists ../rust/Cargo.toml
@@ -4623,11 +4685,15 @@ let
             && badExtraGroupProcAssert.assertion == false
             && badMembersProcAssert.assertion == false;
           customWinVmUserPropagatesAndValidates =
-            !(customWinHost.users.users ? kikko-win)
+            defaultWinHost.users.users.kikko-win.uid == 20999
+            && defaultWinHost.users.groups.kikko-win.gid == 20999
+            && !(customWinHost.users.users ? kikko-win)
             && (customWinHost.users.users ? win-sandbox)
             && customWinHost.users.users.win-sandbox.isSystemUser == true
+            && customWinHost.users.users.win-sandbox.uid == 21500
             && customWinHost.users.users.win-sandbox.group == "win-sandbox"
             && (customWinHost.users.groups ? win-sandbox)
+            && customWinHost.users.groups.win-sandbox.gid == 21500
             && customWinSvcCfg.User == "win-sandbox"
             && customWinSvcCfg.Group == "win-sandbox"
             && hasSubstr "win-sandbox" customWinCli.kikko.cli.kikkoWinVmCli.text
@@ -4635,20 +4701,57 @@ let
             && !badWinCollide.success
             && !badWinProc.success
             && !badWinVmUid.success
-            && !badWinSyntax.success;
+            && !badWinCustomPfx.success
+            && !badWinCustomWs.success
+            && !badWinSyntax.success
+            && !badUidLow.success
+            && !badUidSandbox.success
+            && !badUidApp.success
+            && !badUidHigh.success
+            && !badUidType.success
+            && builtins.any (e: hasSubstr "system.winVmUid" e) engBadUidLow
+            && builtins.any (e: hasSubstr "system.winVmUser" e) engBadWinCustom
+            && builtins.any (e: hasSubstr "system.winVmUser" e) engBadWinWs;
+          customVmUserPrefixPropagatesAndValidates =
+            firstBoxVm.vmUser == "box-${toString firstBoxVm.vmUid}"
+            && firstBoxAppVm.vmUser == "box-${toString firstBoxAppVm.vmUid}"
+            && firstBoxVm.profileKey == (builtins.head normalizedDefaultFleet).profileKey
+            && (builtins.head customWinHostFallback.kikko.host.normalizedVms).vmUser == firstBoxVm.vmUser
+            && (customWinHost.users.groups ? box-ws)
+            && !(customWinHost.users.groups ? kikko-vm-ws)
+            && (customWinHost.users.users ? ${firstBoxVm.vmUser})
+            && (customWinHost.users.users ? ${firstBoxAppVm.vmUser})
+            && builtins.elem "box-ws" customWinHost.users.users.${firstBoxVm.vmUser}.extraGroups
+            && builtins.any (r: hasSubstr "g:box-ws:x" r) customWinHost.systemd.tmpfiles.rules
+            && !(builtins.any (r: hasSubstr "g:kikko-vm-ws:x" r) customWinHost.systemd.tmpfiles.rules)
+            && hasSubstr "g:box-ws:x" customHostInit
+            && !(hasSubstr "g:kikko-vm-ws:x" customHostInit)
+            && hasSubstr "g:box-ws:x" customAppInit
+            && !(hasSubstr "g:kikko-vm-ws:x" customAppInit)
+            && customWinCli.systemd.services."ai-vm@${firstBoxVm.id}".serviceConfig.User == firstBoxVm.vmUser
+            && customWinMicrovm.systemd.services."kikko-app-vm@${firstBoxAppVm.appKey}".serviceConfig.User == firstBoxAppVm.vmUser
+            && hasSubstr "\"vmUser\":\"${firstBoxVm.vmUser}\"" customWinCli.environment.etc."kikko/vms/${firstBoxVm.id}.json".text
+            && hasSubstr "\"vmUser\":\"${firstBoxAppVm.vmUser}\"" customWinMicrovm.environment.etc."kikko/app-vms/${firstBoxAppVm.appKey}.json".text
+            && !badPfxUpper.success
+            && !badPfxEmpty.success
+            && !badPfxTooLong.success
+            && !badPfxCollideWs.success
+            && !badPfxCollideU.success
+            && builtins.any (e: hasSubstr "system.vmUserPrefix" e) engBadPfxUpper;
           rescriptFullyPurged =
             !(hasSubstr "\"rescript\"" editorsSrc)
             && !(builtins.elem "rescript" vmLib.allLanguageKeys)
             && !(builtins.elem "rescript" vmLib.allLspServerKeys);
         };
       expected = {
-        allTwelveRustCratesPresent            = true;
-        zeroExternalCratesIoDeps              = true;
-        obsoleteCAndEmbeddedJanetFilesRemoved = true;
-        ipcHelpersUsesPkgsStaticOfflineLocked = true;
-        devUserNeverInProcInvariantEnforced   = true;
-        customWinVmUserPropagatesAndValidates = true;
-        rescriptFullyPurged                   = true;
+        allTwelveRustCratesPresent               = true;
+        zeroExternalCratesIoDeps                 = true;
+        obsoleteCAndEmbeddedJanetFilesRemoved    = true;
+        ipcHelpersUsesPkgsStaticOfflineLocked    = true;
+        devUserNeverInProcInvariantEnforced      = true;
+        customWinVmUserPropagatesAndValidates    = true;
+        customVmUserPrefixPropagatesAndValidates = true;
+        rescriptFullyPurged                      = true;
       };
     };
   };

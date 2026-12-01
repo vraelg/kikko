@@ -39,6 +39,8 @@ let
   rawAppVms            = kikkoVars.appVms or {};
   enableWorkspaceQuota = storagePlan.enableWorkspaceQuota;
   isolateVmUids        = kikkoVars.isolateVmUids or false;
+  vmUserPrefix         = kikkoVars.vmUserPrefix or "kikko-vm-";
+  vmWsGroup            = if builtins.isString vmUserPrefix then "${vmUserPrefix}ws" else "kikko-vm-ws";
 
   /**
     Normalized list of compartmentalized GUI App VM specifications enriched with
@@ -56,6 +58,7 @@ let
       appVmsInput = rawAppVms;
       baseVmDict  = kikkoVars.defaultVm or vmLib.defaultVmDict;
       inherit (kikkoVars) rootfs;
+      inherit vmUserPrefix;
     });
 
   vmRuntimeHelpers = import ../../lib/vm-runtime-helpers.nix { inherit lib; };
@@ -249,10 +252,10 @@ in
           set -euo pipefail
           ${lib.optionalString isolateVmUids ''
             if [ -d "/home/${devUser}" ] && [ ! -L "/home/${devUser}" ]; then
-              setfacl -m g:kikko-vm-ws:x "/home/${devUser}" || true
+              setfacl -m g:${vmWsGroup}:x "/home/${devUser}" || true
             fi
             if [ -d "${devWorkspacesDir}" ] && [ ! -L "${devWorkspacesDir}" ]; then
-              setfacl -m g:kikko-vm-ws:x "${devWorkspacesDir}" || true
+              setfacl -m g:${vmWsGroup}:x "${devWorkspacesDir}" || true
             fi
           ''}
           ${lib.optionalString (enableWorkspaceQuota && storagePlan.filesystem == "ext4") ''

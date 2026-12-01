@@ -265,14 +265,16 @@
             }
           );
 
-          adminUser = mergedUserConfig.adminUser or "admin";
-          devUser   = mergedUserConfig.devUser   or "dev";
-          sftpUser  = mergedUserConfig.sftpUser  or "sftp";
-          grubUser  = mergedUserConfig.grubUser  or "grub";
-          winVmUser = mergedUserConfig.winVmUser or "kikko-win";
+          adminUser    = mergedUserConfig.adminUser    or "admin";
+          devUser      = mergedUserConfig.devUser      or "dev";
+          sftpUser     = mergedUserConfig.sftpUser     or "sftp";
+          grubUser     = mergedUserConfig.grubUser     or "grub";
+          winVmUser    = mergedUserConfig.winVmUser    or "kikko-win";
+          winVmUid     = mergedUserConfig.winVmUid     or 20999;
+          vmUserPrefix = mergedUserConfig.vmUserPrefix or "kikko-vm-";
 
           baseDefaults = {
-            inherit adminUser devUser sftpUser grubUser winVmUser vmLib guests;
+            inherit adminUser devUser sftpUser grubUser winVmUser winVmUid vmUserPrefix vmLib guests;
             targetDisk            = "/dev/nvme0n1";
             espPartitionSize      = "550M";
             bootPartitionSize     = "2G";
@@ -488,7 +490,7 @@
             defaultGitPager        = rawKikkoVars.gitPager;
             fallbackStockKernels   = fbStockKernels;
             fallbackBinaryFriendly = fbBinaryFriendly;
-            inherit (rawKikkoVars) rootfs;
+            inherit (rawKikkoVars) rootfs vmUserPrefix;
           };
           normalizedAppVms = vmLib.normalizeAppVms {
             appVmsInput            = rawKikkoVars.appVms or {};
@@ -497,7 +499,7 @@
             defaultGitPager        = rawKikkoVars.gitPager;
             fallbackStockKernels   = fbStockKernels;
             fallbackBinaryFriendly = fbBinaryFriendly;
-            inherit (rawKikkoVars) rootfs;
+            inherit (rawKikkoVars) rootfs vmUserPrefix;
           };
           vmIds     = map (v: v.id) normalizedVms;
         in
@@ -535,7 +537,7 @@
               inherit (wsKikkoVars)
                 hostName cpuVendor machineId grubUser grubPasswordHash
                 adminUser adminPasswordHash devUser devPasswordHash
-                sftpUser sftpPasswordHash winVmUser rootPasswordHash sshAuthorizedKeys
+                sftpUser sftpPasswordHash winVmUser winVmUid vmUserPrefix rootPasswordHash sshAuthorizedKeys
                 timeZone locale gitPager consoleKeyMap
                 xkbLayout xkbVariant xkbOptions inetInterface enableWifi
                 airgap allowPrebuiltBinaries sshPort sshAutoStart sshPasswordAuth

@@ -178,6 +178,9 @@ let
     `rootfs`
     : Optional `kikkoVars.rootfs` routing configuration used when computing `profileKey`.
 
+    `vmUserPrefix`
+    : POSIX username prefix for isolated per-VM hypervisor accounts (`<vmUserPrefix><vmUid>`, default `"kikko-vm-"`).
+
     # Examples
 
     ```nix
@@ -193,9 +196,10 @@ let
     , defaultGitPager ? "delta"
     , fallbackStockKernels ? false
     , fallbackBinaryFriendly ? false
+    , vmUserPrefix ? "kikko-vm-"
     }:
     engine.normalizeFleet {
-      inherit vmsInput baseVmDict rootfs allowEmpty defaultSerialConsole defaultGitPager fallbackStockKernels fallbackBinaryFriendly;
+      inherit vmsInput baseVmDict rootfs allowEmpty defaultSerialConsole defaultGitPager fallbackStockKernels fallbackBinaryFriendly vmUserPrefix;
       presets = presetSet;
       roles   = roleSet;
     };
@@ -219,6 +223,9 @@ let
 
     `rootfs`
     : Optional `kikkoVars.rootfs` routing configuration used when computing `profileKey`.
+
+    `vmUserPrefix`
+    : POSIX username prefix for isolated per-VM hypervisor accounts (`<vmUserPrefix><vmUid>`, default `"kikko-vm-"`).
   */
   normalizeAppVms =
     { appVmsInput
@@ -228,9 +235,10 @@ let
     , defaultGitPager ? "delta"
     , fallbackStockKernels ? false
     , fallbackBinaryFriendly ? false
+    , vmUserPrefix ? "kikko-vm-"
     }:
     engine.normalizeAppVms {
-      inherit appVmsInput baseVmDict rootfs defaultSerialConsole defaultGitPager fallbackStockKernels fallbackBinaryFriendly;
+      inherit appVmsInput baseVmDict rootfs defaultSerialConsole defaultGitPager fallbackStockKernels fallbackBinaryFriendly vmUserPrefix;
       presets = presetSet;
       roles   = roleSet;
     };
