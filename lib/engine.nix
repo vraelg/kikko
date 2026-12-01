@@ -983,11 +983,13 @@ let
           [];
 
       allowedBootstrapKeys = [
+        "mode" "phase"
         "maxRetries" "retryInitialDelaySec" "retryMaxDelaySec" "netProbeTimeoutSec"
         "netProbeUrl" "fileTransferRetries" "stalledDownloadTimeout" "connectTimeout"
         "flakyNet" "extraSubstituters" "extraTrustedPublicKeys"
         "ignoreUpstreamSubstituters" "persistSubstitutersToHost" "allowUnsignedSubstituters"
-        "augment" "disableWifiPowerSave" "pauseOnExhaustion" "bakeIsoWorkstationStore"
+        "augment" "disableWifiPowerSave" "pauseOnExhaustion"
+        "bakeIsoWorkstationStore" "bakeIsoPhase1Store"
         "fallbackStockKernels" "fallbackBinaryFriendly"
       ];
       allowedPamKeys    = builtins.attrNames defaultPamDict;
@@ -1019,12 +1021,15 @@ let
         ++ [ "avoidDoublePassword" "luksBootType" "luksRootSectorSize" "luksRootPayloadOffset" ];
 
       bootCfg          = if builtins.isAttrs (cfg.bootstrap or null) then cfg.bootstrap else {};
+      bootMode         = bootCfg.mode or "two-phase";
+      bootPhase        = bootCfg.phase or "full";
       extraSubs        = bootCfg.extraSubstituters or [];
       extraKeys        = bootCfg.extraTrustedPublicKeys or [];
       ignoreUpstream   = bootCfg.ignoreUpstreamSubstituters or false;
       persistSubs      = bootCfg.persistSubstitutersToHost or true;
       allowUnsigned    = bootCfg.allowUnsignedSubstituters or false;
       augmentMode      = bootCfg.augment or false;
+      bakeIsoPhase1    = bootCfg.bakeIsoPhase1Store or false;
       fbStockKernels   = bootCfg.fallbackStockKernels or false;
       fbBinaryFriendly = bootCfg.fallbackBinaryFriendly or false;
       hasHttpSub       = builtins.isList extraSubs && builtins.any (u: builtins.isString u && (lib.hasPrefix "http://" u || lib.hasPrefix "https://" u)) extraSubs;
@@ -1136,8 +1141,12 @@ let
       "pam.passwordRounds (${toString pamRounds}) must be null, 1..11 for \"yescrypt\" cost factor, or 5000..10000000 for \"sha512\"."
     ++ lib.optional (!(builtins.isInt pamMaxDays) || !(builtins.isInt pamMinDays) || !(builtins.isInt pamWarnAge) || pamMinDays < 0 || pamMaxDays < pamMinDays || pamWarnAge < 0)
       "pam.{passwordMaxDays,passwordMinDays,passwordWarnAge} must be non-negative integers with passwordMaxDays >= passwordMinDays."
-    ++ lib.optional (!(builtins.isBool ignoreUpstream) || !(builtins.isBool persistSubs) || !(builtins.isBool allowUnsigned) || !(builtins.isBool augmentMode) || !(builtins.isBool fbStockKernels) || !(builtins.isBool fbBinaryFriendly))
-      "bootstrap.{ignoreUpstreamSubstituters,persistSubstitutersToHost,allowUnsignedSubstituters,augment,fallbackStockKernels,fallbackBinaryFriendly} must be booleans."
+    ++ lib.optional (!(builtins.elem bootMode [ "two-phase" "single-phase" ]))
+      "bootstrap.mode ('${toString bootMode}') must be \"two-phase\" or \"single-phase\"."
+    ++ lib.optional (!(builtins.elem bootPhase [ "full" "phase1" "stage2a-host" "stage2b-host-full" ]))
+      "bootstrap.phase ('${toString bootPhase}') must be \"full\", \"phase1\", \"stage2a-host\", or \"stage2b-host-full\"."
+    ++ lib.optional (!(builtins.isBool ignoreUpstream) || !(builtins.isBool persistSubs) || !(builtins.isBool allowUnsigned) || !(builtins.isBool augmentMode) || !(builtins.isBool bakeIsoPhase1) || !(builtins.isBool fbStockKernels) || !(builtins.isBool fbBinaryFriendly))
+      "bootstrap.{ignoreUpstreamSubstituters,persistSubstitutersToHost,allowUnsignedSubstituters,augment,bakeIsoPhase1Store,fallbackStockKernels,fallbackBinaryFriendly} must be booleans."
     ++ lib.optional (!(builtins.isList extraSubs) || !(builtins.all (u: builtins.isString u && u != "") extraSubs))
       "bootstrap.extraSubstituters must be a list of non-empty substituter URI strings."
     ++ lib.optional (!(builtins.isList extraKeys) || !(builtins.all (k: builtins.isString k && k != "") extraKeys))
@@ -3526,6 +3535,161 @@ in
     ```
   */
   times     = n: vmSpec: if vmSpec ? __functor then vmSpec n else (mkVm { base = defaultVmDict; delta = vmSpec; }) n;
+
+  /**
+    Mechanically projects a user workstation configuration (`kikko.nix` + overrides)
+    onto a specific multi-phase bootstrap stage while preserving the exact final
+    `storage`, `system`, `pam`, `serialConsole`, and `bootstrap` substituter/retry
+    settings bit-for-bit:
+
+    - `"phase1"`: Expedited, 100% `cache.nixos.org`-backed minimal encrypted base
+      (stock `"6.18"` LTS + out-of-tree `bcachefs`/`zfs_2_4`, `host.minimal = true`,
+      `gpu.driver = "none"`, `prime.enable = false`, `rootfs.enable = false`,
+      zero Guest/App VMs) to exit LiveUSB volatility in minutes.
+    - `"stage2a-host"`: Full Host desktop/GPU/themes/docs on stock `"6.18"` LTS with
+      zero Guest/App VMs (decoupled from custom kernel compilation and Guest VM builds).
+    - `"stage2b-host-full"`: Full Host desktop with user's custom hardened Host kernel
+      and Host `packagePatches`, still decoupled from Guest/App VMs.
+    - `"full"`: Complete workstation including all configured Sandbox and App VMs.
+
+    # Type
+
+    ```nix
+    projectBootstrapPhase :: { phase :: String, userConfig :: AttrSet } -> AttrSet
+    ```
+
+    # Inputs
+
+    `args`
+    : Attribute set containing `phase` (`"phase1" | "stage2a-host" | "stage2b-host-full" | "full"`)
+      and `userConfig` (merged workstation configuration).
+  */
+  projectBootstrapPhase = { phase ? "full", userConfig ? {} }:
+    let
+      rawHost  = if builtins.isAttrs (userConfig.host or null) then userConfig.host else {};
+      rawGpu   = if builtins.isAttrs (rawHost.gpu or null) then rawHost.gpu else {};
+      rawPrime = if builtins.isAttrs (rawGpu.prime or null) then rawGpu.prime else {};
+      rawBoot  = if builtins.isAttrs (userConfig.bootstrap or null) then userConfig.bootstrap else {};
+      rawRfs   = if builtins.isAttrs (userConfig.rootfs or null) then userConfig.rootfs else {};
+      stripVms = cfg:
+        (removeAttrs cfg [ "sandboxes" ])
+        // {
+          vms    = {};
+          appVms = {};
+        }
+        // lib.optionalAttrs (builtins.isAttrs (cfg.fleet or null)) {
+          fleet = (removeAttrs cfg.fleet [ "vms" "appVms" ]) // { vms = {}; appVms = {}; };
+        };
+    in
+    if phase == "phase1" then
+      (stripVms userConfig) // {
+        host = rawHost // {
+          minimal        = true;
+          kernel         = "6.18";
+          kernelPatches  = [];
+          windowsKvm     = false;
+          packagePatches = {};
+          extraPackages  = [];
+          provision      = [];
+          bootScript     = "";
+          userInitScript = "";
+          gpu = rawGpu // {
+            driver = "none";
+            prime  = rawPrime // { enable = false; };
+          };
+        };
+        rootfs = rawRfs // { enable = false; };
+        bootstrap = rawBoot // {
+          fallbackStockKernels   = true;
+          fallbackBinaryFriendly = true;
+          phase                  = "phase1";
+        };
+      }
+    else if phase == "stage2a-host" then
+      (stripVms userConfig) // {
+        host = rawHost // {
+          kernel         = "6.18";
+          kernelPatches  = [];
+          windowsKvm     = false;
+          packagePatches = {};
+        };
+        bootstrap = rawBoot // {
+          fallbackStockKernels = true;
+          phase                = "stage2a-host";
+        };
+      }
+    else if phase == "stage2b-host-full" then
+      (stripVms userConfig) // {
+        host = rawHost // {
+          windowsKvm = false;
+        };
+        bootstrap = rawBoot // {
+          phase = "stage2b-host-full";
+        };
+      }
+    else if phase == "full" then
+      userConfig // {
+        bootstrap = rawBoot // {
+          phase = "full";
+        };
+      }
+    else
+      throw "vmLib.projectBootstrapPhase: Unknown phase '${toString phase}' (expected \"phase1\", \"stage2a-host\", \"stage2b-host-full\", or \"full\").";
+
+  /**
+    Tier-1 Golden Host storage & boot topologies recommended for primary bare-metal
+    deployments and prioritized in Kikko's automated evaluation and boot matrices.
+
+    # Type
+
+    ```nix
+    goldenHostTopologies :: AttrSet
+    ```
+  */
+  goldenHostTopologies = {
+    bcachefs-luks2-grub = {
+      tier        = "tier1";
+      description = "Default 4K LUKS2 bcachefs root + encrypted GRUB LUKS1 /boot (two-prompts, CoW VM snapshots)";
+      storage = {
+        filesystem      = "bcachefs";
+        encryption.mode = "luks";
+        boot            = { loader = "grub"; layout = "split"; encryption = "grub-luks1"; };
+        unlock.policy   = "two-prompts";
+      };
+    };
+    bcachefs-luks2-limine = {
+      tier        = "tier1";
+      description = "4K LUKS2 bcachefs root + Limine Secure Boot FAT32 /boot ESP (single-prompt or TPM2+PIN)";
+      storage = {
+        filesystem      = "bcachefs";
+        encryption.mode = "luks";
+        boot            = { loader = "limine"; layout = "split"; encryption = "none"; limine.secureBoot = true; };
+        unlock.policy   = "single-prompt";
+      };
+    };
+    xfs-thinlvm-cryptenroll = {
+      tier        = "tier1";
+      description = "4K LUKS2 XFS + dm-thin LVM Softpanorama volumes + Limine + TPM2+PIN cryptenroll";
+      storage = {
+        filesystem      = "xfs";
+        lvm             = { enable = true; vgName = "vg0"; thinPool = true; };
+        encryption.mode = "luks";
+        boot            = { loader = "limine"; layout = "split"; encryption = "none"; };
+        unlock          = { policy = "cryptenroll"; cryptenroll = { method = "tpm2+pin"; tpm2Pcrs = "0+7"; }; };
+      };
+    };
+    zfs-native-limine = {
+      tier        = "tier1";
+      description = "OpenZFS 2.4 native AES-256-GCM encryption + Limine split /boot (out-of-tree zfs_2_4)";
+      storage = {
+        filesystem      = "zfs";
+        encryption.mode = "native";
+        boot            = { loader = "limine"; layout = "split"; encryption = "none"; };
+        unlock.policy   = "single-prompt";
+        zfs             = { poolName = "rpool"; ashift = 12; };
+      };
+    };
+  };
 
   /**
     Short alias for `vmLib.replicate`.

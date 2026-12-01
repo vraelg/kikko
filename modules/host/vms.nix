@@ -34,6 +34,7 @@
 , vmCgroupTasksMax
 , vmSliceMemoryHigh
 , vmSliceMemoryMax
+, isPhase1 ? false
 }:
 
 let
@@ -175,11 +176,15 @@ let
         set -euo pipefail
 
         if [ ! -d "/.snapshots" ]; then
-          ${if storagePlan.filesystem == "bcachefs" then ''
-            ${pkgs.kikko-ipc-helpers}/bin/kikko-sys-cli --multicall=kikko-ctl subvol create --fallback-mkdir "/.snapshots"
-          '' else ''
-            mkdir -p "/.snapshots"
-          ''}
+          ${if storagePlan.filesystem == "bcachefs" then
+              if isPhase1 then ''
+                bcachefs subvolume create "/.snapshots" 2>/dev/null || mkdir -p "/.snapshots"
+              '' else ''
+                ${pkgs.kikko-ipc-helpers}/bin/kikko-sys-cli --multicall=kikko-ctl subvol create --fallback-mkdir "/.snapshots"
+              ''
+            else ''
+              mkdir -p "/.snapshots"
+            ''}
         fi
         chown root:root "/.snapshots"
         chmod 0700 "/.snapshots"
@@ -277,7 +282,7 @@ let
         "${syncAndMirrorBootMetaScript}" || true
       '';
     };
-
+  } // lib.optionalAttrs (!isPhase1) {
     "ai-vm@" = {
       description = "Hardened Rootless 9P NixOS Sandbox VM Instance (%i)";
       after = [ "network.target" "kikko-storage-init.service" ];
@@ -351,6 +356,7 @@ let
         ];
       };
     };
+  } // {
 
     kikko-host-boot-hook = lib.mkIf ((hostConfig.bootScript or "") != "") {
       description = "Kikko Host Root Boot Provisioning Hook";

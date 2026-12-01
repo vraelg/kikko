@@ -266,6 +266,8 @@
             avoidDoublePassword   = false;
             tmpNoexec             = true;
             bootstrap = {
+              mode                    = "two-phase";
+              phase                   = "full";
               maxRetries              = 8;
               retryInitialDelaySec    = 3;
               retryMaxDelaySec        = 60;
@@ -283,6 +285,7 @@
               augment                    = false;
               disableWifiPowerSave       = true;
               pauseOnExhaustion          = true;
+              bakeIsoPhase1Store         = false;
               bakeIsoWorkstationStore    = false;
               fallbackStockKernels       = false;
               fallbackBinaryFriendly     = false;
@@ -459,7 +462,9 @@
           normalizedVms = vmLib.normalizeFleet {
             vmsInput               = rawKikkoVars.vms;
             baseVmDict             = rawKikkoVars.defaultVm;
-            allowEmpty             = rawKikkoVars.host.minimal or false;
+            allowEmpty             =
+              (rawKikkoVars.host.minimal or false)
+              || (builtins.elem (effectiveBootstrap.phase or "full") [ "phase1" "stage2a-host" "stage2b-host-full" ]);
             defaultSerialConsole   = rawKikkoVars.serialConsole.guests;
             defaultGitPager        = rawKikkoVars.gitPager;
             fallbackStockKernels   = fbStockKernels;
@@ -507,12 +512,10 @@
 
       kikkoVars = mkKikkoVars baseEffectiveUserConfig;
 
-      mkWorkstation = extraVars:
+      mkWorkstationFromRaw = rawCfg:
         let
-          wsKikkoVars =
-            if extraVars == {} then kikkoVars
-            else mkKikkoVars (mergeUserConfig baseEffectiveUserConfig extraVars);
-          wsOverlay = mkKikkoOverlay (wsKikkoVars.allowPrebuiltBinaries or true);
+          wsKikkoVars = mkKikkoVars rawCfg;
+          wsOverlay   = mkKikkoOverlay (wsKikkoVars.allowPrebuiltBinaries or true);
         in
         nixpkgs.lib.nixosSystem {
           system = "x86_64-linux";
@@ -529,6 +532,25 @@
             ./configuration.nix
           ];
         };
+
+      mkWorkstation = extraVars:
+        if extraVars == {} then mkWorkstationFromRaw baseEffectiveUserConfig
+        else mkWorkstationFromRaw (mergeUserConfig baseEffectiveUserConfig extraVars);
+
+      mkWorkstationForPhase = phase: extraVars:
+        let
+          merged =
+            if extraVars == {} then baseEffectiveUserConfig
+            else mergeUserConfig baseEffectiveUserConfig extraVars;
+        in
+        mkWorkstationFromRaw (vmLib.projectBootstrapPhase {
+          inherit phase;
+          userConfig = merged;
+        });
+
+      mkPhase1Workstation   = mkWorkstationForPhase "phase1";
+      mkHostWorkstation     = mkWorkstationForPhase "stage2a-host";
+      mkHostFullWorkstation = mkWorkstationForPhase "stage2b-host-full";
 
       diskoPkg = disko.packages.x86_64-linux.disko;
 
@@ -602,8 +624,15 @@
           exec ${p.janet}/bin/janet ${./resources/bin/kikko-sync-bundle.janet} "$@"
         '';
 
+      mkKikkoHydratePkg = p:
+        p.writeShellScriptBin "kikko-hydrate" ''
+          export PATH="${lib.makeBinPath [ p.coreutils p.curl p.git p.jq ]}:$PATH"
+          exec ${p.janet}/bin/janet ${./resources/bin/kikko-hydrate.janet} "$@"
+        '';
+
       kikkoKernelPkgX86     = mkKikkoKernelPkg pkgs;
       kikkoSyncBundlePkgX86 = mkKikkoSyncBundlePkg pkgs;
+      kikkoHydratePkgX86    = mkKikkoHydratePkg pkgs;
 
       # Lazy top-level `packages.x86_64-linux.kernel-*` & `kernel-*-bundle` matrix outputs
       # sharing exact `flake.lock` nixpkgs hashes with `nixosConfigurations.workstation`.
@@ -662,26 +691,43 @@
         export KIKKO_DEFAULT_IGNORE_UPSTREAM_CACHES="${if (kikkoVars.bootstrap.ignoreUpstreamSubstituters or false) then "1" else "0"}"
         export KIKKO_DEFAULT_ALLOW_UNSIGNED_CACHE="${if (kikkoVars.bootstrap.allowUnsignedSubstituters or false) then "1" else "0"}"
         export KIKKO_DEFAULT_AUGMENT="${if (kikkoVars.bootstrap.augment or false) then "1" else "0"}"
+        export KIKKO_DEFAULT_BOOTSTRAP_MODE=${lib.escapeShellArg (kikkoVars.bootstrap.mode or "two-phase")}
         exec ${pkgs.bash}/bin/bash ${./resources/bin/kikko-install.sh} "$@"
       '';
 
+      checkGrubHash =
+        if (kikkoVars.grubPasswordHash or "") != "" then kikkoVars.grubPasswordHash
+        else "grub.pbkdf2.sha512.10000.00.00";
+
       checkWorkstation = mkWorkstation {
-        grubPasswordHash =
-          if (kikkoVars.grubPasswordHash or "") != "" then kikkoVars.grubPasswordHash
-          else "grub.pbkdf2.sha512.10000.00.00";
+        grubPasswordHash = checkGrubHash;
       };
 
-      mkInstallIso = { bakeWorkstationStore ? false }:
+      checkPhase1Workstation = mkPhase1Workstation {
+        grubPasswordHash = checkGrubHash;
+      };
+
+      mkInstallIso = { bakeMode ? "none", bakeWorkstationStore ? false }:
+        let
+          resolvedBakeMode =
+            if bakeMode != "none" then bakeMode
+            else if bakeWorkstationStore then "full"
+            else "none";
+        in
         (nixpkgs.lib.nixosSystem {
           system = "x86_64-linux";
           specialArgs = {
             inherit kikkoVars;
             kikkoIsoArgs = {
               repoSrc = self;
-              inherit diskoPkg kikkoInstaller flakeInputStorePaths bakeWorkstationStore;
-              kikkoKernelPkg     = kikkoKernelPkgX86;
-              kikkoSyncBundlePkg = kikkoSyncBundlePkgX86;
-              workstationSystem = checkWorkstation;
+              inherit diskoPkg kikkoInstaller flakeInputStorePaths;
+              bakeMode             = resolvedBakeMode;
+              bakeWorkstationStore = resolvedBakeMode == "full";
+              kikkoKernelPkg       = kikkoKernelPkgX86;
+              kikkoSyncBundlePkg   = kikkoSyncBundlePkgX86;
+              kikkoHydratePkg      = kikkoHydratePkgX86;
+              workstationSystem    = checkWorkstation;
+              phase1System         = checkPhase1Workstation;
             };
           };
           modules = [
@@ -792,6 +838,7 @@
           devPkgs = nixpkgs.legacyPackages.${devSystem};
           kikkoKernelPkg     = mkKikkoKernelPkg devPkgs;
           kikkoSyncBundlePkg = mkKikkoSyncBundlePkg devPkgs;
+          kikkoHydratePkg    = mkKikkoHydratePkg devPkgs;
 
           # Core static/eval/C-IPC verification tools safe to install into
           # `~/.nix-profile` (avoids shadowing host desktop `bash`, `coreutils`,
@@ -806,6 +853,7 @@
             devPkgs.jq         # JSON inspection (`tests/eval.nix`, `tests/flake-matrix.nix`, manifests)
             kikkoKernelPkg     # Custom kernel advisor, Kconfig differ & binary-cache matrix publisher
             kikkoSyncBundlePkg # Air-gapped sneakernet USB update bundle CLI
+            kikkoHydratePkg    # Phase-2 post-install NVMe hydration & decoupled VM materializer CLI
           ];
 
           # Local `x86_64` VM bootstrap & storage/UEFI/TPM2 testing stack
@@ -863,7 +911,7 @@
           };
         in
         {
-          inherit verifyToolsPkg devToolsPkg verifyShell devShell kikkoKernelPkg kikkoSyncBundlePkg;
+          inherit verifyToolsPkg devToolsPkg verifyShell devShell kikkoKernelPkg kikkoSyncBundlePkg kikkoHydratePkg;
         };
 
       devToolingBySystem = lib.genAttrs devSystems mkDevTooling;
@@ -872,12 +920,16 @@
       /**
         Exported Kikko Guest VM combinator library, mixins, templates, `./guests` catalog (`import ./lib`), and workstation NixOS builder.
       */
-      lib.vms                  = vmLib;
-      lib.storage              = vmLib.storage;
-      lib.kernels              = vmLib.kernels;
-      lib.hostPresets          = vmLib.hostPresets;
-      lib.kernelRecommendation = vmLib.kernels.recommendForConfig kikkoVars;
-      lib.mkWorkstation        = mkWorkstation;
+      lib.vms                   = vmLib;
+      lib.storage               = vmLib.storage;
+      lib.kernels               = vmLib.kernels;
+      lib.hostPresets           = vmLib.hostPresets;
+      lib.goldenHostTopologies  = vmLib.goldenHostTopologies;
+      lib.kernelRecommendation  = vmLib.kernels.recommendForConfig kikkoVars;
+      lib.mkWorkstation         = mkWorkstation;
+      lib.mkPhase1Workstation   = mkPhase1Workstation;
+      lib.mkHostWorkstation     = mkHostWorkstation;
+      lib.mkHostFullWorkstation = mkHostFullWorkstation;
 
       overlays = {
         default    = kikkoPackagesOverlay;
@@ -892,8 +944,16 @@
             disko               = diskoPkg;
             kikko-kernel        = kikkoKernelPkgX86;
             kikko-sync-bundle   = kikkoSyncBundlePkgX86;
-            install-iso         = mkInstallIso { bakeWorkstationStore = kikkoVars.bootstrap.bakeIsoWorkstationStore or false; };
-            install-iso-offline = mkInstallIso { bakeWorkstationStore = true; };
+            kikko-hydrate       = kikkoHydratePkgX86;
+            kikko-ipc-helpers   = pkgs.kikko-ipc-helpers;
+            install-iso         = mkInstallIso {
+              bakeMode =
+                if (kikkoVars.bootstrap.bakeIsoWorkstationStore or false) then "full"
+                else if (kikkoVars.bootstrap.bakeIsoPhase1Store or false) then "phase1"
+                else "none";
+            };
+            install-iso-phase1  = mkInstallIso { bakeMode = "phase1"; };
+            install-iso-offline = mkInstallIso { bakeMode = "full"; };
             dev-tools           = devToolingBySystem.x86_64-linux.devToolsPkg;
             verify-tools        = devToolingBySystem.x86_64-linux.verifyToolsPkg;
           }
@@ -906,6 +966,7 @@
           verify-tools        = devToolingBySystem.aarch64-linux.verifyToolsPkg;
           kikko-kernel        = devToolingBySystem.aarch64-linux.kikkoKernelPkg;
           kikko-sync-bundle   = devToolingBySystem.aarch64-linux.kikkoSyncBundlePkg;
+          kikko-hydrate       = devToolingBySystem.aarch64-linux.kikkoHydratePkg;
         };
       };
 
@@ -941,6 +1002,10 @@
             type = "app";
             program = "${kikkoSyncBundlePkgX86}/bin/kikko-sync-bundle";
           };
+          kikko-hydrate = {
+            type = "app";
+            program = "${kikkoHydratePkgX86}/bin/kikko-hydrate";
+          };
         };
         aarch64-linux = {
           kikko-kernel = {
@@ -951,9 +1016,18 @@
             type = "app";
             program = "${devToolingBySystem.aarch64-linux.kikkoSyncBundlePkg}/bin/kikko-sync-bundle";
           };
+          kikko-hydrate = {
+            type = "app";
+            program = "${devToolingBySystem.aarch64-linux.kikkoHydratePkg}/bin/kikko-hydrate";
+          };
         };
       };
 
-      nixosConfigurations.workstation = mkWorkstation {};
+      nixosConfigurations = {
+        workstation           = mkWorkstationForPhase "full" {};
+        workstation-phase1    = mkPhase1Workstation {};
+        workstation-host      = mkHostWorkstation {};
+        workstation-host-full = mkHostFullWorkstation {};
+      };
     };
 }

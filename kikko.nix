@@ -187,8 +187,10 @@ in
     };
   };
 
-  # 1b. LiveUSB Bootstrap, Network-Outage Resilience & Custom LiveISO (`nix run .#install` / `nix build .#install-iso`)
+  # 1b. LiveUSB Bootstrap, Multi-Phase Hydration, Network Resilience & Custom LiveISO
+  #     (`nix run .#install` -> Phase 1 minimal encrypted base; `sudo kikko-hydrate` -> Phase 2 Desktop/Kernels/VMs)
   bootstrap = {
+    mode                    = "two-phase"; # "two-phase" (default: Phase 1 installs minimal stock-6.18 base onto encrypted disk fast, then `sudo kikko-hydrate` installs Desktop/Kernels/VMs on NVMe) | "single-phase" (install full workstation in one LiveUSB pass)
     maxRetries              = 8;     # Outer supervisor retries per network step (integer >= 0, or "infinite")
     retryInitialDelaySec    = 3;     # Initial exponential-backoff delay in seconds
     retryMaxDelaySec        = 60;    # Maximum backoff cap in seconds
@@ -206,8 +208,9 @@ in
     augment                    = false; # Voidvault `--augment`: drop into root `nixos-enter --root /mnt` shell before completing install
     disableWifiPowerSave       = true;  # Run `iw dev <iface> set power_save off` during install to prevent TLS drops
     pauseOnExhaustion          = true;  # Interactive `[r]etry / [f]laky-net / [o]ffline / [s]hell / [a]bort` on TTY
-    bakeIsoWorkstationStore    = false; # Embed full workstation `/nix/store` closure in `nix build .#install-iso`
-    fallbackStockKernels       = false; # Temporary fast-bootstrap override: substitute stock `"6.18"` LTS kernels from `cache.nixos.org` (auto-toggled via `kikko-bootstrap.json` on Option [2])
+    bakeIsoPhase1Store         = false; # Embed compact Phase-1 base closure (~1 GiB) into `nix build .#install-iso` for 100% offline Phase-1 install (also built directly via `nix build .#install-iso-phase1`)
+    bakeIsoWorkstationStore    = false; # Embed full Host + Guest VM `/nix/store` closure in `nix build .#install-iso` (also built via `nix build .#install-iso-offline`)
+    fallbackStockKernels       = false; # Temporary fast-bootstrap override: substitute stock `"6.18"` LTS kernels (with out-of-tree `bcachefs` / `zfs_2_4` from `cache.nixos.org`)
     fallbackBinaryFriendly     = false; # Temporary fast-bootstrap override: skip uncached heavy source builds (`helix-steel`, `herdr`, `carp`/`jank`/`jolt`, source-only overlays, patches) during LiveUSB bootstrap
   };
 

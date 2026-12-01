@@ -32,6 +32,9 @@ ALLOW_UNSIGNED_CACHE="${KIKKO_DEFAULT_ALLOW_UNSIGNED_CACHE:-0}"
 AUGMENT_MODE="${KIKKO_DEFAULT_AUGMENT:-0}"
 PORTABLE_MODE="${KIKKO_DEFAULT_PORTABLE:-0}"
 PORTABLE_OVERRIDDEN=0
+BOOTSTRAP_MODE="${KIKKO_DEFAULT_BOOTSTRAP_MODE:-two-phase}"
+BOOTSTRAP_MODE_OVERRIDDEN=0
+INSTALL_TARGET_ATTR="workstation-phase1"
 ON_UNCACHED_BUILD="${KIKKO_ON_UNCACHED_BUILD:-prompt}"
 APPLIED_FALLBACK_STOCK_KERNELS=0
 APPLIED_FALLBACK_BINARY_FRIENDLY=0
@@ -151,6 +154,36 @@ while [ "$#" -gt 0 ]; do
       PORTABLE_OVERRIDDEN=1
       shift
       ;;
+    --bootstrap-mode|--bootstrap-mode=*)
+      if [[ "$1" == *=* ]]; then
+        bs_mode="${1#*=}"
+        shift
+      else
+        require_arg "$1" "${2:-}"
+        bs_mode="$2"
+        shift 2
+      fi
+      case "$bs_mode" in
+        two-phase|single-phase)
+          BOOTSTRAP_MODE="$bs_mode"
+          BOOTSTRAP_MODE_OVERRIDDEN=1
+          ;;
+        *)
+          echo "ERROR: --bootstrap-mode expects 'two-phase' or 'single-phase', got '$bs_mode'." >&2
+          exit 1
+          ;;
+      esac
+      ;;
+    --phase1|--two-phase)
+      BOOTSTRAP_MODE="two-phase"
+      BOOTSTRAP_MODE_OVERRIDDEN=1
+      shift
+      ;;
+    --single-phase|--full)
+      BOOTSTRAP_MODE="single-phase"
+      BOOTSTRAP_MODE_OVERRIDDEN=1
+      shift
+      ;;
     --on-uncached-build|--on-uncached-build=*)
       if [[ "$1" == *=* ]]; then
         uncached_mode="${1#*=}"
@@ -210,6 +243,12 @@ Options:
   --allow-unsigned-cache       Allow unsigned HTTP LAN substituters (sets require-sigs = false)
   --augment                    Drop into interactive root chroot (`nixos-enter --root /mnt`) before finishing
   --portable                   Portable removable-media install (universal x86_64 initrd, Intel+AMD microcode, skip host probe & Wi-Fi copy)
+  --bootstrap-mode <mode>      Installation strategy:
+                                 two-phase    (default: Phase 1 installs minimal stock-6.18 base onto encrypted NVMe fast,
+                                               then `sudo kikko-hydrate` installs Desktop, Custom Kernels & Guest VMs on-disk)
+                                 single-phase (install full Host + Guest VM workstation in one LiveUSB pass)
+  --phase1, --two-phase        Alias for --bootstrap-mode two-phase (default)
+  --single-phase, --full       Alias for --bootstrap-mode single-phase
   --on-uncached-build <mode>   Policy when custom kernels or heavy source-built software are missing from caches:
                                  prompt   (default on TTY: ask [1] Abort / [2] Fast cache fallback / [3] Compile locally)
                                  abort    (fail closed before touching disk and print exact pre-build commands)
@@ -222,7 +261,7 @@ Options:
   --no-pause                   Exit on retry exhaustion instead of prompting interactively on TTY
 
 Bootstrap Phases:
-  0.   Preflight-evaluates full NixOS workstation + Guest VM closure & assertions BEFORE touching disk
+  0.   Preflight-evaluates target NixOS closure (Phase-1 base by default, or full Host+VM closure under --single-phase) BEFORE touching disk
   1.   Loads filesystem/LVM kernel modules & generates /tmp/luks.key (skipped with --resume)
   2.   Probes hardware-probed.nix (stripping DMA modules) & re-verifies closure
   3a.  Realizes pinned Disko script in /nix/store under network retry supervisor (zero unpinned fetches)
@@ -647,9 +686,9 @@ run_preflight_eval() {
   local pf_out
   pf_out="$(mktemp /tmp/kikko-preflight.XXXXXX)"
   CLEANUP_TMP_PATHS+=("$pf_out")
-  supervise_net_cmd "$pf_out" "Step [0/9] Preflight flake evaluation" \
+  supervise_net_cmd "$pf_out" "Step [0/9] Preflight flake evaluation ($INSTALL_TARGET_ATTR)" \
     nix --experimental-features "nix-command flakes" "${NIX_OFFLINE_ARGS[@]+"${NIX_OFFLINE_ARGS[@]}"}" \
-    eval --json "path:$FLAKE_DIR#nixosConfigurations.workstation" \
+    eval --json "path:$FLAKE_DIR#nixosConfigurations.${INSTALL_TARGET_ATTR}" \
     --apply 'ws:
       let
         kv = ws.config.kikko.vars;
@@ -764,6 +803,9 @@ run_preflight_eval() {
         enableWifi = (kv.enableWifi or true) && !(kv.airgap or false);
         airgap = kv.airgap or false;
         ignoreUpstreamSubstituters = (kv.bootstrap or {}).ignoreUpstreamSubstituters or false;
+        bootstrapMode = (kv.bootstrap or {}).mode or "two-phase";
+        bootstrapPhase = (kv.bootstrap or {}).phase or "full";
+        privCmd = if (kv.useDoas or false) then "doas" else "sudo";
         fallbackStockKernels = fbStock;
         fallbackBinaryFriendly = fbBin;
         allowPrebuiltBinaries = allowPre;
@@ -812,6 +854,9 @@ run_preflight_eval() {
   LIVE_ENABLE_WIFI="$(jq -c '.enableWifi' "$pf_out")"
   LIVE_AIRGAP="$(jq -c '.airgap' "$pf_out")"
   LIVE_IGNORE_UPSTREAM="$(jq -c '.ignoreUpstreamSubstituters' "$pf_out")"
+  LIVE_BOOTSTRAP_MODE="$(jq -r '.bootstrapMode' "$pf_out")"
+  LIVE_BOOTSTRAP_PHASE="$(jq -r '.bootstrapPhase' "$pf_out")"
+  LIVE_PRIV_CMD="$(jq -r '.privCmd' "$pf_out")"
   LIVE_FB_STOCK_KERNELS="$(jq -c '.fallbackStockKernels' "$pf_out")"
   LIVE_FB_BINARY_FRIENDLY="$(jq -c '.fallbackBinaryFriendly' "$pf_out")"
   LIVE_FILESYSTEM="$(jq -r '.filesystem' "$pf_out")"
@@ -980,7 +1025,7 @@ check_uncached_heavy_builds() {
   elif [ "$ns" -gt "$ns_patched" ]; then
     prebuild_cmd='nix --experimental-features "nix-command flakes" run .#kikko-kernel -- build-sources --cache /mnt/usb-cache'
   else
-    prebuild_cmd='nix --experimental-features "nix-command flakes" copy --to file:///mnt/usb-cache?compression=zstd .#nixosConfigurations.workstation.config.system.build.toplevel'
+    prebuild_cmd="nix --experimental-features \"nix-command flakes\" copy --to file:///mnt/usb-cache?compression=zstd .#nixosConfigurations.${INSTALL_TARGET_ATTR}.config.system.build.toplevel"
   fi
 
   local decision="$ON_UNCACHED_BUILD"
@@ -1105,8 +1150,40 @@ check_uncached_heavy_builds() {
   esac
 }
 
-log_msg "==> [0/9] Preflight-validating kikko.nix & full NixOS workstation closure before disk mutation..."
+if [ "$OFFLINE_MODE" -eq 1 ] && [ "$BOOTSTRAP_MODE_OVERRIDDEN" -eq 0 ] && [ -r /etc/kikko-iso-bake-mode ]; then
+  iso_baked_mode="$(tr -d ' \t\r\n' < /etc/kikko-iso-bake-mode)"
+  case "$iso_baked_mode" in
+    phase1)
+      BOOTSTRAP_MODE="two-phase"
+      BOOTSTRAP_MODE_OVERRIDDEN=1
+      log_msg "          Detected offline Phase-1 LiveISO (/etc/kikko-iso-bake-mode=phase1) -> targeting 'workstation-phase1'."
+      ;;
+    full)
+      BOOTSTRAP_MODE="single-phase"
+      BOOTSTRAP_MODE_OVERRIDDEN=1
+      log_msg "          Detected offline full LiveISO (/etc/kikko-iso-bake-mode=full) -> targeting 'workstation'."
+      ;;
+  esac
+fi
+
+if [ "$BOOTSTRAP_MODE" = "single-phase" ]; then
+  INSTALL_TARGET_ATTR="workstation"
+else
+  INSTALL_TARGET_ATTR="workstation-phase1"
+fi
+
+log_msg "==> [0/9] Preflight-validating kikko.nix & NixOS target '${INSTALL_TARGET_ATTR}' (mode=${BOOTSTRAP_MODE}) before disk mutation..."
 run_preflight_eval
+if [ "$BOOTSTRAP_MODE_OVERRIDDEN" -eq 0 ] && [ "$LIVE_BOOTSTRAP_MODE" != "$BOOTSTRAP_MODE" ]; then
+  BOOTSTRAP_MODE="$LIVE_BOOTSTRAP_MODE"
+  if [ "$BOOTSTRAP_MODE" = "single-phase" ]; then
+    INSTALL_TARGET_ATTR="workstation"
+  else
+    INSTALL_TARGET_ATTR="workstation-phase1"
+  fi
+  log_msg "          Honoring kikko.nix bootstrap.mode='${BOOTSTRAP_MODE}' -> switching preflight target to '${INSTALL_TARGET_ATTR}'..."
+  run_preflight_eval
+fi
 check_uncached_heavy_builds
 
 if [ -n "$LIVE_WARNINGS" ]; then
@@ -1242,16 +1319,16 @@ HWEOF
 
   HW_CHECK_OUT="$(mktemp /tmp/kikko-hwcheck.XXXXXX)"
   CLEANUP_TMP_PATHS+=("$HW_CHECK_OUT")
-  supervise_net_cmd "$HW_CHECK_OUT" "Step [2/9] Post-hardware-probe closure validation" \
+  supervise_net_cmd "$HW_CHECK_OUT" "Step [2/9] Post-hardware-probe closure validation ($INSTALL_TARGET_ATTR)" \
     nix --experimental-features "nix-command flakes" "${NIX_OFFLINE_ARGS[@]+"${NIX_OFFLINE_ARGS[@]}"}" \
-    eval --raw "path:$FLAKE_DIR#nixosConfigurations.workstation.config.system.build.toplevel.drvPath"
+    eval --raw "path:$FLAKE_DIR#nixosConfigurations.${INSTALL_TARGET_ATTR}.config.system.build.toplevel.drvPath"
   rm -f "$HW_CHECK_OUT"
 
   log_msg "==> [3a/9] Realizing pinned Disko script in /nix/store before touching $TARGET_DISK..."
   DISKO_DRY_OUT="$(mktemp /tmp/kikko-disko-cmd.XXXXXX)"
   CLEANUP_TMP_PATHS+=("$DISKO_DRY_OUT")
   supervise_net_cmd "$DISKO_DRY_OUT" "Step [3a/9] Pinned Disko script realization" \
-    "$DISKO_BIN" --dry-run --mode destroy,format,mount --flake "path:$FLAKE_DIR#workstation"
+    "$DISKO_BIN" --dry-run --mode destroy,format,mount --flake "path:$FLAKE_DIR#${INSTALL_TARGET_ATTR}"
   DISKO_SCRIPT_CMD="$(tail -n 1 "$DISKO_DRY_OUT")"
   rm -f "$DISKO_DRY_OUT"
   if [ -z "$DISKO_SCRIPT_CMD" ] || [ ! -x "$DISKO_SCRIPT_CMD" ]; then
@@ -1415,13 +1492,17 @@ elif [ -f /etc/wpa_supplicant.conf ]; then
   chmod 0660 /mnt/etc/wpa_supplicant/imperative.conf
 fi
 
-log_msg "==> [7a/9] Realizing full Kikko Host + Guest VM store closure into /mnt/nix/store (resumable, --keep-going)..."
+if [ "$INSTALL_TARGET_ATTR" = "workstation-phase1" ]; then
+  log_msg "==> [7a/9] Realizing Phase-1 minimal encrypted base closure into /mnt/nix/store (stock 6.18 LTS + out-of-tree kmods, zero VMs, --keep-going)..."
+else
+  log_msg "==> [7a/9] Realizing full Kikko Host + Guest VM store closure into /mnt/nix/store (resumable, --keep-going)..."
+fi
 CLOSURE_OUT="$(mktemp /tmp/kikko-closure.XXXXXX)"
 CLEANUP_TMP_PATHS+=("$CLOSURE_OUT")
-supervise_net_cmd "$CLOSURE_OUT" "Step [7a/9] /mnt/nix/store closure realization" \
+supervise_net_cmd "$CLOSURE_OUT" "Step [7a/9] /mnt/nix/store closure realization ($INSTALL_TARGET_ATTR)" \
   nix --experimental-features "nix-command flakes" "${NIX_OFFLINE_ARGS[@]+"${NIX_OFFLINE_ARGS[@]}"}" \
   build --store /mnt --keep-going --no-link --print-out-paths \
-  "path:/mnt/etc/nixos#nixosConfigurations.workstation.config.system.build.toplevel"
+  "path:/mnt/etc/nixos#nixosConfigurations.${INSTALL_TARGET_ATTR}.config.system.build.toplevel"
 BUILT_CLOSURE="$(tail -n 1 "$CLOSURE_OUT")"
 rm -f "$CLOSURE_OUT"
 if [ -z "$BUILT_CLOSURE" ] || [ ! -d "/mnt${BUILT_CLOSURE}" ]; then
@@ -1497,6 +1578,9 @@ jq -n \
   --argjson luksRootSectorSize "$LUKS_SEC_JSON" \
   --argjson luksRootPayloadOffset "$LUKS_OFF_JSON" \
   --argjson avoidDoublePassword "$LIVE_AVOID_DOUBLE" \
+  --arg bootstrapMode "$BOOTSTRAP_MODE" \
+  --arg bootstrapPhase "$LIVE_BOOTSTRAP_PHASE" \
+  --arg installTargetAttr "$INSTALL_TARGET_ATTR" \
   --argjson offlineMode "$( [ "$OFFLINE_MODE" -eq 1 ] && echo true || echo false )" \
   --argjson flakyNet "$( [ "$FLAKY_NET" -eq 1 ] && echo true || echo false )" \
   --argjson fallbackStockKernels "$LIVE_FB_STOCK_KERNELS" \
@@ -1516,6 +1600,9 @@ jq -n \
     flakeLockSha256: $flakeLockSha256,
     systemClosure: $systemClosure,
     bootstrap: {
+      mode: $bootstrapMode,
+      phase: $bootstrapPhase,
+      targetAttr: $installTargetAttr,
       offlineMode: $offlineMode,
       flakyNet: $flakyNet,
       fallbackStockKernels: $fallbackStockKernels,
@@ -1558,6 +1645,32 @@ cp -a --reflink=auto /mnt/etc/nixos /mnt/var/backups/etc-nixos-install-baseline
 chown -R root:root /mnt/var/backups/etc-nixos-install-baseline
 chmod 0700 /mnt/var/backups/etc-nixos-install-baseline
 
+if [ "$INSTALL_TARGET_ATTR" = "workstation-phase1" ]; then
+  install -d -m 0755 -o root -g root /mnt/nix/var/nix/gcroots /mnt/nix/var/nix/gcroots/kikko-vms /mnt/var/lib/kikko
+  ln -sfn "$SYSTEM_CLOSURE" /mnt/nix/var/nix/gcroots/kikko-phase1-rescue
+  jq -n \
+    --arg updatedAtUtc "$INSTALL_TS" \
+    --arg phase1Closure "$SYSTEM_CLOSURE" \
+    '{
+      schemaVersion: 1,
+      mode: "two-phase",
+      currentStage: "phase1",
+      updatedAtUtc: $updatedAtUtc,
+      phase1Closure: $phase1Closure,
+      stages: {
+        phase1: "done",
+        hostDesktop: "pending",
+        hostKernel: "pending",
+        guestVms: "pending",
+        activate: "pending"
+      },
+      completedVmProfiles: [],
+      failedVmProfiles: []
+    }' > /mnt/var/lib/kikko/bootstrap-state.json
+  chmod 0644 /mnt/var/lib/kikko/bootstrap-state.json
+  log_msg "          Pinned Phase-1 rescue GC root (/nix/var/nix/gcroots/kikko-phase1-rescue) and initialized /var/lib/kikko/bootstrap-state.json."
+fi
+
 log_msg "==> [9/9] Configuring account passwords for '$LIVE_ADMIN_USER', '$LIVE_DEV_USER', and '$LIVE_SFTP_USER'..."
 for pair in "$LIVE_ADMIN_USER:$LIVE_HAS_ADMIN_HASH" "$LIVE_DEV_USER:$LIVE_HAS_DEV_HASH" "$LIVE_SFTP_USER:$LIVE_HAS_SFTP_HASH"; do
   usr="${pair%%:*}"
@@ -1586,7 +1699,21 @@ if [ "$AUGMENT_MODE" -eq 1 ]; then
 fi
 
 log_msg "==> Kikko installation complete! System closure: $SYSTEM_CLOSURE"
-if [ "$LIVE_FB_STOCK_KERNELS" = "true" ] || [ "$LIVE_FB_BINARY_FRIENDLY" = "true" ]; then
+if [ "$INSTALL_TARGET_ATTR" = "workstation-phase1" ]; then
+  echo "" >&2
+  echo "=============================================================================" >&2
+  echo " Kikko Phase 1 Complete: Minimal Encrypted Base Installed on $TARGET_DISK" >&2
+  echo "=============================================================================" >&2
+  echo "  Phase-1 rescue GC root : /nix/var/nix/gcroots/kikko-phase1-rescue" >&2
+  echo "  Full kikko.nix staged  : /etc/nixos/kikko.nix" >&2
+  echo "" >&2
+  echo "  Next Steps (after rebooting onto your encrypted NVMe):" >&2
+  echo "    1) Log in as '${LIVE_ADMIN_USER}' on TTY1" >&2
+  echo "    2) Run Phase-2 resumable hydration (Desktop -> Custom Kernel -> Guest VMs):" >&2
+  echo "         ${LIVE_PRIV_CMD} kikko-hydrate" >&2
+  echo "       (Or inspect status first with: kikko-hydrate status)" >&2
+  echo "=============================================================================" >&2
+elif [ "$LIVE_FB_STOCK_KERNELS" = "true" ] || [ "$LIVE_FB_BINARY_FRIENDLY" = "true" ]; then
   echo "" >&2
   echo "==> NOTE: Temporary fast-bootstrap fallback(s) were active during LiveUSB install" >&2
   echo "          (fallbackStockKernels=$LIVE_FB_STOCK_KERNELS, fallbackBinaryFriendly=$LIVE_FB_BINARY_FRIENDLY)." >&2

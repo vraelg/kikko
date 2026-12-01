@@ -34,6 +34,7 @@ let
   adminUser           = kikkoVars.adminUser or "admin";
   sftpUser            = kikkoVars.sftpUser or "sftp";
   sftpChrootDir       = kikkoVars.sftpChrootDir or "/var/lib/sftp";
+  isPhase1            = ((kikkoVars.bootstrap or {}).phase or "full") == "phase1";
 
   /**
     Build-time filtered `/etc/ssh/moduli` derivation retaining strictly DH primes
@@ -64,7 +65,11 @@ let
     String
     ```
   */
-  kikkoNftSyncCmd = "${pkgs.kikko-ipc-helpers}/bin/kikko-sys-cli --multicall=kikko-ctl --mode=nft-sync";
+  kikkoNftSyncCmd =
+    if isPhase1 then
+      "${pkgs.coreutils}/bin/true"
+    else
+      "${pkgs.kikko-ipc-helpers}/bin/kikko-sys-cli --multicall=kikko-ctl --mode=nft-sync";
 
   /**
     Native Nix-generated `/etc/ssh/sshd_config_sftp` derivation for the mutually

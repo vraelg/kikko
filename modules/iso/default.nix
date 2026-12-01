@@ -28,6 +28,22 @@
 { lib, pkgs, modulesPath, kikkoVars, kikkoIsoArgs, ... }:
 let
   /**
+    Store-baking mode for this LiveISO: `"none"` (slim network ISO), `"phase1"`
+    (compact ~1 GiB offline Phase-1 base closure), or `"full"` (complete Host +
+    Guest VM air-gapped workstation closure).
+
+    # Type
+
+    ```nix
+    String
+    ```
+  */
+  bakeMode =
+    if kikkoIsoArgs ? bakeMode then kikkoIsoArgs.bakeMode
+    else if (kikkoIsoArgs.bakeWorkstationStore or false) then "full"
+    else "none";
+
+  /**
     Whether this ISO embeds the full pre-built Kikko Host + Guest VM workstation
     store closure (`true` for `install-iso-offline` or when
     `bootstrap.bakeIsoWorkstationStore = true` in `kikko.nix`).
@@ -38,7 +54,20 @@ let
     Bool
     ```
   */
-  bakeWorkstationStore = kikkoIsoArgs.bakeWorkstationStore or false;
+  bakeWorkstationStore = bakeMode == "full";
+
+  /**
+    Whether this ISO embeds the compact Phase-1 encrypted minimal base closure
+    (`install-iso-phase1` or `bootstrap.bakeIsoPhase1Store = true`), enabling
+    100% offline Phase-1 installation without internet access.
+
+    # Type
+
+    ```nix
+    Bool
+    ```
+  */
+  bakePhase1Store = bakeMode == "phase1";
 
   /**
     Clean Kikko repository source tree staged onto `/etc/kikko-src` and copied
@@ -97,6 +126,17 @@ let
   kikkoSyncBundlePkg = kikkoIsoArgs.kikkoSyncBundlePkg or null;
 
   /**
+    Optional pre-built `kikko-hydrate` Phase-2 NVMe hydration CLI.
+
+    # Type
+
+    ```nix
+    Derivation | null
+    ```
+  */
+  kikkoHydratePkg = kikkoIsoArgs.kikkoHydratePkg or null;
+
+  /**
     Store paths for every locked flake input in `flake.lock`, embedded into the ISO
     SquashFS so `nix eval --offline` and `nix build --offline` never touch GitHub.
 
@@ -119,6 +159,19 @@ let
     ```
   */
   workstationSystem = kikkoIsoArgs.workstationSystem or null;
+
+  /**
+    Evaluated Phase-1 minimal base NixOS configuration whose compact `toplevel`
+    and `diskoScript` closures are baked into `isoImage.storeContents` when
+    `bakePhase1Store` is `true` (`packages.x86_64-linux.install-iso-phase1`).
+
+    # Type
+
+    ```nix
+    AttrSet | null
+    ```
+  */
+  phase1System = kikkoIsoArgs.phase1System or null;
 
   /**
     Lightweight top-level NixOS assembly tools included alongside the pre-baked
@@ -173,6 +226,13 @@ let
       diskoPkg
       kikkoInstaller
     ]
+    ++ lib.optionals (bakePhase1Store && phase1System != null) (
+      [
+        phase1System.config.system.build.toplevel
+        phase1System.config.system.build.diskoScript
+      ]
+      ++ offlineRebuildTools
+    )
     ++ lib.optionals (bakeWorkstationStore && workstationSystem != null) (
       [
         workstationSystem.config.system.build.toplevel
@@ -195,6 +255,8 @@ in
   image.baseName = lib.mkForce (
     if bakeWorkstationStore
     then "kikko-installer-offline"
+    else if bakePhase1Store
+    then "kikko-installer-phase1"
     else "kikko-installer"
   );
 
@@ -202,6 +264,8 @@ in
     volumeID =
       if bakeWorkstationStore
       then "KIKKO_OFFLINE_X86_64"
+      else if bakePhase1Store
+      then "KIKKO_PHASE1_X86_64"
       else "KIKKO_INSTALL_X86_64";
     squashfsCompression = "zstd -Xcompression-level 6";
     storeContents = extraIsoStoreContents;
@@ -267,12 +331,14 @@ in
   ]
   ++ lib.optional (kikkoKernelPkg != null) kikkoKernelPkg
   ++ lib.optional (kikkoSyncBundlePkg != null) kikkoSyncBundlePkg
+  ++ lib.optional (kikkoHydratePkg != null) kikkoHydratePkg
   ++ lib.optional ((pkgs ? nixos-facter) && (builtins.tryEval pkgs.nixos-facter).success) pkgs.nixos-facter
   ++ lib.optional ((pkgs ? sbctl) && (builtins.tryEval pkgs.sbctl).success) pkgs.sbctl
   ++ lib.optional ((pkgs ? zfs) && (builtins.tryEval pkgs.zfs).success) pkgs.zfs;
 
   # Pristine read-only reference tree at /etc/kikko-src + writable working copies on boot
   environment.etc."kikko-src".source = repoSrc;
+  environment.etc."kikko-iso-bake-mode".text = "${bakeMode}\n";
 
   system.activationScripts.kikkoStageLiveRepo = lib.stringAfter [ "users" ] ''
     for dest in /root/kikko /home/nixos/kikko; do
@@ -289,10 +355,22 @@ in
 
   services.getty.helpLine = ''
 
-    Kikko LiveUSB Installer (${if bakeWorkstationStore then "AIR-GAPPED OFFLINE CLOSURE PRE-BAKED" else "NETWORK-RESILIENT + BCACHEFS/ZFS/XFS/EXT4 READY"}):
+    Kikko LiveUSB Installer (${
+      if bakeWorkstationStore then "FULL AIR-GAPPED CLOSURE PRE-BAKED"
+      else if bakePhase1Store then "OFFLINE PHASE-1 BASE CLOSURE PRE-BAKED (~1 GiB)"
+      else "TWO-PHASE NETWORK-RESILIENT + BCACHEFS/ZFS/XFS/EXT4 READY"
+    }):
       cd ~/kikko
       grub-mkpasswd-pbkdf2   # paste hash into system.grubPasswordHash in kikko.nix (when boot.loader = "grub")
-      vim kikko.nix          # verify storage.targetDisk & system.cpuVendor${if bakeWorkstationStore then " (note: changing filesystem/loader/Kconfig requires rebuilding install-iso-offline)" else ""}
-      sudo kikko-install${if bakeWorkstationStore then " --offline" else ""}
+      vim kikko.nix          # verify storage.targetDisk & system.cpuVendor${
+        if bakeWorkstationStore then " (note: changing filesystem/loader/Kconfig requires rebuilding install-iso-offline)"
+        else if bakePhase1Store then " (Phase 1 boots to encrypted NVMe offline; then run `sudo kikko-hydrate` for Phase 2)"
+        else ""
+      }
+      sudo kikko-install${
+        if bakeWorkstationStore then " --single-phase --offline"
+        else if bakePhase1Store then " --phase1 --offline"
+        else ""
+      }
   '';
 }

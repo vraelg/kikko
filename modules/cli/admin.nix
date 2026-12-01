@@ -140,6 +140,21 @@ let
     export PATH="${lib.makeBinPath ([ pkgs.coreutils pkgs.openssh pkgs.git ] ++ lib.optional ((pkgs ? minisign) && (builtins.tryEval pkgs.minisign).success) pkgs.minisign)}:$PATH"
     exec ${pkgs.janet}/bin/janet ${repoRoot}/resources/bin/kikko-sync-bundle.janet "$@"
   '';
+
+  /**
+    Phase-2 post-install on-disk hydration and decoupled Guest/App VM closure
+    materialization CLI (`kikko-hydrate`), invoking `./resources/bin/kikko-hydrate.janet`.
+
+    # Type
+
+    ```nix
+    Derivation
+    ```
+  */
+  kikkoHydrateCli = pkgs.writeShellScriptBin "kikko-hydrate" ''
+    export PATH="${lib.makeBinPath [ pkgs.coreutils pkgs.curl pkgs.git pkgs.jq ]}:$PATH"
+    exec ${pkgs.janet}/bin/janet ${repoRoot}/resources/bin/kikko-hydrate.janet "$@"
+  '';
 in
 {
   inherit
@@ -149,5 +164,6 @@ in
     aiVmAdminCli
     kikkoWgCli
     kikkoKernelCli
-    kikkoSyncBundleCli;
+    kikkoSyncBundleCli
+    kikkoHydrateCli;
 }

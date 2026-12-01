@@ -95,6 +95,9 @@ let
   effectiveEnableWifi = (kikkoVars.enableWifi       or true) && !airgapHost;
   isolateVmUids       = kikkoVars.isolateVmUids     or false;
   bootCfg             = kikkoVars.bootstrap         or {};
+  bootstrapMode       = bootCfg.mode                or "two-phase";
+  bootstrapPhase      = bootCfg.phase               or "full";
+  isPhase1            = bootstrapPhase == "phase1";
   customSubstituters  = bootCfg.extraSubstituters   or [];
   customTrustedKeys   = bootCfg.extraTrustedPublicKeys or [];
   ignoreUpstreamSubs  = bootCfg.ignoreUpstreamSubstituters or false;
@@ -302,7 +305,8 @@ let
       vmCgroupMemorySwapMax
       vmCgroupTasksMax
       vmSliceMemoryHigh
-      vmSliceMemoryMax;
+      vmSliceMemoryMax
+      isPhase1;
   };
 
   inherit (gomplateLib)
@@ -445,7 +449,7 @@ in
   nixpkgs.config.allowUnfree = true;
   nixpkgs.overlays = lib.optional ((hostConfig.packagePatches or {}) != {}) (vmLib.mkPackagePatchesOverlay hostConfig.packagePatches);
 
-  hardware.enableAllFirmware = !airgapHost;
+  hardware.enableAllFirmware = !airgapHost && !isPhase1;
   hardware.enableRedistributableFirmware = !airgapHost;
   hardware.wirelessRegulatoryDatabase = effectiveEnableWifi;
   hardware.firmware = lib.mkIf airgapHost (
@@ -796,8 +800,9 @@ in
     ++ [ "tcp_bbr" ];
   services.udev.extraRules = ''
     KERNEL=="vhost-vsock", GROUP="kvm", MODE="0660"
+    ${lib.optionalString (!isPhase1) ''
     SUBSYSTEM=="hidraw", KERNEL=="hidraw*", PROGRAM="${pkgs.kikko-ipc-helpers}/bin/kikko-fido2-broker --match-hidraw-rd /sys%p/device/report_descriptor", GROUP="fido", MODE="0660"
-    # Disable Linux framebuffer TTY cursor blinking (pairs with systemd.tmpfiles.rules for late-bound DRM drivers)
+    ''}# Disable Linux framebuffer TTY cursor blinking (pairs with systemd.tmpfiles.rules for late-bound DRM drivers)
     ACTION=="add|change", SUBSYSTEM=="graphics", KERNEL=="fbcon", ATTR{cursor_blink}="0"
     # Voidvault block-device I/O schedulers (none for NVMe/SSD; bfq for rotational HDD & SD/MMC)
     ACTION=="add|change", KERNEL=="nvme[0-9]n[0-9]", ATTR{queue/scheduler}="none"
@@ -1055,6 +1060,17 @@ in
       . "''${XDG_CONFIG_HOME:-$HOME/.config}/bash/bashrc"
     fi
   '';
+  programs.bash.loginShellInit = lib.optionalString (bootstrapPhase != "full") ''
+    if [ -t 0 ] && [ -t 1 ]; then
+      printf '\n'
+      printf '=============================================================================\n'
+      printf ' Kikko Multi-Phase Bootstrap: active stage is "%s"\n' "${bootstrapPhase}"
+      printf ' Your encrypted persistent disk & networking are ready.\n'
+      printf ' Run `%s kikko-hydrate` to install Desktop, Custom Kernels & Guest VMs.\n' "${privCmd}"
+      printf ' Inspect status anytime: `kikko-hydrate status`\n'
+      printf '=============================================================================\n\n'
+    fi
+  '';
 
   # 6. Declarative `/etc` entries (merging `hostRootfsBundle.etcEntries`, `netLib.etcEntries`, PAM, quotas & `ctl.jdn`)
   environment.etc = lib.mkMerge [
@@ -1094,6 +1110,23 @@ in
         silent
         nodelay
       '';
+
+      "kikko/bootstrap-phase.json" = {
+        mode = "0644";
+        text = builtins.toJSON {
+          schemaVersion  = 1;
+          phase          = bootstrapPhase;
+          mode           = bootstrapMode;
+          isPhase1       = bootstrapPhase == "phase1";
+          needsHydration = bootstrapPhase != "full";
+          hostName       = kikkoVars.hostName or "kikko";
+          filesystem     = storagePlan.filesystem;
+          kernel         = if builtins.isString (hostConfig.kernel or null) then hostConfig.kernel else "custom";
+          hostMinimal    = hostMinimal;
+          hasVms         = hasAnyVm;
+          privCmd        = privCmd;
+        } + "\n";
+      };
 
       "kikko/ctl.jdn" = {
         mode = "0644";
@@ -1211,13 +1244,13 @@ in
               virtiofsd         = if hasVfsVm then "${pkgs.virtiofsd}/bin/virtiofsd" else "";
               passt             = if hasPasstVm then "${pkgs.passt}/bin/passt" else "";
               waypipe           = if (!hostMinimal && hasAnyVm) then "${pkgs.waypipe}/bin/waypipe" else "";
-              kikkoWaylandRelay = "${pkgs.kikko-ipc-helpers}/bin/kikko-wayland-relay";
-              kikkoSerialHub    = "${pkgs.kikko-ipc-helpers}/bin/kikko-serial-hub";
-              kikkoVsockGate    = "${pkgs.kikko-ipc-helpers}/bin/kikko-vsock-gate";
-              kikkoMcastJoin    = "${pkgs.kikko-ipc-helpers}/bin/kikko-mcast-join";
-              kikkoFido2Broker  = "${pkgs.kikko-ipc-helpers}/bin/kikko-fido2-broker";
-              kikkoSysCli       = "${pkgs.kikko-ipc-helpers}/bin/kikko-sys-cli";
-              kikkoVmCli        = "${pkgs.kikko-ipc-helpers}/bin/kikko-vm-cli";
+              kikkoWaylandRelay = if isPhase1 then "" else "${pkgs.kikko-ipc-helpers}/bin/kikko-wayland-relay";
+              kikkoSerialHub    = if isPhase1 then "" else "${pkgs.kikko-ipc-helpers}/bin/kikko-serial-hub";
+              kikkoVsockGate    = if isPhase1 then "" else "${pkgs.kikko-ipc-helpers}/bin/kikko-vsock-gate";
+              kikkoMcastJoin    = if isPhase1 then "" else "${pkgs.kikko-ipc-helpers}/bin/kikko-mcast-join";
+              kikkoFido2Broker  = if isPhase1 then "" else "${pkgs.kikko-ipc-helpers}/bin/kikko-fido2-broker";
+              kikkoSysCli       = if isPhase1 then "" else "${pkgs.kikko-ipc-helpers}/bin/kikko-sys-cli";
+              kikkoVmCli        = if isPhase1 then "" else "${pkgs.kikko-ipc-helpers}/bin/kikko-vm-cli";
               truncate          = "${pkgs.coreutils}/bin/truncate";
               mkfsExt4          = "${pkgs.e2fsprogs}/bin/mkfs.ext4";
               debugfs           = "${pkgs.e2fsprogs}/bin/debugfs";
@@ -1473,7 +1506,9 @@ in
     "d /srv 0755 root root -"
     "d /run/faillock 0755 root root -"
     "d /var/backups 0700 root root -"
+    "d /var/lib/kikko 0755 root root -"
     "d /var/log/kikko-install 0700 root root -"
+    "d /nix/var/nix/gcroots/kikko-vms 0755 root root -"
     "d ${sftpChrootDir} 0755 root root -"
     "d ${sftpChrootDir}/upload 0770 ${sftpUser} ${sftpUser} -"
     "d /nix/.kikko-vm-closures 0755 root root -"
@@ -1519,9 +1554,11 @@ in
   '';
 
   # Prune obsolete `/nix/.kikko-vm-closures/<oldProfileKey>` directories after generation switches
-  system.activationScripts.kikkoGcVmClosureStores = lib.stringAfter [ "users" "groups" "etc" ] ''
-    ${gcVmClosureStoresScript} || true
-  '';
+  system.activationScripts.kikkoGcVmClosureStores = lib.stringAfter [ "users" "groups" "etc" ] (
+    if isPhase1 then ":" else ''
+      ${gcVmClosureStoresScript} || true
+    ''
+  );
 
   # When reverting `system.machineId` back to `null` on a live `nixos-rebuild switch`,
   # NixOS `setup-etc.pl` unlinks the previously managed `/etc/machine-id` via `/etc/.clean`.

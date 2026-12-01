@@ -31,6 +31,7 @@ let
   storagePlan       = storageLib.resolveStoragePlan kikkoVars;
   enableWindowsKvm  = (kikkoVars.host or {}).windowsKvm or false;
   hostMinimal       = (kikkoVars.host or {}).minimal or false;
+  isPhase1          = ((kikkoVars.bootstrap or {}).phase or "full") == "phase1";
   defaultHostTheme  = (kikkoVars.host or {}).theme or "preto";
   vmCgroupCpuWeight     = kikkoVars.vmCgroupCpuWeight     or 100;
   vmCgroupMemoryHigh    = kikkoVars.vmCgroupMemoryHigh    or "70%";
@@ -120,7 +121,8 @@ let
     aiVmAdminCli
     kikkoWgCli
     kikkoKernelCli
-    kikkoSyncBundleCli;
+    kikkoSyncBundleCli
+    kikkoHydrateCli;
 
   hasAnyVm = (normalizedVms ++ normalizedAppVms) != [] || enableWindowsKvm;
 
@@ -167,7 +169,8 @@ in
       kikkoDoctorCli
       kikkoWgCli
       kikkoKernelCli
-      kikkoSyncBundleCli;
+      kikkoSyncBundleCli
+      kikkoHydrateCli;
   };
 
   environment.etc  = vmSlotEtcEntries;
@@ -175,11 +178,14 @@ in
 
   environment.systemPackages =
     [
+      kikkoHydrateCli
+      kikkoKernelCli
+      kikkoSyncBundleCli
+    ]
+    ++ lib.optionals (!isPhase1) [
       alignmentValidatorCli
       kikkoCtlCli
       kikkoDoctorCli
-      kikkoKernelCli
-      kikkoSyncBundleCli
       kikkoWgCli
     ]
     ++ lib.optionals hasAnyVm [

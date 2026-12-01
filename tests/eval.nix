@@ -3876,6 +3876,91 @@ let
               fallbackBinaryFriendly = 1;
             };
           });
+
+          # 9. Multi-phase bootstrap projections, Phase-1 purity, Golden Topologies & kikko-hydrate
+          primeBaseCfg = {
+            storage = { filesystem = "bcachefs"; targetDisk = "/dev/nvme0n1"; };
+            host = {
+              minimal = false;
+              kernel  = "hardened-lts";
+              gpu = {
+                driver = "nvidia-open";
+                prime = { enable = true; mode = "offload"; nvidiaBusId = "PCI:1:0:0"; intelBusId = "PCI:0:2:0"; };
+              };
+            };
+            vms = { omni = guests.omni; };
+            appVms = { firefox = guests.app-firefox; };
+            sandboxes = { legacy = guests.sandbox; };
+            bootstrap = { mode = "two-phase"; extraSubstituters = [ "file:///mnt/usb-cache" ]; };
+          };
+          projPhase1   = vmLib.projectBootstrapPhase { phase = "phase1";          userConfig = primeBaseCfg; };
+          projStage2a  = vmLib.projectBootstrapPhase { phase = "stage2a-host";    userConfig = primeBaseCfg; };
+          projStage2b  = vmLib.projectBootstrapPhase { phase = "stage2b-host-full"; userConfig = primeBaseCfg; };
+          badBootModeErrs = vmLib.validateStorageAndAuthConfig (kikkoVars // {
+            bootstrap = (kikkoVars.bootstrap or {}) // { mode = "three-phase"; };
+          });
+          badBootPhaseErrs = vmLib.validateStorageAndAuthConfig (kikkoVars // {
+            bootstrap = (kikkoVars.bootstrap or {}) // { phase = "phase9"; };
+          });
+          badBakePhase1Errs = vmLib.validateStorageAndAuthConfig (kikkoVars // {
+            bootstrap = (kikkoVars.bootstrap or {}) // { bakeIsoPhase1Store = "yes"; };
+          });
+          phase1Vars = kikkoVars // {
+            vmIds = [];
+            normalizedVms = [];
+            normalizedAppVms = [];
+            vms = {};
+            appVms = {};
+            host = vmLib.defineHost {
+              minimal = true;
+              kernel  = "6.18";
+              gpu.driver = "none";
+            };
+            bootstrap = (kikkoVars.bootstrap or {}) // {
+              mode  = "two-phase";
+              phase = "phase1";
+              fallbackStockKernels   = true;
+              fallbackBinaryFriendly = true;
+            };
+          };
+          phase1HostMod = import ../modules/host {
+            config = evalConfig;
+            pkgs   = mockPkgs;
+            inherit lib;
+            kikkoVars = phase1Vars;
+            hjem = mockHjem;
+          };
+          phase1CliMod = import ../modules/cli {
+            config = evalConfig // { kikko = evalConfig.kikko // { host = phase1HostMod.kikko.host; }; };
+            pkgs   = mockPkgs;
+            inherit lib;
+            kikkoVars = phase1Vars;
+          };
+          phase1CliPkgs = map (p: p.pname or p.name) phase1CliMod.environment.systemPackages;
+          phase1IsoMod = import ../modules/iso {
+            pkgs = mockPkgs;
+            modulesPath = "/mock-nixpkgs/nixos/modules";
+            inherit lib kikkoVars;
+            kikkoIsoArgs = {
+              repoSrc              = "/mock-store/kikko-src";
+              diskoPkg             = mockDiskoPkg;
+              kikkoInstaller       = mockKikkoInstaller;
+              kikkoHydratePkg      = mockPkgs.writeShellScriptBin "kikko-hydrate" "exit 0";
+              flakeInputStorePaths = [ "/mock-store/nixpkgs-src" ];
+              bakeMode             = "phase1";
+              phase1System         = mockWorkstationSystem;
+            };
+          };
+          goldenAllValid = lib.all (k:
+            let
+              t = vmLib.goldenHostTopologies.${k};
+              st =
+                if (t.storage.filesystem or "") == "zfs" then
+                  t.storage // { zfs = (t.storage.zfs or {}) // { hostId = "8425e349"; }; }
+                else t.storage;
+            in
+            (vmLib.storage.compileStoragePlan { storage = st; }).errors == []
+          ) (builtins.attrNames vmLib.goldenHostTopologies);
         in
         {
           epic2KernelAdvisorMatrixAndDiffs =
@@ -4014,6 +4099,48 @@ let
             && hasSubstr "check_uncached_heavy_builds" installSh
             && hasSubstr "fallbackStockKernels" installSh
             && hasSubstr "fallbackBinaryFriendly" installSh;
+
+          multiPhaseBootstrapAndHydration =
+            projPhase1.host.minimal == true
+            && projPhase1.host.kernel == "6.18"
+            && projPhase1.host.gpu.driver == "none"
+            && projPhase1.host.gpu.prime.enable == false
+            && projPhase1.rootfs.enable == false
+            && projPhase1.vms == {}
+            && projPhase1.appVms == {}
+            && !(projPhase1 ? sandboxes)
+            && projPhase1.storage.filesystem == "bcachefs"
+            && projPhase1.bootstrap.phase == "phase1"
+            && projPhase1.bootstrap.extraSubstituters == [ "file:///mnt/usb-cache" ]
+            && projStage2a.host.minimal == false
+            && projStage2a.host.kernel == "6.18"
+            && projStage2a.vms == {}
+            && projStage2a.bootstrap.phase == "stage2a-host"
+            && projStage2b.host.kernel == "hardened-lts"
+            && projStage2b.vms == {}
+            && projStage2b.bootstrap.phase == "stage2b-host-full"
+            && builtins.length badBootModeErrs > 0
+            && builtins.length badBootPhaseErrs > 0
+            && builtins.length badBakePhase1Errs > 0
+            && phase1HostMod.hardware.enableAllFirmware == false
+            && phase1HostMod.hardware.enableRedistributableFirmware == true
+            && (phase1HostMod.environment.etc ? "kikko/bootstrap-phase.json")
+            && hasSubstr "\"isPhase1\":true" phase1HostMod.environment.etc."kikko/bootstrap-phase.json".text
+            && hasSubstr "kikko-hydrate" phase1HostMod.programs.bash.loginShellInit
+            && !(hasSubstr "kikko-fido2-broker" phase1HostMod.services.udev.extraRules)
+            && builtins.elem "kikko-hydrate" phase1CliPkgs
+            && !(builtins.elem "kikko-ctl" phase1CliPkgs)
+            && phase1IsoMod.image.baseName.content == "kikko-installer-phase1"
+            && phase1IsoMod.isoImage.volumeID == "KIKKO_PHASE1_X86_64"
+            && builtins.length (builtins.attrNames vmLib.goldenHostTopologies) == 4
+            && goldenAllValid
+            && builtins.pathExists ../resources/bin/kikko-hydrate.janet
+            && builtins.pathExists ../docs/bootstrap.md
+            && hasSubstr "--phase1" installSh
+            && hasSubstr "--single-phase" installSh
+            && hasSubstr "workstation-phase1" installSh
+            && hasSubstr "kikko-phase1-rescue" installSh
+            && hasSubstr "bootstrap-state.json" installSh;
         };
       expected = {
         epic2KernelAdvisorMatrixAndDiffs                      = true;
@@ -4023,6 +4150,7 @@ let
         sourceOnlyPrebuiltBinaryPolicy                        = true;
         facterGpuAutoAndRecoveryWired                         = true;
         uncachedBuildPreflightAndFallbacks                    = true;
+        multiPhaseBootstrapAndHydration                       = true;
       };
     };
   };

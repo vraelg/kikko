@@ -292,6 +292,8 @@ in
         "Custom kernel advisor, algorithmic Kconfig differ, and binary-cache matrix publisher (`kikko-kernel`).";
       kikkoSyncBundleCli = mkReadOnlyOpt types.package
         "Air-gapped sneakernet USB update bundle export/verify/apply CLI (`kikko-sync-bundle`).";
+      kikkoHydrateCli = mkReadOnlyOpt types.package
+        "Phase-2 post-install NVMe hydration and decoupled Guest/App VM materialization CLI (`kikko-hydrate`).";
     };
   };
 }

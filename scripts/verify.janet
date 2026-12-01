@@ -70,6 +70,7 @@
                 "resources/bin/kikko-menu.janet"
                 "resources/bin/kikko-kernel.janet"
                 "resources/bin/kikko-sync-bundle.janet"
+                "resources/bin/kikko-hydrate.janet"
                 "scripts/check-gomplate.janet"]
     (when (common/file-exists? (common/path-join repo-root st-rel))
       (def bres (common/run-proc ["janet" st-rel "--self-test"] :cwd repo-root))
@@ -531,7 +532,9 @@
            "kernelGuestCan" "kernelGuestGpu"
            "kikkoKernelX86" "kikkoKernelAarch64"
            "kikkoSyncBundleX86" "kikkoSyncBundleAarch64"
-           "installIso" "installIsoOffline" "kikkoInstaller" "disko"
+           "kikkoHydrateX86" "kikkoHydrateAarch64"
+           "workstationPhase1" "workstationHostStock" "workstationHostFull"
+           "installIso" "installIsoPhase1" "installIsoOffline" "kikkoInstaller" "disko"
            "nvimConfigCheck" "helixConfigCheck"
            "devToolsX86" "verifyToolsX86" "devToolsAarch64" "verifyToolsAarch64"
            "devShellX86" "verifyShellX86" "devShellAarch64" "verifyShellAarch64"])

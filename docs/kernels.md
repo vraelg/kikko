@@ -16,7 +16,7 @@ Kikko's kernel catalog is defined purely in [`lib/kernels.nix`](../lib/kernels.n
 | :--- | :--- | :--- | :--- |
 | `"hardened-lts"` *(default)* | `strict-hardened` | Linux 6.18 LTS + PlagueOS/KSPP hardening; compiles out `debugfs`, `kprobes`, `ftrace`, `kexec`, hibernation, `/dev/mem`, FireWire/Thunderbolt, Intel MEI, UVC webcams, and optional Wi-Fi (`system.enableWifi = false` / `system.airgap = true`). | Matches lazy `packages.x86_64-linux.kernel-host-*` (+ `-bundle` for out-of-tree `bcachefs`/`zfs` kmods) with byte-identical `.drvPath` hashes. |
 | `"balanced"` | `balanced` | Retains KSPP memory/DMA/lockdown hardening while re-enabling `debugfs`, `ftrace`, `kprobes`, `perf`, and UVC webcams (`MEDIA_SUPPORT` / `USB_VIDEO_CLASS`). | Matches `packages.x86_64-linux.kernel-host-balanced-bcachefs` (or exact `workstation` build on other filesystems). |
-| `"6.18"` / `"lts"` | `stock-6.18` | Unmodified upstream NixOS 6.18 LTS kernel. | Substitutes directly from `https://cache.nixos.org` (**zero compilation**). |
+| `"6.18"` / `"lts"` | `stock-6.18` | Unmodified upstream NixOS 6.18 LTS kernel (with NixOS out-of-tree `linuxPackages_6_18.bcachefs` and `linuxPackages_6_18.zfs_2_4` kmods attached automatically). | Substitutes directly from `https://cache.nixos.org` (**zero compilation**; also used automatically by Phase-1 bootstrap `workstation-phase1`—see [docs/bootstrap.md](./bootstrap.md)). |
 
 ### Guest VM Kernels (`kernel` on Sandbox & App VMs)
 
@@ -102,7 +102,9 @@ At the end of `build` / `build-sources` / `publish-matrix`, `kikko-kernel` print
 
 ## 4. LiveUSB Bootstrap Preflight Gate (`kikko-install` Step `[0b/9]`)
 
-To prevent accidental multi-kernel or Rust/LLVM compilation on a RAM-constrained LiveUSB, [`kikko-install.sh`](../resources/bin/kikko-install.sh) runs a fast `nix build --dry-run` probe in **Step `[0b/9]`** against all active custom kernel `.drvPath`s and heavy source-compiled derivations **before mutating any disks**:
+In Kikko's default **two-phase bootstrap** (`bootstrap.mode = "two-phase"`, see [docs/bootstrap.md](./bootstrap.md)), Phase 1 installs `workstation-phase1` on stock Linux 6.18 LTS (with pre-cached out-of-tree `bcachefs` / `zfs_2_4` and zero Guest VMs), eliminating custom kernel and heavy source builds from the LiveUSB altogether—while `kikko-hydrate` handles Stage 2b/2c on persistent NVMe with interactive cache checks.
+
+When running in **single-phase mode** (`--single-phase` / `bootstrap.mode = "single-phase"`), [`kikko-install.sh`](../resources/bin/kikko-install.sh) runs a fast `nix build --dry-run` probe in **Step `[0b/9]`** against all active custom kernel `.drvPath`s and heavy source-compiled derivations **before mutating any disks**:
 
 - **All artifacts cached** (in a configured `--cache`, `bootstrap.extraSubstituters`, `cache.nixos.org`, or an `install-iso-offline` baked store): proceeds silently with zero friction.
 - **One or more uncached kernels or heavy source builds detected**: displays every uncached derivation alongside LiveUSB `MemAvailable` and `/tmp` free MiB, and offers three explicit choices:

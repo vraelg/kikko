@@ -105,13 +105,19 @@ nix --experimental-features "nix-command flakes" shell nixpkgs#grub2 -c grub-mkp
 nix --experimental-features "nix-command flakes" shell nixpkgs#mkpasswd -c mkpasswd -m yescrypt
 vim kikko.nix
 
-# 3. Validate config (pre-Disko Step [0/9]), partition, encrypt, format bcachefs & install
+# 3. Validate config (pre-Disko Step [0/9]), partition, encrypt, format & install Phase-1 minimal base
+#    (Default: two-phase bootstrap installs minimal stock-6.18 encrypted base fast; pass --single-phase for all-in-one)
 sudo nix --experimental-features "nix-command flakes" run .#install
+
+# 4. After rebooting onto your encrypted NVMe, complete Phase-2 resumable hydration
+#    (Stage 2a Desktop -> 2b Hardened Kernel -> 2c Decoupled Guest VMs -> 2d Final Switch):
+sudo kikko-hydrate
 ```
 
-#### Preflight Validation, Network-Outage Resilience, Offline LiveISO & `--resume`
+#### Two-Phase Bootstrap, Preflight Validation, Network-Outage Resilience & Offline LiveISOs
 
-- **Pre-Disko Validation Gate (Steps `[0/9]` & `[2/9]`)**: Before loading `bcachefs` or touching `storage.targetDisk`, `nix run .#install` evaluates `nixosConfigurations.workstation.config.system.build.toplevel.drvPath` end-to-end (and re-evaluates after generating [`hardware-configuration.nix`](./hardware-configuration.nix) in Step `[2/9]`). Deterministic schema/assertion errors—such as an empty `system.grubPasswordHash`, invalid `system.cpuVendor`, Polkit activation, or malformed Guest VM schema—abort immediately with **zero changes to the target disk**.
+- **Two-Phase Bootstrap (`workstation-phase1` -> `sudo kikko-hydrate`)**: By default (`bootstrap.mode = "two-phase"`, see **[docs/bootstrap.md](./docs/bootstrap.md)**), `nix run .#install` installs a lean, `cache.nixos.org`-backed encrypted base (`workstation-phase1`: final Disko/LUKS/LVM/ZFS/bcachefs/GRUB/Limine layout + stock 6.18 LTS with pre-cached out-of-tree `bcachefs` / `zfs_2_4` kmods + Wi-Fi/NIC firmware + `kikko-hydrate`, zero heavy local compilation) and pins `/nix/var/nix/gcroots/kikko-phase1-rescue`. Once booted onto NVMe, `sudo kikko-hydrate` incrementally hydrates Desktop (`workstation-host`), custom Host kernel (`workstation-host-full`), per-profile GC-rooted Guest/App VMs (`/nix/var/nix/gcroots/kikko-vms/*`), and the final `workstation` generation across any network interruptions. Pass `--single-phase` for a single-pass LiveUSB install, or build `nix build .#install-iso-phase1` for a compact 100% offline Phase-1 LiveISO.
+- **Pre-Disko Validation Gate (Steps `[0/9]` & `[2/9]`)**: Before loading `bcachefs` or touching `storage.targetDisk`, `nix run .#install` evaluates the active target closure (`workstation-phase1` by default, or full `workstation` under `--single-phase`) end-to-end (and re-evaluates after generating [`hardware-configuration.nix`](./hardware-configuration.nix) in Step `[2/9]`). Deterministic schema/assertion errors—such as an empty `system.grubPasswordHash`, invalid `system.cpuVendor`, Polkit activation, or invalid storage/auth options (plus full Guest VM schema under `--single-phase`, or in Phase 2 `kikko-hydrate`)—abort immediately with **zero changes to the target disk**.
 - **Pinned Disko & Split Store/Bootloader Boundary (Steps `[3a/3b]` & `[7a/7b]`)**:
   - **Step `[3a/9]` -> `[3b/9]`**: Realizes the locked `inputs.disko` script into `/nix/store` *before* touching `storage.targetDisk` (eliminating unpinned `github:nix-community/disko/latest` network fetches), then runs interactive partitioning/LUKS formatting locally.
   - **Step `[7a/9]` (Pure Network/Cache Store Sync)**: Runs `nix build --store /mnt --keep-going --no-link` inside a link-aware retry supervisor (`bootstrap.*` in [`kikko.nix`](./kikko.nix)), populating `/mnt/nix/store` directly on NVMe with `narinfo-cache-negative-ttl = 0`, `stalled-download-timeout = 20`, `filetransfer-retry-attempts = 6`, automatic Wi-Fi `power_save off`, exponential backoff + `cache.nixos.org` TLS health probing, automatic `--flaky-net` downgrade (`4` HTTP/1.1 connections, `4` jobs) after retry #2, and an interactive `[r]etry / [f]laky-net / [c]ache / [o]ffline / [s]hell / [a]bort` pause prompt if retries exhaust.
@@ -407,8 +413,8 @@ Both `verify-tools` and `dev-tools` intentionally omit host desktop utilities (`
 janet ./scripts/verify.janet
 just verify                       # Aliases: `just check`, `just test`
 
-# Real-Nixpkgs flake evaluation matrix (verifies 41 real-Nixpkgs `.drvPath` closures across
-# all storage/bootloader/VM/minimal/hypervisor/portable/Nvidia/source-only/fallback topologies,
+# Real-Nixpkgs flake evaluation matrix (verifies 47 real-Nixpkgs `.drvPath` closures across
+# all storage/bootloader/VM/minimal/hypervisor/portable/Nvidia/source-only/fallback/multi-phase topologies,
 # kernel & source-bundle cache-hit parity, ISO images, checks & multi-arch dev-tools/devShells
 # in tests/flake-matrix.nix — evaluates natively on both x86_64-linux and aarch64-linux):
 janet ./scripts/verify.janet --flake
@@ -432,6 +438,7 @@ See **[docs/agentic-workflow.md](./docs/agentic-workflow.md)** for a breakdown o
 
 | Guide | Contents |
 | :--- | :--- |
+| **[docs/bootstrap.md](./docs/bootstrap.md)** | Two-phase bootstrap architecture (`workstation-phase1` -> `kikko-hydrate` Stages 2a/2b/2c/2d), compact offline `install-iso-phase1`, decoupled per-VM GC-rooting (`/nix/var/nix/gcroots/kikko-vms/`), Phase-1 rescue pinning, out-of-tree Linux 6.18 `bcachefs`/`zfs_2_4` caching, and Tier-1 Golden Host Topologies (`lib.goldenHostTopologies`). |
 | **[docs/vm-profiles.md](./docs/vm-profiles.md)** | Pure-Nix VM schema, 47 `./guests` blueprints, 15 VM-isolated `domains.*` stacks, 23 vendored `/usr/share/kikko/templates/webdev` starter projects (`cp -R --no-preserve=mode`), `guests.wine-app` / `guests.ux-wine` & `kikko-win-vm` licensed Windows KVM workflow + live QMP checkpoints, bidirectional `kikko-lan` Netlink port airlock, presets, mixins, `./rootfs`, `vmTemplate` + `install*`, and `./patches/`. |
 | **[docs/kernels.md](./docs/kernels.md)** | Custom Host & $2^3 = 8$ VirtIO Guest kernel tiers (`strict-hardened`, `balanced`, `stock-6.18`), source-built software bundles (`guest-source-bundle`, `source-overlay-bundle`), `kikko-kernel` pre-build & cache publishing (`file://`, Attic, Cachix, S3), Step `[0b/9]` LiveUSB uncached-build preflight gate (`--bootstrap-fast` / `fallbackStockKernels` / `fallbackBinaryFriendly`), and air-gapped `kikko-sync-bundle` updates. |
 | **[docs/languages-and-editor.md](./docs/languages-and-editor.md)** | 50 gated language toolchains (including `zig` + `zigdoc` + `ziglint` and 5 Clojure dialects: `carp`, `clojuredart`, `jank`, `jolt`, `letgo`), 49 LSPs with configurable competing providers (`clj-pulse`/`clojure-lsp`, `ty`/`pyright`, `tsgo`/`vtsls`/`tsserver`, `expert`/`elixir-ls`, `ccls`/`clangd`, etc.), configurable CLI Git pagers (`delta`, `comview`, `difftastic`, ...), multilingual Asian/Hebrew/Arabic/Russian `i18n` fonts/locales/Wayland `fcitx5` IME, AOT `nfnl` Fennel Neovim + Steel-enabled Helix (`hx`, 15 Steel plugins), and `tmux`/`zellij`. |

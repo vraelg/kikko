@@ -436,8 +436,67 @@ in
   kikkoSyncBundleAarch64 =
     flake.packages.aarch64-linux.kikko-sync-bundle.drvPath;
 
+  kikkoHydrateX86 =
+    flake.packages.x86_64-linux.kikko-hydrate.drvPath;
+
+  kikkoHydrateAarch64 =
+    flake.packages.aarch64-linux.kikko-hydrate.drvPath;
+
+  workstationPhase1 =
+    let
+      ws = flake.lib.mkPhase1Workstation {
+        system.grubPasswordHash = testGrubHash;
+        host.gpu = {
+          driver = "nvidia-open";
+          prime = { enable = true; mode = "offload"; nvidiaBusId = "PCI:1:0:0"; intelBusId = "PCI:0:2:0"; };
+        };
+      };
+      stockKernelDrv   = ws.pkgs.linuxPackages_6_18.kernel.drvPath;
+      stockBcachefsDrv = ws.pkgs.linuxPackages_6_18.bcachefs.drvPath;
+      pkgNames         = map (p: p.pname or p.name or "") ws.config.environment.systemPackages;
+    in
+    if ws.config.boot.kernelPackages.kernel.drvPath != stockKernelDrv then
+      throw "workstationPhase1 kernel diverged from stock 6.18!"
+    else if ws.config.boot.kernelPackages.bcachefs.drvPath != stockBcachefsDrv then
+      throw "workstationPhase1 bcachefs kmod diverged from stock 6.18 out-of-tree bcachefs!"
+    else if !ws.config.kikko.vars.host.minimal || ws.config.kikko.vars.normalizedVms != [] || ws.config.kikko.vars.normalizedAppVms != [] then
+      throw "workstationPhase1 must be minimal with zero Guest/App VMs!"
+    else if !(builtins.elem "kikko-hydrate" pkgNames) || builtins.elem "kikko-ctl" pkgNames then
+      throw "workstationPhase1 must include kikko-hydrate and omit kikko-ipc-helpers-backed kikko-ctl!"
+    else
+      ws.config.system.build.toplevel.drvPath;
+
+  workstationHostStock =
+    let
+      ws = flake.lib.mkHostWorkstation {
+        system.grubPasswordHash = testGrubHash;
+      };
+    in
+    if ws.config.boot.kernelPackages.kernel.drvPath != ws.pkgs.linuxPackages_6_18.kernel.drvPath then
+      throw "workstationHostStock kernel diverged from stock 6.18!"
+    else if ws.config.kikko.vars.host.minimal || ws.config.kikko.vars.normalizedVms != [] || ws.config.kikko.vars.normalizedAppVms != [] then
+      throw "workstationHostStock must keep full Host desktop with zero VMs!"
+    else
+      ws.config.system.build.toplevel.drvPath;
+
+  workstationHostFull =
+    let
+      ws = flake.lib.mkHostFullWorkstation {
+        system.grubPasswordHash = testGrubHash;
+      };
+    in
+    if ws.config.boot.kernelPackages.kernel.drvPath != flake.packages.x86_64-linux.kernel-host-bcachefs.drvPath then
+      throw "workstationHostFull kernel diverged from kernel-host-bcachefs!"
+    else if ws.config.kikko.vars.normalizedVms != [] || ws.config.kikko.vars.normalizedAppVms != [] then
+      throw "workstationHostFull must stay decoupled from Guest/App VMs!"
+    else
+      ws.config.system.build.toplevel.drvPath;
+
   installIso =
     flake.packages.x86_64-linux.install-iso.drvPath;
+
+  installIsoPhase1 =
+    flake.packages.x86_64-linux.install-iso-phase1.drvPath;
 
   installIsoOffline =
     flake.packages.x86_64-linux.install-iso-offline.drvPath;
