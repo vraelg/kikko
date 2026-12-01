@@ -120,17 +120,18 @@ final: prev:
           (spit "build/kikko-guest-ipc-src.h" guest-out)
         '
 
-        CFLAGS_COMMON="-std=c11 -O2 -DNDEBUG -I${cSrc} -ffile-prefix-map=${cSrc}=src -Wall -Wextra -Werror -ffunction-sections -fdata-sections"
-        LDFLAGS_COMMON="-Wl,--gc-sections"
-        PIE_FLAGS="-fno-PIE -no-pie -static"
+        CFLAGS_COMMON="-std=c11 -O2 -DNDEBUG -fstack-protector-strong -I${cSrc} -ffile-prefix-map=${cSrc}=src -Wall -Wextra -Werror -ffunction-sections -fdata-sections"
+        LDFLAGS_COMMON="-Wl,--gc-sections -Wl,-z,relro,-z,now"
+        PIE_FLAGS="-fPIE -static-pie"
         cat > build/pie_probe.c <<'EOF'
         static int probe_fn(void) { return 42; }
         int (*volatile g_probe_fp)(void) = probe_fn;
         int main(void) { return g_probe_fp() == 42 ? 0 : 1; }
         EOF
-        if "$CC" $CFLAGS_COMMON -fPIE -static-pie build/pie_probe.c -o build/pie_probe 2>/dev/null \
-           && ./build/pie_probe; then
-          PIE_FLAGS="-fPIE -static-pie"
+        if ! "$CC" $CFLAGS_COMMON $PIE_FLAGS build/pie_probe.c $LDFLAGS_COMMON -o build/pie_probe \
+           || ! ./build/pie_probe; then
+          echo "FAIL: musl toolchain does not produce working -static-pie (refusing silent non-PIE downgrade)" >&2
+          exit 1
         fi
         rm -f build/pie_probe.c build/pie_probe
 
@@ -184,6 +185,10 @@ final: prev:
           fi
           if readelf -d "$bin" 2>/dev/null | grep -q 'NEEDED'; then
             echo "FAIL: ''${name} contains DT_NEEDED shared library dependency" >&2
+            exit 1
+          fi
+          if ! readelf -h "$bin" | grep -Eq 'Type:[[:space:]]+DYN'; then
+            echo "FAIL: ''${name} is not PIE (expected ET_DYN ELF header)" >&2
             exit 1
           fi
           if [ "$name" = "kikko-fido2-broker" ]; then

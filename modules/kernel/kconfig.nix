@@ -429,6 +429,10 @@ let
   mkHostBalancedKconfig = storagePlan:
     (mkHostHardenedKconfig storagePlan)
     // {
+      # Use integrity lockdown (not confidentiality) so debugfs, ftrace, kprobes,
+      # uprobes, perf, and /proc/kallsyms actually work at runtime on the balanced tier.
+      LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY = lib.mkForce no;
+      LOCK_DOWN_KERNEL_FORCE_INTEGRITY       = yes;
       DEBUG_FS        = yes;
       FTRACE          = yes;
       FUNCTION_TRACER = yes;

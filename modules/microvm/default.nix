@@ -231,7 +231,10 @@ in
         description = "Provision Kikko GUI App VM State Directories/Subvolumes and Quotas (${storagePlan.filesystem})";
         wantedBy = [ "multi-user.target" ];
         after = [ "local-fs.target" "kikko-storage-init.service" ];
-        before = [ "kikko-app-vm@.service" ];
+        requires = [ "kikko-storage-init.service" ];
+        unitConfig = {
+          RequiresMountsFor = [ vmBaseStateDir devWorkspacesDir ];
+        };
         path =
           (with pkgs; [ coreutils e2fsprogs linuxquota ])
           ++ lib.optional isolateVmUids pkgs.acl
@@ -321,7 +324,7 @@ in
 
       "kikko-app-vm@" = lib.mkIf (normalizedAppVms != []) {
         description = "Hardened Compartmentalized Wayland GUI App VM (%i)";
-        after = [ "network.target" "kikko-storage-init.service" "kikko-app-vm-storage.service" ];
+        after = [ "network.target" "kikko-storage-init.service" "kikko-app-vm-storage.service" "kikko-kvm-autoload.service" "kikko-kernel-lockdown.service" ];
         requires = [ "kikko-app-vm-storage.service" ];
         # Never close running GUI App VMs (`app-firefox`, `app-libreoffice`) during `nixos-rebuild switch`
         restartIfChanged = false;

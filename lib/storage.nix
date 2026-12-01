@@ -246,7 +246,7 @@ let
     , vmBaseStateDir ? "/var/lib/ai-vms"
     }:
     [
-      { mountPoint = "/.snapshots";   flags = [ "nodev" "nosuid" "noexec" ]; dedicatedInMultiVol = false; }
+      { mountPoint = "/.snapshots";   flags = [ "nodev" "nosuid" "noexec" ]; dedicatedInMultiVol = false; bcachefsOnly = true; }
       { mountPoint = "/srv";          flags = [ "nodev" "nosuid" "noexec" ]; dedicatedInMultiVol = true;  }
       { mountPoint = "/var";          flags = [ "nodev" "nosuid" "noexec" ]; dedicatedInMultiVol = true;  }
       { mountPoint = "/var/log";      flags = [ "nodev" "nosuid" "noexec" ]; dedicatedInMultiVol = true;  }
@@ -259,7 +259,6 @@ let
       { mountPoint = "/nix";          flags = [ "nodev" "nosuid" ];          dedicatedInMultiVol = true;  }
       { mountPoint = "/opt";          flags = [ "nodev" "nosuid" ];          dedicatedInMultiVol = true;  }
       { mountPoint = "/root";         flags = [ "nodev" "nosuid" ];          dedicatedInMultiVol = false; }
-      { mountPoint = "/mnt";          flags = [ "nodev" "nosuid" ];          dedicatedInMultiVol = false; }
     ];
 
   /**
@@ -284,7 +283,8 @@ let
         inherit (storagePlan) sftpChrootDir vmBaseStateDir;
       };
       activeEntries = builtins.filter (entry:
-        storagePlan.usesSelfBindMounts || (!entry.dedicatedInMultiVol)
+        (storagePlan.usesSelfBindMounts || (!entry.dedicatedInMultiVol))
+        && (!(entry.bcachefsOnly or false) || (storagePlan.filesystem or "bcachefs") == "bcachefs")
       ) table;
     in
     builtins.listToAttrs (map (entry: {
@@ -292,7 +292,7 @@ let
       value = {
         device  = entry.mountPoint;
         fsType  = "none";
-        options = [ "bind" "nofail" "x-systemd.mkdir" ] ++ entry.flags;
+        options = [ "bind" "nofail" ] ++ entry.flags;
       };
     }) activeEntries);
 
@@ -832,6 +832,8 @@ let
           "storage.boot.limine.biosSupport = true conflicts with storage.boot.limine.secureBoot = true: UEFI Secure Boot and config-hash enrollment (`enrollConfig`) apply exclusively to UEFI `BOOTX64.EFI`."
         ++ lib.optional (isLimine && limineEditor && limineSecBoot)
           "storage.boot.limine.enableEditor = true conflicts with storage.boot.limine.secureBoot = true: Limine firmware unconditionally locks out interactive boot editing when Secure Boot + enrolled BLAKE2b config hashes are active."
+        ++ lib.optional (isLimine && !liminePanicChecksum && limineSecBoot)
+          "storage.boot.limine.panicOnChecksumMismatch = false conflicts with storage.boot.limine.secureBoot = true: Secure Boot requires fatal checksum enforcement."
         ++ lib.optional (encMode == "none" && hasGrubLuks)
           "storage.boot.encryption ('${toString bootEnc}') conflicts with storage.encryption.mode = \"none\": encrypting /boot while leaving / unencrypted is unsupported."
         ++ lib.optional (isUnified && (!hasLuks || !hasGrubLuks))

@@ -676,13 +676,14 @@ let
 
       mutableSyncBody = lib.optionalString hasMutablePayload ''
         if [ -d "${stagedDestTree}" ]; then
-          mkdir -p \
-            "/home/${devUser}" \
-            "/home/${adminUser}" \
-            /var/lib/kikko
-          chmod 0700 "/home/${devUser}" "/home/${adminUser}" 2>/dev/null || true
-          chown ${devUser}:users "/home/${devUser}" 2>/dev/null || true
-          chown ${adminUser}:users "/home/${adminUser}" 2>/dev/null || true
+          for _home_pair in "/home/${devUser}:${devUser}" "/home/${adminUser}:${adminUser}"; do
+            _hdir="''${_home_pair%%:*}"
+            _husr="''${_home_pair##*:}"
+            if [ ! -d "$_hdir" ]; then
+              ${pkgs.coreutils}/bin/install -d -m 0700 -o "$_husr" -g users "$_hdir" 2>/dev/null || true
+            fi
+          done
+          mkdir -p /var/lib/kikko
 
           BACKUP_ROOT="/var/lib/kikko/rootfs-backups"
           BACKUP_DIR="''${BACKUP_ROOT}/$(${pkgs.coreutils}/bin/date +%Y%m%d-%H%M%S)-$$"

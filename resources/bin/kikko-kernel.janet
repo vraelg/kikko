@@ -175,7 +175,7 @@
   (try
     (do
       (def opts @{:out :pipe :err :pipe})
-      (when cwd (put opts :cwd cwd))
+      (when cwd (put opts :cd cwd))
       (def proc (os/spawn argv :p opts))
       (var out-s "")
       (var err-s "")
@@ -741,7 +741,8 @@
         (when include-kmods?
           (case host-fs
             "bcachefs" (array/push flake-refs "nixosConfigurations.workstation.config.boot.kernelPackages.bcachefs")
-            "zfs"      (array/push flake-refs "nixosConfigurations.workstation.config.boot.kernelPackages.zfs")
+            "zfs"      (array/push flake-refs (string "nixosConfigurations.workstation.config.boot.kernelPackages."
+                                                      (or (get host "zfsKmodAttr") "zfs_2_4")))
             nil)))
       (each gref (or (get (or (get rep "guests") @{}) "exactFlakeRefs") @[])
         (when (and (string? gref) (not= gref ""))

@@ -83,6 +83,7 @@ static int write_full(int fd, const void *buf, size_t len) {
             }
             return 0;
         }
+        if (w == 0) return 0;
         off += (size_t)w;
     }
     return 1;
@@ -355,7 +356,7 @@ int main(int argc, char **argv) {
                     break;
                 }
 
-                if (uev.type == UHID_OUTPUT) {
+                if (uev.type == UHID_OUTPUT && uev.u.output.rtype == UHID_OUTPUT_REPORT) {
                     uint8_t pkt64[CTAPHID_PACKET_LEN];
                     normalize_uhid_output_to_64(uev.u.output.data, uev.u.output.size, pkt64);
                     now = monotonic_ms();

@@ -405,7 +405,15 @@ let
 
   hostKernelSpec = hostConfig.kernel or "hardened-lts";
   rawPinnedKernelPackages = resolveHostKernelPackages hostKernelSpec;
-  zfsKmodCandidate        = tryAttr rawPinnedKernelPackages "zfs";
+  zfsKmodAttr =
+    let z = tryAttr pkgs "zfs"; in
+    if builtins.isAttrs z && builtins.isString (z.kernelModuleAttribute or null) then
+      z.kernelModuleAttribute
+    else
+      "zfs_2_4";
+  zfsKmodCandidate =
+    let c1 = tryAttr rawPinnedKernelPackages zfsKmodAttr; in
+    if c1 != null then c1 else tryAttr rawPinnedKernelPackages "zfs";
   zfsNeedsStockLtsFallback =
     storagePlan.filesystem == "zfs"
     && (
@@ -688,8 +696,8 @@ in
     partitionIndex          = if storagePlan.boot.limine.biosSupport then 1 else null;
     maxGenerations          = storagePlan.boot.maxGenerations;
     enableEditor            = storagePlan.boot.limine.enableEditor;
-    enrollConfig            = storagePlan.boot.limine.enrollConfig;
-    panicOnChecksumMismatch = storagePlan.boot.limine.panicOnChecksumMismatch;
+    enrollConfig            = lib.mkDefault storagePlan.boot.limine.enrollConfig;
+    panicOnChecksumMismatch = lib.mkDefault storagePlan.boot.limine.panicOnChecksumMismatch;
     secureBoot = {
       enable           = storagePlan.boot.limine.secureBoot;
       autoGenerateKeys = storagePlan.boot.limine.secureBoot;
@@ -757,6 +765,14 @@ in
         conflicts = [ "initrd-switch-root.target" ];
       }
     ];
+    # Ensure Stage-1 `zfs-import-<pool>` waits for LUKS unlock before polling the pool
+    # (otherwise 60s wait loop spams the passphrase prompt and bricks boot under `emergencyAccess = false`).
+    services = lib.optionalAttrs (storagePlan.filesystem == "zfs" && storagePlan.encryption.hasLuks) {
+      "zfs-import-${storagePlan.zfs.poolName}" = {
+        after    = [ "cryptsetup.target" ];
+        requires = [ "cryptsetup.target" ];
+      };
+    };
   };
 
   # Embed /etc/secrets/initrd/luks.key into Stage-1 initrd only when keyfile chaining is active.
@@ -891,12 +907,12 @@ in
       "mds=full"
     ])
     # On whittled `"hardened-lts"` (`MODULE_SIG = no`), `lockdown=confidentiality` is safe on
-    # the early kernel cmdline even with out-of-tree `bcachefs.ko` in Stage-1 initrd.
-    # On stock prebuilt kernels (where Nixpkgs sets `CONFIG_MODULE_SIG=y`), we enable the
-    # `lockdown` LSM on cmdline and latch `/sys/kernel/security/lockdown` to `confidentiality`
-    # via `kikko-kernel-lockdown.service` right after Stage-1/Stage-2 modules finish loading.
+    # the early kernel cmdline even with out-of-tree `bcachefs.ko` in Stage-1 initrd;
+    # `"balanced"` uses `lockdown=integrity` so `debugfs`/`ftrace`/`kprobes`/`perf` remain usable.
+    # On stock prebuilt kernels, enable `lockdown` LSM on cmdline and latch post-udev via
+    # `kikko-kernel-lockdown.service` after hardware/out-of-tree drivers finish loading.
     ++ (if isWhittledHardenedKernel then [
-      "lockdown=confidentiality"
+      (if isBalancedHostKernel then "lockdown=integrity" else "lockdown=confidentiality")
     ] else [
       "lsm=landlock,lockdown,yama,integrity,apparmor,bpf"
     ])
@@ -908,28 +924,31 @@ in
     ]
     ++ (hostConfig.extraKernelParams or []);
 
-  # Latch `/sys/kernel/security/lockdown` to `confidentiality` after boot modules load
-  # (acts as the primary latch on stock `CONFIG_MODULE_SIG=y` kernels and a no-op verification
-  # on `"hardened-lts"` where `lockdown=confidentiality` is already active from early boot).
+  # Latch `/sys/kernel/security/lockdown` after boot modules & udev probing complete
+  # (`integrity` for `"balanced"`, `confidentiality` otherwise).
   systemd.services = {
-    kikko-kernel-lockdown = {
-      description = "Enforce Kernel Confidentiality Lockdown Post-Module Load";
-      wantedBy = [ "multi-user.target" ];
-      after = [ "systemd-modules-load.service" "local-fs.target" ];
-      before = [ "sysinit.target" "ai-vm@.service" ];
-      unitConfig.DefaultDependencies = false;
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-      };
-      script = ''
-        if [ -w /sys/kernel/security/lockdown ]; then
-          if ! grep -q '\[confidentiality\]' /sys/kernel/security/lockdown 2>/dev/null; then
-            echo confidentiality > /sys/kernel/security/lockdown || true
+    kikko-kernel-lockdown =
+      let
+        targetLockdown = if isBalancedHostKernel then "integrity" else "confidentiality";
+      in {
+        description = "Enforce Kernel ${targetLockdown} Lockdown Post-Module Load";
+        wantedBy = [ "multi-user.target" ];
+        wants = lib.optional (!isWhittledHardenedKernel) "systemd-udev-settle.service";
+        after =
+          [ "systemd-modules-load.service" "local-fs.target" "kikko-kvm-autoload.service" ]
+          ++ lib.optional (!isWhittledHardenedKernel) "systemd-udev-settle.service";
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+        };
+        script = ''
+          if [ -w /sys/kernel/security/lockdown ]; then
+            if ! grep -q '\[${targetLockdown}\]' /sys/kernel/security/lockdown 2>/dev/null; then
+              echo ${targetLockdown} > /sys/kernel/security/lockdown || true
+            fi
           fi
-        fi
-      '';
-    };
+        '';
+      };
   } // lib.optionalAttrs storagePlan.boot.isLimine {
     # NixOS's Limine module does not expose `extraInstallCommands`, so mirror `/boot`
     # metadata whenever `limine-install` updates `limine.conf` (triggered by path unit).

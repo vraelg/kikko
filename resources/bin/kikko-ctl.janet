@@ -1975,14 +1975,18 @@
   (def [dir-path _file-path lock-path] (airlock-state-paths cfg))
   (def fl-lock (sys-fn :flock-lock))
   (def fl-unlock (sys-fn :flock-unlock))
-  (if (and (root?) fl-lock fl-unlock (ensure-airlock-state-dir! dir-path))
-    (let [lfd (fl-lock lock-path true)]
-      (if (nil? lfd)
-        (do
-          (eprint "kikko-ctl: warning — failed to acquire lock " lock-path)
-          nil)
-        (defer (fl-unlock lfd)
-          (body-fn))))
+  (if (and (root?) fl-lock fl-unlock)
+    (if (not (ensure-airlock-state-dir! dir-path))
+      (do
+        (eprint "kikko-ctl: refusing unlocked airlock state access (untrusted directory " dir-path ")")
+        nil)
+      (let [lfd (fl-lock lock-path true)]
+        (if (nil? lfd)
+          (do
+            (eprint "kikko-ctl: warning — failed to acquire lock " lock-path)
+            nil)
+          (defer (fl-unlock lfd)
+            (body-fn)))))
     (body-fn)))
 
 (defn- load-airlock-state-unlocked
@@ -4458,12 +4462,17 @@ Fast Host /tmp Exec Airlock Alias (MS_REMOUNT|MS_BIND preserving nodev,nosuid):
     (string/has-suffix? "kikko-wg-server-down" argv0) (set mode "wg-down")
     (string/has-suffix? "ai-vm-ctl" argv0)            (set mode "ai-vm-ctl"))
 
+  (def allow-mode-override?
+    (or (= mode "ctl")
+        (string/has-suffix? "kikko-ctl" argv0)
+        (string/has-suffix? "kikko-sys-cli" argv0)))
+
   (var ctl-jdn-path default-ctl-jdn-path)
   (def clean-args @[])
   (for i 1 (length raw-args)
     (def a (get raw-args i))
     (cond
-      (string/has-prefix? "--mode=" a)
+      (and allow-mode-override? (string/has-prefix? "--mode=" a))
       (set mode (string/slice a 7))
 
       (string/has-prefix? "--ctl-jdn=" a)

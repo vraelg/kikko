@@ -199,6 +199,8 @@ static void pump_bidirectional(int in_a, int out_a, int sock_b) {
         }
         if (r == 0) continue;
 
+        int made_progress = 0;
+
         if (idx_in_a >= 0 && (pfds[idx_in_a].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
             if (pfds[idx_in_a].revents & POLLNVAL) {
                 a_eof = 1;
@@ -206,6 +208,7 @@ static void pump_bidirectional(int in_a, int out_a, int sock_b) {
                 ssize_t nr = read(in_a, a_to_b + a2b_len, sizeof(a_to_b) - a2b_len);
                 if (nr > 0) {
                     a2b_len += (size_t)nr;
+                    made_progress = 1;
                 } else if (nr == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
                     a_eof = 1;
                 }
@@ -218,6 +221,7 @@ static void pump_bidirectional(int in_a, int out_a, int sock_b) {
                 ssize_t nr = read(sock_b, b_to_a + b2a_len, sizeof(b_to_a) - b2a_len);
                 if (nr > 0) {
                     b2a_len += (size_t)nr;
+                    made_progress = 1;
                 } else if (nr == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
                     b_eof = 1;
                 }
@@ -228,6 +232,7 @@ static void pump_bidirectional(int in_a, int out_a, int sock_b) {
             ssize_t nw = write(sock_b, a_to_b + a2b_off, a2b_len - a2b_off);
             if (nw > 0) {
                 a2b_off += (size_t)nw;
+                made_progress = 1;
                 if (a2b_off == a2b_len) { a2b_off = 0; a2b_len = 0; }
             } else if (nw == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
                 a_eof = 1;
@@ -240,12 +245,17 @@ static void pump_bidirectional(int in_a, int out_a, int sock_b) {
             ssize_t nw = write(out_a, b_to_a + b2a_off, b2a_len - b2a_off);
             if (nw > 0) {
                 b2a_off += (size_t)nw;
+                made_progress = 1;
                 if (b2a_off == b2a_len) { b2a_off = 0; b2a_len = 0; }
             } else if (nw == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
                 b_eof = 1;
                 b2a_off = b2a_len = 0;
                 a_wr_closed = 1;
             }
+        }
+        /* Refresh half-close drain deadline on forward I/O progress so slow/large responses finish cleanly */
+        if (made_progress && drain_deadline_ms != 0) {
+            drain_deadline_ms = monotonic_ms() + 3000ULL;
         }
     }
 }

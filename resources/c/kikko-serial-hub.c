@@ -61,7 +61,6 @@ static int bind_stream_sock(const char *path) {
         close(fd);
         return -1;
     }
-    (void)chmod(path, 0660);
     if (listen(fd, 16) < 0) {
         close(fd);
         (void)unlink(path);

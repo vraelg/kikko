@@ -486,7 +486,7 @@
               builtins.head normalizedVms
             else
               builtins.head (vmLib.normalizeFleet {
-                vmsInput               = { _default = rawKikkoVars.defaultVm; };
+                vmsInput               = { default = rawKikkoVars.defaultVm; };
                 baseVmDict             = rawKikkoVars.defaultVm;
                 defaultSerialConsole   = rawKikkoVars.serialConsole.guests;
                 defaultGitPager        = rawKikkoVars.gitPager;

@@ -540,6 +540,7 @@ EOF
             RuntimeDirectory =
               if (enableGuiForwarding && !isCrosvmGpu) then [ "kikko-clip" "kikko-wayland" ] else "kikko-clip";
             RuntimeDirectoryMode = "0700";
+            RuntimeDirectoryPreserve = "yes";
             NoNewPrivileges = true;
             ExecStart = "${pkgs.kikko-ipc-helpers}/bin/kikko-guest-ipc --mode=clip-daemon";
             Restart = "always";

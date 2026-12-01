@@ -587,10 +587,23 @@ let
     ```
   */
   mkKernelMatrixPackageSets = pkgs:
+    let
+      zfsKmodAttr =
+        let z = tryAttr pkgs "zfs"; in
+        if builtins.isAttrs z && builtins.isString (z.kernelModuleAttribute or null) then
+          z.kernelModuleAttribute
+        else
+          "zfs_2_4";
+    in
     lib.mapAttrs (_name: spec:
       let
         rawSet = mkWhittledHardenedLtsPackages pkgs spec.kconfigAttr;
-        zfsCand = if (spec.zfsFallback or false) then tryAttr rawSet "zfs" else null;
+        zfsCand =
+          if (spec.zfsFallback or false) then
+            let c1 = tryAttr rawSet zfsKmodAttr; in
+            if c1 != null then c1 else tryAttr rawSet "zfs"
+          else
+            null;
         needsZfsFallback =
           (spec.zfsFallback or false)
           && (zfsCand == null || ((zfsCand.meta or {}).broken or false));
@@ -630,12 +643,22 @@ let
   mkKernelMatrixBundles = pkgs:
     let
       sets = mkKernelMatrixPackageSets pkgs;
+      zfsKmodAttr =
+        let z = tryAttr pkgs "zfs"; in
+        if builtins.isAttrs z && builtins.isString (z.kernelModuleAttribute or null) then
+          z.kernelModuleAttribute
+        else
+          "zfs_2_4";
     in
     lib.mapAttrs (name: spec:
       let
         kPkgs = sets.${name};
         kmodPaths = builtins.concatMap (m:
-          let cand = tryAttr kPkgs m; in
+          let
+            attrName = if m == "zfs" then zfsKmodAttr else m;
+            c1 = tryAttr kPkgs attrName;
+            cand = if c1 != null then c1 else (if m == "zfs" then tryAttr kPkgs "zfs" else null);
+          in
           if cand != null && !((cand.meta or {}).broken or false) then [ cand ] else []
         ) (spec.extraKmods or []);
       in

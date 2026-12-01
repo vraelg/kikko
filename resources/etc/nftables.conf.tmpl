@@ -89,6 +89,12 @@ table inet filter {
 
   chain input {
     type filter hook input priority 0; policy drop;
+    <%- if .airgap %>
+
+    # Permanently air-gapped Host (`system.airgap = true`): loopback only, zero silent RST/ICMP egress
+    iifname "lo" accept
+    counter comment "count dropped ingress packets on air-gapped Host"
+    <%- else %>
     <%- if .disableIpv6 %>
 
     # defense-in-depth IPv6 drop (alongside runtime `ipv6.disable=1` + sysctls)
@@ -139,6 +145,7 @@ table inet filter {
     meta l4proto tcp reject with tcp reset
     meta l4proto udp reject
     reject with icmpx type port-unreachable
+    <%- end %>
   }
 
   chain forward {

@@ -864,7 +864,7 @@ static int clone_dir_tree_at(int dst_parent_fd, const char *dst_name, int src_di
         return -1;
     }
     mode_t create_mode = (depth == 0) ? top_mode : (src_dir_st.st_mode & 0777);
-    mode_t final_dir_mode = read_only ? (create_mode & (mode_t)~0222) : create_mode;
+    mode_t final_dir_mode = read_only ? (create_mode & (mode_t)~0222) : (create_mode | 0200);
     if (mkdirat(dst_parent_fd, dst_name, create_mode | 0700) < 0) {
         *out_errno = errno;
         *out_ctx = "mkdirat(checkpoint dir)";
@@ -970,7 +970,7 @@ static int clone_dir_tree_at(int dst_parent_fd, const char *dst_name, int src_di
             (void)fdatasync(in_fd);
 
             mode_t base_file_mode = in_st.st_mode & 0777;
-            mode_t final_file_mode = read_only ? (base_file_mode & (mode_t)~0222) : base_file_mode;
+            mode_t final_file_mode = read_only ? (base_file_mode & (mode_t)~0222) : (base_file_mode | 0200);
             int out_fd = openat(dst_fd, de->d_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
                                 base_file_mode | 0200);
             if (out_fd < 0) {
@@ -2920,10 +2920,11 @@ int main(int argc, char **argv) {
     }
 
     const char *orig_argv0 = (argc > 0 && argv[0] != NULL) ? argv[0] : "kikko-ctl";
+    const char *orig_base = path_basename(orig_argv0);
     const char *effective_argv0 = orig_argv0;
     int arg_start = 1;
 
-    if (argc >= 2 && strncmp(argv[1], "--multicall=", 12) == 0) {
+    if (strcmp(orig_base, "kikko-sys-cli") == 0 && argc >= 2 && strncmp(argv[1], "--multicall=", 12) == 0) {
         effective_argv0 = argv[1] + 12;
         arg_start = 2;
     }

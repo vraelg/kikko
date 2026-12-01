@@ -400,13 +400,16 @@ in
       mkI18nHunspellDicts;
   };
 
-  # 0. Build-time invariants (No Polkit; LVM gated by `storagePlan.lvm.enable`)
+  # 0. Build-time invariants (No Polkit; `lvm2` owns Stage-1 & Stage-2 `dm-*` udev rules + `dmsetup` required by `cryptsetup`)
   security.polkit.enable = lib.mkForce false;
   services.lvm = {
-    enable           = lib.mkForce storagePlan.lvm.enable;
+    enable           = lib.mkForce (storagePlan.lvm.enable || storagePlan.encryption.hasLuks || storagePlan.boot.hasGrubLuks);
     boot.thin.enable = storagePlan.lvm.enable && storagePlan.lvm.thinPool;
     dmeventd.enable  = storagePlan.lvm.enable && storagePlan.lvm.thinPool;
   };
+  boot.initrd.services.lvm.enable = lib.mkForce (
+    storagePlan.lvm.enable || storagePlan.encryption.hasLuks || storagePlan.boot.hasGrubLuks
+  );
 
   assertions = [
     {
@@ -554,16 +557,62 @@ in
       SHA_CRYPT_MAX_ROUNDS = pwRounds;
     };
 
-  security.pam = {
+  security.pam =
+    let
+      pamServicesCfg = ((config.security or {}).pam or {}).services or {};
+      # Anchor pre-auth gates (`pam_securetty`, `pam_faillock preauth`) at NixOS's
+      # `faillock` slot (default `10400`), strictly after `rootok`/`wheel` (`10200`/`10300`)
+      # and strictly BEFORE `u2f` (`10900`), `unix-early` (`11700`), and `unix` (`12900`).
+      pamPreAuthOrder = svcName:
+        (((pamServicesCfg.${svcName} or {}).rules or {}).auth or {}).faillock.order or 10400;
+      pamUnixAuthOrder = svcName:
+        (((pamServicesCfg.${svcName} or {}).rules or {}).auth or {}).unix.order or 12900;
+      pamUnixAcctOrder = svcName:
+        (((pamServicesCfg.${svcName} or {}).rules or {}).account or {}).unix.order or 10900;
+      mkFaillockAuth = svcName:
+        lib.optionalAttrs pamCfg.faillockEnable {
+          faillock-preauth = {
+            enable     = true;
+            order      = (pamPreAuthOrder svcName) + 10;
+            control    = "required";
+            modulePath = "${pamPkg}/lib/security/pam_faillock.so";
+            args       = [ "preauth" "silent" "conf=/etc/security/faillock.conf" ];
+          };
+          faillock-authfail = {
+            enable     = true;
+            order      = (pamUnixAuthOrder svcName) + 50;
+            control    = "[default=die]";
+            modulePath = "${pamPkg}/lib/security/pam_faillock.so";
+            args       = [ "authfail" "conf=/etc/security/faillock.conf" ];
+          };
+        };
+      mkFaillockAccount = svcName:
+        lib.optionalAttrs pamCfg.faillockEnable {
+          faillock = {
+            enable     = true;
+            order      = (pamUnixAcctOrder svcName) - 300;
+            control    = "required";
+            modulePath = "${pamPkg}/lib/security/pam_faillock.so";
+            args       = [ "conf=/etc/security/faillock.conf" ];
+          };
+        };
+      hasDelay = pamCfg.failDelayMicros > 0;
+    in {
     loginLimits = [
       { domain = "*"; type = "hard"; item = "core";   value = "0"; }
       { domain = "*"; type = "soft"; item = "core";   value = "0"; }
       { domain = "*"; type = "hard"; item = "nofile"; value = "524288"; }
     ];
+    # Configure global U2F defaults without injecting `pam_u2f` globally into all 25 PAM services
+    # (`passwd`, `chsh`, `runuser`, etc.); enable selectively on `login`, `sudo`, `doas`, `hyprlock`, `sshd`.
+    # Do NOT set `nouserok = true` while keys live in user-writable `~/.config/Yubico/u2f_keys`,
+    # otherwise an unprivileged process could delete the keyfile to downgrade mandatory 2FA.
     u2f = {
-      enable   = pamCfg.u2fEnable;
+      enable   = false;
       control  = pamCfg.u2fControl;
-      settings = { cue = true; };
+      settings = {
+        cue = true;
+      };
     };
     services = {
       passwd =
@@ -608,50 +657,72 @@ in
         };
       su = {
         requireWheel = pamCfg.wheelOnlySu;
-        logFailures  = pamCfg.faillockEnable;
+        logFailures  = lib.mkForce false;
         failDelay = {
-          enable = pamCfg.failDelayMicros > 0;
-          delay  = pamCfg.failDelayMicros;
-        };
-        enableUMask = true;
-        rules.session.umask.settings.umask = pamCfg.umask;
-      };
-      sudo = {
-        logFailures = pamCfg.faillockEnable;
-        failDelay = {
-          enable = pamCfg.failDelayMicros > 0;
-          delay  = pamCfg.failDelayMicros;
-        };
-        enableUMask = true;
-        rules.session.umask.settings.umask = pamCfg.umask;
-      };
-      hyprlock = {
-        logFailures = pamCfg.faillockEnable;
-        failDelay = {
-          enable = pamCfg.failDelayMicros > 0;
-          delay  = pamCfg.failDelayMicros;
-        };
-      };
-      login = {
-        logFailures = pamCfg.faillockEnable;
-        failDelay = {
-          enable = pamCfg.failDelayMicros > 0;
+          enable = hasDelay;
           delay  = pamCfg.failDelayMicros;
         };
         enableUMask = true;
         rules = {
-          auth.securetty = {
-            enable     = pamCfg.denyRootConsole;
-            order      = ((config.security.pam.services.login.rules.auth.unix.order or 11500) - 500);
-            control    = "required";
-            modulePath = "${pamPkg}/lib/security/pam_securetty.so";
-            args       = [ "noconsole" ];
+          auth    = mkFaillockAuth "su";
+          account = mkFaillockAccount "su";
+          session.umask.settings.umask = pamCfg.umask;
+        };
+      };
+      sudo = {
+        u2f.enable  = pamCfg.u2fEnable;
+        logFailures = lib.mkForce false;
+        failDelay = {
+          enable = hasDelay;
+          delay  = pamCfg.failDelayMicros;
+        };
+        enableUMask = true;
+        rules = {
+          auth    = mkFaillockAuth "sudo";
+          account = mkFaillockAccount "sudo";
+          session.umask.settings.umask = pamCfg.umask;
+        };
+      };
+      hyprlock = {
+        u2f.enable  = pamCfg.u2fEnable;
+        logFailures = lib.mkForce false;
+        failDelay = {
+          enable = hasDelay;
+          delay  = pamCfg.failDelayMicros;
+        };
+        rules = {
+          auth    = mkFaillockAuth "hyprlock";
+          account = mkFaillockAccount "hyprlock";
+        };
+      };
+      login = {
+        allowNullPassword = lib.mkForce false;
+        u2f.enable        = pamCfg.u2fEnable;
+        logFailures       = lib.mkForce false;
+        failDelay = {
+          enable = hasDelay;
+          delay  = pamCfg.failDelayMicros;
+        };
+        enableUMask = true;
+        rules = {
+          auth = (mkFaillockAuth "login") // {
+            securetty = {
+              enable     = pamCfg.denyRootConsole;
+              order      = (pamPreAuthOrder "login") - 50;
+              control    = "required";
+              modulePath = "${pamPkg}/lib/security/pam_securetty.so";
+              args       = [ "noconsole" ];
+            };
           };
-          account.access = {
-            enable     = true;
-            order      = ((config.security.pam.services.login.rules.account.unix.order or 10900) - 500);
-            control    = "required";
-            modulePath = "${pamPkg}/lib/security/pam_access.so";
+          account = (mkFaillockAccount "login") // {
+            access = {
+              enable     = true;
+              order      = (pamUnixAcctOrder "login") - 500;
+              control    = "required";
+              modulePath = "${pamPkg}/lib/security/pam_access.so";
+              # Explicit `accessfile=` overrides Nixpkgs' compiled `SCONFIGDIR=$out/etc/security`.
+              args       = [ "accessfile=/etc/security/access.conf" ];
+            };
           };
           session.umask.settings.umask = pamCfg.umask;
         };
@@ -660,35 +731,47 @@ in
       doas = {
         allowNullPassword = lib.mkForce false;
         sshAgentAuth      = lib.mkForce false;
-        logFailures       = pamCfg.faillockEnable;
+        u2f.enable        = pamCfg.u2fEnable;
+        logFailures       = lib.mkForce false;
         failDelay = {
-          enable = pamCfg.failDelayMicros > 0;
-          delay  = pamCfg.failDelayMicros;
-        };
-        enableUMask = true;
-        rules.session.umask.settings.umask = pamCfg.umask;
-      };
-    } // lib.optionalAttrs pamCfg.sshUsePam {
-      sshd = {
-        startSession = true;
-        unixAuth     = lib.mkForce (kikkoVars.sshPasswordAuth or false);
-        logFailures  = pamCfg.faillockEnable;
-        failDelay = {
-          enable = pamCfg.failDelayMicros > 0;
+          enable = hasDelay;
           delay  = pamCfg.failDelayMicros;
         };
         enableUMask = true;
         rules = {
-          account.access = {
-            enable     = true;
-            order      = ((config.security.pam.services.sshd.rules.account.unix.order or 10900) - 500);
-            control    = "required";
-            modulePath = "${pamPkg}/lib/security/pam_access.so";
-            args       = [ "nodns" ];
-          };
+          auth    = mkFaillockAuth "doas";
+          account = mkFaillockAccount "doas";
           session.umask.settings.umask = pamCfg.umask;
         };
       };
+    } // lib.optionalAttrs pamCfg.sshUsePam {
+      sshd =
+        let
+          sshdUnixOn = kikkoVars.sshPasswordAuth or false;
+        in {
+          startSession = true;
+          unixAuth     = lib.mkForce sshdUnixOn;
+          u2f.enable   = pamCfg.u2fEnable;
+          logFailures  = lib.mkForce false;
+          failDelay = {
+            enable = hasDelay;
+            delay  = pamCfg.failDelayMicros;
+          };
+          enableUMask = true;
+          rules = {
+            auth    = mkFaillockAuth "sshd";
+            account = (mkFaillockAccount "sshd") // {
+              access = {
+                enable     = true;
+                order      = (pamUnixAcctOrder "sshd") - 500;
+                control    = "required";
+                modulePath = "${pamPkg}/lib/security/pam_access.so";
+                args       = [ "nodns" "accessfile=/etc/security/access.conf" ];
+              };
+            };
+            session.umask.settings.umask = pamCfg.umask;
+          };
+        };
     };
   };
 
@@ -921,7 +1004,11 @@ in
         SimpleEventHook {
           name = "linking/block-kikko-vm-capture",
           before = "linking/prepare-link",
-          after = "linking/find-default-target",
+          after = {
+            "linking/find-default-target",
+            "linking/find-best-target",
+            "linking/get-filter-from-target",
+          },
           interests = {
             EventInterest {
               Constraint { "event.type", "=", "select-target" },
@@ -1020,7 +1107,7 @@ in
     }
     // lib.optionalAttrs (!hostMinimal) {
       extraPortals = [ pkgs.xdg-desktop-portal-hyprland ];
-      config.common.default = [ "hyprland" ];
+      config.common.default = [ "hyprland" "gtk" ];
     };
   programs.hyprland = {
     enable = !hostMinimal;
@@ -1431,16 +1518,16 @@ in
     enable = useDoas;
     wheelNeedsPassword = true;
     extraRules = [
-      { groups = [ "wheel" ]; noPass = true; cmd = "reboot";   args = []; }
-      { groups = [ "wheel" ]; noPass = true; cmd = "/run/current-system/sw/bin/reboot";   args = []; }
-      { groups = [ "wheel" ]; noPass = true; cmd = "shutdown"; }
-      { groups = [ "wheel" ]; noPass = true; cmd = "/run/current-system/sw/bin/shutdown"; }
-      { groups = [ "wheel" ]; noPass = true; cmd = "poweroff"; args = []; }
-      { groups = [ "wheel" ]; noPass = true; cmd = "/run/current-system/sw/bin/poweroff"; args = []; }
-      { groups = [ "wheel" ]; noPass = true; cmd = "halt";     args = []; }
-      { groups = [ "wheel" ]; noPass = true; cmd = "/run/current-system/sw/bin/halt";     args = []; }
-      { groups = [ "wheel" ]; noPass = true; cmd = "systemctl"; args = [ "suspend" ]; }
-      { groups = [ "wheel" ]; noPass = true; cmd = "/run/current-system/sw/bin/systemctl"; args = [ "suspend" ]; }
+      { groups = [ "wheel" ]; runAs = "root"; noPass = true; cmd = "reboot";   args = []; }
+      { groups = [ "wheel" ]; runAs = "root"; noPass = true; cmd = "/run/current-system/sw/bin/reboot";   args = []; }
+      { groups = [ "wheel" ]; runAs = "root"; noPass = true; cmd = "shutdown"; }
+      { groups = [ "wheel" ]; runAs = "root"; noPass = true; cmd = "/run/current-system/sw/bin/shutdown"; }
+      { groups = [ "wheel" ]; runAs = "root"; noPass = true; cmd = "poweroff"; args = []; }
+      { groups = [ "wheel" ]; runAs = "root"; noPass = true; cmd = "/run/current-system/sw/bin/poweroff"; args = []; }
+      { groups = [ "wheel" ]; runAs = "root"; noPass = true; cmd = "halt";     args = []; }
+      { groups = [ "wheel" ]; runAs = "root"; noPass = true; cmd = "/run/current-system/sw/bin/halt";     args = []; }
+      { groups = [ "wheel" ]; runAs = "root"; noPass = true; cmd = "systemctl"; args = [ "suspend" ]; }
+      { groups = [ "wheel" ]; runAs = "root"; noPass = true; cmd = "/run/current-system/sw/bin/systemctl"; args = [ "suspend" ]; }
     ];
   };
 
@@ -1479,12 +1566,12 @@ in
       earlyoom.serviceConfig.SupplementaryGroups       = [ "proc" ];
       systemd-logind.serviceConfig.SupplementaryGroups = [ "proc" ];
       dbus.serviceConfig.SupplementaryGroups           = [ "proc" ];
+      dbus-broker.serviceConfig.SupplementaryGroups    = [ "proc" ];
     }
     // lib.optionalAttrs (effectiveCpuVendor == "auto" && hasAnyVm) {
       kikko-kvm-autoload = {
         description = "Load Vendor-Specific KVM Hypervisor Module (cpuVendor = auto / portable)";
         wantedBy    = [ "multi-user.target" ];
-        before      = [ "ai-vm@.service" "kikko-app-vm@.service" "kikko-win-vm@.service" ];
         serviceConfig = {
           Type            = "oneshot";
           RemainAfterExit = true;

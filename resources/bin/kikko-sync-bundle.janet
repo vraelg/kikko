@@ -160,7 +160,7 @@
   (try
     (do
       (def opts @{:out :pipe :err :pipe})
-      (when cwd (put opts :cwd cwd))
+      (when cwd (put opts :cd cwd))
       (when stdin-data (put opts :in :pipe))
       (def proc (os/spawn argv :p opts))
       (var out-s "")
@@ -236,8 +236,8 @@
 # Bundle Digest Computation & Fail-Closed Verification
 # -----------------------------------------------------------------------------
 (defn compute-cache-digests
-  "Hash `nix-cache-info` and every `.narinfo` file inside `cache-dir`, returning
-  `{:files {name -> sha256}, :cacheTreeSha256 sha256}`."
+  "Hash `nix-cache-info`, every `.narinfo` file, and every `nar/*` payload inside
+  `cache-dir`, returning `{:files {relPath -> sha256}, :cacheTreeSha256 sha256}`."
   [cache-dir]
   (when (not (dir-exists? cache-dir))
     (error (string "Binary cache directory not found: " cache-dir)))
@@ -247,14 +247,26 @@
   (def entries (sorted (os/dir cache-dir)))
   (def digests @{})
   (def summary-buf @"")
+  (var narinfo-count 0)
   (each ent entries
     (when (or (= ent "nix-cache-info") (string/has-suffix? ".narinfo" ent))
       (def full (string cache-dir "/" ent))
       (when (file-exists? full)
         (def h (sha256-file full))
         (put digests ent h)
+        (when (string/has-suffix? ".narinfo" ent)
+          (++ narinfo-count))
         (buffer/push-string summary-buf h "  " ent "\n"))))
-  (when (< (length (keys digests)) 2)
+  (def nar-dir (string cache-dir "/nar"))
+  (when (dir-exists? nar-dir)
+    (each nent (sorted (os/dir nar-dir))
+      (def rel (string "nar/" nent))
+      (def full (string nar-dir "/" nent))
+      (when (file-exists? full)
+        (def h (sha256-file full))
+        (put digests rel h)
+        (buffer/push-string summary-buf h "  " rel "\n"))))
+  (when (= narinfo-count 0)
     (error (string "Bundle cache '" cache-dir "' contains no .narinfo entries.")))
   {:files digests
    :cacheTreeSha256 (sha256-bytes (string summary-buf))})
@@ -545,7 +557,30 @@
       ([_] (set apply-unsigned-failed true)))
     (assert apply-unsigned-failed "expected default cmd-apply without signature or --allow-unsigned to fail closed")
 
-    # 3. Single-byte tamper in .narinfo fails closed
+    # 3. Single-byte tamper in nar/ payload fails closed
+    (def nar-dir (string cache-dir "/nar"))
+    (ensure-dir nar-dir)
+    (spit (string nar-dir "/payload.nar.zst") "legit-nar-bytes")
+    (def digests2 (compute-cache-digests cache-dir))
+    (def manifest2 (build-bundle-manifest
+                     :toplevel-path "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-system-kikko"
+                     :flake-lock-sha "deadbeef"
+                     :git-head "cafebabe"
+                     :closure-count 1
+                     :digests digests2))
+    (spit (string tmp-dir "/kikko-bundle-manifest.json") (string (json-encode manifest2) "\n"))
+    (def v2 (verify-bundle-dir tmp-dir))
+    (assert (= (get v2 :checkedFileCount) 3) "expected nix-cache-info + narinfo + nar payload checked")
+    (spit (string nar-dir "/payload.nar.zst") "tampered-nar-bytes")
+    (var nar-tamper-failed false)
+    (try
+      (verify-bundle-dir tmp-dir)
+      ([err]
+        (when (truthy? (string/find "TAMPER/CORRUPTION" (string err)))
+          (set nar-tamper-failed true))))
+    (assert nar-tamper-failed "expected mutated nar/ payload to fail closed with TAMPER/CORRUPTION")
+
+    # 4. Single-byte tamper in .narinfo fails closed
     (spit (string cache-dir "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.narinfo")
           "StorePath: /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-system-kikko\nURL: nar/TAMPERED.nar.zst\n")
     (var tamper-failed false)

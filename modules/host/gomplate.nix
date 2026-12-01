@@ -57,6 +57,24 @@ let
     );
 
   /**
+    Recursively sanitize any Nix value (`AttrSet`, `List`, or JSON primitive)
+    by stripping non-JSON-safe entries (`isJsonSafeValue`).
+
+    # Type
+
+    ```nix
+    Any -> Any
+    ```
+  */
+  sanitizeJsonValue = v:
+    if builtins.isAttrs v then
+      sanitizeForJson v
+    else if builtins.isList v then
+      map sanitizeJsonValue (builtins.filter isJsonSafeValue v)
+    else
+      v;
+
+  /**
     Recursively filter an attribute set down to `isJsonSafeValue` entries suitable
     for `builtins.toJSON`.
 
@@ -68,8 +86,7 @@ let
   */
   sanitizeForJson = attrs:
     lib.mapAttrs (
-      _k: v:
-        if builtins.isAttrs v then sanitizeForJson v else v
+      _k: sanitizeJsonValue
     ) (lib.filterAttrs (_k: isJsonSafeValue) attrs);
 
   facterReportPath = repoRoot + "/hardware-facter.json";
@@ -257,6 +274,7 @@ let
     "sftpPasswordHash"
     "rootPasswordHash"
     "sshAuthorizedKeys"
+    "_rawUserConfig"
     "_facterReportOverride"
   ])) // {
     inherit privCmd grubUser tmpNoexec;
@@ -393,7 +411,7 @@ let
     }:
     let
       effectiveGitPager =
-        if !isHost && vmGitPager != null then
+        if vmGitPager != null then
           vmGitPager
         else
           (kikkoVars.gitPager or "delta");

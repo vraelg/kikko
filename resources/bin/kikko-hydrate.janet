@@ -167,10 +167,12 @@
   (def proc (os/spawn argv :p {:out :pipe :err :pipe :env env}))
   (var out "")
   (var err "")
-  (def f1 (ev/go (fn [] (set out (read-all-stream (get proc :out))))))
-  (def f2 (ev/go (fn [] (set err (read-all-stream (get proc :err))))))
+  (ev/gather
+    (set out (read-all-stream (get proc :out)))
+    (set err (read-all-stream (get proc :err))))
+  (:close (get proc :out))
+  (:close (get proc :err))
   (def rc (os/proc-wait proc))
-  (ev/gather f1 f2)
   {:exit-code rc :stdout out :stderr err})
 
 (defn- run-passthrough

@@ -56,7 +56,14 @@
   [path &opt lstat?]
   (if-let [f (sys-fn :file-stat)]
     (f path (truthy? lstat?))
-    (try ((if lstat? os/lstat os/stat) path) ([_] nil))))
+    (try
+      (when-let [st ((if lstat? os/lstat os/stat) path)]
+        {:type (get st :mode)
+         :uid  (get st :uid 0)
+         :gid  (get st :gid 0)
+         :mode (get st :int-permissions 8r644)
+         :size (get st :size 0)})
+      ([_] nil))))
 
 (defn- path-type [p &opt lstat?] (when-let [st (file-stat p lstat?)] (or (get st :type) (get st :mode))))
 (defn- dir-exists? [p] (= (path-type p) :directory))

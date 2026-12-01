@@ -788,7 +788,7 @@ EOF
     {
       "kikko-win-vm@" = lib.mkIf enableWindowsKvm {
         description = "Hardened Polkit-Free Licensed Windows 10/11 QEMU/KVM Instance (%i)";
-        after = [ "local-fs.target" "kikko-storage-init.service" ];
+        after = [ "local-fs.target" "kikko-storage-init.service" "kikko-kvm-autoload.service" "kikko-kernel-lockdown.service" ];
         restartIfChanged = false;
 
         serviceConfig = {

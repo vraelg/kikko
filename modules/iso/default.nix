@@ -231,6 +231,8 @@ let
         phase1System.config.system.build.toplevel
         phase1System.config.system.build.diskoScript
       ]
+      ++ lib.optional (phase1System.config.system.build ? destroyFormatMount)
+        phase1System.config.system.build.destroyFormatMount
       ++ offlineRebuildTools
     )
     ++ lib.optionals (bakeWorkstationStore && workstationSystem != null) (
@@ -238,6 +240,8 @@ let
         workstationSystem.config.system.build.toplevel
         workstationSystem.config.system.build.diskoScript
       ]
+      ++ lib.optional (workstationSystem.config.system.build ? destroyFormatMount)
+        workstationSystem.config.system.build.destroyFormatMount
       ++ offlineRebuildTools
     );
   isoZfsHostId = ((kikkoVars.storage or {}).zfs or {}).hostId or "8425e349";

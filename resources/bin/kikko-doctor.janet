@@ -38,7 +38,7 @@
       {:type (get st :mode)
        :uid (get st :uid 0)
        :gid (get st :gid 0)
-       :mode (get st :permissions 8r644)
+       :mode (get st :int-permissions 8r644)
        :size (get st :size 0)})))
 
 (defn- file-type
@@ -875,14 +875,28 @@ Read-only Kikko Host runtime security, 4K alignment, and flake health audit:
   # 9. Installed /etc/nixos RFC 145 nixdoc & template syntax check (user-config agnostic:
   #    intentionally avoids repo-default assertions in tests/eval.nix so customizing kikko.nix never fails)
   (when (and (not quick?) (file-exists? "/etc/nixos/scripts/check-nixdoc.janet"))
-    (def janet-bin (bin-of cfg "janet" "janet"))
-    (when (if (string/has-prefix? "/" janet-bin)
-            (executable-file? janet-bin)
-            (executable-in-path? janet-bin))
-      (def vr (run-capture [janet-bin "/etc/nixos/scripts/check-nixdoc.janet"] "/etc/nixos"))
-      (if (= (get vr :exit-code) 0)
-        (record-pass "flake-nixdoc" "/etc/nixos flake passed RFC 145 nixdoc lexical & attachment check")
-        (record-fail "flake-nixdoc" "/etc/nixos/scripts/check-nixdoc.janet reported errors"))))
+    (defn trusted-root-path? [p expect-type]
+      (def st (file-stat p true))
+      (and (not (nil? st))
+           (= (get st :type) expect-type)
+           (= (get st :uid) 0)
+           (= (band (get st :mode 0) 8r022) 0)))
+    (def nixdoc-trusted?
+      (or (not (root?))
+          (and (trusted-root-path? "/etc/nixos" :directory)
+               (trusted-root-path? "/etc/nixos/scripts" :directory)
+               (trusted-root-path? "/etc/nixos/scripts/check-nixdoc.janet" :file))))
+    (if (not nixdoc-trusted?)
+      (record-fail "flake-nixdoc" "Refusing to execute /etc/nixos/scripts/check-nixdoc.janet as root (directory or script is not root-owned and non-group/world-writable)")
+      (do
+        (def janet-bin (bin-of cfg "janet" "janet"))
+        (when (if (string/has-prefix? "/" janet-bin)
+                (executable-file? janet-bin)
+                (executable-in-path? janet-bin))
+          (def vr (run-capture [janet-bin "/etc/nixos/scripts/check-nixdoc.janet"] "/etc/nixos"))
+          (if (= (get vr :exit-code) 0)
+            (record-pass "flake-nixdoc" "/etc/nixos flake passed RFC 145 nixdoc lexical & attachment check")
+            (record-fail "flake-nixdoc" "/etc/nixos/scripts/check-nixdoc.janet reported errors"))))))
 
   (if json?
     (print (json-encode {:hostName host-name

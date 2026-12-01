@@ -79,8 +79,10 @@ zpool import -N -R /mnt <% .zfsPoolName %>
 <% if .hasNativeEncryption -%>
 zfs load-key -a
 <% end -%>
-zfs mount <% .zfsPoolName %>/root
-zfs mount -a
+# Datasets use `canmount=noauto`, so mount each dataset explicitly (`zfs mount -a` skips `noauto`):
+for ds in root nix opt srv var var/log var/opt var/spool var/tmp sftp ai-vms home; do
+  zfs mount "<% .zfsPoolName %>/${ds}"
+done
 <% else if .storageSummary.lvm -%>
 vgchange -ay <% .lvmVgName %>
 mount /dev/<% .lvmVgName %>/root /mnt

@@ -158,7 +158,6 @@ let
       description = "Provision Kikko VM State Directories/Subvolumes and Workspace Quotas (${storagePlan.filesystem})";
       wantedBy = [ "multi-user.target" ];
       after = [ "local-fs.target" ];
-      before = [ "ai-vm@.service" ];
       unitConfig = {
         RequiresMountsFor = [ vmBaseStateDir devWorkspacesDir ];
       };
@@ -285,7 +284,7 @@ let
   } // lib.optionalAttrs (!isPhase1) {
     "ai-vm@" = {
       description = "Hardened Rootless 9P NixOS Sandbox VM Instance (%i)";
-      after = [ "network.target" "kikko-storage-init.service" ];
+      after = [ "network.target" "kikko-storage-init.service" "kikko-kvm-autoload.service" "kikko-kernel-lockdown.service" ];
       requires = [ "kikko-storage-init.service" ];
       restartIfChanged = false;
 

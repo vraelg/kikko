@@ -1821,19 +1821,31 @@ let
             hostMod.services.openssh.settings.UsePAM == false
             && !(hostMod.security.pam.services ? sshd)
             && hostMod.security.pam.services.su.requireWheel == true
-            && hostMod.security.pam.services.login.logFailures == true
+            && hostMod.security.pam.services.login.logFailures == (lib.mkForce false)
+            && hostMod.security.pam.services.login.allowNullPassword == (lib.mkForce false)
+            && hostMod.security.pam.services.login.rules.auth.faillock-preauth.enable == true
+            && builtins.elem "conf=/etc/security/faillock.conf" hostMod.security.pam.services.login.rules.auth.faillock-preauth.args
+            && builtins.elem "conf=/etc/security/faillock.conf" hostMod.security.pam.services.login.rules.auth.faillock-authfail.args
+            && builtins.elem "conf=/etc/security/faillock.conf" hostMod.security.pam.services.login.rules.account.faillock.args
             && hostMod.security.pam.services.login.rules.auth.securetty.enable == true
+            && hostMod.security.pam.services.login.rules.auth.securetty.order < hostMod.security.pam.services.login.rules.auth.faillock-preauth.order
             && builtins.elem "noconsole" hostMod.security.pam.services.login.rules.auth.securetty.args
             && hostMod.security.pam.services.login.rules.account.access.enable == true
+            && builtins.elem "accessfile=/etc/security/access.conf" hostMod.security.pam.services.login.rules.account.access.args
             && (hostMod.environment.etc ? "securetty")
             && (hostMod.environment.etc ? "security/access.conf")
             && (hostMod.environment.etc ? "security/faillock.conf")
             && customHostMod.services.openssh.settings.UsePAM == true
             && (customHostMod.security.pam.services ? sshd)
             && builtins.elem "nodns" customHostMod.security.pam.services.sshd.rules.account.access.args
-            && customHostMod.security.pam.u2f.enable == true
+            && builtins.elem "accessfile=/etc/security/access.conf" customHostMod.security.pam.services.sshd.rules.account.access.args
+            && customHostMod.security.pam.u2f.enable == false
+            && customHostMod.security.pam.services.login.u2f.enable == true
+            && customHostMod.security.pam.services.sudo.u2f.enable == true
+            && customHostMod.security.pam.services.sshd.u2f.enable == true
             && !(customHostMod.kikko.host.gomplateBaseContext ? adminPasswordHash)
-            && !(customHostMod.kikko.host.gomplateBaseContext ? grubPasswordHash);
+            && !(customHostMod.kikko.host.gomplateBaseContext ? grubPasswordHash)
+            && !(customHostMod.kikko.host.gomplateBaseContext ? _rawUserConfig);
 
           softpanoramaMountsAndTmpNoexecWork =
             builtins.elem "noexec" hostMod.fileSystems."/tmp".options
@@ -1843,7 +1855,7 @@ let
             && builtins.elem "noexec" hostMod.fileSystems."/var/lib/ai-vms".options
             && builtins.elem "nosuid" hostMod.fileSystems."/opt".options
             && builtins.elem "nosuid" hostMod.fileSystems."/root".options
-            && builtins.elem "nosuid" hostMod.fileSystems."/mnt".options
+            && !(hostMod.fileSystems ? "/mnt")
             && (hostMod.system.activationScripts ? kikkoHostFhsBin)
             && hasRegex "kikko-tmp" cliMod.kikko.cli.kikkoCtlCli.buildCommand;
 
@@ -2345,9 +2357,9 @@ let
             && lib.all (a: a.assertion) limineUefi.kCfg.assertions
             && limineUefi.kCfg.boot.loader.grub.enable == false
             && limineUefi.kCfg.boot.loader.limine.enable == true
-            && limineUefi.kCfg.boot.loader.limine.enrollConfig == true
+            && (limineUefi.kCfg.boot.loader.limine.enrollConfig.content or limineUefi.kCfg.boot.loader.limine.enrollConfig) == true
             && limineUefi.kCfg.boot.loader.limine.enableEditor == false
-            && limineUefi.kCfg.boot.loader.limine.panicOnChecksumMismatch == true
+            && (limineUefi.kCfg.boot.loader.limine.panicOnChecksumMismatch.content or limineUefi.kCfg.boot.loader.limine.panicOnChecksumMismatch) == true
             && limineUefi.kCfg.boot.loader.limine.maxGenerations == 10
             && limineUefi.kCfg.boot.loader.efi.efiSysMountPoint == "/boot"
             && limineUefi.kCfg.boot.initrd.compressor == "zstd"
@@ -2596,7 +2608,8 @@ let
             && varOptLv.size == "512M"
             && varSpoolLv.size == "512M"
             && builtins.elem "nofail" protMounts."/var".options
-            && builtins.elem "x-systemd.mkdir" protMounts."/var".options
+            && !(builtins.elem "x-systemd.mkdir" protMounts."/var".options)
+            && !(protMounts ? "/mnt")
             && btTbEnabledK.BT == lib.kernel.module
             && btTbEnabledK.BT_HCIBTUSB == lib.kernel.module
             && btTbEnabledK.USB4 == lib.kernel.module
@@ -4027,7 +4040,10 @@ let
             && !(builtins.elem "kvm-intel" portableHost.boot.kernelModules)
             && !(builtins.elem "kvm-amd" portableHost.boot.kernelModules)
             && (portableHost.systemd.services ? kikko-kvm-autoload)
-            && builtins.elem "kikko-app-vm@.service" portableHost.systemd.services.kikko-kvm-autoload.before
+            && !(portableHost.systemd.services.kikko-kvm-autoload ? before)
+            && builtins.elem "kikko-kvm-autoload.service" hostMod.systemd.services."ai-vm@".after
+            && builtins.elem "kikko-kvm-autoload.service" (microvmMod.systemd.services."kikko-app-vm@".content or microvmMod.systemd.services."kikko-app-vm@").after
+            && builtins.elem "lockdown=integrity" portableKernel.boot.kernelParams
             && !(builtins.elem "kvm-intel" portableHw.boot.kernelModules)
             && !(builtins.elem "kvm-amd" portableHw.boot.kernelModules)
             && builtins.elem "usb_storage" portableKernel.boot.initrd.availableKernelModules
@@ -4151,6 +4167,118 @@ let
         facterGpuAutoAndRecoveryWired                         = true;
         uncachedBuildPreflightAndFallbacks                    = true;
         multiPhaseBootstrapAndHydration                       = true;
+      };
+    };
+
+    voidVeteranAuditWave1Gate = {
+      expr =
+        let
+          hasSubstr = sub: s: builtins.length (lib.splitString sub s) > 1;
+          kconfig = import ../modules/kernel/kconfig.nix { inherit lib; };
+
+          # 1. Path-traversal VM key must throw (previously dead `_` binding in expandKeyedEntryWithRoot)
+          badKeyEval = builtins.tryEval (builtins.deepSeq (vmLib.normalizeFleet {
+            vmsInput = { "../etc" = guests.sandbox; };
+          }) true);
+
+          # 2. `_rawUserConfig` must never leak password hashes into gomplateBaseContext
+          secretHostMod = import ../modules/host {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // {
+              _rawUserConfig = {
+                system = {
+                  grubPasswordHash  = "grub.pbkdf2.sha512.10000.deadbeef.cafebabe";
+                  adminPasswordHash = "$y$j9T$testsalt$testhashvalue1234567890";
+                };
+              };
+            };
+          };
+          secretJson = builtins.toJSON secretHostMod.kikko.host.gomplateBaseContext;
+
+          # 3. `host.minimal = true` must render gitPager = "less" (not broken "delta")
+          minDotfilesCtx = kikkoHost.mkDotfilesGomplateContext {
+            isHost     = true;
+            vmGitPager = "less";
+          };
+
+          # 4. ZFS + LUKS Stage-1 ordering against cryptsetup.target
+          zfsLuksVars = kikkoVars // {
+            storage = vmLib.defaultStorageSpec // {
+              filesystem      = "zfs";
+              encryption      = { mode = "luks"; luksVersion = "luks2"; };
+              boot            = { loader = "limine"; layout = "split"; encryption = "none"; };
+              unlock          = { policy = "single-prompt"; };
+              zfs             = { poolName = "rpool"; hostId = "8425e349"; ashift = 12; };
+            };
+          };
+          zfsLuksKernel = import ../modules/kernel {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = zfsLuksVars;
+          };
+
+          # 5. Limine secureBoot + panicOnChecksumMismatch = false rejected cleanly
+          badLimineSecBootPlan = vmLib.compileStoragePlan {
+            storage = vmLib.defaultStorageSpec // {
+              boot = {
+                loader     = "limine";
+                layout     = "split";
+                encryption = "none";
+                limine     = { secureBoot = true; panicOnChecksumMismatch = false; };
+              };
+              unlock = { policy = "single-prompt"; };
+            };
+          };
+
+          # 6. Balanced kernel uses integrity lockdown (not confidentiality)
+          balKcfg = kconfig.mkHostBalancedKconfig {};
+
+          # 7. Guest clip daemon preserves RuntimeDirectory across restarts
+          sampleAppCfg = (builtins.head (builtins.attrValues microvmMod.kikko.microvm.appVmProfiles)).guestConfig;
+        in {
+          vmKeyPathTraversalRejected = !badKeyEval.success;
+          rawUserConfigStrippedFromGomplate =
+            !(secretHostMod.kikko.host.gomplateBaseContext ? _rawUserConfig)
+            && !(hasSubstr "deadbeef" secretJson)
+            && !(hasSubstr "testsalt" secretJson);
+          minimalHostGitPagerHonored = minDotfilesCtx.gitPager == "less";
+          luksDmUdevEnabledInStage1AndStage2 =
+            (hostMod.services.lvm.enable.content or hostMod.services.lvm.enable) == true
+            && (hostMod.boot.initrd.services.lvm.enable.content or hostMod.boot.initrd.services.lvm.enable) == true;
+          pamPreAuthRunsBeforeU2f =
+            hostMod.security.pam.services.login.rules.auth.securetty.order < 10900
+            && hostMod.security.pam.services.login.rules.auth.faillock-preauth.order < 10900
+            && !(hostMod.security.pam.u2f.settings ? nouserok);
+          dbusBrokerProcAndDoasRunAsRoot =
+            builtins.elem "proc" hostMod.systemd.services.dbus-broker.serviceConfig.SupplementaryGroups
+            && builtins.all (r: (r.runAs or "") == "root") hostMod.security.doas.extraRules;
+          xdgPortalIncludesGtkFallback =
+            builtins.elem "gtk" hostMod.xdg.portal.config.common.default;
+          zfsLuksStage1WaitsForCryptsetup =
+            builtins.elem "cryptsetup.target" zfsLuksKernel.boot.initrd.systemd.services."zfs-import-rpool".after
+            && builtins.elem "cryptsetup.target" zfsLuksKernel.boot.initrd.systemd.services."zfs-import-rpool".requires;
+          limineSecBootPanicConflictRejected = badLimineSecBootPlan.errors != [];
+          balancedKernelUsesIntegrityLockdown =
+            balKcfg.LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY == (lib.mkForce lib.kernel.no)
+            && balKcfg.LOCK_DOWN_KERNEL_FORCE_INTEGRITY == lib.kernel.yes;
+          guestClipPreservesRuntimeDir =
+            sampleAppCfg.systemd.services.kikko-guest-clip.content.serviceConfig.RuntimeDirectoryPreserve == "yes";
+        };
+      expected = {
+        vmKeyPathTraversalRejected          = true;
+        rawUserConfigStrippedFromGomplate   = true;
+        minimalHostGitPagerHonored          = true;
+        luksDmUdevEnabledInStage1AndStage2  = true;
+        pamPreAuthRunsBeforeU2f             = true;
+        dbusBrokerProcAndDoasRunAsRoot      = true;
+        xdgPortalIncludesGtkFallback        = true;
+        zfsLuksStage1WaitsForCryptsetup     = true;
+        limineSecBootPanicConflictRejected  = true;
+        balancedKernelUsesIntegrityLockdown = true;
+        guestClipPreservesRuntimeDir        = true;
       };
     };
   };

@@ -413,7 +413,7 @@
   (array/concat qemu-argv
                 ["-qmp" (string "unix:" qmp-sock ",server=on,wait=off")
                  "-serial" (if (get vm :serialConsole true) "stdio" "none")
-                 "-fsdev" (string "local,id=workspace_dev,path=" work-dir ",security_model=mapped-xattr")
+                 "-fsdev" (string "local,id=workspace_dev,path=" work-dir ",security_model=mapped-xattr,fmode=0660,dmode=0770")
                  "-device" "virtio-9p-pci,fsdev=workspace_dev,mount_tag=workspace"
                  "-device" "virtio-serial-pci,id=virtio-serial0"
                  "-chardev" (string "socket,id=charconsole0,path=" console-sock ",server=on,wait=off")
@@ -540,7 +540,7 @@
       (array/concat qargv
                     ["-qmp" (string "unix:" qmp-sock ",server=on,wait=off")
                      "-serial" (if serial? "stdio" "none")
-                     "-fsdev" (string "local,id=workspace_dev,path=" work-dir ",security_model=mapped-xattr")
+                     "-fsdev" (string "local,id=workspace_dev,path=" work-dir ",security_model=mapped-xattr,fmode=0660,dmode=0770")
                      "-device" "virtio-9p-pci,fsdev=workspace_dev,mount_tag=workspace"
                      "-device" "virtio-serial-pci,id=virtio-serial0"
                      "-chardev" (string "socket,id=charconsole0,path=" console-sock ",server=on,wait=off")
@@ -600,7 +600,7 @@
       (array/concat qargv
                     ["-qmp" (string "unix:" qmp-sock ",server=on,wait=off")
                      "-serial" (if serial? "stdio" "none")
-                     "-fsdev" (string "local,id=workspace_dev,path=" work-dir ",security_model=mapped-xattr")
+                     "-fsdev" (string "local,id=workspace_dev,path=" work-dir ",security_model=mapped-xattr,fmode=0660,dmode=0770")
                      "-device" "virtio-9p-pci,fsdev=workspace_dev,mount_tag=workspace"
                      "-device" "virtio-serial-pci,id=virtio-serial0"
                      "-chardev" (string "socket,id=charconsole0,path=" console-sock ",server=on,wait=off")

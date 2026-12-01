@@ -2734,14 +2734,14 @@ let
       #   - Nested attrset: `sandbox.client = ...; sandbox.server = ...;` -> `sandbox.client`, `sandbox.server`
       expandKeyedEntryWithRoot = rootGroup: key: entry:
         let
-          _ =
+          _check =
             if !(isValidVmKey key) then
               throw "kikkoVars.vms: Invalid VM key '${key}'. Dot-separated segments must match [a-zA-Z0-9][a-zA-Z0-9_-]*."
             else if !builtins.isAttrs entry then
               throw "kikkoVars.vms.${key}: Expected a VM dictionary (`{ ... }`), `guests.<name>`, or nested VM namespace, got ${builtins.typeOf entry}."
             else null;
         in
-        if isNamespaceAttrset key entry then
+        if builtins.seq _check (isNamespaceAttrset key entry) then
           lib.concatMap (subKey: expandKeyedEntryWithRoot rootGroup "${key}.${subKey}" entry.${subKey}) (builtins.attrNames entry)
         else if (entry._kikkoVmGroup or false) then
           let
