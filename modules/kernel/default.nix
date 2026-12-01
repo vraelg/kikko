@@ -69,10 +69,15 @@ let
     guestVirtioHardenedKconfig
     guestVirtioCanHardenedKconfig
     guestVirtioGpuHardenedKconfig;
+  hostHasOutOfTreeKmods =
+    storagePlan.filesystem == "bcachefs"
+    || storagePlan.filesystem == "zfs"
+    || builtins.elem ((hostConfig.gpu or {}).driver or "auto") [ "nvidia" "nvidia-open" ];
   hostKconfigInput = storagePlan // {
     disableBluetooth   = kikkoVars.disableBluetooth or true;
     disableThunderbolt = kikkoVars.disableThunderbolt or true;
     enableWifi         = effectiveEnableWifi;
+    hasOutOfTreeKmods  = hostHasOutOfTreeKmods;
   };
   hostHardenedKconfig = mkHostHardenedKconfig hostKconfigInput;
   hostBalancedKconfig = mkHostBalancedKconfig hostKconfigInput;
@@ -906,12 +911,13 @@ in
     ] else [
       "mds=full"
     ])
-    # On whittled `"hardened-lts"` (`MODULE_SIG = no`), `lockdown=confidentiality` is safe on
-    # the early kernel cmdline even with out-of-tree `bcachefs.ko` in Stage-1 initrd;
-    # `"balanced"` uses `lockdown=integrity` so `debugfs`/`ftrace`/`kprobes`/`perf` remain usable.
-    # On stock prebuilt kernels, enable `lockdown` LSM on cmdline and latch post-udev via
-    # `kikko-kernel-lockdown.service` after hardware/out-of-tree drivers finish loading.
-    ++ (if isWhittledHardenedKernel then [
+    # On whittled `"hardened-lts"` / `"balanced"` Hosts WITHOUT out-of-tree kernel modules
+    # (in-tree `ext4`/`xfs` + open-source GPU), early `lockdown=confidentiality` /
+    # `lockdown=integrity` is safe from nanosecond 0 because all in-tree `.ko` modules
+    # are auto-signed (`MODULE_SIG_ALL=y`). When out-of-tree kmods (`bcachefs.ko` on 6.18+,
+    # `zfs.ko`, or `nvidia.ko`) or stock prebuilt kernels are active, enable `lockdown` LSM
+    # on cmdline and latch post-udev via `kikko-kernel-lockdown.service` after drivers load.
+    ++ (if isWhittledHardenedKernel && !hostHasOutOfTreeKmods then [
       (if isBalancedHostKernel then "lockdown=integrity" else "lockdown=confidentiality")
     ] else [
       "lsm=landlock,lockdown,yama,integrity,apparmor,bpf"
@@ -930,13 +936,14 @@ in
     kikko-kernel-lockdown =
       let
         targetLockdown = if isBalancedHostKernel then "integrity" else "confidentiality";
+        deferUntilUdev = (!isWhittledHardenedKernel) || hostHasOutOfTreeKmods;
       in {
         description = "Enforce Kernel ${targetLockdown} Lockdown Post-Module Load";
         wantedBy = [ "multi-user.target" ];
-        wants = lib.optional (!isWhittledHardenedKernel) "systemd-udev-settle.service";
+        wants = lib.optional deferUntilUdev "systemd-udev-settle.service";
         after =
           [ "systemd-modules-load.service" "local-fs.target" "kikko-kvm-autoload.service" ]
-          ++ lib.optional (!isWhittledHardenedKernel) "systemd-udev-settle.service";
+          ++ lib.optional deferUntilUdev "systemd-udev-settle.service";
         serviceConfig = {
           Type = "oneshot";
           RemainAfterExit = true;

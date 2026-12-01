@@ -2,8 +2,7 @@
 # .agents/hooks/pre-tool-gate.janet
 # Antigravity PreToolUse hook:
 #   1. Shadow-tests candidate `.nix` (AST parse + RFC 145 nixdoc), `.janet` (reader syntax),
-#      `.sh` (`bash -n`), and `.c` (`cc -fsyntax-only -Wall -Wextra -Werror` when `cc` exists)
-#      edits BEFORE `edit_file` or `write_file` mutates the workspace.
+#      and `.sh` (`bash -n`) edits BEFORE `edit_file` or `write_file` mutates the workspace.
 #   2. Enforces Clanker Constitution "Protect existing work" & "Verify reality" on `run_command`
 #      (blocks `--no-verify`, prompts on destructive Git wipes, and gates `git commit` on `verify.janet`).
 
@@ -131,71 +130,7 @@
             {:decision "deny"
              :reason (string "PreToolUse shadow `bash -n` check failed for `"
                              rel-path "` (file left untouched):\n"
-                             (string/trim (get res :stderr)))}))))
-
-    # 4. C sources & headers: `-std=c11 -fsyntax-only -Wall -Wextra -Werror` when a C compiler is on PATH
-    (or (string/has-suffix? ".c" rel-path) (string/has-suffix? ".h" rel-path))
-    (when-let [cc-bin (or (common/which "cc") (common/which "gcc") (common/which "clang"))]
-      (def is-hdr? (string/has-suffix? ".h" rel-path))
-      (def tmp-dir (string "/tmp/kikko-shadow-c-" (common/unique-tmp-tag)))
-      (def tmp-file (string tmp-dir (if is-hdr? "/candidate.h" "/candidate.c")))
-      (def tmp-stub (string tmp-dir "/hdr-check.c"))
-      (def tmp-hdr (string tmp-dir "/kikko-fido2-broker-src.h"))
-      (def tmp-cli-hdr (string tmp-dir "/kikko-sys-cli-src.h"))
-      (def tmp-vm-hdr (string tmp-dir "/kikko-vm-cli-src.h"))
-      (def tmp-guest-hdr (string tmp-dir "/kikko-guest-ipc-src.h"))
-      (def uses-janet? (truthy? (string/find "<janet.h>" candidate)))
-      (def janet-prefix
-        (when-let [jb (common/which "janet")]
-          (common/parent-dir (common/parent-dir (os/realpath jb)))))
-      (def janet-inc
-        (cond
-          (and janet-prefix (common/file-exists? (string janet-prefix "/include/janet/janet.h")))
-          (string janet-prefix "/include/janet")
-          (and janet-prefix (common/file-exists? (string janet-prefix "/include/janet.h")))
-          (string janet-prefix "/include")
-          (common/file-exists? "/usr/include/janet.h") "/usr/include"
-          (common/file-exists? "/usr/include/janet/janet.h") "/usr/include/janet"
-          nil))
-      (when (or (not uses-janet?) janet-inc)
-        (os/mkdir tmp-dir)
-        (defer (do
-                 (try (os/rm tmp-file) ([_] nil))
-                 (try (os/rm tmp-stub) ([_] nil))
-                 (try (os/rm tmp-hdr) ([_] nil))
-                 (try (os/rm tmp-cli-hdr) ([_] nil))
-                 (try (os/rm tmp-vm-hdr) ([_] nil))
-                 (try (os/rm tmp-guest-hdr) ([_] nil))
-                 (try (os/rmdir tmp-dir) ([_] nil)))
-          (spit tmp-hdr "static const unsigned char kikko_fido2_broker_janet_src[] = {0x00};\n")
-          (spit tmp-cli-hdr
-                (string "static const unsigned char kikko_json_janet_src[] = {0x00};\n"
-                        "static const unsigned char kikko_ctl_janet_src[] = {0x00};\n"
-                        "static const unsigned char kikko_doctor_janet_src[] = {0x00};\n"
-                        "static const unsigned char kikko_zellij_send_keys_janet_src[] = {0x00};\n"))
-          (spit tmp-vm-hdr
-                (string "static const unsigned char kikko_vm_launch_janet_src[] = {0x00};\n"
-                        "static const unsigned char kikko_vm_tools_janet_src[] = {0x00};\n"
-                        "static const unsigned char kikko_vsock_cli_janet_src[] = {0x00};\n"))
-          (spit tmp-guest-hdr
-                "static const unsigned char kikko_guest_ipc_janet_src[] = {0x00};\n")
-          (spit tmp-file candidate)
-          (when is-hdr?
-            (spit tmp-stub "#define _GNU_SOURCE\n#include \"candidate.h\"\nint kikko_hdr_syntax_probe(void) { return 0; }\n"))
-          (def argv @[cc-bin "-std=c11" "-fsyntax-only" "-Wall" "-Wextra" "-Werror"
-                      (string "-I" tmp-dir)
-                      (string "-I" (common/path-join repo-root "resources/c"))])
-          (if uses-janet?
-            (array/push argv (string "-I" janet-inc))
-            (array/push argv "-pedantic"))
-          (array/push argv (if is-hdr? tmp-stub tmp-file))
-          (def res (common/run-proc argv :cwd repo-root))
-          (when (not= (get res :exit-code) 0)
-            (emit-and-exit
-              {:decision "deny"
-               :reason (string "PreToolUse shadow C check failed for `"
-                               rel-path "` (file left untouched):\n"
-                               (string/trim (get res :stderr)))}))))))
+                             (string/trim (get res :stderr)))})))))
 
   (emit-and-exit {:decision "allow"}))
 
@@ -413,8 +348,201 @@
                 (and (= sub "commit") (short-flag-contains? a (chr "n")))))
           real-opts)))
 
+(defn- extract-subshell-bodies
+  "Extract command bodies inside unquoted/double-quoted `$(...)`, backticks, and unquoted `(...)` subshells recursively."
+  [cmd]
+  (def out @[])
+  (def n (length cmd))
+  (var i 0)
+  (var quote nil)
+  (while (< i n)
+    (def b (get cmd i))
+    (cond
+      (= quote :single)
+      (if (= b (chr "'"))
+        (do (set quote nil) (++ i))
+        (++ i))
+
+      (= quote :double)
+      (cond
+        (and (= b (chr "\\")) (< (+ i 1) n))
+        (+= i 2)
+
+        (= b (chr "\""))
+        (do (set quote nil) (++ i))
+
+        (and (= b (chr "$")) (< (+ i 1) n) (= (get cmd (+ i 1)) (chr "(")))
+        (do
+          (var depth 1)
+          (var j (+ i 2))
+          (var sq nil)
+          (while (and (< j n) (> depth 0))
+            (def c (get cmd j))
+            (cond
+              (= sq :single) (if (= c (chr "'")) (set sq nil) nil)
+              (= sq :double) (cond (and (= c (chr "\\")) (< (+ j 1) n)) (++ j) (= c (chr "\"")) (set sq nil) nil)
+              (and (= c (chr "\\")) (< (+ j 1) n)) (++ j)
+              (= c (chr "'")) (set sq :single)
+              (= c (chr "\"")) (set sq :double)
+              (= c (chr "(")) (++ depth)
+              (= c (chr ")")) (-- depth))
+            (++ j))
+          (def body (string/slice cmd (+ i 2) (if (= depth 0) (- j 1) j)))
+          (array/push out body)
+          (each nested (extract-subshell-bodies body) (array/push out nested))
+          (set i j))
+
+        (= b (chr "`"))
+        (do
+          (var j (+ i 1))
+          (while (and (< j n) (not= (get cmd j) (chr "`")))
+            (when (and (= (get cmd j) (chr "\\")) (< (+ j 1) n)) (++ j))
+            (++ j))
+          (def body (string/slice cmd (+ i 1) j))
+          (array/push out body)
+          (each nested (extract-subshell-bodies body) (array/push out nested))
+          (set i (if (< j n) (+ j 1) j)))
+
+        (++ i))
+
+      # Unquoted mode
+      (and (= b (chr "\\")) (< (+ i 1) n))
+      (+= i 2)
+
+      (= b (chr "'"))
+      (do (set quote :single) (++ i))
+
+      (= b (chr "\""))
+      (do (set quote :double) (++ i))
+
+      (or (and (= b (chr "$")) (< (+ i 1) n) (= (get cmd (+ i 1)) (chr "(")))
+          (= b (chr "(")))
+      (do
+        (def start-inner (if (= b (chr "$")) (+ i 2) (+ i 1)))
+        (var depth 1)
+        (var j start-inner)
+        (var sq nil)
+        (while (and (< j n) (> depth 0))
+          (def c (get cmd j))
+          (cond
+            (= sq :single) (if (= c (chr "'")) (set sq nil) nil)
+            (= sq :double) (cond (and (= c (chr "\\")) (< (+ j 1) n)) (++ j) (= c (chr "\"")) (set sq nil) nil)
+            (and (= c (chr "\\")) (< (+ j 1) n)) (++ j)
+            (= c (chr "'")) (set sq :single)
+            (= c (chr "\"")) (set sq :double)
+            (= c (chr "(")) (++ depth)
+            (= c (chr ")")) (-- depth))
+          (++ j))
+        (def body (string/slice cmd start-inner (if (= depth 0) (- j 1) j)))
+        (array/push out body)
+        (each nested (extract-subshell-bodies body) (array/push out nested))
+        (set i j))
+
+      (= b (chr "`"))
+      (do
+        (var j (+ i 1))
+        (while (and (< j n) (not= (get cmd j) (chr "`")))
+          (when (and (= (get cmd j) (chr "\\")) (< (+ j 1) n)) (++ j))
+          (++ j))
+        (def body (string/slice cmd (+ i 1) j))
+        (array/push out body)
+        (each nested (extract-subshell-bodies body) (array/push out nested))
+        (set i (if (< j n) (+ j 1) j)))
+
+      (++ i)))
+  out)
+
+(defn- lex-all-shell-segments
+  "Tokenize `cmd` plus any nested `$(...)`, backtick, and `(...)` subshell command segments."
+  [cmd]
+  (def all-segs (lex-shell-segments cmd))
+  (each sub (extract-subshell-bodies cmd)
+    (each s (lex-shell-segments sub)
+      (array/push all-segs s)))
+  all-segs)
+
+(defn- cmd-has-file-redirect?
+  "Return true if `cmd` contains an unquoted `>` or `>>` output redirection to a file (ignoring `>/dev/null` and fd dups like `2>&1`)."
+  [cmd]
+  (def n (length cmd))
+  (var i 0)
+  (var quote nil)
+  (var found false)
+  (while (and (< i n) (not found))
+    (def b (get cmd i))
+    (cond
+      (= quote :single) (do (when (= b (chr "'")) (set quote nil)) (++ i))
+      (= quote :double)
+      (cond
+        (and (= b (chr "\\")) (< (+ i 1) n)) (+= i 2)
+        (= b (chr "\"")) (do (set quote nil) (++ i))
+        (++ i))
+      (and (= b (chr "\\")) (< (+ i 1) n)) (+= i 2)
+      (= b (chr "'")) (do (set quote :single) (++ i))
+      (= b (chr "\"")) (do (set quote :double) (++ i))
+      (= b (chr ">"))
+      (do
+        (var j (+ i 1))
+        (when (and (< j n) (= (get cmd j) (chr ">"))) (++ j))
+        # Only treat `>&` as an FD duplication when immediately followed by a digit or `-` (e.g. `2>&1`, `>&-`).
+        # `>&file` in Bash redirects stdout+stderr to `file` and MUST be treated as a file redirect!
+        (var is-fd-dup? false)
+        (when (and (< j n) (= (get cmd j) (chr "&")))
+          (def after-amp (+ j 1))
+          (if (and (< after-amp n)
+                   (let [c (get cmd after-amp)]
+                     (or (= c (chr "-")) (and (>= c (chr "0")) (<= c (chr "9"))))))
+            (do (set is-fd-dup? true) (set i after-amp))
+            (set j after-amp)))
+        (when (not is-fd-dup?)
+          (while (and (< j n) (or (= (get cmd j) (chr " ")) (= (get cmd j) (chr "\t")))) (++ j))
+          (def target-tail (string/slice cmd j (min n (+ j 10))))
+          (def is-dev-null?
+            (and (string/has-prefix? "/dev/null" target-tail)
+                 (or (<= (length target-tail) 9)
+                     (let [c (get target-tail 9)]
+                       (or (= c (chr " ")) (= c (chr "\t")) (= c (chr ";"))
+                           (= c (chr "&")) (= c (chr "|")) (= c (chr ")")) (= c (chr ">")))))))
+          (when (not is-dev-null?)
+            (set found true))
+          (set i j)))
+      (++ i)))
+  found)
+
+(defn- segment-mutates-files?
+  "Return true if a non-commit shell segment invokes a file-mutating command."
+  [toks]
+  (when (= (length toks) 0) (break false))
+  (var i 0)
+  (while (< i (length toks))
+    (def t (get toks i))
+    (def tb (path-basename t))
+    (cond
+      (or (= tb "sudo") (= tb "doas") (= tb "env") (= tb "command")) (++ i)
+      (and (not (string/has-prefix? "-" t)) (truthy? (string/find "=" t))) (++ i)
+      (break)))
+  (when (>= i (length toks)) (break false))
+  (def prog (path-basename (get toks i)))
+  (def rest-args (array/slice toks (+ i 1)))
+  (cond
+    (or (= prog "tee") (= prog "cp") (= prog "mv") (= prog "rm") (= prog "touch")
+        (= prog "install") (= prog "truncate") (= prog "dd") (= prog "patch")
+        (= prog "chmod") (= prog "chown") (= prog "mkdir") (= prog "rmdir") (= prog "ln"))
+    true
+
+    (or (= prog "sed") (= prog "perl"))
+    (truthy? (some |(or (= $ "-i") (string/has-prefix? "-i" $) (= $ "--in-place")) rest-args))
+
+    (= prog "git")
+    (let [g (segment-git-command toks)
+          sub (and g (get g :subcmd))]
+      (truthy? (or (= sub "apply") (= sub "am") (= sub "checkout") (= sub "restore")
+                   (= sub "reset") (= sub "clean") (= sub "rm") (= sub "mv") (= sub "cherry-pick"))))
+
+    false))
+
 (defn- segment-is-destructive-git?
-  "Return true if a tokenized git command invokes destructive worktree wipes (`reset --hard`, `clean -f`, `checkout --`, `restore --worktree`/`-W`)."
+  "Return true if a tokenized git command invokes destructive worktree wipes (`reset --hard`, `clean -f`, `checkout --`/`.`/`-f`, `restore` worktree, `switch -f`)."
   [toks]
   (def g (segment-git-command toks))
   (when (nil? g) (break false))
@@ -429,22 +557,35 @@
     (truthy? (some |(or (= $ "--force") (short-flag-contains? $ (chr "f"))) opts))
 
     "checkout"
-    (truthy? (some |(= $ "--") sargs))
+    (truthy?
+      (some (fn [a]
+              (or (= a "--") (= a ".") (= a "--force") (short-flag-contains? a (chr "f"))))
+            sargs))
+
+    "switch"
+    (truthy?
+      (some (fn [a]
+              (or (= a "--force") (= a "--discard-changes") (short-flag-contains? a (chr "f"))))
+            opts))
 
     "restore"
-    (truthy? (some |(or (= $ "--worktree") (short-flag-contains? $ (chr "W"))) opts))
+    (let [has-staged? (truthy? (some |(or (= $ "--staged") (short-flag-contains? $ (chr "S"))) opts))
+          has-worktree? (truthy? (some |(or (= $ "--worktree") (short-flag-contains? $ (chr "W"))) opts))
+          has-help? (truthy? (some |(or (= $ "--help") (= $ "-h")) opts))]
+      # `git restore <file>` overwrites the worktree by default unless ONLY `--staged`/`-S` is passed
+      (and (not has-help?) (or has-worktree? (not has-staged?))))
 
     false))
 
 (defn- cmd-invokes-git-commit?
-  "Tokenize shell compound commands respecting quotes/escapes and check each segment."
+  "Tokenize shell compound commands (including nested subshells) respecting quotes/escapes and check each segment."
   [cmd]
-  (some segment-invokes-git-commit? (lex-shell-segments cmd)))
+  (truthy? (some segment-invokes-git-commit? (lex-all-shell-segments cmd))))
 
 (defn- handle-run-command
   [repo-root args]
   (def cmd (or (get args "CommandLine") ""))
-  (def segs (lex-shell-segments cmd))
+  (def segs (lex-all-shell-segments cmd))
 
   # 1. Never allow bypassing Git/verification hooks (`--no-verify` or `git commit -n`)
   (when (some segment-uses-no-verify? segs)
@@ -458,9 +599,22 @@
       {:decision "force_ask"
        :reason "Destructive Git working-tree command detected ('Protect existing work'). Confirm with user?"}))
 
-  # 3. Gate `git commit` on passing `janet scripts/verify.janet`
-  (when (cmd-invokes-git-commit? cmd)
+  # 3. Block compound commands mixing file mutations with `git commit` (prevents mutating after pre-check)
+  (def has-commit? (truthy? (some segment-invokes-git-commit? segs)))
+  (when (and has-commit?
+             (or (cmd-has-file-redirect? cmd)
+                 (some segment-mutates-files? segs)))
+    (emit-and-exit
+      {:decision "deny"
+       :reason "Blocked compound command mixing file mutation with `git commit`: mutate files first, run `janet scripts/verify.janet`, then execute `git commit` standalone."}))
+
+  # 4. Gate `git commit` on passing `janet scripts/verify.janet`
+  (when has-commit?
     (def wt (common/worktree-state repo-root))
+    (when (not (get wt :git-ok true))
+      (emit-and-exit
+        {:decision "deny"
+         :reason "Blocked `git commit`: `git status` failed while computing verification digest."}))
     (def stamp (common/read-verify-stamp repo-root))
     (when (or (nil? stamp) (not= (get stamp "digest") (get wt :digest)))
       (def vres (common/run-proc ["janet" "scripts/verify.janet"] :cwd repo-root))
@@ -472,8 +626,37 @@
 
   (emit-and-exit {:decision "allow"}))
 
+(defn- run-self-test
+  []
+  (assert (truthy? (some segment-uses-no-verify? (lex-all-shell-segments "echo $(git commit --no-verify -m x)")))
+          "must detect --no-verify inside $() subshell")
+  (assert (truthy? (some segment-uses-no-verify? (lex-all-shell-segments "echo `git commit -nm x`")))
+          "must detect -n inside backtick subshell")
+  (assert (truthy? (some segment-is-destructive-git? (lex-all-shell-segments "git restore flake.nix")))
+          "must flag worktree `git restore <file>`")
+  (assert (not (truthy? (some segment-is-destructive-git? (lex-all-shell-segments "git restore --staged flake.nix"))))
+          "must allow index-only `git restore --staged`")
+  (assert (truthy? (some segment-is-destructive-git? (lex-all-shell-segments "(git checkout .)")))
+          "must flag `git checkout .` inside subshell")
+  (assert (truthy? (some segment-is-destructive-git? (lex-all-shell-segments "git switch -f main")))
+          "must flag `git switch -f`")
+  (assert (cmd-has-file-redirect? "echo x > foo.nix && git commit -m x")
+          "must flag redirect mixed with git commit")
+  (assert (cmd-has-file-redirect? "echo x >&foo.nix && git commit -m x")
+          "must flag bash >&file redirect mixed with git commit")
+  (assert (cmd-has-file-redirect? "echo x >/dev/null.nix && git commit -m x")
+          "must flag /dev/null.nix prefix trick")
+  (assert (not (cmd-has-file-redirect? "git commit -m 'a > b' 2>&1 >/dev/null"))
+          "must ignore quoted '>' and /dev/null / fd dups")
+  (assert (truthy? (some segment-mutates-files? (lex-all-shell-segments "sed -i 's/a/b/' x && git commit -m x")))
+          "must flag sed -i mixed with git commit")
+  (print "pre-tool-gate.janet self-test passed")
+  0)
+
 (defn main
-  [& _args]
+  [& args]
+  (when (truthy? (find |(= $ "--self-test") args))
+    (os/exit (run-self-test)))
   (def raw-in (or (file/read stdin :all) ""))
   (when (= (string/trim (string raw-in)) "")
     (emit-and-exit {:decision "allow"}))
@@ -482,8 +665,10 @@
     (try
       (json/decode (string raw-in))
       ([_] nil)))
-  (when (nil? payload)
-    (emit-and-exit {:decision "allow"}))
+  (when (not (or (struct? payload) (table? payload)))
+    (emit-and-exit
+      {:decision "deny"
+       :reason "PreToolUse hook failed closed: malformed or non-object JSON payload on stdin."}))
 
   (def repo-root (common/find-repo-root))
   (def tool-call (or (get payload "toolCall") @{}))

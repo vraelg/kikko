@@ -489,10 +489,10 @@
       (buffer/push-string buf "2) Or pass directly on the LiveUSB installer CLI:\n")
       (def cli-cache (if (get cache-info :is-local) (get cache-info :display) sub))
       (if pub
-        (buffer/push-string buf (string "     sudo nix --experimental-features \"nix-command flakes\" run .#install -- \\\n"
+        (buffer/push-string buf (string "     doas/sudo nix --experimental-features \"nix-command flakes\" run .#install -- \\\n"
                                         "       --cache \"" cli-cache "\" \\\n"
                                         "       --trusted-public-key \"" pub "\"\n"))
-        (buffer/push-string buf (string "     sudo nix --experimental-features \"nix-command flakes\" run .#install -- \\\n"
+        (buffer/push-string buf (string "     doas/sudo nix --experimental-features \"nix-command flakes\" run .#install -- \\\n"
                                         "       --cache \"" cli-cache "\"\n")))))
   (string buf))
 

@@ -1,0 +1,1381 @@
+//! Kikko Static-PIE musl AF_UNIX Wayland Security-Context & Clipboard-Stripping Relay.
+//!
+//! Bridges `<listen-sock>` to the Host `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY` socket while
+//! preserving ancillary `SCM_RIGHTS` file descriptors (`dmabuf` / `wl_shm` `memfd`s).
+//!
+//! Security capabilities (zero external Wayland libraries):
+//!   1. `--secctx <engine>:<app_id>:<instance_id>`: pure wire `wp_security_context_manager_v1`
+//!      handshake, failing closed if unsupported.
+//!   2. `--no-clipboard`: Wayland wire frame filter stripping all 5 clipboard/selection
+//!      globals and failing closed on direct bind or `MAX_REGISTRY_IDS` overflow, while
+//!      strictly preserving `SCM_RIGHTS` FD framing invariants.
+//!   3. `--peer-uid <uid>`: kernel `SO_PEERCRED` peer UID enforcement.
+
+use std::ffi::{c_int, c_void};
+use std::fs;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::MetadataExt;
+use std::process;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use kikko_sys::{
+    self as sys, EAGAIN, EINTR, MAX_SCM_FDS, POLLERR, POLLHUP, POLLIN, POLLNVAL,
+    POLLOUT, PollFd, SHUT_WR, SIGINT, SIGTERM, SOCK_CLOEXEC, SOCK_NONBLOCK,
+};
+
+const MAX_PAIRS: usize = 64;
+const DATA_BUF_LEN: usize = 65536;
+const MAX_MSGS_PER_TURN: usize = 16;
+const MAX_REGISTRY_IDS: usize = 32;
+const MAX_BLOCKED_GLOBALS: usize = 64;
+const MAX_HELD_INCOMPLETE_FDS: usize = 32;
+const PARSE_BUF_CAP: usize = DATA_BUF_LEN * 2;
+const SECCTX_TIMEOUT: Duration = Duration::from_millis(3000);
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_stop_sig(_sig: c_int) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+#[inline]
+fn read_u32_ne(b: &[u8], off: usize) -> u32 {
+    u32::from_ne_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+#[inline]
+fn push_u32_ne(dst: &mut Vec<u8>, v: u32) {
+    dst.extend_from_slice(&v.to_ne_bytes());
+}
+
+fn wl_decode_string(msg: &[u8], off: usize) -> Option<(&str, usize)> {
+    if off + 4 > msg.len() {
+        return None;
+    }
+    let slen = read_u32_ne(msg, off) as usize;
+    let start = off + 4;
+    if slen == 0 || slen > 4096 {
+        return None;
+    }
+    let padded = (slen + 3) & !3;
+    if start + padded > msg.len() {
+        return None;
+    }
+    if msg[start + slen - 1] != 0 || msg[start..start + slen - 1].contains(&0) {
+        return None;
+    }
+    let s = std::str::from_utf8(&msg[start..start + slen - 1]).ok()?;
+    Some((s, start + padded))
+}
+
+fn wl_push_string(dst: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    let slen = bytes.len() + 1;
+    let padded = (slen + 3) & !3;
+    push_u32_ne(dst, slen as u32);
+    dst.extend_from_slice(bytes);
+    dst.resize(dst.len() + (padded - bytes.len()), 0);
+}
+
+fn is_clipboard_interface(iface: &str) -> bool {
+    matches!(
+        iface,
+        "wl_data_device_manager"
+            | "zwp_primary_selection_device_manager_v1"
+            | "gtk_primary_selection_device_manager"
+            | "zwlr_data_control_manager_v1"
+            | "ext_data_control_manager_v1"
+    )
+}
+
+// =============================================================================
+// Outbound Queues & Stream Buffers (RAII OwnedFd — Zero FD Leaks)
+// =============================================================================
+
+struct OutQueue {
+    data: Vec<u8>,
+    off: usize,
+    fds: Vec<OwnedFd>,
+}
+
+impl OutQueue {
+    fn new() -> Self {
+        Self { data: Vec::new(), off: 0, fds: Vec::new() }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.off < self.data.len() || !self.fds.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.fds.clear();
+        self.data.clear();
+        self.off = 0;
+    }
+}
+
+struct WlStreamBuf {
+    data: Vec<u8>,
+    fds: Vec<OwnedFd>,
+}
+
+impl WlStreamBuf {
+    fn new() -> Self {
+        Self { data: Vec::with_capacity(4096), fds: Vec::new() }
+    }
+}
+
+struct RelayPair {
+    a: OwnedFd,
+    b: OwnedFd,
+    a_eof: bool,
+    b_eof: bool,
+    a_wr_closed: bool,
+    b_wr_closed: bool,
+    a_to_b: OutQueue,
+    b_to_a: OutQueue,
+    a_rx: Option<WlStreamBuf>,
+    b_rx: Option<WlStreamBuf>,
+    registry_ids: Vec<u32>,
+    blocked_globals: Vec<u32>,
+}
+
+impl RelayPair {
+    fn new(a: OwnedFd, b: OwnedFd) -> Self {
+        Self {
+            a,
+            b,
+            a_eof: false,
+            b_eof: false,
+            a_wr_closed: false,
+            b_wr_closed: false,
+            a_to_b: OutQueue::new(),
+            b_to_a: OutQueue::new(),
+            a_rx: None,
+            b_rx: None,
+            registry_ids: Vec::new(),
+            blocked_globals: Vec::new(),
+        }
+    }
+
+    fn has_registry_id(&self, id: u32) -> bool {
+        self.registry_ids.contains(&id)
+    }
+
+    fn add_registry_id(&mut self, id: u32) -> bool {
+        if id == 0 {
+            return false;
+        }
+        if self.has_registry_id(id) {
+            return true;
+        }
+        if self.registry_ids.len() >= MAX_REGISTRY_IDS {
+            return false;
+        }
+        self.registry_ids.push(id);
+        true
+    }
+
+    fn del_registry_id(&mut self, id: u32) {
+        if let Some(pos) = self.registry_ids.iter().position(|&x| x == id) {
+            self.registry_ids.swap_remove(pos);
+        }
+    }
+
+    fn has_blocked_global(&self, name: u32) -> bool {
+        self.blocked_globals.contains(&name)
+    }
+
+    fn add_blocked_global(&mut self, name: u32) -> bool {
+        if self.has_blocked_global(name) {
+            return true;
+        }
+        if self.blocked_globals.len() >= MAX_BLOCKED_GLOBALS {
+            return false;
+        }
+        self.blocked_globals.push(name);
+        true
+    }
+}
+
+// =============================================================================
+// wp_security_context_manager_v1 Handshake
+// =============================================================================
+
+fn wl_send_all(fd: RawFd, buf: &[u8], fds: &[RawFd], deadline: Instant) -> bool {
+    let mut off = 0usize;
+    let mut sent_fds = false;
+    while off < buf.len() || (!sent_fds && !fds.is_empty()) {
+        let cur_fds = if !sent_fds { fds } else { &[] };
+        match sys::sendmsg_with_fds(fd, &buf[off..], cur_fds) {
+            Ok(w) => {
+                if w == 0 && off < buf.len() {
+                    return false;
+                }
+                sent_fds = true;
+                off += w;
+            }
+            Err(EINTR) => continue,
+            Err(EAGAIN) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let rem = deadline.duration_since(now).as_millis().min(i32::MAX as u128) as c_int;
+                let mut pfd = PollFd { fd, events: POLLOUT, revents: 0 };
+                let pr = unsafe { sys::poll(&mut pfd, 1, rem) };
+                if pr <= 0 {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn wl_send_msg_u32(fd: RawFd, obj_id: u32, opcode: u16, arg0: u32, fds: &[RawFd], deadline: Instant) -> bool {
+    let mut buf = Vec::with_capacity(12);
+    push_u32_ne(&mut buf, obj_id);
+    push_u32_ne(&mut buf, (12u32 << 16) | opcode as u32);
+    push_u32_ne(&mut buf, arg0);
+    wl_send_all(fd, &buf, fds, deadline)
+}
+
+fn wl_send_msg_empty(fd: RawFd, obj_id: u32, opcode: u16, deadline: Instant) -> bool {
+    let mut buf = Vec::with_capacity(8);
+    push_u32_ne(&mut buf, obj_id);
+    push_u32_ne(&mut buf, (8u32 << 16) | opcode as u32);
+    wl_send_all(fd, &buf, &[], deadline)
+}
+
+fn wl_send_msg_str(fd: RawFd, obj_id: u32, opcode: u16, s: &str, deadline: Instant) -> bool {
+    if s.len() > 480 {
+        return false;
+    }
+    let mut buf = Vec::with_capacity(64);
+    push_u32_ne(&mut buf, obj_id);
+    push_u32_ne(&mut buf, 0);
+    wl_push_string(&mut buf, s);
+    let total = buf.len() as u32;
+    buf[4..8].copy_from_slice(&((total << 16) | opcode as u32).to_ne_bytes());
+    wl_send_all(fd, &buf, &[], deadline)
+}
+
+fn wl_send_registry_bind(
+    fd: RawFd,
+    reg_id: u32,
+    name: u32,
+    iface: &str,
+    version: u32,
+    new_id: u32,
+    deadline: Instant,
+) -> bool {
+    let mut buf = Vec::with_capacity(64);
+    push_u32_ne(&mut buf, reg_id);
+    push_u32_ne(&mut buf, 0);
+    push_u32_ne(&mut buf, name);
+    wl_push_string(&mut buf, iface);
+    push_u32_ne(&mut buf, version);
+    push_u32_ne(&mut buf, new_id);
+    let total = buf.len() as u32;
+    buf[4..8].copy_from_slice(&(total << 16).to_ne_bytes());
+    wl_send_all(fd, &buf, &[], deadline)
+}
+
+fn wl_roundtrip_events(
+    wl_fd: RawFd,
+    rt: &mut Vec<u8>,
+    reg_id: u32,
+    wait_cb_id: u32,
+    mut out_secctx: Option<&mut (u32, u32)>,
+    deadline: Instant,
+) -> bool {
+    loop {
+        let mut pos = 0usize;
+        while pos + 8 <= rt.len() {
+            let obj = read_u32_ne(rt, pos);
+            let sz_op = read_u32_ne(rt, pos + 4);
+            let op = (sz_op & 0xFFFF) as u16;
+            let sz = (sz_op >> 16) as usize;
+            if sz < 8 || (sz & 3) != 0 {
+                return false;
+            }
+            if pos + sz > rt.len() {
+                break;
+            }
+            let msg = &rt[pos..pos + sz];
+            if obj == 1 && op == 0 {
+                let errmsg = if sz >= 20 {
+                    wl_decode_string(msg, 16).map(|(s, _)| s)
+                } else {
+                    None
+                };
+                eprintln!(
+                    "kikko-wayland-relay: compositor wl_display.error: {}",
+                    errmsg.unwrap_or("(malformed)")
+                );
+                return false;
+            }
+            if let Some(ref mut target) = out_secctx {
+                if obj == reg_id && op == 0 && sz >= 20 {
+                    let gname = read_u32_ne(msg, 8);
+                    if let Some((giface, next_off)) = wl_decode_string(msg, 12) {
+                        if next_off + 4 <= sz && giface == "wp_security_context_manager_v1" {
+                            let gver = read_u32_ne(msg, next_off);
+                            **target = (gname, gver);
+                        }
+                    }
+                }
+            }
+            pos += sz;
+            if obj == wait_cb_id && op == 0 {
+                rt.drain(..pos);
+                return true;
+            }
+        }
+        if pos > 0 {
+            rt.drain(..pos);
+        }
+        if rt.len() >= 16384 {
+            return false;
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let rem = deadline.duration_since(now).as_millis().min(i32::MAX as u128) as c_int;
+        let mut pfd = PollFd { fd: wl_fd, events: POLLIN, revents: 0 };
+        let pr = unsafe { sys::poll(&mut pfd, 1, rem) };
+        if pr < 0 {
+            if sys::last_errno() == EINTR {
+                continue;
+            }
+            return false;
+        }
+        if pr == 0 {
+            return false;
+        }
+
+        let mut chunk = [0u8; 4096];
+        let max_r = (16384 - rt.len()).min(chunk.len());
+        match sys::recvmsg_with_fds(wl_fd, &mut chunk[..max_r]) {
+            Ok(res) => {
+                // Received FDs during roundtrip are dropped/closed automatically
+                if res.nbytes == 0 {
+                    return false;
+                }
+                rt.extend_from_slice(&chunk[..res.nbytes]);
+            }
+            Err(EINTR) | Err(EAGAIN) => continue,
+            Err(_) => return false,
+        }
+    }
+}
+
+fn secctx_handshake_on_fd(
+    wl_fd: RawFd,
+    secctx_listen_fd: RawFd,
+    close_rd_fd: RawFd,
+    engine: &str,
+    app_id: &str,
+    instance_id: &str,
+) -> bool {
+    let deadline = Instant::now() + SECCTX_TIMEOUT;
+    let mut rt = Vec::with_capacity(4096);
+
+    if !wl_send_msg_u32(wl_fd, 1, 1, 2, &[], deadline) { return false; }
+    if !wl_send_msg_u32(wl_fd, 1, 0, 3, &[], deadline) { return false; }
+
+    let mut mgr = (0u32, 0u32);
+    if !wl_roundtrip_events(wl_fd, &mut rt, 2, 3, Some(&mut mgr), deadline) {
+        return false;
+    }
+    if mgr.0 == 0 || mgr.1 < 1 {
+        eprintln!("kikko-wayland-relay: compositor does not advertise wp_security_context_manager_v1");
+        return false;
+    }
+
+    if !wl_send_registry_bind(wl_fd, 2, mgr.0, "wp_security_context_manager_v1", 1, 4, deadline) {
+        return false;
+    }
+    if !wl_send_msg_u32(wl_fd, 4, 1, 5, &[secctx_listen_fd, close_rd_fd], deadline) {
+        return false;
+    }
+    if !engine.is_empty() && !wl_send_msg_str(wl_fd, 5, 1, engine, deadline) { return false; }
+    if !app_id.is_empty() && !wl_send_msg_str(wl_fd, 5, 2, app_id, deadline) { return false; }
+    if !instance_id.is_empty() && !wl_send_msg_str(wl_fd, 5, 3, instance_id, deadline) { return false; }
+    if !wl_send_msg_empty(wl_fd, 5, 4, deadline) { return false; } // commit
+    if !wl_send_msg_empty(wl_fd, 5, 0, deadline) { return false; } // destroy
+    if !wl_send_msg_u32(wl_fd, 1, 0, 6, &[], deadline) { return false; } // wl_display.sync(6)
+
+    wl_roundtrip_events(wl_fd, &mut rt, 2, 6, None, deadline)
+}
+
+fn setup_security_context(
+    upstream_path: &str,
+    engine: &str,
+    app_id: &str,
+    instance_id: &str,
+) -> Result<(String, OwnedFd), String> {
+    let pid = unsafe { sys::getpid() };
+    let sock_path = match std::env::var("XDG_RUNTIME_DIR") {
+        Ok(xdg) if xdg.starts_with('/') => format!("{}/.kikko-secctx-{}.sock", xdg, pid),
+        _ => format!("/tmp/.kikko-secctx-{}-{}.sock", unsafe { sys::getuid() }, pid),
+    };
+    if sock_path.len() >= 108 {
+        return Err("secctx socket path too long".into());
+    }
+    let secctx_listen = sys::bind_unix_listener(&sock_path, 0o600, 32)
+        .map_err(|e| format!("secctx bind failed: errno {}", e))?;
+    let (close_rd, close_wr) = match sys::pipe2_cloexec() {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = fs::remove_file(&sock_path);
+            return Err(format!("pipe2 failed: errno {}", e));
+        }
+    };
+    let wl_fd = match sys::connect_unix_stream(upstream_path, true) {
+        Ok(fd) => fd,
+        Err(_) => {
+            let _ = fs::remove_file(&sock_path);
+            return Err(format!("failed to connect to upstream Wayland socket '{}'", upstream_path));
+        }
+    };
+
+    let ok = secctx_handshake_on_fd(
+        wl_fd.as_raw_fd(),
+        secctx_listen.as_raw_fd(),
+        close_rd.as_raw_fd(),
+        engine,
+        app_id,
+        instance_id,
+    );
+    drop(wl_fd);
+    drop(secctx_listen);
+    drop(close_rd);
+    if !ok {
+        let _ = fs::remove_file(&sock_path);
+        return Err("wp_security_context_manager_v1 handshake failed".into());
+    }
+    Ok((sock_path, close_wr))
+}
+
+// =============================================================================
+// Queue Flush & Wayland Frame Filter
+// =============================================================================
+
+enum FlushRes {
+    Done,
+    Again,
+    Error,
+}
+
+fn flush_queue(dst_fd: RawFd, q: &mut OutQueue) -> FlushRes {
+    while q.has_pending() {
+        let slice = if q.off < q.data.len() { &q.data[q.off..] } else { &[] };
+        let raw_fds: Vec<RawFd> = q.fds.iter().map(|f| f.as_raw_fd()).collect();
+        match sys::sendmsg_with_fds(dst_fd, slice, &raw_fds) {
+            Ok(w) => {
+                if w == 0 && !slice.is_empty() {
+                    q.clear();
+                    return FlushRes::Error;
+                }
+                if !q.fds.is_empty() {
+                    q.fds.clear();
+                }
+                q.off += w;
+                if q.off >= q.data.len() && q.fds.is_empty() {
+                    q.clear();
+                }
+            }
+            Err(EINTR) => continue,
+            Err(EAGAIN) => return FlushRes::Again,
+            Err(_) => {
+                q.clear();
+                return FlushRes::Error;
+            }
+        }
+    }
+    FlushRes::Done
+}
+
+fn filter_wayland_frames(pair: &mut RelayPair, from_client: bool, sb: &mut WlStreamBuf) -> Option<Vec<u8>> {
+    let mut pos = 0usize;
+    let mut out = Vec::with_capacity(sb.data.len());
+
+    while pos + 8 <= sb.data.len() {
+        let obj = read_u32_ne(&sb.data, pos);
+        let sz_op = read_u32_ne(&sb.data, pos + 4);
+        let op = (sz_op & 0xFFFF) as u16;
+        let sz = (sz_op >> 16) as usize;
+
+        if sz < 8 || (sz & 3) != 0 {
+            return None;
+        }
+        if pos + sz > sb.data.len() {
+            break;
+        }
+        let msg = &sb.data[pos..pos + sz];
+        let mut drop_frame = false;
+
+        if from_client {
+            if obj == 1 && op == 1 {
+                // Fail closed on padded/truncated wl_display.get_registry (libwayland-server ignores trailing words)
+                if sz != 12 {
+                    eprintln!(
+                        "kikko-wayland-relay: rejected malformed wl_display.get_registry (sz={})",
+                        sz
+                    );
+                    return None;
+                }
+                let new_reg = read_u32_ne(msg, 8);
+                if !pair.add_registry_id(new_reg) {
+                    eprintln!(
+                        "kikko-wayland-relay: rejected wl_display.get_registry overflow (id={})",
+                        new_reg
+                    );
+                    return None;
+                }
+            } else if pair.has_registry_id(obj) && op == 0 {
+                if sz < 24 {
+                    eprintln!(
+                        "kikko-wayland-relay: rejected malformed wl_registry.bind (sz={})",
+                        sz
+                    );
+                    return None;
+                }
+                let gname = read_u32_ne(msg, 8);
+                match wl_decode_string(msg, 12) {
+                    Some((giface, next_off)) if next_off + 8 == sz => {
+                        if pair.has_blocked_global(gname) || is_clipboard_interface(giface) {
+                            eprintln!(
+                                "kikko-wayland-relay: rejected blocked clipboard wl_registry.bind ({}, name={})",
+                                giface, gname
+                            );
+                            return None;
+                        }
+                    }
+                    _ => {
+                        eprintln!(
+                            "kikko-wayland-relay: rejected blocked clipboard wl_registry.bind (invalid, name={})",
+                            gname
+                        );
+                        return None;
+                    }
+                }
+            }
+        } else if obj == 1 && op == 1 && sz == 12 {
+            let del_id = read_u32_ne(msg, 8);
+            pair.del_registry_id(del_id);
+        } else if pair.has_registry_id(obj) && op == 0 && sz >= 20 {
+            let gname = read_u32_ne(msg, 8);
+            if let Some((giface, next_off)) = wl_decode_string(msg, 12) {
+                if next_off + 4 <= sz && is_clipboard_interface(giface) {
+                    if !pair.add_blocked_global(gname) {
+                        return None;
+                    }
+                    drop_frame = true;
+                }
+            }
+        } else if pair.has_registry_id(obj) && op == 1 && sz == 12 {
+            let gname = read_u32_ne(msg, 8);
+            // Retain blocked global name so multi-registry clients also strip subsequent global_remove events
+            if pair.has_blocked_global(gname) {
+                drop_frame = true;
+            }
+        }
+
+        if !drop_frame {
+            out.extend_from_slice(msg);
+        }
+        pos += sz;
+    }
+
+    if pos > 0 {
+        sb.data.drain(..pos);
+    }
+    Some(out)
+}
+
+enum PumpRes {
+    Ok,
+    Eof,
+    Error,
+}
+
+fn pump_direction(pair: &mut RelayPair, from_client: bool, no_clipboard: bool) -> PumpRes {
+    let src_fd = if from_client { pair.a.as_raw_fd() } else { pair.b.as_raw_fd() };
+    let dst_fd = if from_client { pair.b.as_raw_fd() } else { pair.a.as_raw_fd() };
+    let mut data_buf = vec![0u8; DATA_BUF_LEN];
+
+    for _ in 0..MAX_MSGS_PER_TURN {
+        {
+            let q = if from_client { &mut pair.a_to_b } else { &mut pair.b_to_a };
+            if q.has_pending() {
+                match flush_queue(dst_fd, q) {
+                    FlushRes::Error => return PumpRes::Error,
+                    FlushRes::Again => return PumpRes::Ok,
+                    FlushRes::Done => {}
+                }
+            }
+        }
+
+        let mut max_read = data_buf.len();
+        if no_clipboard {
+            let slot = if from_client { &mut pair.a_rx } else { &mut pair.b_rx };
+            let sb = slot.get_or_insert_with(WlStreamBuf::new);
+            if sb.data.len() >= PARSE_BUF_CAP {
+                return PumpRes::Error;
+            }
+            max_read = max_read.min(PARSE_BUF_CAP - sb.data.len());
+        }
+
+        let res = match sys::recvmsg_with_fds(src_fd, &mut data_buf[..max_read]) {
+            Ok(r) => r,
+            Err(EINTR) => continue,
+            Err(EAGAIN) => return PumpRes::Ok,
+            Err(_) => return PumpRes::Error,
+        };
+        if res.ctrunc {
+            return PumpRes::Error;
+        }
+        if res.nbytes == 0 && res.fds.is_empty() {
+            return PumpRes::Eof;
+        }
+
+        if !no_clipboard {
+            let q = if from_client { &mut pair.a_to_b } else { &mut pair.b_to_a };
+            q.data.clear();
+            q.data.extend_from_slice(&data_buf[..res.nbytes]);
+            q.off = 0;
+            q.fds = res.fds;
+        } else {
+            let mut sb = if from_client {
+                pair.a_rx.take().unwrap_or_else(WlStreamBuf::new)
+            } else {
+                pair.b_rx.take().unwrap_or_else(WlStreamBuf::new)
+            };
+            if sb.fds.len() + res.fds.len() > MAX_SCM_FDS {
+                return PumpRes::Error;
+            }
+            sb.data.extend_from_slice(&data_buf[..res.nbytes]);
+            sb.fds.extend(res.fds);
+
+            let filtered = match filter_wayland_frames(pair, from_client, &mut sb) {
+                Some(f) => f,
+                None => return PumpRes::Error,
+            };
+
+            // Never issue a 0-byte sendmsg() with SCM_RIGHTS (Linux silently drops FDs).
+            // Hold buffered FDs until at least one complete kept Wayland frame is emitted;
+            // attaching all buffered FDs to the first non-empty emitted chunk satisfies
+            // libwayland's arrive-at-or-before invariant.
+            if filtered.is_empty() {
+                if sb.fds.len() > MAX_HELD_INCOMPLETE_FDS {
+                    return PumpRes::Error;
+                }
+                if from_client { pair.a_rx = Some(sb); } else { pair.b_rx = Some(sb); }
+                continue;
+            }
+            let fds_to_send = std::mem::take(&mut sb.fds);
+            if from_client { pair.a_rx = Some(sb); } else { pair.b_rx = Some(sb); }
+
+            let q = if from_client { &mut pair.a_to_b } else { &mut pair.b_to_a };
+            q.data = filtered;
+            q.off = 0;
+            q.fds = fds_to_send;
+        }
+
+        let q = if from_client { &mut pair.a_to_b } else { &mut pair.b_to_a };
+        match flush_queue(dst_fd, q) {
+            FlushRes::Error => return PumpRes::Error,
+            FlushRes::Again => return PumpRes::Ok,
+            FlushRes::Done => {}
+        }
+    }
+    PumpRes::Ok
+}
+
+// =============================================================================
+// Self-Tests (SCM_RIGHTS Passthrough, --no-clipboard, Split SCM_RIGHTS, --secctx)
+// =============================================================================
+
+fn build_wl_global_event(reg_id: u32, gname: u32, iface: &str, ver: u32) -> Vec<u8> {
+    let mut v = Vec::with_capacity(64);
+    push_u32_ne(&mut v, reg_id);
+    push_u32_ne(&mut v, 0);
+    push_u32_ne(&mut v, gname);
+    wl_push_string(&mut v, iface);
+    push_u32_ne(&mut v, ver);
+    let total = v.len() as u32;
+    v[4..8].copy_from_slice(&(total << 16).to_ne_bytes());
+    v
+}
+
+fn test_scm_rights_passthrough() -> Result<(), String> {
+    let (d0, d1) = sys::socketpair_unix(SOCK_CLOEXEC).map_err(|e| format!("sp d {}", e))?;
+    let (u0, u1) = sys::socketpair_unix(SOCK_CLOEXEC).map_err(|e| format!("sp u {}", e))?;
+    sys::set_nonblock_cloexec(d1.as_raw_fd()).map_err(|e| format!("nb {}", e))?;
+    sys::set_nonblock_cloexec(u0.as_raw_fd()).map_err(|e| format!("nb {}", e))?;
+    let (pr, pw) = sys::pipe2_cloexec().map_err(|e| format!("pipe2 {}", e))?;
+    let tok = b"PRETO_DMA_42";
+    if unsafe { sys::write(pw.as_raw_fd(), tok.as_ptr() as *const c_void, tok.len()) } != tok.len() as isize {
+        return Err("pipe write failed".into());
+    }
+    drop(pw);
+
+    let payload = b"WL_SURFACE_COMMIT";
+    let sent = sys::sendmsg_with_fds(d0.as_raw_fd(), payload, &[pr.as_raw_fd()])
+        .map_err(|e| format!("sendmsg {}", e))?;
+    if sent != payload.len() {
+        return Err("sendmsg short".into());
+    }
+    drop(pr);
+
+    let mut pair = RelayPair::new(d1, u0);
+    if !matches!(pump_direction(&mut pair, true, false), PumpRes::Ok) {
+        return Err("pump_direction failed".into());
+    }
+    drop(pair);
+
+    let mut rx = [0u8; 64];
+    let res = sys::recvmsg_with_fds(u1.as_raw_fd(), &mut rx).map_err(|e| format!("recvmsg {}", e))?;
+    if &rx[..res.nbytes] != payload || res.fds.len() != 1 {
+        return Err("SCM_RIGHTS passthrough mismatch".into());
+    }
+    let mut got = [0u8; 32];
+    let n = unsafe { sys::read(res.fds[0].as_raw_fd(), got.as_mut_ptr() as *mut c_void, got.len()) };
+    if n != tok.len() as isize || &got[..tok.len()] != tok {
+        return Err("passed FD token mismatch".into());
+    }
+    Ok(())
+}
+
+fn test_no_clipboard_filter() -> Result<(), String> {
+    let (a, b) = sys::socketpair_unix(SOCK_CLOEXEC | SOCK_NONBLOCK).map_err(|e| format!("{}", e))?;
+    let mut pair = RelayPair::new(a, b);
+    let mut a_rx = WlStreamBuf::new();
+    push_u32_ne(&mut a_rx.data, 1);
+    push_u32_ne(&mut a_rx.data, (12u32 << 16) | 1);
+    push_u32_ne(&mut a_rx.data, 2);
+
+    let out = filter_wayland_frames(&mut pair, true, &mut a_rx).ok_or("get_registry rejected")?;
+    if out.len() != 12 || !pair.has_registry_id(2) {
+        return Err("get_registry tracking failed".into());
+    }
+
+    let mut b_rx = WlStreamBuf::new();
+    b_rx.data.extend(build_wl_global_event(2, 1, "wl_compositor", 6));
+    b_rx.data.extend(build_wl_global_event(2, 2, "wl_data_device_manager", 3));
+    b_rx.data.extend(build_wl_global_event(2, 3, "zwp_primary_selection_device_manager_v1", 1));
+    b_rx.data.extend(build_wl_global_event(2, 4, "ext_data_control_manager_v1", 1));
+    b_rx.data.extend(build_wl_global_event(2, 5, "wl_shm", 2));
+    // global_remove(3) [blocked -> stripped] and global_remove(5) [kept]
+    push_u32_ne(&mut b_rx.data, 2);
+    push_u32_ne(&mut b_rx.data, (12u32 << 16) | 1);
+    push_u32_ne(&mut b_rx.data, 3);
+    push_u32_ne(&mut b_rx.data, 2);
+    push_u32_ne(&mut b_rx.data, (12u32 << 16) | 1);
+    push_u32_ne(&mut b_rx.data, 5);
+
+    let out = filter_wayland_frames(&mut pair, false, &mut b_rx).ok_or("global filter failed")?;
+    if !b_rx.data.is_empty() {
+        return Err("b_rx leftover bytes".into());
+    }
+
+    let mut pos = 0usize;
+    let mut kept = 0usize;
+    while pos + 8 <= out.len() {
+        let obj = read_u32_ne(&out, pos);
+        let sz_op = read_u32_ne(&out, pos + 4);
+        let op = (sz_op & 0xFFFF) as u16;
+        let sz = (sz_op >> 16) as usize;
+        if obj != 2 || sz < 8 || pos + sz > out.len() {
+            return Err("malformed filtered frame".into());
+        }
+        if op == 0 {
+            let (giface, _) = wl_decode_string(&out[pos..pos + sz], 12).ok_or("bad iface")?;
+            if is_clipboard_interface(giface) {
+                return Err(format!("leaked clipboard global {}", giface));
+            }
+        } else if op == 1 {
+            if read_u32_ne(&out, pos + 8) != 5 {
+                return Err("unexpected global_remove".into());
+            }
+        } else {
+            return Err("unexpected opcode".into());
+        }
+        kept += 1;
+        pos += sz;
+    }
+    if kept != 3 || !pair.has_blocked_global(2) || !pair.has_blocked_global(4) || !pair.has_blocked_global(3) {
+        return Err("blocked global set mismatch".into());
+    }
+
+    // Attempting to bind blocked clipboard global must fail closed
+    a_rx.data.clear();
+    push_u32_ne(&mut a_rx.data, 2);
+    push_u32_ne(&mut a_rx.data, 0);
+    push_u32_ne(&mut a_rx.data, 2);
+    wl_push_string(&mut a_rx.data, "wl_data_device_manager");
+    push_u32_ne(&mut a_rx.data, 3);
+    push_u32_ne(&mut a_rx.data, 99);
+    let bpos = a_rx.data.len() as u32;
+    a_rx.data[4..8].copy_from_slice(&(bpos << 16).to_ne_bytes());
+    if filter_wayland_frames(&mut pair, true, &mut a_rx).is_some() {
+        return Err("blocked clipboard bind was not rejected".into());
+    }
+
+    // Regression: padded wl_display.get_registry (sz=16) MUST fail closed
+    a_rx.data.clear();
+    push_u32_ne(&mut a_rx.data, 1);
+    push_u32_ne(&mut a_rx.data, (16u32 << 16) | 1);
+    push_u32_ne(&mut a_rx.data, 77);
+    push_u32_ne(&mut a_rx.data, 0);
+    if filter_wayland_frames(&mut pair, true, &mut a_rx).is_some() {
+        return Err("padded wl_display.get_registry was not rejected".into());
+    }
+
+    // Regression: interior NUL byte in pipelined wl_registry.bind MUST fail closed
+    a_rx.data.clear();
+    push_u32_ne(&mut a_rx.data, 2);
+    push_u32_ne(&mut a_rx.data, 0);
+    push_u32_ne(&mut a_rx.data, 999);
+    let smuggled = b"wl_data_device_manager\0A\0";
+    let sm_padded = (smuggled.len() + 3) & !3;
+    push_u32_ne(&mut a_rx.data, smuggled.len() as u32);
+    a_rx.data.extend_from_slice(smuggled);
+    a_rx.data.resize(a_rx.data.len() + (sm_padded - smuggled.len()), 0);
+    push_u32_ne(&mut a_rx.data, 3);
+    push_u32_ne(&mut a_rx.data, 100);
+    let sm_len = a_rx.data.len() as u32;
+    a_rx.data[4..8].copy_from_slice(&(sm_len << 16).to_ne_bytes());
+    if filter_wayland_frames(&mut pair, true, &mut a_rx).is_some() {
+        return Err("interior NUL wl_registry.bind was not rejected".into());
+    }
+
+    // Verify MAX_REGISTRY_IDS overflow fails closed
+    let (a2, b2) = sys::socketpair_unix(SOCK_CLOEXEC | SOCK_NONBLOCK).map_err(|e| format!("{}", e))?;
+    let mut ovf = RelayPair::new(a2, b2);
+    let mut ovf_rx = WlStreamBuf::new();
+    for r in 0..MAX_REGISTRY_IDS as u32 {
+        ovf_rx.data.clear();
+        push_u32_ne(&mut ovf_rx.data, 1);
+        push_u32_ne(&mut ovf_rx.data, (12u32 << 16) | 1);
+        push_u32_ne(&mut ovf_rx.data, 100 + r);
+        filter_wayland_frames(&mut ovf, true, &mut ovf_rx).ok_or("valid registry id rejected")?;
+    }
+    ovf_rx.data.clear();
+    push_u32_ne(&mut ovf_rx.data, 1);
+    push_u32_ne(&mut ovf_rx.data, (12u32 << 16) | 1);
+    push_u32_ne(&mut ovf_rx.data, 100 + MAX_REGISTRY_IDS as u32);
+    if filter_wayland_frames(&mut ovf, true, &mut ovf_rx).is_some() {
+        return Err("MAX_REGISTRY_IDS overflow was not rejected".into());
+    }
+    Ok(())
+}
+
+fn test_no_clipboard_split_scm_rights() -> Result<(), String> {
+    let (d0, d1) = sys::socketpair_unix(SOCK_CLOEXEC | SOCK_NONBLOCK).map_err(|e| format!("{}", e))?;
+    let (u0, u1) = sys::socketpair_unix(SOCK_CLOEXEC | SOCK_NONBLOCK).map_err(|e| format!("{}", e))?;
+    let (p1r, p1w) = sys::pipe2_cloexec().map_err(|e| format!("{}", e))?;
+    let (p2r, p2w) = sys::pipe2_cloexec().map_err(|e| format!("{}", e))?;
+
+    unsafe {
+        sys::write(p1w.as_raw_fd(), b"SPLIT_FD_01".as_ptr() as *const c_void, 11);
+        sys::write(p2w.as_raw_fd(), b"FRAME1_FD02".as_ptr() as *const c_void, 11);
+    }
+    drop(p1w);
+    drop(p2w);
+
+    let mut pair = RelayPair::new(d1, u0);
+
+    // Case A: partial 8B frame + SCM_RIGHTS FD -> must hold FD until remaining 4B arrive
+    let mut part1 = Vec::new();
+    push_u32_ne(&mut part1, 5);
+    push_u32_ne(&mut part1, (12u32 << 16) | 2);
+    sys::sendmsg_with_fds(d0.as_raw_fd(), &part1, &[p1r.as_raw_fd()]).map_err(|e| format!("{}", e))?;
+    drop(p1r);
+
+    if !matches!(pump_direction(&mut pair, true, true), PumpRes::Ok)
+        || pair.a_rx.as_ref().map(|s| s.fds.len()) != Some(1)
+    {
+        return Err("Case A did not hold buffered FD".into());
+    }
+
+    let part2 = 42u32.to_ne_bytes();
+    sys::sendmsg_with_fds(d0.as_raw_fd(), &part2, &[]).map_err(|e| format!("{}", e))?;
+    if !matches!(pump_direction(&mut pair, true, true), PumpRes::Ok)
+        || pair.a_rx.as_ref().map(|s| s.fds.len()) != Some(0)
+    {
+        return Err("Case A did not flush FD with tail".into());
+    }
+
+    let mut rx1 = [0u8; 64];
+    let r1 = sys::recvmsg_with_fds(u1.as_raw_fd(), &mut rx1).map_err(|e| format!("{}", e))?;
+    if r1.nbytes != 12 || r1.fds.len() != 1 || read_u32_ne(&rx1, 0) != 5 || read_u32_ne(&rx1, 8) != 42 {
+        return Err("Case A frame mismatch".into());
+    }
+    let mut tok = [0u8; 32];
+    let n = unsafe { sys::read(r1.fds[0].as_raw_fd(), tok.as_mut_ptr() as *mut c_void, tok.len()) };
+    if n != 11 || &tok[..11] != b"SPLIT_FD_01" {
+        return Err("Case A FD payload mismatch".into());
+    }
+
+    // Case B: complete 12B frame + partial 8B of next frame -> must deliver FD WITH frame 1
+    let mut batch_b = Vec::new();
+    push_u32_ne(&mut batch_b, 7);
+    push_u32_ne(&mut batch_b, (12u32 << 16) | 1);
+    push_u32_ne(&mut batch_b, 99);
+    push_u32_ne(&mut batch_b, 8);
+    push_u32_ne(&mut batch_b, (12u32 << 16) | 2);
+    sys::sendmsg_with_fds(d0.as_raw_fd(), &batch_b, &[p2r.as_raw_fd()]).map_err(|e| format!("{}", e))?;
+    drop(p2r);
+
+    if !matches!(pump_direction(&mut pair, true, true), PumpRes::Ok)
+        || pair.a_rx.as_ref().map(|s| s.fds.len()) != Some(0)
+    {
+        return Err("Case B withheld FD past owning frame".into());
+    }
+
+    let mut rx2 = [0u8; 64];
+    let r2 = sys::recvmsg_with_fds(u1.as_raw_fd(), &mut rx2).map_err(|e| format!("{}", e))?;
+    if r2.nbytes != 12 || r2.fds.len() != 1 || read_u32_ne(&rx2, 0) != 7 || read_u32_ne(&rx2, 8) != 99 {
+        return Err("Case B frame mismatch".into());
+    }
+    tok.fill(0);
+    let n2 = unsafe { sys::read(r2.fds[0].as_raw_fd(), tok.as_mut_ptr() as *mut c_void, tok.len()) };
+    if n2 != 11 || &tok[..11] != b"FRAME1_FD02" {
+        return Err("Case B FD payload mismatch".into());
+    }
+    Ok(())
+}
+
+fn test_secctx_handshake() -> Result<(), String> {
+    let (sp0, sp1) = sys::socketpair_unix(SOCK_CLOEXEC).map_err(|e| format!("{}", e))?;
+    let (dl_r, dl_w) = sys::pipe2_cloexec().map_err(|e| format!("{}", e))?;
+    let (dc_r, dc_w) = sys::pipe2_cloexec().map_err(|e| format!("{}", e))?;
+
+    let pid = unsafe { sys::fork() };
+    if pid < 0 {
+        return Err("fork failed".into());
+    }
+    if pid == 0 {
+        drop(sp0);
+        drop(dl_r);
+        drop(dl_w);
+        drop(dc_r);
+        drop(dc_w);
+
+        let mut rx = Vec::new();
+        let mut got_fds = 0usize;
+        let mut saw_engine = false;
+        let mut saw_app = false;
+        let mut saw_inst = false;
+        let mut saw_commit = false;
+        let mut sent_phase1 = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+
+        while Instant::now() < deadline {
+            let mut pfd = PollFd { fd: sp1.as_raw_fd(), events: POLLIN, revents: 0 };
+            if unsafe { sys::poll(&mut pfd, 1, 500) } <= 0 {
+                break;
+            }
+            let mut tmp = [0u8; 4096];
+            let Ok(res) = sys::recvmsg_with_fds(sp1.as_raw_fd(), &mut tmp) else {
+                break;
+            };
+            if res.nbytes == 0 {
+                break;
+            }
+            got_fds += res.fds.len();
+            rx.extend_from_slice(&tmp[..res.nbytes]);
+
+            let mut pos = 0usize;
+            while pos + 8 <= rx.len() {
+                let obj = read_u32_ne(&rx, pos);
+                let sz_op = read_u32_ne(&rx, pos + 4);
+                let op = (sz_op & 0xFFFF) as u16;
+                let sz = (sz_op >> 16) as usize;
+                if sz < 8 || pos + sz > rx.len() {
+                    break;
+                }
+                let msg = &rx[pos..pos + sz];
+                if obj == 1 && op == 0 && sz == 12 {
+                    let cb = read_u32_ne(msg, 8);
+                    if !sent_phase1 {
+                        let ev = build_wl_global_event(2, 7, "wp_security_context_manager_v1", 1);
+                        let _ = wl_send_all(sp1.as_raw_fd(), &ev, &[], deadline);
+                        sent_phase1 = true;
+                    }
+                    let _ = wl_send_msg_u32(sp1.as_raw_fd(), cb, 0, 0, &[], deadline);
+                    if cb == 6 {
+                        let ok = got_fds == 2 && saw_engine && saw_app && saw_inst && saw_commit;
+                        unsafe { sys::_exit(if ok { 0 } else { 1 }) };
+                    }
+                } else if obj == 5 && op == 1 {
+                    if wl_decode_string(msg, 8).map(|(s, _)| s) == Some("kikko") { saw_engine = true; }
+                } else if obj == 5 && op == 2 {
+                    if wl_decode_string(msg, 8).map(|(s, _)| s) == Some("kikko.app-firefox") { saw_app = true; }
+                } else if obj == 5 && op == 3 {
+                    if wl_decode_string(msg, 8).map(|(s, _)| s) == Some("app-firefox") { saw_inst = true; }
+                } else if obj == 5 && op == 4 {
+                    saw_commit = true;
+                }
+                pos += sz;
+            }
+            if pos > 0 {
+                rx.drain(..pos);
+            }
+        }
+        unsafe { sys::_exit(1) };
+    }
+
+    drop(sp1);
+    let _ = sys::set_nonblock_cloexec(sp0.as_raw_fd());
+    let ok = secctx_handshake_on_fd(
+        sp0.as_raw_fd(),
+        dl_r.as_raw_fd(),
+        dc_r.as_raw_fd(),
+        "kikko",
+        "kikko.app-firefox",
+        "app-firefox",
+    );
+    drop(sp0);
+    drop(dl_r);
+    drop(dl_w);
+    drop(dc_r);
+    drop(dc_w);
+
+    let mut st = 0;
+    while unsafe { sys::waitpid(pid, &mut st, 0) } < 0 && sys::last_errno() == EINTR {}
+    if !ok || !sys::w_if_exited(st) || sys::w_exit_status(st) != 0 {
+        return Err("secctx handshake verification failed".into());
+    }
+    Ok(())
+}
+
+fn run_self_test() -> Result<(), String> {
+    test_scm_rights_passthrough().map_err(|e| format!("scm_rights_passthrough: {}", e))?;
+    test_no_clipboard_filter().map_err(|e| format!("no_clipboard_filter: {}", e))?;
+    test_no_clipboard_split_scm_rights().map_err(|e| format!("no_clipboard_split_scm_rights: {}", e))?;
+    test_secctx_handshake().map_err(|e| format!("secctx_handshake: {}", e))?;
+    println!("kikko-wayland-relay self-test passed");
+    Ok(())
+}
+
+fn print_usage() {
+    eprintln!(
+        "Usage: kikko-wayland-relay [--secctx <engine>:<app_id>:<instance_id>] [--no-clipboard] [--mode <0600|0660>] [--peer-uid <uid>] <listen-sock> <upstream-wayland-sock>"
+    );
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 2 && args[1] == "--self-test" {
+        if let Err(e) = run_self_test() {
+            eprintln!("kikko-wayland-relay self-test FAILED: {}", e);
+            process::exit(1);
+        }
+        return;
+    }
+
+    let mut secctx_spec: Option<String> = None;
+    let mut no_clipboard = false;
+    let mut listen_mode: u32 = 0o660;
+    let mut expected_peer_uid: Option<u32> = None;
+    let mut argi = 1usize;
+
+    while argi < args.len() && args[argi].starts_with('-') {
+        match args[argi].as_str() {
+            "--no-clipboard" => {
+                no_clipboard = true;
+                argi += 1;
+            }
+            "--secctx" if argi + 1 < args.len() => {
+                secctx_spec = Some(args[argi + 1].clone());
+                argi += 2;
+            }
+            "--peer-uid" if argi + 1 < args.len() => {
+                let raw = &args[argi + 1];
+                if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                    eprintln!("kikko-wayland-relay: invalid --peer-uid '{}'", raw);
+                    process::exit(2);
+                }
+                match raw.parse::<u32>() {
+                    Ok(u) => expected_peer_uid = Some(u),
+                    Err(_) => {
+                        eprintln!("kikko-wayland-relay: invalid --peer-uid '{}'", raw);
+                        process::exit(2);
+                    }
+                }
+                argi += 2;
+            }
+            "--mode" if argi + 1 < args.len() => {
+                match args[argi + 1].as_str() {
+                    "0600" => listen_mode = 0o600,
+                    "0660" => listen_mode = 0o660,
+                    _ => {
+                        print_usage();
+                        process::exit(2);
+                    }
+                }
+                argi += 2;
+            }
+            "--" => {
+                argi += 1;
+                break;
+            }
+            _ => {
+                print_usage();
+                process::exit(2);
+            }
+        }
+    }
+
+    if args.len() - argi != 2 {
+        print_usage();
+        process::exit(2);
+    }
+
+    let listen_path = args[argi].clone();
+    let upstream_path = args[argi + 1].clone();
+
+    sys::ignore_sigpipe();
+    let _ = sys::install_signal_handler(SIGINT, on_stop_sig, 0);
+    let _ = sys::install_signal_handler(SIGTERM, on_stop_sig, 0);
+
+    let mut secctx_sock_path: Option<String> = None;
+    let mut secctx_close_wr: Option<OwnedFd> = None;
+    let mut effective_upstream = upstream_path.clone();
+
+    if let Some(ref spec) = secctx_spec {
+        if spec.len() >= 256 {
+            eprintln!("kikko-wayland-relay: --secctx spec too long");
+            process::exit(2);
+        }
+        let parts: Vec<&str> = spec.splitn(3, ':').collect();
+        if parts.len() != 3 {
+            eprintln!("kikko-wayland-relay: --secctx expects <engine>:<app_id>:<instance_id>");
+            process::exit(2);
+        }
+        match setup_security_context(&upstream_path, parts[0], parts[1], parts[2]) {
+            Ok((spath, cwr)) => {
+                effective_upstream = spath.clone();
+                secctx_sock_path = Some(spath);
+                secctx_close_wr = Some(cwr);
+            }
+            Err(e) => {
+                eprintln!("kikko-wayland-relay: {}", e);
+                process::exit(1);
+            }
+        }
+    }
+
+    let listen_fd = match sys::bind_unix_listener(&listen_path, listen_mode, 32) {
+        Ok(fd) => fd,
+        Err(e) => {
+            eprintln!("kikko-wayland-relay: bind '{}': errno {}", listen_path, e);
+            drop(secctx_close_wr);
+            if let Some(ref sp) = secctx_sock_path {
+                let _ = fs::remove_file(sp);
+            }
+            process::exit(1);
+        }
+    };
+    let bound_meta = match fs::symlink_metadata(&listen_path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("kikko-wayland-relay: lstat '{}': {}", listen_path, e);
+            let _ = fs::remove_file(&listen_path);
+            drop(secctx_close_wr);
+            if let Some(ref sp) = secctx_sock_path {
+                let _ = fs::remove_file(sp);
+            }
+            process::exit(1);
+        }
+    };
+    let bound_dev = bound_meta.dev();
+    let bound_ino = bound_meta.ino();
+
+    let mut pairs: Vec<Option<RelayPair>> = (0..MAX_PAIRS).map(|_| None).collect();
+    let mut next_lstat = Instant::now() + Duration::from_secs(1);
+
+    while !STOP.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= next_lstat {
+            match fs::symlink_metadata(&listen_path) {
+                Ok(cur) if cur.dev() == bound_dev && cur.ino() == bound_ino => {}
+                _ => break,
+            }
+            next_lstat = now + Duration::from_secs(1);
+        }
+
+        let mut pfds = Vec::with_capacity(1 + MAX_PAIRS * 2);
+        let mut pair_map = Vec::with_capacity(1 + MAX_PAIRS * 2);
+        let mut side_map = Vec::with_capacity(1 + MAX_PAIRS * 2);
+
+        pfds.push(PollFd { fd: listen_fd.as_raw_fd(), events: POLLIN, revents: 0 });
+        pair_map.push(usize::MAX);
+        side_map.push(0u8);
+
+        for (i, slot) in pairs.iter_mut().enumerate() {
+            let mut drop_pair = false;
+            if let Some(p) = slot.as_mut() {
+                if p.a_eof && !p.a_to_b.has_pending() && !p.b_wr_closed {
+                    unsafe { sys::shutdown(p.b.as_raw_fd(), SHUT_WR) };
+                    p.b_wr_closed = true;
+                }
+                if p.b_eof && !p.b_to_a.has_pending() && !p.a_wr_closed {
+                    unsafe { sys::shutdown(p.a.as_raw_fd(), SHUT_WR) };
+                    p.a_wr_closed = true;
+                }
+                if p.a_wr_closed && p.b_wr_closed {
+                    drop_pair = true;
+                } else {
+                    let mut ev_a = 0;
+                    if !p.a_eof && !p.a_to_b.has_pending() { ev_a |= POLLIN; }
+                    if !p.a_wr_closed && p.b_to_a.has_pending() { ev_a |= POLLOUT; }
+                    if ev_a != 0 {
+                        pfds.push(PollFd { fd: p.a.as_raw_fd(), events: ev_a, revents: 0 });
+                        pair_map.push(i);
+                        side_map.push(0);
+                    }
+                    let mut ev_b = 0;
+                    if !p.b_eof && !p.b_to_a.has_pending() { ev_b |= POLLIN; }
+                    if !p.b_wr_closed && p.a_to_b.has_pending() { ev_b |= POLLOUT; }
+                    if ev_b != 0 {
+                        pfds.push(PollFd { fd: p.b.as_raw_fd(), events: ev_b, revents: 0 });
+                        pair_map.push(i);
+                        side_map.push(1);
+                    }
+                }
+            }
+            if drop_pair {
+                *slot = None;
+            }
+        }
+
+        let ready = unsafe { sys::poll(pfds.as_mut_ptr(), pfds.len() as _, 1000) };
+        if ready < 0 {
+            if sys::last_errno() == EINTR {
+                continue;
+            }
+            break;
+        }
+        if ready == 0 {
+            continue;
+        }
+
+        if (pfds[0].revents & POLLIN) != 0 {
+            loop {
+                let cfd_raw = unsafe {
+                    sys::accept4(
+                        listen_fd.as_raw_fd(),
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        SOCK_NONBLOCK | SOCK_CLOEXEC,
+                    )
+                };
+                if cfd_raw < 0 {
+                    break;
+                }
+                let cfd = unsafe { OwnedFd::from_raw_fd(cfd_raw) };
+                if let Some(exp_uid) = expected_peer_uid {
+                    match sys::get_peer_cred(cfd.as_raw_fd()) {
+                        Ok(cred) if cred.uid == exp_uid => {}
+                        Ok(cred) => {
+                            eprintln!(
+                                "kikko-wayland-relay: rejected unauthorized peer uid={} (expected {})",
+                                cred.uid, exp_uid
+                            );
+                            continue;
+                        }
+                        Err(_) => {
+                            eprintln!(
+                                "kikko-wayland-relay: rejected unauthorized peer (SO_PEERCRED failed, expected {})",
+                                exp_uid
+                            );
+                            continue;
+                        }
+                    }
+                }
+                let Some(free_slot) = pairs.iter_mut().find(|s| s.is_none()) else {
+                    continue;
+                };
+                let Ok(ufd) = sys::connect_unix_stream(&effective_upstream, true) else {
+                    continue;
+                };
+                *free_slot = Some(RelayPair::new(cfd, ufd));
+            }
+        }
+
+        for k in 1..pfds.len() {
+            let rev = pfds[k].revents;
+            if rev == 0 {
+                continue;
+            }
+            let idx = pair_map[k];
+            let is_a = side_map[k] == 0;
+            let mut close_it = false;
+
+            if let Some(p) = pairs[idx].as_mut() {
+                if (rev & POLLNVAL) != 0 {
+                    close_it = true;
+                } else {
+                    if (rev & (POLLOUT | POLLHUP | POLLERR)) != 0 {
+                        let fd_self = if is_a { p.a.as_raw_fd() } else { p.b.as_raw_fd() };
+                        let q_in = if is_a { &mut p.b_to_a } else { &mut p.a_to_b };
+                        if q_in.has_pending() && matches!(flush_queue(fd_self, q_in), FlushRes::Error) {
+                            close_it = true;
+                        }
+                    }
+                    if !close_it && (rev & (POLLIN | POLLHUP | POLLERR)) != 0 {
+                        let self_eof = if is_a { p.a_eof } else { p.b_eof };
+                        if !self_eof {
+                            match pump_direction(p, is_a, no_clipboard) {
+                                PumpRes::Error => close_it = true,
+                                PumpRes::Eof => {
+                                    if is_a { p.a_eof = true; } else { p.b_eof = true; }
+                                }
+                                PumpRes::Ok => {}
+                            }
+                        }
+                    }
+                    if (rev & POLLERR) != 0 {
+                        close_it = true;
+                    }
+                }
+            }
+            if close_it {
+                pairs[idx] = None;
+            }
+        }
+    }
+
+    drop(pairs);
+    drop(listen_fd);
+    if let Ok(end_meta) = fs::symlink_metadata(&listen_path) {
+        if end_meta.dev() == bound_dev && end_meta.ino() == bound_ino {
+            let _ = fs::remove_file(&listen_path);
+        }
+    }
+    drop(secctx_close_wr);
+    if let Some(ref sp) = secctx_sock_path {
+        let _ = fs::remove_file(sp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_test_passes() {
+        run_self_test().expect("wayland-relay self-test");
+    }
+}

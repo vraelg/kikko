@@ -47,6 +47,7 @@ let
     ```
   */
   engine    = import ./engine.nix { inherit lib pkgs; };
+  schema    = import ./schema.nix { inherit lib; };
   storage   = engine.storageLib;
   kernels   = import ./kernels.nix { inherit lib; };
   mixins    = import ./mixins.nix { inherit lib engine; };
@@ -271,9 +272,64 @@ baseVmLib // {
   presets = presetSet;
 
   /**
+    Strict pure-Nix configuration schema validator module (`./schema.nix`).
+
+    # Type
+
+    ```nix
+    schema :: AttrSet
+    ```
+  */
+  inherit schema;
+
+  /**
+    Strictly validate a raw workstation configuration attribute set (`kikko.nix` or `mkWorkstation`).
+
+    # Type
+
+    ```nix
+    validateUserConfig :: AttrSet -> AttrSet
+    ```
+  */
+  inherit (schema) validateUserConfig;
+
+  /**
+    Deep-merge a Host + Fleet preset (`vmLib.hostPresets.{minimal,hypervisor}`) onto
+    a user `kikko.nix` attribute set without clobbering sibling `host.*` or `i18n.*` keys
+    (unlike shallow `//`).
+
+    # Type
+
+    ```nix
+    applyHostPreset :: AttrSet -> AttrSet -> AttrSet
+    ```
+
+    # Examples
+
+    ```nix
+    vmLib.applyHostPreset vmLib.hostPresets.minimal {
+      host.kernel = "6.18";
+      storage.targetDisk = "/dev/nvme0n1";
+    }
+    ```
+  */
+  applyHostPreset = preset: baseCfg:
+    lib.recursiveUpdateUntil (
+      path: l: r:
+        !(builtins.isAttrs l && builtins.isAttrs r)
+        || lib.isDerivation l
+        || lib.isDerivation r
+        || (l ? __functor)
+        || (r ? __functor)
+        || builtins.elem path [ [ "vms" ] [ "appVms" ] ]
+    ) baseCfg preset;
+
+  /**
     Top-level Host + Fleet profile presets for headless/minimal deployments
     (`minimal`: pure hardened TTY-only NixOS Host with zero desktop and zero VMs;
     `hypervisor`: minimal headless hypervisor Host paired with one Sandbox VM).
+    Uses a minimal `host = { minimal = true; }` delta so `applyHostPreset` and
+    `mkWorkstation` preserve custom `host.kernel`, `host.gpu`, and `host.extraPackages`.
 
     # Type
 
@@ -284,15 +340,15 @@ baseVmLib // {
     # Examples
 
     ```nix
-    # Inside kikko.nix:
-    { ... } // vmLib.hostPresets.minimal
+    # Inside kikko.nix (deep-merge preserving host.kernel / host.extraPackages):
+    vmLib.applyHostPreset vmLib.hostPresets.minimal { ... }
     # Or minimal CLI-only hypervisor Host with a single Sandbox VM:
-    { ... } // vmLib.hostPresets.hypervisor
+    vmLib.applyHostPreset vmLib.hostPresets.hypervisor { ... }
     ```
   */
   hostPresets = {
     minimal = {
-      host = engine.defineHost {
+      host = {
         minimal = true;
       };
       i18n = {
@@ -303,7 +359,7 @@ baseVmLib // {
       vms    = {};
     };
     hypervisor = {
-      host = engine.defineHost {
+      host = {
         minimal = true;
       };
       i18n = {

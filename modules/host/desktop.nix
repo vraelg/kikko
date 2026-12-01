@@ -288,6 +288,22 @@ let
         };
         wantedBy = [ "kikko-hyprland-session.target" ];
       };
+
+      "kikko-vm-sidecar@" = {
+        unitConfig = {
+          Description = "Kikko Supervised Host Sidecars for VM %i (audio, FIDO2, Wayland, CID-verified waypipe)";
+          PartOf      = [ "kikko-hyprland-session.target" ];
+          After       = [ "kikko-hyprland-session.target" ];
+        };
+        serviceConfig = {
+          Type       = "simple";
+          ExecStart  = "${kikkoCli.kikkoVmSidecarCli}/bin/kikko-vm-sidecar %i";
+          UMask      = "0007";
+          KillMode   = "control-group";
+          Restart    = "on-failure";
+          RestartSec = 2;
+        };
+      };
     } // lib.optionalAttrs (enableInputMethod && hostFcitx5Pkg != null) {
       fcitx5 = {
         unitConfig = {
@@ -322,6 +338,7 @@ let
     { isHost ? false
     , isDesktopUser ? isHost
     , isMinimalHost ? false
+    , isAppVm ? false
     , pkgsSet ? pkgs
     , profileTag ? (if isHost then "host" else "guest")
     , nvimPluginPack ? null
@@ -334,9 +351,10 @@ let
     , vmGitPager ? null
     }:
     let
+      isSlimUser = isMinimalHost || isAppVm;
       renderedDotfiles = mkRenderedDotfilesDir {
         inherit isHost pkgsSet profileTag vmLanguages vmLsp vmHelix vmGui vmCross;
-        vmGitPager     = if isMinimalHost then "less" else vmGitPager;
+        vmGitPager     = if isSlimUser then "less" else vmGitPager;
         pluginPackPath = if nvimPluginPack != null then "${nvimPluginPack}" else "";
       };
       compiledNvimConfig =
@@ -360,7 +378,7 @@ let
             "readline/inputrc".source         = "${renderedDotfiles}/readline/inputrc";
             "git/config".source               = "${renderedDotfiles}/git/config";
           }
-          // (lib.optionalAttrs (!isMinimalHost) {
+          // (lib.optionalAttrs (!isSlimUser) {
             "zellij/config.kdl".source        = "${renderedDotfiles}/zellij/config.kdl";
             "fish/config.fish".source         = "${renderedDotfiles}/fish/config.fish";
             "nushell/env.nu".source           = "${renderedDotfiles}/nushell/env.nu";
@@ -380,7 +398,7 @@ let
             "tealdeer/config.toml".source     = "${renderedDotfiles}/tealdeer/config.toml";
             "wget/wgetrc".source              = "${renderedDotfiles}/wget/wgetrc";
           })
-          // (lib.optionalAttrs (!isHost) (
+          // (lib.optionalAttrs (!isHost && !isAppVm) (
             {
               "zellij/layouts/ante-kwt.kdl".source      = "${renderedDotfiles}/zellij/layouts/ante-kwt.kdl";
               "ante/settings.json".source               = "${renderedDotfiles}/ante/settings.json";
@@ -392,7 +410,7 @@ let
               "nvim".source = compiledNvimConfig;
             }
           ))
-          // (lib.optionalAttrs (!isHost && (vmHelix.enable or true)) {
+          // (lib.optionalAttrs (!isHost && !isAppVm && (vmHelix.enable or true)) {
             "helix/config.toml".source       = "${renderedDotfiles}/helix/config.toml";
             "helix/languages.toml".source    = "${renderedDotfiles}/helix/languages.toml";
             "helix/helix.scm".source         = "${renderedDotfiles}/helix/helix.scm";
@@ -417,13 +435,23 @@ let
             "zathura/zathurarc".source    = "${renderedDotfiles}/zathura/zathurarc";
             "user-dirs.dirs".source       = "${renderedDotfiles}/user-dirs.dirs";
             "user-dirs.locale".source     = "${renderedDotfiles}/user-dirs.locale";
+          })
+          // (lib.optionalAttrs (effectiveDesktop && enableInputMethod) {
+            # Suppress `/etc/xdg/autostart/org.fcitx.Fcitx5.desktop` so Hyprland's XDG autostart
+            # never races against Hjem's supervised `systemd --user` `fcitx5.service`.
+            "autostart/org.fcitx.Fcitx5.desktop".text = ''
+              [Desktop Entry]
+              Type=Application
+              Name=Fcitx 5
+              Hidden=true
+            '';
           });
 
         data.files = lib.optionalAttrs (!isHost && nvimPluginPack != null) {
           "nvim/nix-plugins".source = nvimPluginPack;
         };
 
-        cache.files = lib.optionalAttrs (!isMinimalHost) {
+        cache.files = lib.optionalAttrs (!isSlimUser) {
           "tealdeer/pages".source      = "${tealdeerOfflineCache}/pages";
           "tealdeer/tldr-pages".source = "${tealdeerOfflineCache}/pages";
         };

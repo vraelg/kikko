@@ -219,6 +219,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --no-pause|--non-interactive)
       PAUSE_ON_EXHAUSTION=0
+      NON_INTERACTIVE_MODE=1
       shift
       ;;
     --help|-h)
@@ -245,7 +246,7 @@ Options:
   --portable                   Portable removable-media install (universal x86_64 initrd, Intel+AMD microcode, skip host probe & Wi-Fi copy)
   --bootstrap-mode <mode>      Installation strategy:
                                  two-phase    (default: Phase 1 installs minimal stock-6.18 base onto encrypted NVMe fast,
-                                               then `sudo kikko-hydrate` installs Desktop, Custom Kernels & Guest VMs on-disk)
+                                               then `kikko-hydrate` (via doas/sudo) installs Desktop, Custom Kernels & Guest VMs on-disk)
                                  single-phase (install full Host + Guest VM workstation in one LiveUSB pass)
   --phase1, --two-phase        Alias for --bootstrap-mode two-phase (default)
   --single-phase, --full       Alias for --bootstrap-mode single-phase
@@ -813,6 +814,7 @@ run_preflight_eval() {
         lvmEnable = sp.lvm.enable;
         lvmThin = sp.lvm.thinPool;
         encMode = sp.encryption.mode;
+        luksVersion = sp.encryption.luksVersion;
         bootLoader = sp.boot.loader;
         bootLayout = sp.boot.layout;
         bootEncryption = sp.boot.encryption;
@@ -863,6 +865,7 @@ run_preflight_eval() {
   LIVE_LVM_ENABLE="$(jq -c '.lvmEnable' "$pf_out")"
   LIVE_LVM_THIN="$(jq -c '.lvmThin' "$pf_out")"
   LIVE_ENC_MODE="$(jq -r '.encMode' "$pf_out")"
+  LIVE_LUKS_VERSION="$(jq -r '.luksVersion' "$pf_out")"
   LIVE_BOOT_LOADER="$(jq -r '.bootLoader' "$pf_out")"
   LIVE_BOOT_LAYOUT="$(jq -r '.bootLayout' "$pf_out")"
   LIVE_BOOT_ENC="$(jq -r '.bootEncryption' "$pf_out")"
@@ -1235,13 +1238,58 @@ if [ "$SKIP_DISKO" -eq 0 ]; then
   fi
   for cand_disk in "$TARGET_DISK" ${CFG_BOOT_DISK:+"$CFG_BOOT_DISK"}; do
     cand_real="$(readlink -f "$cand_disk" 2>/dev/null || echo "$cand_disk")"
-    if lsblk -rno MOUNTPOINTS "$cand_real" 2>/dev/null | grep -Eq '^(/|/iso|/nix/\.ro-store)$' \
-      || awk -v dev="$cand_real" '$1 == dev || ($1 ~ ("^" dev "(p?[0-9]+)$")) { print $2 }' /proc/mounts | grep -Eq '^(/|/iso|/nix/\.ro-store)$'; then
+    cand_base="$(basename "$cand_real")"
+    if lsblk -rno MOUNTPOINTS "$cand_real" 2>/dev/null | grep -Eq '^(/|/iso|/nix/\.ro-store|/nix/\.rw-store|/mnt-root)$' \
+      || awk -v dev="$cand_real" '
+           {
+             n = length(dev);
+             if ($1 == dev || (substr($1, 1, n) == dev && substr($1, n + 1) ~ /^p?[0-9]+$/)) {
+               print $2;
+             }
+           }
+         ' /proc/mounts | grep -Eq '^(/|/iso|/nix/\.ro-store|/nix/\.rw-store|/mnt-root)$'; then
       log_msg "ERROR: Refusing to wipe '$cand_disk' because it backs the running LiveUSB/host root filesystem!"
       rm -f "$LIVE_LOG"
       exit 1
     fi
+    # Guard against Ventoy / loopback-backed LiveISO media (where `/iso` or `/nix/.ro-store`
+    # sits on `/dev/mapper/ventoy*` or `/dev/loop*` whose underlying parent disk is `cand_real`).
+    if lsblk -rno NAME,TYPE,MOUNTPOINTS "$cand_real" 2>/dev/null | awk '$2 == "dm" || $2 == "loop" || $1 ~ /^ventoy/ { if ($3 ~ /^(\/|\/iso|\/nix\/\.ro-store|\/nix\/\.rw-store|\/mnt-root)$/) found = 1 } END { exit !found }'; then
+      log_msg "ERROR: Refusing to wipe '$cand_disk' because a dm/loop/Ventoy child backs the running LiveISO!"
+      rm -f "$LIVE_LOG"
+      exit 1
+    fi
+    if [ -d /sys/block ]; then
+      for lb in /sys/block/loop*/loop/backing_file; do
+        [ -r "$lb" ] || continue
+        bf="$(cat "$lb" 2>/dev/null || true)"
+        if [ -n "$bf" ]; then
+          bf_src="$(findmnt -n -o SOURCE --target "$bf" 2>/dev/null || true)"
+          bf_real="$(readlink -f "$bf_src" 2>/dev/null || echo "$bf_src")"
+          if [ -n "$bf_real" ] && { [ "$bf_real" = "$cand_real" ] || [ "$(lsblk -no PKNAME "$bf_real" 2>/dev/null | head -n 1)" = "$cand_base" ]; }; then
+            log_msg "ERROR: Refusing to wipe '$cand_disk' because active loopback image '$bf' is hosted on it!"
+            rm -f "$LIVE_LOG"
+            exit 1
+          fi
+        fi
+      done
+    fi
   done
+  # Preflight native 4Kn (`LOG-SEC = 4096`) sector guard before touching any disk:
+  # 512B-locked LUKS1, unified GRUB cryptodisk, and GRUB `/boot` LUKS cannot format on 4Kn drives.
+  BOOT_LOG_SEC_DEV="${CFG_BOOT_DISK:-$TARGET_DISK}"
+  BOOT_LOG_SEC="$(blockdev --getss "$BOOT_LOG_SEC_DEV" 2>/dev/null || echo 512)"
+  ROOT_LOG_SEC="$(blockdev --getss "$TARGET_DISK" 2>/dev/null || echo 512)"
+  if [ "$BOOT_LOG_SEC" -eq 4096 ] && [ "$LIVE_BOOT_ENC" != "none" ]; then
+    log_msg "ERROR: Boot disk '$BOOT_LOG_SEC_DEV' uses native 4Kn logical sectors (LOG-SEC=4096), incompatible with 512B-locked GRUB cryptodisk (storage.boot.encryption='$LIVE_BOOT_ENC'). Use storage.boot.loader='limine' or storage.boot.encryption='none' with LUKS2."
+    rm -f "$LIVE_LOG"
+    exit 1
+  fi
+  if [ "$ROOT_LOG_SEC" -eq 4096 ] && [ "$LIVE_ENC_MODE" != "none" ] && { [ "$LIVE_LUKS_VERSION" = "luks1" ] || [ "$LIVE_BOOT_LAYOUT" = "unified" ]; }; then
+    log_msg "ERROR: Target disk '$TARGET_DISK' uses native 4Kn logical sectors (LOG-SEC=4096), incompatible with 512B-locked storage layout (luksVersion='$LIVE_LUKS_VERSION', boot.layout='$LIVE_BOOT_LAYOUT'). Use storage.encryption.luksVersion='luks2' and storage.boot.layout='split'."
+    rm -f "$LIVE_LOG"
+    exit 1
+  fi
   DISK_BYTES="$(blockdev --getsize64 "$TARGET_DISK" 2>/dev/null || echo 0)"
   DISK_MIB="$(( DISK_BYTES / 1048576 ))"
   if [ "$DISK_MIB" -gt 0 ] && [ "$DISK_MIB" -lt "$LIVE_MIN_DISK_MIB" ]; then
@@ -1678,12 +1726,23 @@ for pair in "$LIVE_ADMIN_USER:$LIVE_HAS_ADMIN_HASH" "$LIVE_DEV_USER:$LIVE_HAS_DE
   if [ "$has_hash" = "true" ]; then
     log_msg "          Account '$usr' already provisioned declaratively via system.*PasswordHash in kikko.nix; skipping interactive passwd."
   else
+    if [ "${NON_INTERACTIVE_MODE:-0}" -eq 1 ] || { [ ! -t 0 ] && [ ! -r /dev/tty ]; }; then
+      log_msg "ERROR: Account '$usr' has no declarative system.*PasswordHash in kikko.nix and interactive TTY is unavailable (--non-interactive / closed stdin)."
+      exit 1
+    fi
     echo "--- Password for user: $usr ---" >&2
     until nixos-enter --root /mnt -- passwd "$usr"; do
       echo "Password setup failed for '$usr'; please try again..." >&2
     done
   fi
 done
+
+if [ "$LIVE_FILESYSTEM" = "zfs" ] && command -v zgenhostid >/dev/null 2>&1; then
+  install -d -m 0755 /mnt/etc
+  rm -f /mnt/etc/hostid
+  zgenhostid -f -o /mnt/etc/hostid "$LIVE_ZFS_HOST_ID"
+  log_msg "          Synchronized /mnt/etc/hostid with storage.zfs.hostId (${LIVE_ZFS_HOST_ID})."
+fi
 
 if [ "$AUGMENT_MODE" -eq 1 ]; then
   log_msg "==> [AUGMENT] Dropping into interactive root chroot inside /mnt ('nixos-enter --root /mnt')..."
@@ -1719,14 +1778,21 @@ elif [ "$LIVE_FB_STOCK_KERNELS" = "true" ] || [ "$LIVE_FB_BINARY_FRIENDLY" = "tr
   echo "          (fallbackStockKernels=$LIVE_FB_STOCK_KERNELS, fallbackBinaryFriendly=$LIVE_FB_BINARY_FRIENDLY)." >&2
   echo "          After booting into your installed Kikko workstation, promote back to your full" >&2
   echo "          kikko.nix custom kernels & source-built software by clearing those flags:" >&2
-  echo "            sudo sh -c 'tmp=\$(mktemp /etc/nixos/.kikko-bootstrap.XXXXXX) && jq \"del(.bootstrap.fallbackStockKernels, .bootstrap.fallbackBinaryFriendly)\" /etc/nixos/kikko-bootstrap.json > \"\$tmp\" && chmod 0644 \"\$tmp\" && mv \"\$tmp\" /etc/nixos/kikko-bootstrap.json'" >&2
-  echo "            sudo nixos-rebuild switch --flake /etc/nixos#workstation" >&2
+  echo "            ${LIVE_PRIV_CMD} sh -c 'tmp=\$(mktemp /etc/nixos/.kikko-bootstrap.XXXXXX) && jq \"del(.bootstrap.fallbackStockKernels, .bootstrap.fallbackBinaryFriendly)\" /etc/nixos/kikko-bootstrap.json > \"\$tmp\" && chmod 0644 \"\$tmp\" && mv \"\$tmp\" /etc/nixos/kikko-bootstrap.json'" >&2
+  echo "            ${LIVE_PRIV_CMD} nixos-rebuild switch --flake /etc/nixos#workstation" >&2
   echo "          (If you set those flags directly in kikko.nix instead, set them to false there first.)" >&2
 fi
 chmod 0600 "$TARGET_LOG"
 rm -f /tmp/luks.key /tmp/kikko-bcachefs-mode
 if [ "$LIVE_FILESYSTEM" = "zfs" ]; then
-  echo "==> Kikko installation complete! Run 'umount -R /mnt && zpool export ${LIVE_ZFS_POOL} && reboot'."
+  # Cleanly unmount & export ZFS pool so first boot with `forceImportRoot = false` never fails.
+  ACTIVE_LOG_FILE=""
+  sync
+  if umount -R /mnt 2>/dev/null && zpool export "${LIVE_ZFS_POOL}" 2>/dev/null; then
+    echo "==> Kikko installation complete! Unmounted /mnt and exported ZFS pool '${LIVE_ZFS_POOL}'. You may now run 'reboot'."
+  else
+    echo "==> WARNING: Could not auto-export ZFS pool '${LIVE_ZFS_POOL}' (mount busy). Run 'umount -R /mnt && zpool export ${LIVE_ZFS_POOL} && reboot' before rebooting!" >&2
+  fi
 else
   echo "==> Kikko installation complete! You may now run 'umount -R /mnt && reboot'."
 fi

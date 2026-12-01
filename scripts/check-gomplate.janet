@@ -14,6 +14,7 @@
 
 (import ./lib/common)
 (import ./lib/json)
+(import ./render-tmpl :as tmpl)
 
 (def- missing-sentinel :__kikko_gomplate_missing__)
 
@@ -299,67 +300,44 @@
         etc-ctx))
     (check-template-text rel src root-ctx errors))
 
-  # Optional live `gomplate` CLI verification across `resources/{etc,dotfiles,docs}` (both Host & Guest contexts)
-  (when-let [gomplate-bin (common/which "gomplate")]
-    (def tmp-tag (string "/tmp/kikko-check-gomplate-" (common/unique-tmp-tag)))
-    (def json-tmp (string tmp-tag ".json"))
-    (def out-tmp  (string tmp-tag ".out"))
-    (def render-matrix
-      @[["resources/etc/" etc-ctx "etc"]
-        ["resources/dotfiles/" dotfiles-ctx "dotfiles-guest"]
-        ["resources/docs/" docs-ctx "docs-host"]])
-    (when dotfiles-host-ctx
-      (array/push render-matrix ["resources/dotfiles/" dotfiles-host-ctx "dotfiles-host"]))
-    (when docs-guest-ctx
-      (array/push render-matrix ["resources/docs/" docs-guest-ctx "docs-guest"]))
-    (defer (do
-             (try (os/rm json-tmp) ([_] nil))
-             (try (os/rm out-tmp) ([_] nil)))
-      (each [prefix ctx ctx-label] render-matrix
-        (spit json-tmp (json/encode ctx))
-        (each rel (filter |(string/has-prefix? prefix $) tmpl-files)
-          # Guest-only editor templates (`nvim/`, `helix/`, `herdr/`) rely on Guest pluginPackPath/helix/languages
-          (when (not (and (= ctx-label "dotfiles-host")
-                          (or (string/has-prefix? "resources/dotfiles/nvim/" rel)
-                              (string/has-prefix? "resources/dotfiles/helix/" rel)
-                              (string/has-prefix? "resources/dotfiles/herdr/" rel))))
-            (def abs (common/path-join repo-root rel))
-            (def r
-              (common/run-proc
-                [gomplate-bin
-                 "--left-delim" "<%"
-                 "--right-delim" "%>"
-                 "--missing-key" "error"
-                 "--context" (string ".=file://" json-tmp "?type=application/json")
-                 "--file" abs
-                 "--out" out-tmp]
-                :cwd repo-root))
-            (when (not= (get r :exit-code) 0)
+  # Unconditional in-process template rendering across `resources/{etc,dotfiles,docs}` (Host & Guest contexts)
+  # via `scripts/render-tmpl.janet` (zero external `gomplate` binary needed; fail-closed on missing keys).
+  (def render-matrix
+    @[["resources/etc/" etc-ctx "etc"]
+      ["resources/dotfiles/" dotfiles-ctx "dotfiles-guest"]
+      ["resources/docs/" docs-ctx "docs-host"]])
+  (when dotfiles-host-ctx
+    (array/push render-matrix ["resources/dotfiles/" dotfiles-host-ctx "dotfiles-host"]))
+  (when docs-guest-ctx
+    (array/push render-matrix ["resources/docs/" docs-guest-ctx "docs-guest"]))
+  (each [prefix ctx ctx-label] render-matrix
+    (each rel (filter |(string/has-prefix? prefix $) tmpl-files)
+      (when (not (and (= ctx-label "dotfiles-host")
+                      (or (string/has-prefix? "resources/dotfiles/nvim/" rel)
+                          (string/has-prefix? "resources/dotfiles/helix/" rel)
+                          (string/has-prefix? "resources/dotfiles/herdr/" rel))))
+        (def abs (common/path-join repo-root rel))
+        (try
+          (let [rendered (tmpl/render-template (slurp abs) ctx rel)]
+            (when (truthy? (string/find "<%" rendered))
               (array/push errors
-                (string rel " (" ctx-label "): gomplate render failed:\n" (string/trim (get r :stderr))))))))
-      # Also render RECOVERY.md.tmpl with LVM enabled and assert zero leaked Nix `''${` escapes
-      (def recovery-abs (common/path-join repo-root "resources/docs/RECOVERY.md.tmpl"))
-      (when (common/file-exists? recovery-abs)
-        (def lvm-summary (merge (or (get docs-ctx "storageSummary") {}) {"lvm" true "filesystem" "ext4"}))
-        (def lvm-ctx (merge docs-ctx {"storageSummary" lvm-summary}))
-        (spit json-tmp (json/encode lvm-ctx))
-        (def rr
-          (common/run-proc
-            [gomplate-bin
-             "--left-delim" "<%"
-             "--right-delim" "%>"
-             "--missing-key" "error"
-             "--context" (string ".=file://" json-tmp "?type=application/json")
-             "--file" recovery-abs
-             "--out" out-tmp]
-            :cwd repo-root))
-        (if (not= (get rr :exit-code) 0)
-          (array/push errors
-            (string "resources/docs/RECOVERY.md.tmpl (lvm=true): gomplate render failed:\n"
-                    (string/trim (get rr :stderr))))
-          (when (truthy? (string/find "''${" (slurp out-tmp)))
+                (string rel " (" ctx-label "): unrendered '<%' delimiter left in output"))))
+          ([err]
             (array/push errors
-              "resources/docs/RECOVERY.md.tmpl (lvm=true): leaked literal `''${` Nix escape in rendered shell block"))))))
+              (string rel " (" ctx-label "): template render failed: " err)))))))
+  # Also render RECOVERY.md.tmpl with LVM enabled and assert zero leaked Nix `''${` escapes
+  (def recovery-abs (common/path-join repo-root "resources/docs/RECOVERY.md.tmpl"))
+  (when (common/file-exists? recovery-abs)
+    (def lvm-summary (merge (or (get docs-ctx "storageSummary") {}) {"lvm" true "filesystem" "ext4"}))
+    (def lvm-ctx (merge docs-ctx {"storageSummary" lvm-summary}))
+    (try
+      (let [out (tmpl/render-template (slurp recovery-abs) lvm-ctx "resources/docs/RECOVERY.md.tmpl")]
+        (when (truthy? (string/find "''${" out))
+          (array/push errors
+            "resources/docs/RECOVERY.md.tmpl (lvm=true): leaked literal `''${` Nix escape in rendered shell block")))
+      ([err]
+        (array/push errors
+          (string "resources/docs/RECOVERY.md.tmpl (lvm=true): template render failed: " err)))))
 
   {:ok (= (length errors) 0)
    :tmpl-count (length tmpl-files)

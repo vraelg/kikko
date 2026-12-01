@@ -174,10 +174,10 @@ let
   phase1System = kikkoIsoArgs.phase1System or null;
 
   /**
-    Lightweight top-level NixOS assembly tools included alongside the pre-baked
-    workstation closure so editing `kikko.nix` (`grubPasswordHash`, `targetDisk`,
-    `hostName`) or probing `hardware-configuration.nix` on an air-gapped target
-    re-links `initrd`, `etc`, and `toplevel` completely offline.
+    Compact top-level NixOS assembly tools embedded in `install-iso-phase1` so
+    editing `kikko.nix` (`grubPasswordHash`, `targetDisk`, `hostName`) or probing
+    `hardware-configuration.nix` on an air-gapped target re-links Phase-1 `initrd`,
+    `etc`, and `toplevel` completely offline without dragging Guest build tools.
 
     # Type
 
@@ -185,31 +185,45 @@ let
     [Derivation]
     ```
   */
-  offlineRebuildTools =
-    [
+  phase1OfflineRebuildTools = [
+    pkgs.stdenvNoCC
+    pkgs.perl
+    pkgs.cpio
+    pkgs.zstd
+    pkgs.gzip
+    pkgs.xz
+    pkgs.kmod
+    pkgs.jq
+    pkgs.janet
+    pkgs.limine
+    pkgs.microcode-intel
+    pkgs.microcode-amd
+    pkgs.sbctl
+    pkgs.makeInitrdNGTool
+    pkgs.switch-to-configuration-ng
+  ];
+
+  /**
+    Full offline assembly tools embedded alongside `install-iso-offline` so
+    re-linking the full Host + Guest VM SquashFS/EROFS + docs + Fennel Neovim
+    workstation closure works 100% air-gapped.
+
+    # Type
+
+    ```nix
+    [Derivation]
+    ```
+  */
+  fullOfflineRebuildTools =
+    phase1OfflineRebuildTools
+    ++ [
       pkgs.stdenv
-      pkgs.stdenvNoCC
-      pkgs.perl
-      pkgs.cpio
-      pkgs.zstd
-      pkgs.gzip
-      pkgs.xz
-      pkgs.kmod
-      pkgs.jq
-      pkgs.gomplate
       pkgs.squashfsTools
       pkgs.erofs-utils
       pkgs.scdoc
       pkgs.lowdown
-      pkgs.janet
       pkgs.luaPackages.fennel
-      pkgs.limine
-      pkgs.microcode-intel
-      pkgs.microcode-amd
-    ]
-    ++ lib.optional (pkgs ? sbctl) pkgs.sbctl
-    ++ lib.optional (pkgs ? makeInitrdNGTool) pkgs.makeInitrdNGTool
-    ++ lib.optional (pkgs ? switch-to-configuration-ng) pkgs.switch-to-configuration-ng;
+    ];
 
   /**
     Additional Nix store closures embedded into the LiveISO SquashFS (`isoImage.storeContents`).
@@ -233,7 +247,7 @@ let
       ]
       ++ lib.optional (phase1System.config.system.build ? destroyFormatMount)
         phase1System.config.system.build.destroyFormatMount
-      ++ offlineRebuildTools
+      ++ phase1OfflineRebuildTools
     )
     ++ lib.optionals (bakeWorkstationStore && workstationSystem != null) (
       [
@@ -242,7 +256,7 @@ let
       ]
       ++ lib.optional (workstationSystem.config.system.build ? destroyFormatMount)
         workstationSystem.config.system.build.destroyFormatMount
-      ++ offlineRebuildTools
+      ++ fullOfflineRebuildTools
     );
   isoZfsHostId = ((kikkoVars.storage or {}).zfs or {}).hostId or "8425e349";
 in
@@ -332,13 +346,13 @@ in
     janet
     jq
     rsync
+    nixos-facter
+    sbctl
+    zfs
   ]
   ++ lib.optional (kikkoKernelPkg != null) kikkoKernelPkg
   ++ lib.optional (kikkoSyncBundlePkg != null) kikkoSyncBundlePkg
-  ++ lib.optional (kikkoHydratePkg != null) kikkoHydratePkg
-  ++ lib.optional ((pkgs ? nixos-facter) && (builtins.tryEval pkgs.nixos-facter).success) pkgs.nixos-facter
-  ++ lib.optional ((pkgs ? sbctl) && (builtins.tryEval pkgs.sbctl).success) pkgs.sbctl
-  ++ lib.optional ((pkgs ? zfs) && (builtins.tryEval pkgs.zfs).success) pkgs.zfs;
+  ++ lib.optional (kikkoHydratePkg != null) kikkoHydratePkg;
 
   # Pristine read-only reference tree at /etc/kikko-src + writable working copies on boot
   environment.etc."kikko-src".source = repoSrc;
@@ -368,7 +382,7 @@ in
       grub-mkpasswd-pbkdf2   # paste hash into system.grubPasswordHash in kikko.nix (when boot.loader = "grub")
       vim kikko.nix          # verify storage.targetDisk & system.cpuVendor${
         if bakeWorkstationStore then " (note: changing filesystem/loader/Kconfig requires rebuilding install-iso-offline)"
-        else if bakePhase1Store then " (Phase 1 boots to encrypted NVMe offline; then run `sudo kikko-hydrate` for Phase 2)"
+        else if bakePhase1Store then " (Phase 1 boots to encrypted NVMe offline; then run `${kikkoVars.privCmd or "sudo"} kikko-hydrate` for Phase 2)"
         else ""
       }
       sudo kikko-install${

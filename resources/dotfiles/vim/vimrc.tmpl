@@ -52,6 +52,17 @@ if has('persistent_undo')
 endif
 
 set clipboard^=unnamed,unnamedplus
+" Nixpkgs' headless `pkgs.vim` omits X11/GTK3 (+clipboard) to keep the Host minimal
+" and X11/Python/Ruby-free; bridge Wayland clipboard transparently via `wl-copy`/`wl-paste`
+" whenever running inside a Wayland session without built-in `+clipboard`.
+if !has('clipboard') && !has('wayland_clipboard') && !empty($WAYLAND_DISPLAY) && executable('wl-copy') && executable('wl-paste')
+  augroup KikkoWaylandClipboard
+    autocmd!
+    autocmd TextYankPost * if v:event.operator ==# 'y' | call system('wl-copy', join(v:event.regcontents, "\n") . (v:event.regtype ==# 'V' ? "\n" : '')) | endif
+  augroup END
+  nnoremap <silent> "+p :call append(line('.'), split(system('wl-paste --no-newline'), "\n", 1))<CR>
+  nnoremap <silent> "*p :call append(line('.'), split(system('wl-paste --primary --no-newline'), "\n", 1))<CR>
+endif
 set completeopt=menu,menuone,noselect
 set shortmess+=filnxtToOFc
 set fillchars=vert:│,fold:─,diff:╱

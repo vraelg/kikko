@@ -25,8 +25,10 @@
     (try
       (json/decode (string raw-in))
       ([_] nil)))
-  (when (nil? payload)
-    (emit-and-exit {:decision "allow"}))
+  (when (not (or (struct? payload) (table? payload)))
+    (emit-and-exit
+      {:decision "continue"
+       :reason "Stop hook failed closed: received malformed or non-object JSON payload. Run `janet scripts/verify.janet` and inspect status before concluding."}))
 
   # Only gate normal model turn completion (`NO_TOOL_CALL`).
   # Never block user cancellations, errors, or budget/invocation ceilings.
@@ -36,6 +38,12 @@
 
   (def repo-root (common/find-repo-root))
   (def wt (common/worktree-state repo-root))
+
+  # Fail closed if `git status` failed (cannot prove working tree is clean)
+  (when (not (get wt :git-ok true))
+    (emit-and-exit
+      {:decision "continue"
+       :reason "Stop hook failed closed: `git status` returned a non-zero exit code. Inspect repository health and run `janet scripts/verify.janet` before concluding."}))
 
   # Clean working tree requires no uncommitted-change verification
   (when (not (get wt :dirty))

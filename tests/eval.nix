@@ -157,18 +157,7 @@ let
     vms                   = userConfig.vms;
     normalizedVms         = normalizedDefaultFleet;
     normalizedAppVms      = normalizedDefaultAppVms;
-    inherit vmIds primaryVm;
-    vmDiskSizeGiB         = primaryVm.diskSizeGiB;
-    vmSwapFileGiB         = primaryVm.swapFileGiB;
-    vmWorkspaceQuotaGiB   = primaryVm.workspaceQuotaGiB;
-    vmMaxCpuPercent       = primaryVm.maxCpuPercent;
-    vmMaxRamPercent       = primaryVm.maxRamPercent;
-    gui                   = primaryVm.gui;
-    languages             = primaryVm.languages;
-    domains               = primaryVm.domains;
-    lsp                   = primaryVm.lsp;
-    helix                 = primaryVm.helix;
-    cross                 = primaryVm.cross;
+    inherit vmIds;
     palette = {
       black  = "#000000"; gray01 = "#080808"; gray02 = "#121212"; gray03 = "#1c1c1c";
       gray04 = "#262626"; gray05 = "#303030"; gray06 = "#3a3a3a"; gray07 = "#444444";
@@ -307,23 +296,34 @@ let
 
   hostSystemPkgNames = map (p: p.pname or p.name) hostMod.environment.systemPackages;
 
+  mkVariantSet = vars:
+    let
+      vCfg = mockConfig // {
+        kikko = {
+          vars    = vHost.kikko.vars;
+          kernel  = vKernel.kikko.kernel;
+          host    = vHost.kikko.host;
+          guest   = vGuest.kikko.guest;
+          microvm = vMicrovm.kikko.microvm;
+          cli     = vCli.kikko.cli;
+        };
+      };
+      vCli     = import ../modules/cli     { config = vCfg; pkgs = mockPkgs; inherit lib; kikkoVars = vars; };
+      vKernel  = import ../modules/kernel  { config = vCfg; pkgs = mockPkgs; inherit lib; kikkoVars = vars; };
+      vHost    = import ../modules/host    { config = vCfg; pkgs = mockPkgs; inherit lib; kikkoVars = vars; };
+      vGuest   = import ../modules/guest   { config = vCfg; pkgs = mockPkgs; modulesPath = "/mock-nixpkgs/nixos/modules"; hjem = mockHjem; inherit lib; kikkoVars = vars; };
+      vMicrovm = import ../modules/microvm { config = vCfg; pkgs = mockPkgs; inherit lib; kikkoVars = vars; };
+    in
+    { config = vCfg; cli = vCli; kernel = vKernel; host = vHost; guest = vGuest; microvm = vMicrovm; };
+
   amdVars = kikkoVars // {
     cpuVendor        = "amd";
     grubPasswordHash = "grub.pbkdf2.sha512.10000.0123456789ABCDEF.FEDCBA9876543210";
     consoleKeyMap    = "dvorak";
   };
-  amdKernelMod = import ../modules/kernel {
-    config = evalConfig;
-    pkgs   = mockPkgs;
-    inherit lib;
-    kikkoVars = amdVars;
-  };
-  amdHostMod = import ../modules/host {
-    config = evalConfig;
-    pkgs   = mockPkgs;
-    inherit lib;
-    kikkoVars = amdVars;
-  };
+  amdVariant   = mkVariantSet amdVars;
+  amdKernelMod = amdVariant.kernel;
+  amdHostMod   = amdVariant.host;
   rawHwMod = import ../hardware-configuration.nix;
   hwTakesKikkoVars = (builtins.functionArgs rawHwMod) ? kikkoVars;
   intelHwCfg = rawHwMod {
@@ -461,7 +461,7 @@ let
       expr = {
         janet     = builtins.elem "janet" commonPkgNames;
         noJpm     = !(builtins.elem "jpm" commonPkgNames);
-        fhsScript = hostMod.system.activationScripts ? kikkoHostFhsBin;
+        fhsScript = !(hostMod.system.activationScripts ? kikkoHostFhsBin);
         noDeadFhs = !(kikkoHost ? commonFhsCompatTools);
       };
       expected = {
@@ -586,7 +586,7 @@ let
     tailoredSystemDocsAndDoctorWired = {
       expr = {
         kikkoDocsPkg     = builtins.elem "kikko-docs" commonPkgNames;
-        kikkoDocsFhs     = hostMod.system.activationScripts ? kikkoHostFhsBin;
+        kikkoDocsFhs     = !(hostMod.system.activationScripts ? kikkoHostFhsBin);
         kikkoDocsText    = builtins.isString kikkoHost.kikkoDocsCli.text;
         hostDocsDrv      = lib.isDerivation kikkoHost.hostDocsBundle;
         nixdocApiDrv     = lib.isDerivation kikkoHost.nixdocApiBundle;
@@ -680,8 +680,8 @@ let
           amdHostCpu       = amdHostMod.hardware.cpu.amd.updateMicrocode && !amdHostMod.hardware.cpu.intel.updateMicrocode;
           intelHostKvm     = builtins.elem "kvm-intel" hostMod.boot.kernelModules && !(builtins.elem "kvm-amd" hostMod.boot.kernelModules);
           amdHostKvm       = builtins.elem "kvm-amd" amdHostMod.boot.kernelModules && !(builtins.elem "kvm-intel" amdHostMod.boot.kernelModules);
-          intelHostPkg     = builtins.elem "microcode-intel" hostSystemPkgNames && !(builtins.elem "microcode-amd" hostSystemPkgNames);
-          amdHostPkg       = builtins.elem "microcode-amd" amdPkgNames && !(builtins.elem "microcode-intel" amdPkgNames);
+          intelHostPkg     = !(builtins.elem "microcode-intel" hostSystemPkgNames) && !(builtins.elem "microcode-amd" hostSystemPkgNames);
+          amdHostPkg       = !(builtins.elem "microcode-amd" amdPkgNames) && !(builtins.elem "microcode-intel" amdPkgNames);
         };
       expected = {
         intelHwKvm       = true;
@@ -768,27 +768,24 @@ let
           ctlBuildCmd   = kikkoCli.kikkoCtlCli.buildCommand or "";
           docBuildCmd   = kikkoCli.kikkoDoctorCli.buildCommand or "";
           alignBuildCmd = kikkoCli.alignmentValidatorCli.buildCommand or "";
-          ctlJdnEntry   = hostMod.environment.etc."kikko/ctl.jdn";
-          ctlJdnText    = ctlJdnEntry.text;
-          sampleJdn     = vmLib.toJdn { a = 1; b = true; c = null; d = [ "x" "y" ]; };
+          ctlJsonEntry  = hostMod.environment.etc."kikko/ctl.json";
+          ctlJsonText   = ctlJsonEntry.text;
+          ctlParsed     = builtins.fromJSON ctlJsonText;
         in
         {
           kikkoCtlDrv       = lib.isDerivation kikkoCli.kikkoCtlCli && kikkoCli.aiVmAdminCli == kikkoCli.kikkoCtlCli;
           kikkoCtlInCliSw   = builtins.elem "kikko-ctl" (map (p: p.pname or p.name) cliMod.environment.systemPackages);
-          noCtlConfEtc      = !(hostMod.environment.etc ? "kikko/ctl.conf") && !(hostMod.environment.etc ? "kikko/ctl.json");
-          hasCtlJdnEtc      =
-            (hostMod.environment.etc ? "kikko/ctl.jdn")
-            && ctlJdnEntry.mode == "0644"
-            && hasSubstr ":schemaVersion 1" ctlJdnText
-            && hasSubstr ":sshPort " ctlJdnText
-            && hasSubstr ":vms [" ctlJdnText
-            && !(hasSubstr ":nft " ctlJdnText)
-            && !(hasSubstr ":date " ctlJdnText)
-            && hasSubstr ":stty " ctlJdnText
-            && hasSubstr ":systemctl " ctlJdnText
-            && hasSubstr ":a 1" sampleJdn
-            && hasSubstr ":b true" sampleJdn
-            && hasSubstr ":c nil" sampleJdn;
+          noCtlConfOrJdnEtc = !(hostMod.environment.etc ? "kikko/ctl.conf") && !(hostMod.environment.etc ? "kikko/ctl.jdn") && !(vmLib ? toJdn);
+          hasCtlJsonEtc     =
+            (hostMod.environment.etc ? "kikko/ctl.json")
+            && ctlJsonEntry.mode == "0644"
+            && ctlParsed.schemaVersion == 1
+            && ctlParsed.sshPort == kikkoVars.sshPort
+            && builtins.isList ctlParsed.vms
+            && !(ctlParsed.bins ? nft)
+            && !(ctlParsed.bins ? date)
+            && (ctlParsed.bins ? stty)
+            && (ctlParsed.bins ? systemctl);
           hasSshdConfigSsh  = hostMod.services.openssh.enable == true && hostMod.services.openssh.ports == [ kikkoVars.sshPort ];
           hasSshdConfigSftp = hostMod.environment.etc ? "ssh/sshd_config_sftp";
           multicallHasAllFour =
@@ -827,7 +824,7 @@ let
             && hasSubstr "ChrootDirectory ${kikkoVars.sftpChrootDir}" sftpCfgText
             && hasSubstr "ForceCommand internal-sftp -d /upload -P symlink,hardlink,rmdir,remove,rename,posix-rename" sftpCfgText;
           sftpFhsAndTldrWired =
-            (hostMod.system.activationScripts ? kikkoHostFhsBin)
+            !(hostMod.system.activationScripts ? kikkoHostFhsBin)
             && !(hasRulePrefix "L+ /bin/" hostMod.systemd.tmpfiles.rules)
             && !(hasRulePrefix "L+ /usr/bin/" hostMod.systemd.tmpfiles.rules)
             && hasSubstr "bin/kikko-sftp" ctlBuildCmd
@@ -838,8 +835,8 @@ let
       expected = {
         kikkoCtlDrv               = true;
         kikkoCtlInCliSw           = true;
-        noCtlConfEtc              = true;
-        hasCtlJdnEtc              = true;
+        noCtlConfOrJdnEtc         = true;
+        hasCtlJsonEtc             = true;
         hasSshdConfigSsh          = true;
         hasSshdConfigSftp         = true;
         multicallHasAllFour       = true;
@@ -859,9 +856,9 @@ let
         let
           hasSubstr = sub: s: builtins.length (lib.splitString sub s) > 1;
           etc       = multiMicrovmMod.environment.etc;
-          ffText    = etc."kikko/app-vms/app-firefox.jdn".text;
-          loText    = etc."kikko/app-vms/app-libreoffice.jdn".text;
-          chText    = etc."kikko/app-vms/app-browser-ch.jdn".text;
+          ffText    = etc."kikko/app-vms/app-firefox.json".text;
+          loText    = etc."kikko/app-vms/app-libreoffice.json".text;
+          chText    = etc."kikko/app-vms/app-browser-ch.json".text;
           quotaSvc   = multiMicrovmMod.systemd.services.kikko-app-vm-storage.content.script;
           appSvc     = multiMicrovmMod.systemd.services."kikko-app-vm@".content.serviceConfig;
           ffAppSvc   = multiMicrovmMod.systemd.services."kikko-app-vm@app-firefox".serviceConfig;
@@ -869,9 +866,9 @@ let
           chAppSvc   = multiMicrovmMod.systemd.services."kikko-app-vm@app-browser-ch".serviceConfig;
         in
         {
-          hasQemuConf    = hasSubstr ":hypervisor \"qemu-kvm\"" ffText && hasSubstr "hostfwd=tcp:127.0.0.1:18080-:8080" ffText;
-          hasMicrovmConf = hasSubstr ":hypervisor \"microvm\"" loText && hasSubstr "kikko_share_0" loText && hasSubstr "stream,id=net0,server=off,addr.type=unix,addr.path=/run/kikko-app-app-libreoffice/passt.sock" loText && hasSubstr "127.0.0.1/18181:8181" loText;
-          hasChConf      = hasSubstr ":hypervisor \"cloud-hypervisor\"" chText && hasSubstr "127.0.0.1/19090:9090" chText && hasSubstr ":tag \"kikko_share_0\"" chText && hasSubstr ":hostPath \"/srv/ch-ro\"" chText;
+          hasQemuConf    = hasSubstr "\"hypervisor\":\"qemu-kvm\"" ffText && hasSubstr "hostfwd=tcp:127.0.0.1:18080-:8080" ffText;
+          hasMicrovmConf = hasSubstr "\"hypervisor\":\"microvm\"" loText && hasSubstr "kikko_share_0" loText && hasSubstr "stream,id=net0,server=off,addr.type=unix,addr.path=/run/kikko-app-app-libreoffice/passt.sock" loText && hasSubstr "127.0.0.1/18181:8181" loText;
+          hasChConf      = hasSubstr "\"hypervisor\":\"cloud-hypervisor\"" chText && hasSubstr "127.0.0.1/19090:9090" chText && hasSubstr "\"tag\":\"kikko_share_0\"" chText && hasSubstr "\"hostPath\":\"/srv/ch-ro\"" chText;
           hasQuotaScript = hasSubstr "setquota -P \"app-libreoffice\" 0 16777216" quotaSvc;
           hasRwBindPath  = builtins.elem "-/srv/downloads" ffAppSvc.BindPaths && !(loAppSvc ? BindPaths) && !(builtins.elem "-/srv/downloads" appSvc.BindPaths);
           hasRoBindPath  = builtins.elem "-/srv/templates" loAppSvc.BindReadOnlyPaths && builtins.elem "-/srv/ch-ro" chAppSvc.BindReadOnlyPaths && !(builtins.elem "-/srv/templates" appSvc.BindReadOnlyPaths) && !(builtins.elem "-/srv/ch-ro" appSvc.BindReadOnlyPaths);
@@ -985,7 +982,7 @@ let
             inherit lib;
             kikkoVars = customHostVars;
           };
-          omniSlotText  = customCliMod.environment.etc."kikko/vms/omni.jdn".text;
+          omniSlotText  = customCliMod.environment.etc."kikko/vms/omni.json".text;
           aiVmSvcCfg    = customHostMod.systemd.services."ai-vm@".serviceConfig;
           omniVmDropin  = customCliMod.systemd.services."ai-vm@omni";
           defaultRules  = hostMod.systemd.tmpfiles.rules;
@@ -1018,24 +1015,18 @@ let
             && !(builtins.elem "-/srv/omni-rw" aiVmSvcCfg.BindPaths)
             && !(builtins.elem "-/srv/omni-ro" aiVmSvcCfg.BindReadOnlyPaths);
           sandboxVmPasstWired              =
-            hasSubstr ":netMode \"passt\"" omniSlotText
-            && hasSubstr ":fwdTcp \"5432\"" omniSlotText
+            hasSubstr "\"netMode\":\"passt\"" omniSlotText
+            && hasSubstr "\"fwdTcp\":\"5432\"" omniSlotText
             && hasSubstr "kikko\\.fwd_tcp=" omniProfile.guestConfig.networking.firewall.extraCommands
             && hasSubstr "stream,id=net0,server=off,addr.type=unix,addr.path=/run/ai-vm-omni/passt.sock" omniSlotText
             && hasSubstr "127.0.0.1/15432:5432" omniSlotText
             && guests.app-syncthing.appCommand == "syncthingtray --windowed --wait"
             && builtins.length guests.app-localsend.network.forwardPorts == 2;
           fhsNoDanglingDoasOrSudo          =
-            let
-              defaultFarmCmd = hostMod.kikko.host.hostFhsBinFarm.buildCommand;
-              doasFarmCmd    = customHostMod.kikko.host.hostFhsBinFarm.buildCommand;
-            in
             !(hasRulePrefix "L+ /bin/" defaultRules)
             && !(hasRulePrefix "L+ /bin/" doasRules)
-            && hasSubstr "'sudo'" defaultFarmCmd
-            && !(hasSubstr "'doas'" defaultFarmCmd)
-            && hasSubstr "'doas'" doasFarmCmd
-            && !(hasSubstr "'sudo'" doasFarmCmd);
+            && !(hostMod.system.activationScripts ? kikkoHostFhsBin)
+            && !(customHostMod.system.activationScripts ? kikkoHostFhsBin);
         };
       expected = {
         omniEvaluatesWithoutNodePackages = true;
@@ -1280,7 +1271,7 @@ let
             && !(sandboxCfg.system.activationScripts ? kikkoZellijPermissions)
             && !(hasSubstr "load_plugins" zellijKdlTmpl)
             && hasSubstr "Run \"zellij-send-keys\" \"pick\"" zellijKdlTmpl
-            && builtins.pathExists ../resources/bin/zellij-send-keys.janet
+            && builtins.pathExists ../rust/bins/kikko-sys-cli/src/zellij.rs
             && builtins.pathExists ../resources/docs/man/zellij-send-keys.1.scd.tmpl
             && builtins.pathExists ../resources/docs/tldr/custom-pages/zellij-send-keys.page.md.tmpl
             && lib.isDerivation kikkoHost.hostDocsBundle
@@ -1323,10 +1314,10 @@ let
           ffDefaultSpec = builtins.elemAt (builtins.filter (v: v.shortAlias == "firefox") multiBackendAppVmsNorm) 0;
           ffDefaultCfg  = (kikkoGuest.mkGuestVmProfile ffDefaultSpec).guestConfig;
 
-          vmLaunchJanet      = builtins.readFile ../resources/bin/kikko-vm-launch.janet;
+          vmLaunchSrc        = builtins.readFile ../rust/bins/kikko-vm-cli/src/launch.rs;
           sandboxSvc         = hostMod.systemd.services."ai-vm@".serviceConfig;
-          crosvmConfText     = multiMicrovmMod.environment.etc."kikko/app-vms/app-browser-crosvm.jdn".text;
-          fastOfficeConf     = multiMicrovmMod.environment.etc."kikko/app-vms/app-office-fast.jdn".text;
+          crosvmConfText     = multiMicrovmMod.environment.etc."kikko/app-vms/app-browser-crosvm.json".text;
+          fastOfficeConf     = multiMicrovmMod.environment.etc."kikko/app-vms/app-office-fast.json".text;
           defaultAppSvc      = microvmMod.systemd.services."kikko-app-vm@".content.serviceConfig;
           multiAppSvc        = multiMicrovmMod.systemd.services."kikko-app-vm@".content.serviceConfig;
           crosvmAppDropin    = multiMicrovmMod.systemd.services."kikko-app-vm@app-browser-crosvm";
@@ -1344,13 +1335,13 @@ let
             && hasRegex "kikko-vm-cli" kikkoCli.startAiVmInstance.buildCommand
             && hasRegex "kikko-vm-cli" multiMicrovmMod.kikko.microvm.startKikkoAppVmInstance.buildCommand
             && hasRegex "kikko-vm-cli" hostMod.kikko.host.prepareVmClosureStore.buildCommand
-            && !(hasRegex "--shared-dir=/nix/store" vmLaunchJanet)
-            && !(hasRegex ":/nix/store:" vmLaunchJanet)
-            && hasRegex "/nix/\\.kikko-vm-closures/" vmLaunchJanet
-            && hasRegex "--reflink=auto" vmLaunchJanet
-            && hasRegex ":flock-lock" vmLaunchJanet
-            && hasRegex "nix-path-registration" vmLaunchJanet
-            && hasRegex "regInfo=/nix/store/nix-path-registration" vmLaunchJanet
+            && !(hasRegex "--shared-dir=/nix/store" vmLaunchSrc)
+            && !(hasRegex ":/nix/store:" vmLaunchSrc)
+            && hasRegex "/nix/\\.kikko-vm-closures" vmLaunchSrc
+            && hasRegex "--reflink=auto" vmLaunchSrc
+            && hasRegex "flock_lock_file" vmLaunchSrc
+            && hasRegex "nix-path-registration" vmLaunchSrc
+            && hasRegex "regInfo=/nix/store/nix-path-registration" vmLaunchSrc
             && builtins.elem "-/nix/.kikko-vm-closures" sandboxSvc.BindReadOnlyPaths
             && builtins.elem "-/nix/.kikko-vm-closures" defaultAppSvc.BindReadOnlyPaths
             && sandboxSvc.DevicePolicy == "closed"
@@ -1360,7 +1351,7 @@ let
             && sandboxCfg.fileSystems."/nix/.ro-store".fsType == "squashfs"
             && crosvmCfg.fileSystems."/nix/.ro-store".fsType == "erofs"
             && virtiofsSandboxCfg.fileSystems."/nix/.ro-store".fsType == "virtiofs"
-            && hasRegex ":storeBackend \"hardlink-virtiofs\"" fastOfficeConf;
+            && hasRegex "\"storeBackend\":\"hardlink-virtiofs\"" fastOfficeConf;
 
           crosvmGpuIsolationAndKernelSplit =
             crosvmSpec.hypervisor == "crosvm"
@@ -1369,7 +1360,8 @@ let
             && crosvmSpec.storeBackend == "erofs"
             && kconfig.guestVirtioHardenedKconfig.DRM == (lib.mkForce lib.kernel.no)
             && kconfig.guestVirtioHardenedKconfig.SOUND == (lib.mkForce lib.kernel.no)
-            && kconfig.guestVirtioHardenedKconfig.USB == (lib.mkForce lib.kernel.no)
+            && kconfig.guestVirtioHardenedKconfig.USB_SUPPORT == (lib.mkForce lib.kernel.no)
+            && kconfig.guestVirtioHardenedKconfig.USB == (lib.mkForce (lib.kernel.option lib.kernel.no))
             && kconfig.guestVirtioGpuHardenedKconfig.DRM == lib.kernel.module
             && kconfig.guestVirtioGpuHardenedKconfig.DRM_VIRTIO_GPU == lib.kernel.module
             && kconfig.guestVirtioGpuHardenedKconfig.DRM_AMDGPU == (lib.mkForce lib.kernel.no)
@@ -1377,10 +1369,10 @@ let
             && builtins.elem "wayland-proxy-virtwl" crosvmPkgs
             && crosvmCfg.systemd.services.kikko-virtwl-proxy.condition
             && !sandboxCfg.systemd.services.kikko-virtwl-proxy.condition
-            && hasRegex ":hypervisor \"crosvm\"" crosvmConfText
-            && hasRegex ":guiAccel \"crosvm-gpu\"" crosvmConfText
-            && hasRegex "context-types=cross-domain:virgl2" vmLaunchJanet
-            && hasRegex "--wayland-sock" vmLaunchJanet
+            && hasRegex "\"hypervisor\":\"crosvm\"" crosvmConfText
+            && hasRegex "\"guiAccel\":\"crosvm-gpu\"" crosvmConfText
+            && hasRegex "context-types=cross-domain:virgl2" vmLaunchSrc
+            && hasRegex "--wayland-sock" vmLaunchSrc
             && !(builtins.elem "-/dev/dri" defaultAppSvc.BindPaths)
             && !(builtins.elem "render" defaultAppSvc.SupplementaryGroups)
             && !(builtins.elem "char-drm rw" defaultAppSvc.DeviceAllow)
@@ -1390,8 +1382,8 @@ let
             && builtins.elem "render" crosvmAppDropin.serviceConfig.SupplementaryGroups
             && builtins.elem "char-drm rw" crosvmAppDropin.serviceConfig.DeviceAllow
             && builtins.elem "/dev/udmabuf rw" crosvmAppDropin.serviceConfig.DeviceAllow
-            && builtins.pathExists ../resources/c/kikko-serial-hub.c
-            && builtins.pathExists ../resources/c/kikko-wayland-relay.c;
+            && builtins.pathExists ../rust/bins/kikko-serial-hub/src/main.rs
+            && builtins.pathExists ../rust/bins/kikko-wayland-relay/src/main.rs;
 
           mediatedPlaybackOnlyAudioWired =
             !sandboxSpec.audio.enable
@@ -1419,10 +1411,11 @@ let
             && hasRegex "kikko-fido2-broker --match-hidraw-rd /sys%p/device/report_descriptor" hostMod.services.udev.extraRules
             && hasRegex "kikko-ipc-helpers" hostMod.services.udev.extraRules
             && !(builtins.elem "kikko-ipc-helpers" hostPkgNames)
-            && builtins.pathExists ../resources/c/kikko-fido2-guest.c
-            && builtins.pathExists ../resources/c/kikko-fido2-broker-main.c
-            && builtins.pathExists ../resources/bin/kikko-fido2-broker.janet
-            && builtins.pathExists ../resources/c/kikko-vsock-gate.c
+            && builtins.pathExists ../rust/bins/kikko-fido2-guest/src/main.rs
+            && builtins.pathExists ../rust/bins/kikko-fido2-broker/src/main.rs
+            && builtins.pathExists ../rust/bins/kikko-vsock-gate/src/main.rs
+            && !(builtins.pathExists ../resources/c/kikko-fido2-broker-main.c)
+            && !(builtins.pathExists ../resources/bin/kikko-fido2-broker.janet)
             && !(builtins.pathExists ../resources/bin/kikko-fido2-broker.pl)
             && !(builtins.pathExists ../resources/bin/kikko-wayland-relay.lua);
 
@@ -1433,7 +1426,7 @@ let
             && hostMod.hjem.users.dev.systemd.services.kikko-url-broker.serviceConfig.KillMode == "process"
             && builtins.elem "kikko-broker" cliPkgNames
             && builtins.elem "kikko-clip" cliPkgNames
-            && (hostMod.system.activationScripts ? kikkoHostFhsBin)
+            && !(hostMod.system.activationScripts ? kikkoHostFhsBin)
             && sandboxCfg.services.envfs.enable
             && builtins.pathExists ../resources/docs/tldr/custom-pages/kikko-clip.page.md.tmpl
             && builtins.pathExists ../resources/docs/tldr/custom-pages/kikko-open.page.md.tmpl;
@@ -1647,8 +1640,8 @@ let
           appVmUnit      = microvmMod.systemd.services."kikko-app-vm@".content.serviceConfig;
           hostSubvolSvc  = hostMod.systemd.services.kikko-storage-init.script;
           appSubvolSvc   = microvmMod.systemd.services.kikko-app-vm-storage.content.script;
-          startAppVmSrc  = builtins.readFile ../resources/bin/kikko-vm-launch.janet;
-          kikkoAppCliSrc = builtins.readFile ../resources/bin/kikko-vm-tools.janet;
+          startAppVmSrc  = builtins.readFile ../rust/bins/kikko-vm-cli/src/launch.rs;
+          kikkoAppCliSrc = builtins.readFile ../rust/bins/kikko-vm-cli/src/tools.rs;
           wineInstallDrv = builtins.head (builtins.filter (p: (p.pname or p.name) == "wine-install") uxWineCfg.environment.systemPackages);
           noSwapSpec = builtins.head (vmLib.normalizeFleet {
             vmsInput   = { noswap = guests.minimal { swapFileGiB = 0; }; };
@@ -1706,25 +1699,26 @@ let
             && hasSubstr "udp dport @app_udp_allowed_ports" nftTemplateSrc
             && hasSubstr "ip daddr 224.0.0.167" nftTemplateSrc
             && hasSubstr "udp dport { 21027, 53317 }" nftTemplateSrc
-            && builtins.pathExists ../resources/c/kikko-mcast-join.c
+            && builtins.pathExists ../rust/bins/kikko-mcast-join/src/main.rs
             && hasSubstr "bin/kikko-lan" kikkoCli.kikkoCtlCli.buildCommand
             && hasSubstr "--mode=nft-sync app-open %i" appVmUnit.ExecStartPost
             && hasSubstr "--mode=nft-sync app-close %i" appVmUnit.ExecStopPost
             && builtins.length guests.app-syncthing.network.forwardPorts == 4;
 
           runtimeGapsClosedAndAppVmCheckpoints =
-            !(hasRegex "--seed-only" (builtins.readFile ../resources/bin/zellij-send-keys.janet))
+            !(hasRegex "--seed-only" (builtins.readFile ../rust/bins/kikko-sys-cli/src/zellij.rs))
             && lib.all (vm: vm.swapFileGiB >= 0 && vm.swapFileGiB < vm.diskSizeGiB) allBlueprintsNorm
             && !badSwapEval.success
             && noSwapCfg.swapDevices == []
             && uxWineCfg.swapDevices != []
-            && hasSubstr "\"-qmp\" (string \"unix:\" qmp-sock \",server=on,wait=off\")" startAppVmSrc
-            && hasSubstr "\"--api-socket\" (string \"path=\" ch-api-sock)" startAppVmSrc
-            && hasSubstr "\"--socket\" crosvm-sock" startAppVmSrc
-            && hasSubstr "\"--multicall=kikko-ctl\" \"app\" \"checkpoint\"" kikkoAppCliSrc
-            && hasSubstr "\"--multicall=kikko-ctl\" \"app\" \"checkpoint-rm\"" kikkoAppCliSrc
-            && hasSubstr "\"--multicall=kikko-ctl\" \"app\" \"checkpoints\"" kikkoAppCliSrc
-            && !(hasRegex ":crosvm" hostMod.environment.etc."kikko/ctl.jdn".text);
+            && hasSubstr "\"-qmp\".into()" startAppVmSrc
+            && hasSubstr "\"--api-socket\".into()" startAppVmSrc
+            && hasSubstr "\"--socket\".into()" startAppVmSrc
+            && hasSubstr "\"--multicall=kikko-ctl\"" kikkoAppCliSrc
+            && hasSubstr "\"checkpoint\"" kikkoAppCliSrc
+            && hasSubstr "\"checkpoint-rm\"" kikkoAppCliSrc
+            && hasSubstr "\"checkpoints\"" kikkoAppCliSrc
+            && !(hasRegex "\"crosvm\"" hostMod.environment.etc."kikko/ctl.json".text);
         };
       expected = {
         genericWineBottleAndUxLayerWired     = true;
@@ -1856,7 +1850,7 @@ let
             && builtins.elem "nosuid" hostMod.fileSystems."/opt".options
             && builtins.elem "nosuid" hostMod.fileSystems."/root".options
             && !(hostMod.fileSystems ? "/mnt")
-            && (hostMod.system.activationScripts ? kikkoHostFhsBin)
+            && !(hostMod.system.activationScripts ? kikkoHostFhsBin)
             && hasRegex "kikko-tmp" cliMod.kikko.cli.kikkoCtlCli.buildCommand;
 
           declarativeHashesGrubUserAndLuksValidationWork =
@@ -1887,8 +1881,8 @@ let
             && quietVm.profileKey != loudVm.profileKey
             && quietCfg.systemd.services."serial-getty@ttyS0".enable == false
             && loudCfg.systemd.services."serial-getty@ttyS0".enable == true
-            && hasRegex ":serialConsole true" cliMod.environment.etc."kikko/vms/sandbox.alpha.jdn".text
-            && hasRegex ":serialConsole true" microvmMod.environment.etc."kikko/app-vms/app-firefox.jdn".text;
+            && hasRegex "\"serialConsole\":true" cliMod.environment.etc."kikko/vms/sandbox.alpha.json".text
+            && hasRegex "\"serialConsole\":true" microvmMod.environment.etc."kikko/app-vms/app-firefox.json".text;
         };
       expected = {
         pamHardeningAndUsePamToggleWork                = true;
@@ -2108,7 +2102,7 @@ let
 
           # 7. Detached root LUKS2 header stored on a distinct `bootDisk` (`/dev/sda`)
           detachedDualDisk = mkEvalForStorage {
-            targetDisk     = "/dev/nvme0n1";
+            targetDisk     = "/dev/disk/by-id/nvme-Kikko_Root_Test";
             bootDisk       = "/dev/sda";
             detachedHeader = true;
             filesystem     = "bcachefs";
@@ -2162,7 +2156,7 @@ let
           limineBcachefsKconfig = kconfig.mkHostHardenedKconfig limineUefi.plan;
 
           limineDetachedSecBoot = mkEvalForLimine { grubPasswordHash = ""; } {
-            targetDisk     = "/dev/nvme0n1";
+            targetDisk     = "/dev/disk/by-id/nvme-Kikko_Root_Test";
             bootDisk       = "/dev/sda";
             detachedHeader = true;
             filesystem     = "bcachefs";
@@ -2262,7 +2256,7 @@ let
             && kernelMod.boot.initrd.systemd.enable == true
             && kernelMod.boot.loader.grub.enableCryptodisk == true
             && (kernelMod.boot.initrd.secrets ? "/etc/secrets/initrd/luks.key")
-            && hasSubstr ":storage" hostMod.environment.etc."kikko/ctl.jdn".text
+            && hasSubstr "\"storage\":" hostMod.environment.etc."kikko/ctl.json".text
             && vmLib.storage.tuiSchema.schemaVersion == 1;
 
           ext4LvmUnifiedLuks1AndLuks2Warnings =
@@ -2423,13 +2417,13 @@ let
 
           docsCtx        = kikkoHost.mkDocsGomplateContext { isHost = true; };
           flakeSrc       = builtins.readFile ../resources/bin/kikko-install.sh;
-          doctorSrc      = builtins.readFile ../resources/bin/kikko-doctor.janet;
+          doctorSrc      = builtins.readFile ../rust/bins/kikko-sys-cli/src/doctor.rs;
           menuSrc        = builtins.readFile ../resources/bin/kikko-menu.janet;
           recoveryTmpl   = builtins.readFile ../resources/docs/RECOVERY.md.tmpl;
           wgTableTmpl    = builtins.readFile ../resources/etc/nftables/wireguard/table/wireguard.nft.tmpl;
-          startAppVmSrc  = builtins.readFile ../resources/bin/kikko-vm-launch.janet;
-          vsockCliSrc    = builtins.readFile ../resources/bin/kikko-vsock-cli.janet;
-          ctlJanetSrc    = builtins.readFile ../resources/bin/kikko-ctl.janet;
+          startAppVmSrc  = builtins.readFile ../rust/bins/kikko-vm-cli/src/launch.rs;
+          vsockCliSrc    = builtins.readFile ../rust/bins/kikko-vm-cli/src/vsock.rs;
+          airlockSrc     = builtins.readFile ../rust/bins/kikko-sys-cli/src/airlock.rs;
           wgCliBuild     = cliMod.kikko.cli.kikkoWgCli.buildCommand;
           cliPkgNames    = map (p: p.pname or p.name) cliMod.environment.systemPackages;
 
@@ -2451,8 +2445,8 @@ let
         in {
           clipGuiAllVmIdsAndDiskOverrideWired =
             hasSubstr "kikko-vm-cli" cliMod.kikko.cli.kikkoClipCli.buildCommand
-            && hasSubstr "(get rt :vmIds [])" vsockCliSrc
-            && hasSubstr "(get rt :appKeys [])" vsockCliSrc
+            && hasSubstr "rt.vm_ids" vsockCliSrc
+            && hasSubstr "rt.app_keys" vsockCliSrc
             && hasRegex "BOOTSTRAP_JSON=\"[$]FLAKE_DIR/kikko-bootstrap[.]json\"" flakeSrc
             && hasRegex "elif \\[ \"[$]TARGET_DISK\" != \"[$]CFG_TARGET_DISK\" ]; then" flakeSrc;
 
@@ -2468,8 +2462,8 @@ let
             && zfsNativePlan.capabilities.quotaBackend == "zfs-projectquota"
             && ext4ThinPlan.errors == []
             && lib.any (hasSubstr "FICLONE") ext4ThinPlan.warnings
-            && hasRegex ":enableWorkspaceQuota" hostMod.environment.etc."kikko/ctl.jdn".text
-            && hasRegex ":quota-backend" doctorSrc;
+            && hasRegex "\"enableWorkspaceQuota\":" hostMod.environment.etc."kikko/ctl.json".text
+            && hasRegex "quota_backend" doctorSrc;
 
           voidvaultWireguardPortWired =
             (hostMod.environment.etc ? "nftables.conf")
@@ -2481,10 +2475,10 @@ let
             && hasSubstr "kikko-sys-cli" wgCliBuild
             && hasSubstr "kikko-wg-server-up" wgCliBuild
             && hasSubstr "kikko-wg-server-down" wgCliBuild
-            && hasSubstr "(airlock-reload! cfg)" ctlJanetSrc
-            && hasSubstr "/etc/dnscrypt-proxy/kikko-base.toml" ctlJanetSrc
-            && hasSubstr "dnscrypt-proxy.service.d/kikko-wireguard.conf" ctlJanetSrc
-            && !(hasSubstr "proxy_arp" ctlJanetSrc)
+            && hasSubstr "airlock_reload(cfg)" airlockSrc
+            && hasSubstr "/etc/dnscrypt-proxy/kikko-base.toml" airlockSrc
+            && hasSubstr "dnscrypt-proxy.service.d/kikko-wireguard.conf" airlockSrc
+            && !(hasSubstr "proxy_arp" airlockSrc)
             && hasRegex "iifname [$]WIREGUARD_INTERFACE oifname [$]INET_INTERFACE counter masquerade random,persistent" wgTableTmpl
             && !(hasSubstr "log level info" wgTableTmpl)
             && hasRegex "if not [.]disableIpv6" wgTableTmpl
@@ -2497,9 +2491,9 @@ let
             && builtins.pathExists ../docs/wireguard.md;
 
           crosvmReadonlySharesMcastAndMenuLabelsWired =
-            hasSubstr "\"--readonly\"" startAppVmSrc
-            && hasSubstr "\"--tag=\" tag" startAppVmSrc
-            && hasSubstr "\"--vhost-user\" (string \"fs,socket=\" ssock)" startAppVmSrc
+            hasSubstr "\"--readonly\".into()" startAppVmSrc
+            && hasSubstr "format!(\"--tag={}\", sh.tag)" startAppVmSrc
+            && hasSubstr "format!(\"fs,socket={}\", ssock.display())" startAppVmSrc
             && !(hasSubstr "CROSVM_HELP" startAppVmSrc)
             && hasSubstr "224.0.0.167" startAppVmSrc
             && !(hasRegex "[(]bcachefs[)]" menuSrc)
@@ -2574,8 +2568,8 @@ let
             && sandboxCfg.systemd.services."serial-getty@hvc1".unitConfig.ConditionPathExists == "/dev/hvc1"
             && (sandboxCfg.systemd.services ? kikko-guest-hostname)
             && noClipAppCfg.systemd.services.kikko-guest-clip.condition == true
-            && hasRegex "root_owner=0:0,root_perms=0755" (builtins.readFile ../resources/bin/kikko-vm-launch.janet)
-            && hasRegex "debugfs-bin \"-w\"" (builtins.readFile ../resources/bin/kikko-vm-launch.janet);
+            && hasRegex "root_owner=0:0,root_perms=0755" (builtins.readFile ../rust/bins/kikko-vm-cli/src/launch.rs)
+            && hasRegex "debugfs_bin\\.clone\\(\\), \"-w\"" (builtins.readFile ../rust/bins/kikko-vm-cli/src/launch.rs);
 
           hostHardeningRtcDnsWpaAndNoLogFlood =
             hostMod.services.chrony.enable == true
@@ -2629,9 +2623,9 @@ let
         let
           hasSubstr = sub: s: builtins.length (lib.splitString sub s) > 1;
           installShSrc   = builtins.readFile ../resources/bin/kikko-install.sh;
-          vmToolsSrc     = builtins.readFile ../resources/bin/kikko-vm-tools.janet;
-          vmLaunchSrc    = builtins.readFile ../resources/bin/kikko-vm-launch.janet;
-          loJdnText      = multiMicrovmMod.environment.etc."kikko/app-vms/app-libreoffice.jdn".text;
+          vmToolsSrc     = builtins.readFile ../rust/bins/kikko-vm-cli/src/tools.rs;
+          vmLaunchSrc    = builtins.readFile ../rust/bins/kikko-vm-cli/src/launch.rs;
+          loJsonText     = multiMicrovmMod.environment.etc."kikko/app-vms/app-libreoffice.json".text;
           aiVmSvcCfg     = hostMod.systemd.services."ai-vm@".serviceConfig;
           waybarJsonSrc  = builtins.readFile ../resources/dotfiles/waybar/config.jsonc;
 
@@ -2658,7 +2652,7 @@ let
             && builtins.elem "d /var/cache/kikko-test 0750 dev users -" testRootfsBundle.tmpfilesRules
             && builtins.elem "L+ /usr/local/bin/vi - root root - /run/current-system/sw/bin/nvim" testRootfsBundle.tmpfilesRules
             && testRootfsBundle.syncScript == ""
-            && (hostMod.system.activationScripts ? kikkoHostFhsBin)
+            && !(hostMod.system.activationScripts ? kikkoHostFhsBin)
             && sandboxCfg.services.envfs.enable == true
             && !(builtins.elem "pwru" commonPkgNames);
 
@@ -2666,8 +2660,9 @@ let
             !(hasSubstr "waypipe --help" vmToolsSrc)
             && !(hasSubstr "waypipe --help" guiRunSrc)
             && !(hasSubstr "CROSVM_HELP" vmLaunchSrc)
-            && hasSubstr "\"--vsock\" \"-s\" (string vsock-port)" vmToolsSrc
-            && hasSubstr "\"--secctx\"" vmToolsSrc
+            && !(hasSubstr "\"--vsock\"" vmToolsSrc)
+            && hasSubstr "\"--unix\".into()" vmToolsSrc
+            && hasSubstr "\"--secctx\".into()" vmToolsSrc
             && !(hasSubstr "VM_GUEST_CID:VM_VSOCK_PORT" vmToolsSrc)
             && hasSubstr "-s \"2:${"$"}{PORT}\"" guiRunSrc
             && !(hasSubstr "--secctx" guiRunSrc)
@@ -2683,7 +2678,7 @@ let
                 };
               };
             })) == 1
-            && hasSubstr "\"-u\"\n    \"none\"" loJdnText
+            && hasSubstr "\"-u\",\"none\"" loJsonText
             && hasSubstr "serial=kikko-ro-store" vmLaunchSrc
             && hasSubstr "id=kikko-ro-store" vmLaunchSrc
             && sandboxCfg.fileSystems."/nix/.ro-store".device == "/dev/disk/by-id/virtio-kikko-ro-store"
@@ -2727,7 +2722,8 @@ let
           hyprlockConf   = builtins.readFile ../resources/dotfiles/hypr/hyprlock.conf;
           herdrTmpl      = builtins.readFile ../resources/dotfiles/herdr/config.toml.tmpl;
           helixLangTmpl  = builtins.readFile ../resources/dotfiles/helix/languages.toml.tmpl;
-          ctlJanetSrc    = builtins.readFile ../resources/bin/kikko-ctl.janet;
+          airlockSrc     = builtins.readFile ../rust/bins/kikko-sys-cli/src/airlock.rs;
+          sysCfgSrc      = builtins.readFile ../rust/bins/kikko-sys-cli/src/config.rs;
           wireplumberLua = hostMod.services.pipewire.wireplumber.extraScripts."client/find-kikko-vm-access.lua" or "";
 
           erofsSpec = builtins.head (vmLib.normalizeFleet {
@@ -2753,10 +2749,11 @@ let
           sandboxSpec = builtins.head normalizedDefaultFleet;
           sandboxCfg  = (kikkoGuest.mkGuestVmProfile sandboxSpec).guestConfig;
 
-          vmLaunchSrc    = builtins.readFile ../resources/bin/kikko-vm-launch.janet;
-          vmToolsSrc     = builtins.readFile ../resources/bin/kikko-vm-tools.janet;
-          vsockCliSrc    = builtins.readFile ../resources/bin/kikko-vsock-cli.janet;
-          guestIpcSrc    = builtins.readFile ../resources/bin/kikko-guest-ipc.janet;
+          vmLaunchSrc    = builtins.readFile ../rust/bins/kikko-vm-cli/src/launch.rs;
+          vmCfgSrc       = builtins.readFile ../rust/bins/kikko-vm-cli/src/config.rs;
+          vmToolsSrc     = builtins.readFile ../rust/bins/kikko-vm-cli/src/tools.rs;
+          vsockCliSrc    = builtins.readFile ../rust/bins/kikko-vm-cli/src/vsock.rs;
+          guestIpcSrc    = builtins.readFile ../rust/bins/kikko-guest-ipc/src/main.rs;
           aiVmSvc        = hostMod.systemd.services."ai-vm@".serviceConfig;
           appVmSvc       = microvmMod.systemd.services."kikko-app-vm@".content.serviceConfig;
           wobSvc         = hostMod.hjem.users.${kikkoVars.adminUser}.systemd.services.wob.serviceConfig;
@@ -2815,12 +2812,13 @@ let
             && !(builtins.pathExists ../resources/etc/sysctl.d/99-sysctl.conf.tmpl)
             && !(builtins.pathExists ../resources/etc/resolvconf.conf.tmpl)
             && hostMod.networking.resolvconf.useLocalResolver == true
-            && hasSubstr ":dnscryptBaseToml" ctlJanetSrc
-            && hasSubstr ":non-la-line" ctlJanetSrc
+            && hasSubstr "dnscryptBaseToml" sysCfgSrc
+            && hasSubstr "rewrite_dnscrypt_toml" airlockSrc
             && hasSubstr "kikko-wg-server-up" cliMod.kikko.cli.kikkoWgCli.buildCommand;
 
           rootfsDesktopAndGuestCacheIsolation =
-            hasSubstr "rsync -dlptD" (builtins.readFile ../modules/host/rootfs.nix)
+            hasSubstr "--exclude='/etc'" (builtins.readFile ../modules/host/rootfs.nix)
+            && !(hasSubstr "rsync -dlptD" (builtins.readFile ../modules/host/rootfs.nix))
             && hasSubstr "stdenv.cc.cc.lib" (builtins.readFile ../modules/host/rootfs.nix)
             && hasSubstr "wob -c %h/.local/state/kikko/current/theme/wob.ini" wobSvc.ExecStart
             && (kikkoHost.commonMonochromeCliEnv ? GLOW_STYLE)
@@ -2831,10 +2829,10 @@ let
             && (sandboxCfg.environment.sessionVariables.ANTE_HOME == "$HOME/.config/ante")
             && (hostMod.system.activationScripts ? kikkoGcVmClosureStores)
             && hasSubstr "kikko-gc-vm-closure-stores" hostMod.system.activationScripts.kikkoGcVmClosureStores.text
-            && hasSubstr "booted.jdn" (builtins.readFile ../modules/host/vms.nix)
-            && hasSubstr "booted.jdn" vmLaunchSrc
+            && hasSubstr "booted.json" (builtins.readFile ../modules/host/vms.nix)
+            && hasSubstr "booted.json" vmCfgSrc
             && hasSubstr "port.monitor" wireplumberLua
-            && hasSubstr "airlock-state.jdn" ctlJanetSrc
+            && hasSubstr "airlock-state.json" airlockSrc
             && !(guestDotfilesCtx ? targetDisk)
             && !(guestDotfilesCtx ? storageSummary)
             && !(guestDotfilesCtx ? hostName);
@@ -2858,8 +2856,8 @@ let
             && hasSubstr "--secctx" vmToolsSrc
             && hasSubstr "--no-clipboard" vmToolsSrc
             && !(hasSubstr "Falling back to full Host PipeWire" vmToolsSrc)
-            && hasSubstr "(* 4 1024 1024)" vsockCliSrc
-            && hasSubstr "(* 4 1024 1024)" guestIpcSrc
+            && hasSubstr "4 * 1024 * 1024" vsockCliSrc
+            && hasSubstr "4 * 1024 * 1024" guestIpcSrc
             && aiVmSvc.TemporaryFileSystem == "/run:mode=0755"
             && aiVmSvc.ProtectProc == "invisible"
             && !(aiVmSvc ? ProcSubset)
@@ -2937,49 +2935,49 @@ let
           appVm   = builtins.head kikkoVars.normalizedAppVms;
           sbCfg   = (kikkoGuest.mkGuestVmProfile sbVm).guestConfig;
           appCfg  = (kikkoGuest.mkGuestVmProfile appVm).guestConfig;
-          rtJdn   = hostMod.environment.etc."kikko/vm-runtime.jdn".text;
+          rtJson  = hostMod.environment.etc."kikko/vm-runtime.json".text;
           sbDrop  = isoCliMod.systemd.services."ai-vm@${sbVm.id}".serviceConfig;
           appDrop = isoMicrovmMod.systemd.services."kikko-app-vm@${appVm.appKey}".serviceConfig;
-          secBufHeaderSrc = builtins.readFile ../resources/c/kikko-secbuf.h;
-          vmCliMainCSrc   = builtins.readFile ../resources/c/kikko-vm-cli-main.c;
-          vsockJanetSrc   = builtins.readFile ../resources/bin/kikko-vsock-cli.janet;
-          guestJanetSrc   = builtins.readFile ../resources/bin/kikko-guest-ipc.janet;
+          sysRustSrc      = builtins.readFile ../rust/crates/kikko-sys/src/lib.rs;
+          secBufRustSrc   = builtins.readFile ../rust/crates/kikko-secbuf/src/lib.rs;
+          vsockRustSrc    = builtins.readFile ../rust/bins/kikko-vm-cli/src/vsock.rs;
+          guestIpcRustSrc = builtins.readFile ../rust/bins/kikko-guest-ipc/src/main.rs;
           badIsoErrs = vmLib.validateStorageAndAuthConfig (kikkoVars // { isolateVmUids = "yes"; });
         in
         {
           secretMemoryHygieneAndBootstrapPipe =
-            hasSubstr "PR_SET_DUMPABLE" secBufHeaderSrc
-            && hasSubstr "MADV_DONTDUMP" secBufHeaderSrc
-            && hasSubstr "MADV_WIPEONFORK" secBufHeaderSrc
-            && hasSubstr "MADV_DONTFORK" secBufHeaderSrc
-            && hasSubstr "setsid()" secBufHeaderSrc
-            && hasSubstr "mlock(" secBufHeaderSrc
-            && hasSubstr "atomic_signal_fence" secBufHeaderSrc
-            && hasSubstr "kikko_sec_spawn_feed" secBufHeaderSrc
-            && hasSubstr "kikko_sec_wipe_and_unlink" secBufHeaderSrc
-            && hasSubstr "sec-clip-push" vmCliMainCSrc
-            && hasSubstr "sec-clip-pull-fd" vmCliMainCSrc
-            && hasSubstr "sec-clip-clear" vmCliMainCSrc
-            && hasSubstr "sec-feed-secret-cmd" vmCliMainCSrc
-            && hasSubstr ":harden-process" vsockJanetSrc
-            && hasSubstr ":sec-clip-push" vsockJanetSrc
-            && hasSubstr ":sec-clip-pull-fd" vsockJanetSrc
-            && hasSubstr ":harden-process" guestJanetSrc
-            && hasSubstr ":sec-clip-guest-push" guestJanetSrc
-            && hasSubstr ":sec-clip-guest-pull" guestJanetSrc
-            && hasSubstr ":sec-clip-clear" guestJanetSrc;
+            hasSubstr "PR_SET_DUMPABLE" sysRustSrc
+            && hasSubstr "MADV_DONTDUMP" secBufRustSrc
+            && hasSubstr "MADV_WIPEONFORK" secBufRustSrc
+            && hasSubstr "MADV_DONTFORK" secBufRustSrc
+            && hasSubstr "setsid" secBufRustSrc
+            && hasSubstr "mlock" secBufRustSrc
+            && hasSubstr "compiler_fence" secBufRustSrc
+            && hasSubstr "write_volatile" secBufRustSrc
+            && hasSubstr "spawn_feed" secBufRustSrc
+            && hasSubstr "wipe_and_unlink" secBufRustSrc
+            && hasSubstr "harden_process" vsockRustSrc
+            && hasSubstr "SecBuf::alloc" vsockRustSrc
+            && hasSubstr "harden_process" guestIpcRustSrc
+            && hasSubstr "store_secbuf_to_clip" guestIpcRustSrc
+            && hasSubstr "load_clip_to_secbuf" guestIpcRustSrc
+            && hasSubstr "wipe_and_unlink" guestIpcRustSrc;
 
-          jdnRuntimeAndGuestManifestsWired =
-            (hostMod.environment.etc ? "kikko/vm-runtime.jdn")
-            && hasSubstr ":schemaVersion 1" rtJdn
-            && hasSubstr ":kikkoVmCli" rtJdn
-            && hasSubstr ":appAliasMap" rtJdn
-            && (cliMod.environment.etc ? "kikko/vms/${sbVm.id}.jdn")
+          jsonRuntimeAndGuestManifestsWired =
+            (hostMod.environment.etc ? "kikko/vm-runtime.json")
+            && !(hostMod.environment.etc ? "kikko/vm-runtime.jdn")
+            && hasSubstr "\"schemaVersion\":1" rtJson
+            && hasSubstr "\"kikkoVmCli\":" rtJson
+            && hasSubstr "\"appAliasMap\":" rtJson
+            && (cliMod.environment.etc ? "kikko/vms/${sbVm.id}.json")
             && !(cliMod.environment.etc ? "kikko/vms/${sbVm.id}.conf")
-            && (microvmMod.environment.etc ? "kikko/app-vms/${appVm.appKey}.jdn")
+            && !(cliMod.environment.etc ? "kikko/vms/${sbVm.id}.jdn")
+            && (microvmMod.environment.etc ? "kikko/app-vms/${appVm.appKey}.json")
             && !(microvmMod.environment.etc ? "kikko/app-vms/${appVm.appKey}.conf")
-            && (sbCfg.environment.etc ? "kikko/guest-broker.jdn")
-            && (appCfg.environment.etc ? "kikko/guest-broker.jdn")
+            && !(microvmMod.environment.etc ? "kikko/app-vms/${appVm.appKey}.jdn")
+            && (sbCfg.environment.etc ? "kikko/guest-broker.json")
+            && (appCfg.environment.etc ? "kikko/guest-broker.json")
+            && !(sbCfg.environment.etc ? "kikko/guest-broker.jdn")
             && hasSubstr "kikko-guest-ipc --mode=clip-daemon" appCfg.systemd.services.kikko-guest-clip.content.serviceConfig.ExecStart;
 
           zeroBashCoreVmAndBrokerClis =
@@ -3017,7 +3015,7 @@ let
         };
       expected = {
         secretMemoryHygieneAndBootstrapPipe = true;
-        jdnRuntimeAndGuestManifestsWired    = true;
+        jsonRuntimeAndGuestManifestsWired   = true;
         zeroBashCoreVmAndBrokerClis         = true;
         isolateVmUidsOptInAndDisjointRanges = true;
       };
@@ -3289,10 +3287,9 @@ let
         let
           hasSubstr = needle: hay:
             builtins.length (lib.splitString needle hay) > 1;
-          sysCliC      = builtins.readFile ../resources/c/kikko-sys-cli-main.c;
-          vmCliC       = builtins.readFile ../resources/c/kikko-vm-cli-main.c;
-          ctlJanet     = builtins.readFile ../resources/bin/kikko-ctl.janet;
-          vmToolsJanet = builtins.readFile ../resources/bin/kikko-vm-tools.janet;
+          storageOpsRs = builtins.readFile ../rust/bins/kikko-sys-cli/src/storage_ops.rs;
+          ctlRs        = builtins.readFile ../rust/bins/kikko-sys-cli/src/ctl.rs;
+          vmToolsRs    = builtins.readFile ../rust/bins/kikko-vm-cli/src/tools.rs;
           installSh    = builtins.readFile ../resources/bin/kikko-install.sh;
           helixLangs   = builtins.readFile ../resources/dotfiles/helix/languages.toml.tmpl;
           langsDoc     = builtins.readFile ../docs/languages-and-editor.md;
@@ -3313,11 +3310,12 @@ let
         in
         {
           vmAndAppRollbackWired =
-            hasSubstr "\"bch-subvol-rollback\"" sysCliC
-            && hasSubstr "bch-subvol-rollback!" ctlJanet
-            && hasSubstr "rollback-state-allowed?" ctlJanet
-            && hasSubstr "handle-app-rollback" ctlJanet
-            && hasSubstr "\"--multicall=kikko-ctl\" \"app\" \"rollback\"" vmToolsJanet
+            hasSubstr "pub fn bch_subvol_rollback" storageOpsRs
+            && hasSubstr "bch_subvol_rollback" ctlRs
+            && hasSubstr "rollback_state_allowed" ctlRs
+            && hasSubstr "\"rollback\"" ctlRs
+            && hasSubstr "\"--multicall=kikko-ctl\"" vmToolsRs
+            && hasSubstr "\"rollback\"" vmToolsRs
             && hasSubstr "checkpoint rollback checkpoint-rm checkpoints" compCmd
             && hasSubstr "-a rollback" compCmd;
 
@@ -3334,9 +3332,7 @@ let
           lispLspParityAndDeadCodeRemoved =
             hasSubstr "[language-server.chicken-lsp-server]" helixLangs
             && !(hasSubstr "alive-lsp" langsDoc)
-            && !(hasSubstr "c_getuid" vmCliC)
-            && !(hasSubstr "c_fd_read_stdin" vmCliC)
-            && !(hasSubstr "c_fd_write_stdout" vmCliC)
+            && !(builtins.pathExists ../resources/c)
             && (builtins.attrNames vmHelpers) == [ "compileVmNetAndShares" ]
             && !(kikkoHost ? kikkoVsockGateCmd)
             && !(microvmMod.kikko.microvm ? kikkoFido2BrokerCmd);
@@ -3374,7 +3370,8 @@ let
             && hasSubstr "ovmfFullX86Fd = nixpkgs.legacyPackages.x86_64-linux.OVMFFull.fd;" flakeSrc
             && hasSubstr "devPkgs.janet" flakeSrc
             && hasSubstr "devPkgs.gcc" flakeSrc
-            && hasSubstr "devPkgs.gomplate" flakeSrc
+            && hasSubstr "devPkgs.pkgsStatic.buildPackages.rustc.out" flakeSrc
+            && hasSubstr "devPkgs.pkgsStatic.buildPackages.cargo.out" flakeSrc
             && hasSubstr "devPkgs.shellcheck" flakeSrc
             && hasSubstr "devPkgs.lua5_5" flakeSrc
             && hasSubstr "devPkgs.just" flakeSrc
@@ -3392,10 +3389,12 @@ let
             && hasSubstr "verify-tools        = devToolingBySystem.aarch64-linux.verifyToolsPkg;" flakeSrc
             && hasSubstr "devShells = lib.genAttrs devSystems" flakeSrc;
 
-          janetPrefixPrecedesHostUsr =
-            prefixBeforeUsr verifySrc "janet-prefix \"/include/janet/janet.h\"" "\"/usr/include/janet.h\""
-            && prefixBeforeUsr verifySrc "janet-prefix \"/lib/libjanet.a\"" "\"/usr/lib/libjanet.a\""
-            && prefixBeforeUsr hookSrc "janet-prefix \"/include/janet/janet.h\"" "\"/usr/include/janet.h\"";
+          cleanToolDiscoveryNoStoreScanOrLegacyC =
+            !(hasSubstr "os/dir \"/nix/store\"" verifySrc)
+            && !(hasSubstr "janet.h" verifySrc)
+            && !(hasSubstr "libjanet.a" verifySrc)
+            && !(hasSubstr "janet.h" hookSrc)
+            && hasSubstr "KIKKO_RUST_BIN_DIR" verifySrc;
 
           flakeMatrixAndReadmeWired =
             hasSubstr "devToolsAarch64" matrixSrc
@@ -3406,9 +3405,9 @@ let
             && hasSubstr "janet ./scripts/verify.janet --flake" readmeSrc;
         };
       expected = {
-        flakeExportsMultiArchDevTooling = true;
-        janetPrefixPrecedesHostUsr      = true;
-        flakeMatrixAndReadmeWired       = true;
+        flakeExportsMultiArchDevTooling        = true;
+        cleanToolDiscoveryNoStoreScanOrLegacyC = true;
+        flakeMatrixAndReadmeWired              = true;
       };
     };
 
@@ -3420,7 +3419,7 @@ let
           installSh   = builtins.readFile ../resources/bin/kikko-install.sh;
           nftTmpl     = builtins.readFile ../resources/etc/nftables.conf.tmpl;
           recTmpl     = builtins.readFile ../resources/docs/RECOVERY.md.tmpl;
-          ctlJanet    = builtins.readFile ../resources/bin/kikko-ctl.janet;
+          ctlJanet    = builtins.readFile ../rust/bins/kikko-sys-cli/src/ctl.rs;
 
           customVars = kikkoVars // {
             enableWifi = false;
@@ -4017,8 +4016,8 @@ let
             && builtins.elem "vim" minimalPkgNames
             && builtins.elem "libpwquality" minimalPkgNames
             && !(builtins.elem "seat" minimalHost.users.users.admin.extraGroups)
-            && !(hasSubstr ":fzf \"\"" minimalHost.environment.etc."kikko/ctl.jdn".text)
-            && !(hasSubstr ":dnscryptProxy \"\"" minimalHost.environment.etc."kikko/ctl.jdn".text)
+            && !(hasSubstr "\"fzf\":\"\"" minimalHost.environment.etc."kikko/ctl.json".text)
+            && !(hasSubstr "\"dnscryptProxy\":\"\"" minimalHost.environment.etc."kikko/ctl.json".text)
             && minimalHost.security.pam.services.passwd.rules.password.pwquality.condition == true
             && builtins.elem "minlen=16" minimalHost.security.pam.services.passwd.rules.password.pwquality.content.args
             && builtins.elem "minclass=4" minimalHost.security.pam.services.passwd.rules.password.pwquality.content.args
@@ -4035,15 +4034,17 @@ let
           portableAutoCpuNvidiaOpenAndBalancedKernel =
             portableHost.hardware.cpu.intel.updateMicrocode == true
             && portableHost.hardware.cpu.amd.updateMicrocode == true
-            && builtins.elem "microcode-intel" portablePkgNames
-            && builtins.elem "microcode-amd" portablePkgNames
+            && !(builtins.elem "microcode-intel" portablePkgNames)
+            && !(builtins.elem "microcode-amd" portablePkgNames)
             && !(builtins.elem "kvm-intel" portableHost.boot.kernelModules)
             && !(builtins.elem "kvm-amd" portableHost.boot.kernelModules)
             && (portableHost.systemd.services ? kikko-kvm-autoload)
             && !(portableHost.systemd.services.kikko-kvm-autoload ? before)
             && builtins.elem "kikko-kvm-autoload.service" hostMod.systemd.services."ai-vm@".after
             && builtins.elem "kikko-kvm-autoload.service" (microvmMod.systemd.services."kikko-app-vm@".content or microvmMod.systemd.services."kikko-app-vm@").after
-            && builtins.elem "lockdown=integrity" portableKernel.boot.kernelParams
+            && builtins.elem "lsm=landlock,lockdown,yama,integrity,apparmor,bpf" portableKernel.boot.kernelParams
+            && !(builtins.elem "lockdown=integrity" portableKernel.boot.kernelParams)
+            && hasSubstr "echo integrity > /sys/kernel/security/lockdown" portableKernel.systemd.services.kikko-kernel-lockdown.script
             && !(builtins.elem "kvm-intel" portableHw.boot.kernelModules)
             && !(builtins.elem "kvm-amd" portableHw.boot.kernelModules)
             && builtins.elem "usb_storage" portableKernel.boot.initrd.availableKernelModules
@@ -4213,12 +4214,7 @@ let
               zfs             = { poolName = "rpool"; hostId = "8425e349"; ashift = 12; };
             };
           };
-          zfsLuksKernel = import ../modules/kernel {
-            config    = evalConfig;
-            pkgs      = mockPkgs;
-            inherit lib;
-            kikkoVars = zfsLuksVars;
-          };
+          zfsLuksKernel = (mkVariantSet zfsLuksVars).kernel;
 
           # 5. Limine secureBoot + panicOnChecksumMismatch = false rejected cleanly
           badLimineSecBootPlan = vmLib.compileStoragePlan {
@@ -4233,8 +4229,9 @@ let
             };
           };
 
-          # 6. Balanced kernel uses integrity lockdown (not confidentiality)
-          balKcfg = kconfig.mkHostBalancedKconfig {};
+          # 6. Balanced kernel uses integrity lockdown (early on in-tree ext4; deferred via kikko-kernel-lockdown on out-of-tree bcachefs)
+          balKcfgExt4 = kconfig.mkHostBalancedKconfig { filesystem = "ext4"; };
+          balKcfgBch  = kconfig.mkHostBalancedKconfig { filesystem = "bcachefs"; };
 
           # 7. Guest clip daemon preserves RuntimeDirectory across restarts
           sampleAppCfg = (builtins.head (builtins.attrValues microvmMod.kikko.microvm.appVmProfiles)).guestConfig;
@@ -4262,8 +4259,10 @@ let
             && builtins.elem "cryptsetup.target" zfsLuksKernel.boot.initrd.systemd.services."zfs-import-rpool".requires;
           limineSecBootPanicConflictRejected = badLimineSecBootPlan.errors != [];
           balancedKernelUsesIntegrityLockdown =
-            balKcfg.LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY == (lib.mkForce lib.kernel.no)
-            && balKcfg.LOCK_DOWN_KERNEL_FORCE_INTEGRITY == lib.kernel.yes;
+            balKcfgExt4.LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY == (lib.mkForce lib.kernel.no)
+            && balKcfgExt4.LOCK_DOWN_KERNEL_FORCE_INTEGRITY == lib.kernel.yes
+            && balKcfgBch.LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY == (lib.mkForce lib.kernel.no)
+            && balKcfgBch.LOCK_DOWN_KERNEL_FORCE_NONE == lib.kernel.yes;
           guestClipPreservesRuntimeDir =
             sampleAppCfg.systemd.services.kikko-guest-clip.content.serviceConfig.RuntimeDirectoryPreserve == "yes";
         };
@@ -4281,17 +4280,398 @@ let
         guestClipPreservesRuntimeDir        = true;
       };
     };
+
+    wave2MaturityGate = {
+      expr =
+        let
+          hasSubstr = sub: s: builtins.length (lib.splitString sub s) > 1;
+          diskoMod  = import ../modules/storage/disko.nix { inherit lib kikkoVars; pkgs = mockPkgs; };
+          luks1DiskoText = diskoMod.disko.devices.disk.main.content.partitions.luks_boot.content.preCreateHook or "";
+
+          # Detached header must reject volatile /dev/nvme0n1 targetDisk
+          badDetachedHdrPlan = vmLib.compileStoragePlan {
+            storage = vmLib.defaultStorageSpec // {
+              targetDisk     = "/dev/nvme0n1";
+              detachedHeader = true;
+              bootDevice     = "/dev/disk/by-id/usb-Kikko_Boot";
+            };
+          };
+
+          # Minimal Host kikko-docs closure must omit glow/bat/fzf/chawan
+          minHostMod = (mkVariantSet (kikkoVars // {
+            host = (kikkoVars.host or {}) // { minimal = true; };
+          })).host;
+          minDocsPkg = minHostMod.kikko.host.kikkoDocsCli;
+          minDocsStr = toString (minDocsPkg.text or "");
+
+          # Desktop Host with windowsKvm = true & isolateVmUids = true creates kikko-win user
+          winHostMod = (mkVariantSet (kikkoVars // {
+            host = (kikkoVars.host or {}) // { windowsKvm = true; };
+            isolateVmUids = true;
+          })).host;
+
+          # Guest with remote tailscale uses DynamicUser = true
+          remoteSpec = builtins.head (vmLib.normalizeFleet {
+            vmsInput = { r = guests.minimal { domains.remote = true; }; };
+            baseVmDict = vmLib.defaultVmDict;
+          });
+          remoteCfg = (kikkoGuest.mkGuestVmProfile remoteSpec).guestConfig;
+
+          installShSrc     = builtins.readFile ../resources/bin/kikko-install.sh;
+          liveUsbShSrc     = builtins.readFile ../bootstrap-liveusb.sh;
+          hydrateSrc       = builtins.readFile ../resources/bin/kikko-hydrate.janet;
+          vmLaunchSrc      = builtins.readFile ../rust/bins/kikko-vm-cli/src/launch.rs;
+          vmToolsSrc       = builtins.readFile ../rust/bins/kikko-vm-cli/src/tools.rs;
+          fido2BrokerSrc   = builtins.readFile ../rust/bins/kikko-fido2-broker/src/main.rs;
+          vimrcTmpl        = builtins.readFile ../resources/dotfiles/vim/vimrc.tmpl;
+          bashrcTmpl       = builtins.readFile ../resources/dotfiles/bash/bashrc.tmpl;
+          fishTmpl         = builtins.readFile ../resources/dotfiles/fish/config.fish.tmpl;
+          hyprLuaTmpl      = builtins.readFile ../resources/dotfiles/hypr/hyprland.lua.tmpl;
+          microvmModSrc    = builtins.readFile ../modules/microvm/default.nix;
+        in {
+          diskoLuks1StripsPersistentHook =
+            hasSubstr "--persistent" luks1DiskoText && hasSubstr "cryptsetup()" luks1DiskoText;
+          detachedHeaderRejectsVolatileTargetDisk =
+            badDetachedHdrPlan.errors != [];
+          installerGuards4KnZfsExportAndNonInteractive =
+            hasSubstr "blockdev --getss" installShSrc
+            && hasSubstr "zpool export" installShSrc
+            && hasSubstr "NON_INTERACTIVE_MODE" installShSrc
+            && hasSubstr "umask 0077" liveUsbShSrc;
+          hydrateStampsLockAndPrunesGcRoots =
+            hasSubstr "flake-lock-sha" hydrateSrc
+            && hasSubstr "prune-stale-vm-gcroots!" hydrateSrc
+            && hasSubstr "deterministic-nix-error?" hydrateSrc
+            && hasSubstr "warn-if-running-kernel-diverges" hydrateSrc;
+          hostOwnedCrosvmSocketAndSidecarService =
+            hasSubstr "/run/kikko-host-app-" microvmModSrc
+            && hasSubstr "--peer-uid" vmToolsSrc
+            && hasSubstr "handle_vm_sidecar" vmToolsSrc
+            && (hostMod.hjem.users.dev.systemd.services ? "kikko-vm-sidecar@");
+          desktopHardeningFcitxMaskNoGbmAndVimClipboard =
+            !(hostMod.environment.sessionVariables ? GBM_BACKEND)
+            && !(builtins.elem "proc" hostMod.users.users.dev.extraGroups)
+            && (hostMod.hjem.users.dev.xdg.config.files ? "autostart/org.fcitx.Fcitx5.desktop")
+            && hasSubstr "GPG_TTY" bashrcTmpl
+            && hasSubstr "GPG_TTY" fishTmpl
+            && hasSubstr "wl-copy" vimrcTmpl
+            && hasSubstr "kikko-hyprland-session.target" hyprLuaTmpl
+            && (kikkoCli ? kikkoHyprlandWrapper);
+          minimalDocsOmitsInteractiveBloat =
+            !(hasSubstr "/bin/glow" minDocsStr)
+            && !(hasSubstr "/bin/cha" minDocsStr)
+            && !(hasSubstr "/bin/fzf" minDocsStr)
+            && !(hasSubstr "/bin/bat" minDocsStr);
+          vmRuntimeHardlinksFlockAndWinUidIsolation =
+            hasSubstr "\"-al\"" vmLaunchSrc
+            && hasSubstr "flock_lock_file" vmLaunchSrc
+            && hasSubstr "\"--readonly\"" vmLaunchSrc
+            && (winHostMod.users.users ? kikko-win)
+            && ((remoteCfg.systemd.services.kikko-guest-tailscaled.content.serviceConfig.User or "") == "tailscaled");
+          fido2CborPinGuardAndFailClosedCid =
+            hasSubstr "inspect_client_pin_cbor" fido2BrokerSrc
+            && hasSubstr "KIKKO_ALLOW_UNIX_PEER" fido2BrokerSrc;
+        };
+      expected = {
+        diskoLuks1StripsPersistentHook                = true;
+        detachedHeaderRejectsVolatileTargetDisk       = true;
+        installerGuards4KnZfsExportAndNonInteractive  = true;
+        hydrateStampsLockAndPrunesGcRoots             = true;
+        hostOwnedCrosvmSocketAndSidecarService        = true;
+        desktopHardeningFcitxMaskNoGbmAndVimClipboard = true;
+        minimalDocsOmitsInteractiveBloat              = true;
+        vmRuntimeHardlinksFlockAndWinUidIsolation     = true;
+        fido2CborPinGuardAndFailClosedCid             = true;
+      };
+    };
+
+    wave3MaturityGate = {
+      expr =
+        let
+          hasSubstr = sub: s: builtins.length (lib.splitString sub s) > 1;
+          badEnc   = builtins.tryEval (vmLib.validateUserConfig { storage.encryption = "none"; });
+          badGpu   = builtins.tryEval (vmLib.validateUserConfig { host.gpu = "nvidia"; });
+          badKey   = builtins.tryEval (vmLib.validateUserConfig { storage.diskSizeGB = 500; });
+          mergedHost = vmLib.applyHostPreset
+            { host = { kernel = "balanced"; gpu = { driver = "amd"; }; }; }
+            vmLib.hostPresets.minimal;
+          minHostOnlyMod = import ../modules/host {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // {
+              vms           = { tiny = guests.minimal; };
+              normalizedVms = vmLib.normalizeFleet { vmsInput = { tiny = guests.minimal; }; };
+            };
+          };
+          commonPkgNames = map (p: p.pname or "") (minHostOnlyMod.kikko.host.mkCommonPackages mockPkgs);
+          guestMinNames  = map (p: p.pname or "") (minHostOnlyMod.kikko.host.mkGuestMinimalPackages mockPkgs);
+          appFirefoxCfg  = (builtins.head (builtins.attrValues microvmMod.kikko.microvm.appVmProfiles)).guestConfig;
+          kdenlivePkgList =
+            let
+              vm = builtins.head (vmLib.normalizeAppVms { appVmsInput = { kdenlive = guests.app-kdenlive; }; });
+            in vm.extraPackages or [];
+          rustOnlyPack = guestMod.kikko.guest.mkNvimPluginPack {
+            pkgsSet     = mockPkgs;
+            vmLanguages = vmLib.defaultVmDict.languages // { rust = true; };
+          };
+          tsEntry = (builtins.head (builtins.filter (e: (e.name or "") == "nvim-treesitter") rustOnlyPack.entries)).path;
+          kernelsSrc = builtins.readFile ../lib/kernels.nix;
+          gomplateSrc = builtins.readFile ../modules/host/gomplate.nix;
+          isoSrc = builtins.readFile ../modules/iso/default.nix;
+          toolchainsSrc = builtins.readFile ../modules/guest/toolchains.nix;
+          hostKcfg = kconfig.hostHardenedKconfig;
+        in {
+          schemaRejectsTyposAndWrongTypes =
+            !badEnc.success && !badGpu.success && !badKey.success;
+          applyHostPresetDeepMerges =
+            mergedHost.host.minimal == true
+            && mergedHost.host.kernel == "balanced"
+            && mergedHost.host.gpu.driver == "amd";
+          hostQuartetUnconditionalWithoutPrimaryVm =
+            !(kikkoVars ? primaryVm)
+            && builtins.elem "janet" commonPkgNames
+            && builtins.elem "rakudo" commonPkgNames
+            && builtins.elem "luajit" commonPkgNames
+            && !(builtins.elem "gomplate" commonPkgNames);
+          appVmDietStripsDevBloatAndKitchenSinkDomains =
+            appFirefoxCfg.programs.nix-ld.enable == false
+            && appFirefoxCfg.services.envfs.enable == false
+            && appFirefoxCfg.programs.fish.enable == false
+            && !(builtins.elem "janet" guestMinNames)
+            && !(guests.app-kdenlive.domains.video or false)
+            && builtins.elem "kdePackages.kdenlive" kdenlivePkgList;
+          treesitterGrammarsGatedOnEnabledLanguages =
+            builtins.elem "ts-grammar-rust" tsEntry.selectedGrammars
+            && !(builtins.elem "ts-grammar-fortran" tsEntry.selectedGrammars);
+          gomplateRetiredAndPureNixEtc =
+            hasSubstr "render-tmpl.janet" gomplateSrc
+            && !(hasSubstr "pkgs.gomplate" gomplateSrc)
+            && !(hasSubstr "pkgs.gomplate" isoSrc);
+          kernelRustOffAndStrictConfigErrors =
+            hasSubstr "ignoreConfigErrors = false" kernelsSrc
+            && (hostKcfg.RUST.content.tristate or "") == "n"
+            && (hostKcfg.RUST.content.optional or false) == true
+            && hostKcfg.MITIGATION_PAGE_TABLE_ISOLATION == (lib.kernel.option lib.kernel.yes)
+            && hostKcfg.BLK_DEV_DM == lib.kernel.module
+            && hostKcfg.DM_CRYPT == lib.kernel.module
+            && !(hasSubstr "optPkg " toolchainsSrc);
+        };
+      expected = {
+        schemaRejectsTyposAndWrongTypes              = true;
+        applyHostPresetDeepMerges                    = true;
+        hostQuartetUnconditionalWithoutPrimaryVm     = true;
+        appVmDietStripsDevBloatAndKitchenSinkDomains = true;
+        treesitterGrammarsGatedOnEnabledLanguages    = true;
+        gomplateRetiredAndPureNixEtc                 = true;
+        kernelRustOffAndStrictConfigErrors           = true;
+      };
+    };
+
+    wave4VerificationGate = {
+      expr =
+        let
+          mergedList = lib.mkMerge [ [ 1 2 ] (lib.mkIf false [ 99 ]) (lib.mkIf true [ 3 ]) ];
+          mergedSet  = lib.mkMerge [
+            { a = lib.mkDefault 1; b = [ "x" ]; }
+            (lib.mkIf false { a = lib.mkForce 999; })
+            { a = 2; b = [ "y" ]; }
+            { a = lib.mkForce 42; }
+          ];
+          minVar = mkVariantSet (kikkoVars // {
+            host = (kikkoVars.host or {}) // { minimal = true; };
+          });
+          rustOnlyPack = guestMod.kikko.guest.mkNvimPluginPack {
+            pkgsSet     = mockPkgs;
+            vmLanguages = vmLib.defaultVmDict.languages // { sbcl = true; guile = true; ada = true; hyprland = true; };
+          };
+          tsEntry = (builtins.head (builtins.filter (e: (e.name or "") == "nvim-treesitter") rustOnlyPack.entries)).path;
+        in {
+          miniLibMkMergeHandlesListsIfsAndPriorities =
+            mergedList == [ 1 2 3 ]
+            && mergedSet.a == 42
+            && mergedSet.b == [ "x" "y" ];
+          variantSetIsolatesHostConfig =
+            minVar.config.kikko.host.kikkoDocsCli.text != evalConfig.kikko.host.kikkoDocsCli.text;
+          treesitterMapsRealLanguageKeys =
+            builtins.elem "ts-grammar-commonlisp" tsEntry.selectedGrammars
+            && builtins.elem "ts-grammar-scheme" tsEntry.selectedGrammars
+            && builtins.elem "ts-grammar-ada" tsEntry.selectedGrammars
+            && builtins.elem "ts-grammar-hyprlang" tsEntry.selectedGrammars
+            && builtins.elem "ts-grammar-sql" tsEntry.selectedGrammars;
+          guestEtcHostsRegularWritable =
+            ((builtins.head (builtins.attrValues microvmMod.kikko.microvm.appVmProfiles)).guestConfig.environment.etc.hosts.mode or "") == "0644";
+        };
+      expected = {
+        miniLibMkMergeHandlesListsIfsAndPriorities = true;
+        variantSetIsolatesHostConfig               = true;
+        treesitterMapsRealLanguageKeys             = true;
+        guestEtcHostsRegularWritable               = true;
+      };
+    };
+
+    # Phase D & E: Complete static-PIE musl zero-crate Rust rewrite (all 9 binaries) +
+    # JSON manifests + `devUser` never-in-`proc` assertion + customizable `system.winVmUser`
+    phaseDRustBoundaryRewrite = {
+      expr =
+        let
+          hasSubstr = sub: s: builtins.length (lib.splitString sub s) > 1;
+          ipcHelpersSrc = builtins.readFile ../pkgs/ipc-helpers.nix;
+          cargoLockSrc  = builtins.readFile ../rust/Cargo.lock;
+          editorsSrc    = builtins.readFile ../modules/guest/editors.nix;
+          vmRuntimeSrc  = builtins.readFile ../modules/cli/vm-runtime.nix;
+          rustBins = [
+            "kikko-wayland-relay"
+            "kikko-serial-hub"
+            "kikko-vsock-gate"
+            "kikko-fido2-guest"
+            "kikko-mcast-join"
+            "kikko-fido2-broker"
+            "kikko-guest-ipc"
+            "kikko-sys-cli"
+            "kikko-vm-cli"
+          ];
+          rustCrates = [ "kikko-sys" "kikko-secbuf" "kikko-json" ];
+          obsoleteFiles = [
+            ../resources/c
+            ../rust/crates/kikko-jdn
+            ../resources/bin/kikko-fido2-broker.janet
+            ../resources/bin/kikko-guest-ipc.janet
+            ../resources/bin/kikko-ctl.janet
+            ../resources/bin/kikko-doctor.janet
+            ../resources/bin/zellij-send-keys.janet
+            ../resources/bin/kikko-vm-launch.janet
+            ../resources/bin/kikko-vm-tools.janet
+            ../resources/bin/kikko-vsock-cli.janet
+          ];
+
+          # 1. `devUser` never-in-`proc` runtime NixOS assertion (positive & negative tests)
+          procAssertions = builtins.filter (a: hasSubstr "must never belong to the 'proc' group" (a.message or "")) (hostMod.assertions or []);
+          badDevProcExtraGroupHost = import ../modules/host {
+            config = evalConfig // {
+              users = {
+                users.${kikkoVars.devUser}.extraGroups = [ "proc" ];
+                groups = {};
+              };
+            };
+            pkgs = mockPkgs;
+            inherit lib;
+            inherit kikkoVars;
+          };
+          badDevProcMembersHost = import ../modules/host {
+            config = evalConfig // {
+              users = {
+                users = {};
+                groups.proc.members = [ kikkoVars.devUser ];
+              };
+            };
+            pkgs = mockPkgs;
+            inherit lib;
+            inherit kikkoVars;
+          };
+          badExtraGroupProcAssert = builtins.head (builtins.filter (a: hasSubstr "must never belong to the 'proc' group" (a.message or "")) (badDevProcExtraGroupHost.assertions or []));
+          badMembersProcAssert    = builtins.head (builtins.filter (a: hasSubstr "must never belong to the 'proc' group" (a.message or "")) (badDevProcMembersHost.assertions or []));
+
+          # 2. Customizable `system.winVmUser` (propagation + locked system user + schema rejection)
+          customWinVars = kikkoVars // {
+            winVmUser     = "win-sandbox";
+            isolateVmUids = true;
+            host          = (kikkoVars.host or {}) // { windowsKvm = true; };
+          };
+          customWinHost = import ../modules/host {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = customWinVars;
+          };
+          customWinCli = import ../modules/cli {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = customWinVars;
+          };
+          customWinSvcCfg = customWinCli.systemd.services."kikko-win-vm@".content.serviceConfig;
+          badWinRoot      = builtins.tryEval (vmLib.validateUserConfig { system.winVmUser = "root"; });
+          badWinCollide   = builtins.tryEval (vmLib.validateUserConfig { system.devUser = "dev"; system.winVmUser = "dev"; });
+          badWinProc      = builtins.tryEval (vmLib.validateUserConfig { system.winVmUser = "proc"; });
+          badWinVmUid     = builtins.tryEval (vmLib.validateUserConfig { system.winVmUser = "kikko-vm-10001"; });
+          badWinSyntax    = builtins.tryEval (vmLib.validateUserConfig { system.winVmUser = "BAD USER"; });
+        in {
+          allTwelveRustCratesPresent =
+            builtins.pathExists ../rust/Cargo.toml
+            && builtins.pathExists ../rust/Cargo.lock
+            && lib.all (c: builtins.pathExists (../rust/crates + "/${c}/src/lib.rs")) rustCrates
+            && lib.all (b: builtins.pathExists (../rust/bins + "/${b}/src/main.rs")) rustBins;
+          zeroExternalCratesIoDeps =
+            !(hasSubstr "checksum =" cargoLockSrc)
+            && !(hasSubstr "registry+" cargoLockSrc);
+          obsoleteCAndEmbeddedJanetFilesRemoved =
+            lib.all (p: !(builtins.pathExists p)) obsoleteFiles
+            && !(hasSubstr "janetStaticMusl" ipcHelpersSrc)
+            && !(hasSubstr "final.buildPackages.janet" ipcHelpersSrc)
+            && !(hasSubstr "kikko-acpi-stop-win-vm" vmRuntimeSrc)
+            && hasSubstr "acpiStopWinVm} win %i" vmRuntimeSrc;
+          ipcHelpersUsesPkgsStaticOfflineLocked =
+            hasSubstr "final.pkgsStatic" ipcHelpersSrc
+            && hasSubstr "--offline" ipcHelpersSrc
+            && hasSubstr "--locked" ipcHelpersSrc
+            && hasSubstr "allowedReferences = []" ipcHelpersSrc
+            && hasSubstr "-static-pie" ipcHelpersSrc;
+          devUserNeverInProcInvariantEnforced =
+            builtins.length procAssertions == 1
+            && (builtins.head procAssertions).assertion == true
+            && badExtraGroupProcAssert.assertion == false
+            && badMembersProcAssert.assertion == false;
+          customWinVmUserPropagatesAndValidates =
+            !(customWinHost.users.users ? kikko-win)
+            && (customWinHost.users.users ? win-sandbox)
+            && customWinHost.users.users.win-sandbox.isSystemUser == true
+            && customWinHost.users.users.win-sandbox.group == "win-sandbox"
+            && (customWinHost.users.groups ? win-sandbox)
+            && customWinSvcCfg.User == "win-sandbox"
+            && customWinSvcCfg.Group == "win-sandbox"
+            && hasSubstr "win-sandbox" customWinCli.kikko.cli.kikkoWinVmCli.text
+            && !badWinRoot.success
+            && !badWinCollide.success
+            && !badWinProc.success
+            && !badWinVmUid.success
+            && !badWinSyntax.success;
+          rescriptFullyPurged =
+            !(hasSubstr "\"rescript\"" editorsSrc)
+            && !(builtins.elem "rescript" vmLib.allLanguageKeys)
+            && !(builtins.elem "rescript" vmLib.allLspServerKeys);
+        };
+      expected = {
+        allTwelveRustCratesPresent            = true;
+        zeroExternalCratesIoDeps              = true;
+        obsoleteCAndEmbeddedJanetFilesRemoved = true;
+        ipcHelpersUsesPkgsStaticOfflineLocked = true;
+        devUserNeverInProcInvariantEnforced   = true;
+        customWinVmUserPropagatesAndValidates = true;
+        rescriptFullyPurged                   = true;
+      };
+    };
   };
 
   failures = lib.runTests assertions;
   total    = builtins.length (builtins.attrNames assertions);
+  firstVmJsonKey    = builtins.head (builtins.filter (k: lib.hasPrefix "kikko/vms/" k) (builtins.attrNames cliMod.environment.etc));
+  firstAppVmJsonKey = builtins.head (builtins.filter (k: lib.hasPrefix "kikko/app-vms/" k) (builtins.attrNames microvmMod.environment.etc));
+  sampleGuestCfg    = (builtins.head (builtins.attrValues guestMod.kikko.guest.uniqueVmProfiles)).guestConfig;
 in
 {
   ok      = failures == [];
   inherit total;
   passed  = total - (builtins.length failures);
   failed  = failures;
-  ctlJdn  = hostMod.environment.etc."kikko/ctl.jdn".text;
+  ctlJson = hostMod.environment.etc."kikko/ctl.json".text;
+  jsonPayloads = {
+    ctl           = hostMod.environment.etc."kikko/ctl.json".text;
+    vmRuntime     = hostMod.environment.etc."kikko/vm-runtime.json".text;
+    vmManifest    = cliMod.environment.etc.${firstVmJsonKey}.text;
+    appVmManifest = microvmMod.environment.etc.${firstAppVmJsonKey}.text;
+    guestBroker   = sampleGuestCfg.environment.etc."kikko/guest-broker.json".text;
+  };
   gomplateContexts = {
     etc          = kikkoHost.etcGomplateContext;
     dotfiles     = kikkoHost.mkDotfilesGomplateContext {

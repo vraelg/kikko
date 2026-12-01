@@ -1,5 +1,5 @@
 {
-  description = "Kikko NixOS Workstation: bcachefs on LUKS2, Hjem + Gomplate + nfnl Fennel Neovim + Steel Helix, Ante/Herdr/kwt AI Workflows, and vim-preto Grayscale Hyprland Desktop";
+  description = "Kikko NixOS Workstation: bcachefs on LUKS2, Hjem + Janet Templates + nfnl Fennel Neovim + Steel Helix, Ante/Herdr/kwt AI Workflows, and vim-preto Grayscale Hyprland Desktop";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
@@ -198,9 +198,25 @@
       hasPkg = set: attr:
         builtins.isAttrs set && (set ? ${attr}) && (builtins.tryEval set.${attr}).success;
 
-      userConfig = import ./kikko.nix {
+      # Probe `system.allowPrebuiltBinaries` so `./kikko.nix` receives `pkgsSourceOnly`
+      # whenever `allowPrebuiltBinaries = false` (never leaking prebuilt overlay binaries
+      # into `host.extraPackages` or VM `extraPackages`).
+      userConfigProbe = import ./kikko.nix {
         inherit lib pkgs vmLib guests;
       };
+      wantsPrebuilt = (userConfigProbe.system.allowPrebuiltBinaries or userConfigProbe.allowPrebuiltBinaries or true);
+      vmLibForUser =
+        if wantsPrebuilt then vmLib else (import ./lib { inherit lib; pkgs = pkgsSourceOnly; });
+      userConfig =
+        if wantsPrebuilt then
+          userConfigProbe
+        else
+          import ./kikko.nix {
+            inherit lib;
+            pkgs   = pkgsSourceOnly;
+            vmLib  = vmLibForUser;
+            guests = vmLibForUser.guests;
+          };
 
       tuiBootstrapOverrides =
         if builtins.pathExists ./kikko-bootstrap.json then
@@ -234,9 +250,11 @@
       baseEffectiveUserConfig = mergeUserConfig userConfig tuiBootstrapOverrides;
 
       # Unified `kikkoVars` normalizer recomputing `storagePlan`, `normalizedVms`,
-      # `normalizedAppVms`, and `vmIds` consistently across `mkWorkstation` overrides.
-      mkKikkoVars = rawCfgInput:
+      # `normalizedAppVms`, and `vmIds` consistently across `mkWorkstation` overrides
+      # after strict schema validation (`vmLib.validateUserConfig`).
+      mkKikkoVars = rawCfgInput0:
         let
+          rawCfgInput      = vmLib.validateUserConfig rawCfgInput0;
           storageOverrides = rawCfgInput.storage or {};
           systemOverrides  = rawCfgInput.system  or {};
           fleetOverrides   = rawCfgInput.fleet   or {};
@@ -251,9 +269,10 @@
           devUser   = mergedUserConfig.devUser   or "dev";
           sftpUser  = mergedUserConfig.sftpUser  or "sftp";
           grubUser  = mergedUserConfig.grubUser  or "grub";
+          winVmUser = mergedUserConfig.winVmUser or "kikko-win";
 
           baseDefaults = {
-            inherit adminUser devUser sftpUser grubUser vmLib guests;
+            inherit adminUser devUser sftpUser grubUser winVmUser vmLib guests;
             targetDisk            = "/dev/nvme0n1";
             espPartitionSize      = "550M";
             bootPartitionSize     = "2G";
@@ -446,10 +465,10 @@
             avoidDoublePassword   = compiledStoragePlan.avoidDoublePassword;
             pam                   =
               let
-                rawPam = if builtins.isAttrs (mergedUserConfig.pam or null) then mergedUserConfig.pam else {};
+                rawPam = mergedUserConfig.pam or {};
               in
               baseDefaults.pam // rawPam // {
-                pwquality = baseDefaults.pam.pwquality // (if builtins.isAttrs (rawPam.pwquality or null) then rawPam.pwquality else {});
+                pwquality = baseDefaults.pam.pwquality // (rawPam.pwquality or {});
               };
             serialConsole         = mergedSerialConsole;
             i18n                  = vmLib.normalizeI18nConfig (mergedUserConfig.i18n or baseDefaults.i18n);
@@ -481,33 +500,9 @@
             inherit (rawKikkoVars) rootfs;
           };
           vmIds     = map (v: v.id) normalizedVms;
-          primaryVm =
-            if normalizedVms != [] then
-              builtins.head normalizedVms
-            else
-              builtins.head (vmLib.normalizeFleet {
-                vmsInput               = { default = rawKikkoVars.defaultVm; };
-                baseVmDict             = rawKikkoVars.defaultVm;
-                defaultSerialConsole   = rawKikkoVars.serialConsole.guests;
-                defaultGitPager        = rawKikkoVars.gitPager;
-                fallbackStockKernels   = fbStockKernels;
-                fallbackBinaryFriendly = fbBinaryFriendly;
-                inherit (rawKikkoVars) rootfs;
-              });
         in
         rawKikkoVars // {
-          inherit normalizedVms normalizedAppVms vmIds primaryVm;
-          vmDiskSizeGiB       = primaryVm.diskSizeGiB;
-          vmSwapFileGiB       = primaryVm.swapFileGiB;
-          vmWorkspaceQuotaGiB = primaryVm.workspaceQuotaGiB;
-          vmMaxCpuPercent     = primaryVm.maxCpuPercent;
-          vmMaxRamPercent     = primaryVm.maxRamPercent;
-          gui                 = primaryVm.gui;
-          languages           = primaryVm.languages;
-          domains             = primaryVm.domains;
-          lsp                 = primaryVm.lsp;
-          helix               = primaryVm.helix;
-          cross               = primaryVm.cross;
+          inherit normalizedVms normalizedAppVms vmIds;
         };
 
       kikkoVars = mkKikkoVars baseEffectiveUserConfig;
@@ -516,6 +511,45 @@
         let
           wsKikkoVars = mkKikkoVars rawCfg;
           wsOverlay   = mkKikkoOverlay (wsKikkoVars.allowPrebuiltBinaries or true);
+          wsTypedSettings = {
+            storage = {
+              inherit (wsKikkoVars.storagePlan)
+                targetDisk bootDisk portable espPartitionSize bootPartitionSize
+                rootPartitionSize tmpNoexec enableWorkspaceQuota filesystem detachedHeader;
+              lvm        = lib.filterAttrs (k: _: builtins.elem k [ "enable" "vgName" "thinPool" "thinPoolName" "volumes" ]) wsKikkoVars.storagePlan.lvm;
+              encryption = lib.filterAttrs (k: _: builtins.elem k [ "mode" "luksVersion" "allowUnencryptedNative" ]) wsKikkoVars.storagePlan.encryption;
+              boot = {
+                inherit (wsKikkoVars.storagePlan.boot) loader layout encryption maxGenerations;
+                limine = lib.filterAttrs (k: _: builtins.elem k [ "biosSupport" "enableEditor" "secureBoot" "panicOnChecksumMismatch" ]) (wsKikkoVars.storagePlan.boot.limine or {});
+              };
+              unlock = {
+                inherit (wsKikkoVars.storagePlan.unlock) policy;
+                cryptenroll = lib.filterAttrs (k: _: builtins.elem k [ "method" "tpm2Pcrs" ]) (wsKikkoVars.storagePlan.unlock.cryptenroll or {});
+              };
+              luksBoot = lib.filterAttrs (k: _: builtins.elem k [ "mapperName" "cipher" "keySize" "hash" "iterTimeMs" "payloadOffset" "sectorSize" ]) wsKikkoVars.storagePlan.luksBoot;
+              luksRoot = lib.filterAttrs (k: _: builtins.elem k [ "mapperName" "cipher" "keySize" "pbkdf" "hash" "iterTimeMs" "pbkdfMemoryKiB" "pbkdfParallel" "payloadOffset" "sectorSize" ]) wsKikkoVars.storagePlan.luksRoot;
+              zfs      = lib.filterAttrs (k: _: builtins.elem k [ "poolName" "hostId" "ashift" ]) wsKikkoVars.storagePlan.zfs;
+            };
+            bootstrap = wsKikkoVars.bootstrap;
+            system = {
+              inherit (wsKikkoVars)
+                hostName cpuVendor machineId grubUser grubPasswordHash
+                adminUser adminPasswordHash devUser devPasswordHash
+                sftpUser sftpPasswordHash winVmUser rootPasswordHash sshAuthorizedKeys
+                timeZone locale gitPager consoleKeyMap
+                xkbLayout xkbVariant xkbOptions inetInterface enableWifi
+                airgap allowPrebuiltBinaries sshPort sshAutoStart sshPasswordAuth
+                useDoas enableDoasSudoShim disableIpv6 disableThunderbolt
+                disableBluetooth enableClassicIfnames enableNftIncludes
+                strictOvercommit isolateVmUids fileMax sysrqMask swappiness;
+            };
+            pam           = wsKikkoVars.pam;
+            serialConsole = wsKikkoVars.serialConsole;
+            host          = wsKikkoVars.host;
+            vms           = wsKikkoVars.vms;
+            appVms        = wsKikkoVars.appVms;
+            palette       = wsKikkoVars.palette;
+          };
         in
         nixpkgs.lib.nixosSystem {
           system = "x86_64-linux";
@@ -524,7 +558,10 @@
             inherit hjem;
           };
           modules = [
-            { nixpkgs.overlays = [ wsOverlay ]; }
+            {
+              nixpkgs.overlays = [ wsOverlay ];
+              kikko.settings   = wsTypedSettings;
+            }
             disko.nixosModules.disko
             hjem.nixosModules.default
             ./disko-config.nix
@@ -562,11 +599,23 @@
         ++ lib.optional (pkg ? goModules) pkg.goModules
         ++ lib.optional (pkg ? cargoDeps) pkg.cargoDeps;
 
+      # Compact flake inputs strictly needed for `install-iso` and `install-iso-phase1`
+      # (avoids baking 39 Guest editor/Clojure/AI inputs and heavy LLVM/Rust/Go FODs
+      # into the slim Phase-1 installer ISO).
+      phase1FlakeInputStorePaths = [
+        nixpkgs.outPath
+        disko.outPath
+        hjem.outPath
+      ];
+
+      # Complete flake inputs + overlay FODs reserved strictly for `install-iso-offline`
+      # (excludes `jank-src` because `effectiveOverlayPkgs.jank.passthru.extraFodSrcs`
+      # already carries the full submodule-fetched `jankFullSrc`).
       flakeInputStorePaths =
         (map (inp: inp.outPath) (
           builtins.filter (inp: builtins.isAttrs inp && (inp ? outPath))
             (builtins.attrValues (removeAttrs inputs (
-              [ "self" ]
+              [ "self" "jank-src" ]
               ++ lib.optionals (!(kikkoVars.allowPrebuiltBinaries or true)) [ "ante-dist" "kwt-dist" "let-go-dist" ]
             )))
         ))
@@ -720,7 +769,10 @@
             inherit kikkoVars;
             kikkoIsoArgs = {
               repoSrc = self;
-              inherit diskoPkg kikkoInstaller flakeInputStorePaths;
+              inherit diskoPkg kikkoInstaller;
+              flakeInputStorePaths =
+                if resolvedBakeMode == "full" then flakeInputStorePaths
+                else phase1FlakeInputStorePaths;
               bakeMode             = resolvedBakeMode;
               bakeWorkstationStore = resolvedBakeMode == "full";
               kikkoKernelPkg       = kikkoKernelPkgX86;
@@ -844,9 +896,10 @@
           # `~/.nix-profile` (avoids shadowing host desktop `bash`, `coreutils`,
           # `git`, or `nvim` binaries on non-NixOS workstations).
           verifyProfilePackages = [
-            devPkgs.janet      # 5-stage verifier, Antigravity hooks, `janet.h` + `libjanet.a`
-            devPkgs.gcc        # C11 `-Werror` + `--self-test` for all 9 IPC binaries (ABI-matched to Nix `libjanet.a`)
-            devPkgs.gomplate   # Live `--missing-key error` rendering of all 64 `.tmpl` templates
+            devPkgs.janet      # 5-stage verifier, Antigravity hooks & standalone Janet CLIs
+            devPkgs.gcc        # Native C linker for host `cargo test` / `rustc` compilation
+            devPkgs.pkgsStatic.buildPackages.rustc.out # Static-PIE musl Rust compiler (all 9 `rust/` binaries)
+            devPkgs.pkgsStatic.buildPackages.cargo.out # Offline `--locked` Cargo test & build runner for `rust/`
             devPkgs.shellcheck # Static error linting (`-S error`) on `.sh` installer/bootstrap scripts
             devPkgs.lua5_5     # Hyprland 0.55 mock compositor harness (`scripts/check-hypr.janet`)
             devPkgs.just       # `Justfile` targets (`just verify`, `just check-docs`, `just install-git-hook`)

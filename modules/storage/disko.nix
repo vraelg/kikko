@@ -31,7 +31,11 @@ let
   vmBaseStateDir     = kikkoVars.vmBaseStateDir     or "/var/lib/ai-vms";
   devWorkspacesDir   = kikkoVars.devWorkspacesDir   or "/home/dev/workspaces";
   sftpChrootDir      = kikkoVars.sftpChrootDir      or "/var/lib/sftp";
-  vmWorkspaceQuotaGiB = kikkoVars.vmWorkspaceQuotaGiB or 64;
+  vmWorkspaceQuotaGiB =
+    if kikkoVars ? defaultVm && builtins.isAttrs kikkoVars.defaultVm && (kikkoVars.defaultVm ? workspaceQuotaGiB) then
+      kikkoVars.defaultVm.workspaceQuotaGiB
+    else
+      64;
 
   storagePlan  = storageLib.resolveStoragePlan kikkoVars;
   bootMapper   = storagePlan.luksBoot.mapperName or "crypted-boot";
@@ -467,6 +471,25 @@ let
     else
       "ro,nodev,nosuid,noexec";
 
+  # Pinned Disko unconditionally appends `--persistent` to `cryptsetup open` right after
+  # `luksFormat`, which fails with `-ENOTSUP` (`exit 1`) on LUKS1 containers under `set -e`.
+  # Scoped strictly inside the LUKS1 partition's own Disko subshell `( # luks ... # )`.
+  luks1NoPersistentHook = ''
+    cryptsetup() {
+      if [ "''${1:-}" = "open" ]; then
+        local _args=() _arg
+        for _arg in "$@"; do
+          if [ "$_arg" != "--persistent" ]; then
+            _args+=("$_arg")
+          fi
+        done
+        command cryptsetup "''${_args[@]}"
+      else
+        command cryptsetup "$@"
+      fi
+    }
+  '';
+
   mkDetachedHeaderBootHooks = fsType: rwOpts: {
     postCreateHook = ''
       ${pkgs.systemd}/bin/udevadm settle --timeout=15 2>/dev/null || true
@@ -531,6 +554,8 @@ let
             allowDiscards = false;
           };
           content = bootFsContent;
+        } // lib.optionalAttrs (storagePlan.luksBoot.type == "luks1") {
+          preCreateHook = luks1NoPersistentHook;
         };
       };
     } else {
@@ -541,7 +566,37 @@ let
       };
     };
 
-  mkLuksRootContent = innerContent: {
+  detachedHdrRootPreCreateHook =
+    let
+      rwOpts =
+        if storagePlan.boot.isLimine then
+          "nodev,nosuid,noexec,fmask=0077,dmask=0077,flush"
+        else
+          "nodev,nosuid,noexec";
+    in ''
+      ${pkgs.systemd}/bin/udevadm settle --timeout=15 2>/dev/null || true
+      ${pkgs.coreutils}/bin/mkdir -p "${detachedHdrStagingMount}"
+      if ! ${pkgs.util-linux}/bin/mountpoint -q "${detachedHdrStagingMount}"; then
+        if [ ! -b "${detachedBootDevPath}" ]; then
+          echo "ERROR: Detached header boot device '${detachedBootDevPath}' is missing before root LUKS creation." >&2
+          exit 1
+        fi
+        ${pkgs.util-linux}/bin/mount -t ${detachedBootFsType} -o ${rwOpts} "${detachedBootDevPath}" "${detachedHdrStagingMount}"
+      fi
+      if [ ! -f "${detachedHdrStagingFile}" ]; then
+        (umask 0077 && : > "${detachedHdrStagingFile}")
+        ${pkgs.coreutils}/bin/truncate -s 32M "${detachedHdrStagingFile}"
+      fi
+    '';
+
+  mkLuksRootContent = innerContent:
+    let
+      rootPreCreate =
+        lib.concatStringsSep "\n" (
+          lib.optional (storagePlan.encryption.luksVersion == "luks1") luks1NoPersistentHook
+          ++ lib.optional storagePlan.detachedHeader detachedHdrRootPreCreateHook
+        );
+    in {
     type = "luks";
     name = rootMapper;
     extraFormatArgs =
@@ -587,16 +642,22 @@ let
       header = detachedHdrStagingFile;
     };
     content = innerContent;
+  } // lib.optionalAttrs (rootPreCreate != "") {
+    preCreateHook = rootPreCreate;
   } // lib.optionalAttrs storagePlan.detachedHeader {
     postCreateHook = lib.optionalString storagePlan.unlock.enrollsKeyInRoot ''
       if [ -f /tmp/luks.key ] && ! cryptsetup open --test-passphrase --header "${detachedHdrStagingFile}" --key-file=/tmp/luks.key "${storagePlan.targetDisk}" 2>/dev/null; then
         echo "Enrolling Stage-1 initrd keyfile (/tmp/luks.key) into detached LUKS header (${detachedHdrStagingFile})..." >&2
-        if [ -r /dev/tty ]; then
+        if [ -n "''${password:-}" ]; then
+          cryptsetup luksAddKey --header "${detachedHdrStagingFile}" --key-file <(set +x; printf '%s' "$password"; set -x) "${storagePlan.targetDisk}" /tmp/luks.key
+        elif [ -r /dev/tty ]; then
           cryptsetup luksAddKey --header "${detachedHdrStagingFile}" "${storagePlan.targetDisk}" /tmp/luks.key </dev/tty
         else
-          cryptsetup luksAddKey --header "${detachedHdrStagingFile}" "${storagePlan.targetDisk}" /tmp/luks.key
+          echo "ERROR: Cannot enroll /tmp/luks.key into detached header without cached passphrase or interactive TTY." >&2
+          exit 1
         fi
       fi
+      ${pkgs.coreutils}/bin/sync
     '';
     preMountHook = ''
       ${pkgs.systemd}/bin/udevadm settle --timeout=15 2>/dev/null || true

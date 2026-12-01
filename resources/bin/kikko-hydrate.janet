@@ -164,7 +164,7 @@
 (defn- run-capture
   [argv &opt env-overrides]
   (def env (if env-overrides (merge (os/environ) env-overrides) (os/environ)))
-  (def proc (os/spawn argv :p {:out :pipe :err :pipe :env env}))
+  (def proc (os/spawn argv :pe (merge env {:out :pipe :err :pipe})))
   (var out "")
   (var err "")
   (ev/gather
@@ -178,7 +178,7 @@
 (defn- run-passthrough
   [argv &opt env-overrides]
   (def env (if env-overrides (merge (os/environ) env-overrides) (os/environ)))
-  (def proc (os/spawn argv :p {:env env}))
+  (def proc (os/spawn argv :pe env))
   (os/proc-wait proc))
 
 (defn- utc-now
@@ -497,23 +497,29 @@
             storeImgAttr    = baseAttr + ".guestStoreImg";
             closureInfoAttr = baseAttr + ".guestClosureInfo";
             toplevelAttr    = baseAttr + ".guestToplevel";
+            storeImgDrv     = prof.guestStoreImg.drvPath;
+            closureInfoDrv  = prof.guestClosureInfo.drvPath;
+            toplevelDrv     = prof.guestToplevel.drvPath;
           };
       in
       {
-        hostName           = kv.hostName or "kikko";
-        privCmd            = if (kv.useDoas or false) then "doas" else "sudo";
-        hostMinimal        = (kv.host or {}).minimal or false;
-        hostKernel         = if builtins.isString ((kv.host or {}).kernel or null) then kv.host.kernel else "custom-fn";
-        hostKernelDrv      = hostKernelDrv;
-        hostKmodDrvs       = hostKmodDrvs;
-        hostPatchedDrvs    = hostPatchedDrvs;
-        isCustomHostKernel = hostKernelDrv != stockKernelDrv;
+        hostName                   = kv.hostName or "kikko";
+        privCmd                    = if (kv.useDoas or false) then "doas" else "sudo";
+        hostMinimal                = (kv.host or {}).minimal or false;
+        hostKernel                 = if builtins.isString ((kv.host or {}).kernel or null) then kv.host.kernel else "custom-fn";
+        hostKernelDrv              = hostKernelDrv;
+        hostKmodDrvs               = hostKmodDrvs;
+        hostPatchedDrvs            = hostPatchedDrvs;
+        isCustomHostKernel         = hostKernelDrv != stockKernelDrv;
         inherit hasHostPatches needsCustomHost;
-        filesystem         = sp.filesystem;
-        airgap             = kv.airgap or false;
-        bootstrapMode      = (kv.bootstrap or {}).mode or "two-phase";
-        vmProfiles         = (map (mkProfileEntry "sandbox" guestProfSet) sandboxKeys)
-                             ++ (map (mkProfileEntry "app" appProfSet) appOnlyKeys);
+        filesystem                 = sp.filesystem;
+        airgap                     = kv.airgap or false;
+        ignoreUpstreamSubstituters = (kv.bootstrap or {}).ignoreUpstreamSubstituters or false;
+        extraSubstituters          = (kv.bootstrap or {}).extraSubstituters or [];
+        extraTrustedPublicKeys     = (kv.bootstrap or {}).extraTrustedPublicKeys or [];
+        bootstrapMode              = (kv.bootstrap or {}).mode or "two-phase";
+        vmProfiles                 = (map (mkProfileEntry "sandbox" guestProfSet) sandboxKeys)
+                                     ++ (map (mkProfileEntry "app" appProfSet) appOnlyKeys);
       }```)
   (def offline-args (if (get opts :offline?) @["--offline"] @[]))
   (def argv (array/concat @[(nix-bin) "--extra-experimental-features" "nix-command flakes"]
@@ -596,6 +602,36 @@
   (each d will-build (put lookup d true))
   {:ok true :uncached (filter |(get lookup $) uniq)})
 
+(defn- deterministic-nix-error?
+  "Return true when stderr contains a deterministic Nix evaluation, assertion,
+   or option-conflict error that cannot succeed on network retry."
+  [stderr-text]
+  (def s (or stderr-text ""))
+  (truthy?
+    (or (string/find "error: syntax error" s)
+        (string/find "error: attribute '" s)
+        (string/find "error: undefined variable" s)
+        (string/find "error: infinite recursion" s)
+        (string/find "error: assertion " s)
+        (string/find "has conflicting definition values" s)
+        (string/find "does not exist." s)
+        (string/find "Failed assertions:" s))))
+
+(defn- run-passthrough-capture-err
+  "Run argv with inherited stdout and tee'd stderr so the user sees live output
+   while the supervisor can detect deterministic Nix evaluation errors."
+  [argv &opt env-overrides]
+  (def env (if env-overrides (merge (os/environ) env-overrides) (os/environ)))
+  (def proc (os/spawn argv :pe (merge env {:err :pipe})))
+  (def err-buf @"")
+  (def err-stream (get proc :err))
+  (while (def chunk (ev/read err-stream 8192))
+    (buffer/push err-buf chunk)
+    (file/write stderr chunk)
+    (file/flush stderr))
+  (:close err-stream)
+  {:exit-code (os/proc-wait proc) :stderr (string err-buf)})
+
 (defn- run-supervised
   [label argv opts]
   (when (get opts :dry-run?)
@@ -612,9 +648,13 @@
       (if (and (>= attempt 2) (not (get opts :flaky-net?)))
         (merge opts {:flaky-net? true})
         opts))
-    (set rc (run-passthrough argv (build-nix-config-env cur-opts)))
+    (def res (run-passthrough-capture-err argv (build-nix-config-env cur-opts)))
+    (set rc (get res :exit-code))
     (when (= rc 0)
       (break 0))
+    (when (deterministic-nix-error? (get res :stderr))
+      (eprintf "==> [%s] failed with deterministic evaluation/configuration error (exit %d); not retrying." label rc)
+      (break rc))
     (when (>= attempt max-retries)
       (break rc))
     (++ attempt)
@@ -658,7 +698,11 @@
         (print "    [3] Abort")
         (prin "  Select [1/2/3] (default 1): ")
         (flush)
-        (def ans (string/trim (or (file/read stdin :line) "1")))
+        (def raw-line (file/read stdin :line))
+        (when (nil? raw-line)
+          (eprintf "\nERROR: stdin reached EOF while awaiting confirmation; failing closed (pass --on-uncached-build compile or skip).")
+          (break :abort))
+        (def ans (string/trim raw-line))
         (case ans
           ""  :compile
           "1" :compile
@@ -692,12 +736,66 @@
   (when (not= src 0)
     (error (string label " switch failed with exit code " src))))
 
+(defn- file-sha256
+  [path]
+  (when (not (file-exists? path)) (break nil))
+  (def res (run-capture ["sha256sum" path]))
+  (if (= (get res :exit-code) 0)
+    (first (string/split " " (string/trim (get res :stdout))))
+    nil))
+
+(defn- profile-stamp
+  "Compute a revision-sensitive fingerprint tying a VM profile's GC roots to
+   its evaluated derivations and `flake.lock` hash."
+  [vp flake-lock-sha]
+  (string (or flake-lock-sha "no-lock")
+          "|" (or (get vp "storeImgDrv") "")
+          "|" (or (get vp "closureInfoDrv") "")
+          "|" (or (get vp "toplevelDrv") "")))
+
 (defn- profile-gcroot-complete?
-  [gcroot-dir pkey]
+  [gcroot-dir pkey &opt expected-stamp state]
   # nix build --out-link <dir>/<pkey> for 3 real derivations creates <pkey>, <pkey>-1, <pkey>-2.
-  (and (symlink-exists? (string gcroot-dir "/" pkey))
-       (symlink-exists? (string gcroot-dir "/" pkey "-1"))
-       (symlink-exists? (string gcroot-dir "/" pkey "-2"))))
+  (def links-ok?
+    (and (symlink-exists? (string gcroot-dir "/" pkey))
+         (symlink-exists? (string gcroot-dir "/" pkey "-1"))
+         (symlink-exists? (string gcroot-dir "/" pkey "-2"))))
+  (when (not links-ok?) (break false))
+  (if (and expected-stamp state)
+    (= (get-in state ["completedVmProfileStamps" pkey]) expected-stamp)
+    true))
+
+(defn- prune-stale-vm-gcroots!
+  "Remove orphaned `<pkey>`, `<pkey>-1`, `<pkey>-2` symlinks in `gcroot-dir`
+   whose profile keys are no longer present in `active-keys`."
+  [gcroot-dir active-keys dry-run?]
+  (when (not (dir-exists? gcroot-dir)) (break 0))
+  (def keep @{})
+  (each k active-keys
+    (put keep k true)
+    (put keep (string k "-1") true)
+    (put keep (string k "-2") true))
+  (var pruned 0)
+  (each ent (sorted (os/dir gcroot-dir))
+    (when (not (get keep ent))
+      (def full (string gcroot-dir "/" ent))
+      (if dry-run?
+        (printf "[DRY-RUN] prune stale VM GC root %s" full)
+        (try
+          (do (os/rm full) (++ pruned))
+          ([err] (eprintf "WARNING: Could not prune stale GC root %s: %s" full err))))))
+  pruned)
+
+(defn- warn-if-running-kernel-diverges
+  []
+  (def running (string/trim (get (run-capture ["uname" "-r"]) :stdout)))
+  (def mods-dir "/run/current-system/kernel-modules/lib/modules")
+  (when (and (not= running "") (dir-exists? mods-dir))
+    (def entries (sorted (os/dir mods-dir)))
+    (when (and (> (length entries) 0) (not (some |(= $ running) entries)))
+      (printf "\n==> NOTICE: Newly activated Host kernel (%s) differs from running kernel (%s)."
+              (string/join entries ", ") running)
+      (print "            Reboot when convenient to boot into the newly activated hardened kernel.\n"))))
 
 (defn- materialize-vm-profile
   [flake-dir vp gcroot-dir opts]
@@ -776,8 +874,27 @@
   [flake-dir state-path vm-gcroot-dir target-stage opts]
   (def meta (eval-hydration-meta flake-dir opts))
   (def priv-cmd (or (get meta "privCmd") "sudo"))
-  (def eff-opts (if (truthy? (get meta "airgap")) (merge opts {:airgap? true}) opts))
+  (def flake-lock-sha (file-sha256 (string (abs-path flake-dir) "/flake.lock")))
+  (def eff-caches
+    (if (> (length (or (get opts :caches) @[])) 0)
+      (get opts :caches)
+      (or (get meta "extraSubstituters") @[])))
+  (def eff-keys
+    (if (> (length (or (get opts :trusted-keys) @[])) 0)
+      (get opts :trusted-keys)
+      (or (get meta "extraTrustedPublicKeys") @[])))
+  (def eff-opts
+    (merge opts
+           {:caches eff-caches :trusted-keys eff-keys}
+           (if (truthy? (get meta "airgap")) {:airgap? true} {})
+           (if (truthy? (get meta "ignoreUpstreamSubstituters")) {:ignore-upstream? true} {})))
   (def state (load-bootstrap-state state-path))
+  (when (not (dictionary? (get state "completedVmProfileStamps")))
+    (put state "completedVmProfileStamps" @{}))
+  (when (and flake-lock-sha (not= (get state "flakeLockSha256") flake-lock-sha))
+    # Flake inputs advanced since last hydration; keep completedVmProfileStamps per-profile
+    # so only profiles whose derivations actually changed rebuild.
+    (put state "flakeLockSha256" flake-lock-sha))
   (def plan (plan-hydration-stages meta state eff-opts))
   (def all-vm-keys (map |(get $ "profileKey") (or (get meta "vmProfiles") @[])))
   (def stage-alias
@@ -847,7 +964,8 @@
               (do
                 (switch-nixos-attr flake-dir "workstation-host-full" "Stage 2b: Hardened Host Kernel" eff-opts)
                 (when (not (get eff-opts :dry-run?))
-                  (persist-stage! state-path state "hostKernel" "done" "stage2b-host-full")))))
+                  (persist-stage! state-path state "hostKernel" "done" "stage2b-host-full")
+                  (warn-if-running-kernel-diverges)))))
 
           "guestVms"
           (do
@@ -877,16 +995,22 @@
               (do
                 (def done-set @{})
                 (each k (or (get state "completedVmProfiles") @[]) (put done-set k true))
+                (def stamps (or (get state "completedVmProfileStamps") @{}))
+                (put state "completedVmProfileStamps" stamps)
                 (def failed-arr @[])
                 (each vp profiles
                   (def pkey (get vp "profileKey"))
-                  (if (and (not (get eff-opts :force?)) (get done-set pkey) (profile-gcroot-complete? vm-gcroot-dir pkey))
-                    (printf "==> [Stage 2c] VM profile %s already GC-rooted; skipping." pkey)
+                  (def stamp (profile-stamp vp flake-lock-sha))
+                  (if (and (not (get eff-opts :force?))
+                           (get done-set pkey)
+                           (profile-gcroot-complete? vm-gcroot-dir pkey stamp state))
+                    (printf "==> [Stage 2c] VM profile %s already GC-rooted for current flake revision; skipping." pkey)
                     (do
                       (def rc (materialize-vm-profile flake-dir vp vm-gcroot-dir eff-opts))
                       (if (= rc 0)
                         (do
                           (put done-set pkey true)
+                          (put stamps pkey stamp)
                           (when (not (get eff-opts :dry-run?))
                             (put state "completedVmProfiles" (sorted (keys done-set)))
                             (atomic-write-json state-path state)))
@@ -896,6 +1020,10 @@
                           (eprintf "WARNING: VM profile %s failed to build (exit %d)." pkey rc)
                           (when (not (get eff-opts :keep-going-vms?))
                             (error (string "Guest VM profile '" pkey "' failed (pass --keep-going-vms to continue past individual VM failures)."))))))))
+                (when (not (get item :partial?))
+                  (def pruned (prune-stale-vm-gcroots! vm-gcroot-dir all-vm-keys (get eff-opts :dry-run?)))
+                  (when (> pruned 0)
+                    (printf "==> [Stage 2c] Pruned %d stale VM GC root(s) from %s." pruned vm-gcroot-dir)))
                 (when (not (get eff-opts :dry-run?))
                   (def all-done?
                     (and (= (length failed-arr) 0)
@@ -1003,7 +1131,29 @@
   (assert (= st-mode "rw-r--r--") (string "expected rw-r--r-- on state file, got " st-mode))
   (assert (= (get-in reloaded ["stages" "hostDesktop"]) "done") "atomic state reload")
 
-  (print "[PASS] kikko-hydrate --self-test: JSON, cache/airgap URIs, dry-run parser, stage planner, and 0644 state passed."))
+  # 6. Deterministic error detection, revision-aware VM GC root stamps & stale GC root pruning
+  (assert (deterministic-nix-error? "error: attribute 'foo' missing") "missing attr is deterministic")
+  (assert (deterministic-nix-error? "The option `x' has conflicting definition values") "option conflict is deterministic")
+  (assert (not (deterministic-nix-error? "error: unable to download 'https://cache.nixos.org/x'")) "network error is retryable")
+  (def tmp-gc (string "/tmp/kikko-hydrate-gc-" (math/floor (* (os/clock) 1000000))))
+  (ensure-dir tmp-gc)
+  (os/symlink "/nix/store/dummy-a" (string tmp-gc "/pk1"))
+  (os/symlink "/nix/store/dummy-b" (string tmp-gc "/pk1-1"))
+  (os/symlink "/nix/store/dummy-c" (string tmp-gc "/pk1-2"))
+  (os/symlink "/nix/store/dummy-old" (string tmp-gc "/stale-pk"))
+  (def vp-sample {"profileKey" "pk1" "storeImgDrv" "/nix/store/a.drv" "closureInfoDrv" "/nix/store/b.drv" "toplevelDrv" "/nix/store/c.drv"})
+  (def stamp-old (profile-stamp vp-sample "lock-v1"))
+  (def stamp-new (profile-stamp vp-sample "lock-v2"))
+  (def st-gc @{"completedVmProfileStamps" @{"pk1" stamp-old}})
+  (assert (profile-gcroot-complete? tmp-gc "pk1" stamp-old st-gc) "matching flake.lock stamp skips rebuild")
+  (assert (not (profile-gcroot-complete? tmp-gc "pk1" stamp-new st-gc)) "updated flake.lock invalidates stale GC root")
+  (def pruned-n (prune-stale-vm-gcroots! tmp-gc @["pk1"] false))
+  (assert (= pruned-n 1) "stale VM GC root pruned")
+  (assert (not (symlink-exists? (string tmp-gc "/stale-pk"))) "stale symlink removed")
+  (each f (os/dir tmp-gc) (try (os/rm (string tmp-gc "/" f)) ([_] nil)))
+  (try (os/rmdir tmp-gc) ([_] nil))
+
+  (print "[PASS] kikko-hydrate --self-test: JSON, cache/airgap URIs, dry-run parser, stage planner, GC pruning, and 0644 state passed."))
 
 # -----------------------------------------------------------------------------
 # CLI Usage & Argument Parser

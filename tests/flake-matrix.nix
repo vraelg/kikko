@@ -92,7 +92,7 @@ in
     (flake.lib.mkWorkstation {
       system.grubPasswordHash = testGrubHash;
       storage = {
-        targetDisk     = "/dev/nvme0n1";
+        targetDisk     = "/dev/disk/by-id/nvme-Kikko_Root_Test";
         bootDisk       = "/dev/sda";
         detachedHeader = true;
       };

@@ -1,6 +1,6 @@
 # Kikko NixOS Workstation
 
-Declarative NixOS Flake workstation (**Kikko** / 亀甲 — Japanese hexagonal tortoise-shell armor; originally inspired by [voidvault](https://github.com/atweiden/voidvault)) for provisioning x86_64 hardware from a NixOS Minimal LiveUSB with full-disk encryption (including encrypted `/boot`), `bcachefs` on LUKS2 (zero LVM), `gomplate`-rendered security hardening configs, compartmentalized Wayland GUI App VMs (`appVms`), and privilege-separated QEMU/KVM polyglot sandboxes (`vms`).
+Declarative NixOS Flake workstation (**Kikko** / 亀甲 — Japanese hexagonal tortoise-shell armor; originally inspired by [voidvault](https://github.com/atweiden/voidvault)) for provisioning x86_64 hardware from a NixOS Minimal LiveUSB with full-disk encryption (including encrypted `/boot`), `bcachefs` on LUKS2 (zero LVM), build-time-rendered security hardening configs, zero-crate static-PIE `musl` Rust Host↔Guest boundary daemons, compartmentalized Wayland GUI App VMs (`appVms`), and privilege-separated QEMU/KVM polyglot sandboxes (`vms`).
 
 > [!WARNING]
 > Running `nix run .#install` or Disko **irrevocably destroys all partition tables and data** on `storage.targetDisk` in [`kikko.nix`](./kikko.nix) (default `/dev/nvme0n1`). Always verify your target drive with `lsblk` first.
@@ -238,7 +238,7 @@ sudo reboot
 ### Privilege-Separated Host vs. Polyglot Guest Fleet (`./guests`, `./lib`)
 - **Monochrome Hyprland Host Desktop, Pure XDG Hjem & 4-Shell Suite**: Runs a Polkit-free monochrome Hyprland session (`vim-preto` 24-step grayscale, `seatd` + PipeWire + `xdg-desktop-portal-hyprland`, Hjem-managed `kikko-hyprland-session.target` user services for `swaybg`, `waybar`, `fnott`, `hypridle`, `hyprsunset`, `cliphist`, and `wob` OSD, plus `kikko-capture` / `satty` / `wf-recorder` / `hyprpicker` / `kikko-keybindings`), standalone **Vim**, **Fish** (Tier-1) + **Bash** + **Nushell** + **Elvish**, pure `$XDG_*` configuration/state (`hjem.users.<user>.files = {}`), Lua/Fennel/Janet/Perl/Raku, and Host CLI tools—strictly omitting Neovim, Helix, Steel, compilers, C headers, `nix-ld`, LSPs, `binfmt_misc`, Wine, and AI agents.
 - **Named Sandboxes, Mediated Peripherals & Isolated `/nix/store` Deduplication**: Guest definitions live in `./guests/<name>/{default.nix,files,patches}` (Void `srcpkgs/` corollary) over `./lib/` (`common/` corollary), pairing AOT-compiled `nfnl` Fennel **Neovim** (`nvim`) alongside **Steel-enabled Helix** (`hx`, 15 Steel plugins + `paredit.hx`/`extend-sibling.hx`/`nrepl.hx` Clojure & Janet structural S-expression editing). Declaring `vms = { sandbox = guests.sandbox [ "work" "agent" ]; }` pins persistent names (`sandbox.work`, `sandbox.agent`) with SHA-256-derived `vsock` CIDs/ports and project IDs, while VMs never mount the Host `/nix/store`—sharing content-addressed `storeBackend` images (`"squashfs"` default, `"erofs"`, or `bcachefs` CoW closure-reflinked `"hardlink-virtiofs"`). Desktop `appVms` (`app-firefox`, `app-libreoffice`) additionally support opt-in zero-copy `crosvm-gpu` Wayland (`virtio-gpu` `cross-domain`), playback-only `AF_VSOCK` PipeWire audio, Fuzzel-mediated CTAPHID FIDO2 security-key proxying (`/dev/uhid`), cross-realm `kikko-open` URL brokering, and explicit `kikko-clip` clipboard transfers.
-- **Elastic Resource Caps & FHS Compatibility**: Each VM bursts up to 75% Host RAM/CPU inside `ai-sandbox.slice` (`MemoryHigh=70%`, `MemoryMax=75%`, two-tier Guest `zram` + 16 GiB `/var/swapfile`, `virtio-balloon` free-page reporting, and Host+Guest `earlyoom`). The FUSE-free Host syncs an immutable build-time `/bin` & `/usr/bin` symlink farm (`hostFhsBinFarm`), while Guest VMs enable `services.envfs`.
+- **Elastic Resource Caps & FHS Compatibility**: Each VM bursts up to 75% Host RAM/CPU inside `ai-sandbox.slice` (`MemoryHigh=70%`, `MemoryMax=75%`, two-tier Guest `zram` + 16 GiB `/var/swapfile`, `virtio-balloon` free-page reporting, and Host+Guest `earlyoom`). The FUSE-free Host keeps `/bin` and `/usr/bin` clean via standard NixOS `/run/current-system/sw/bin`, while Dev Guest VMs enable `services.envfs`.
 - **Void & Chimera-Inspired Customization**: Drop files into `./rootfs/` (`rsync -rlptDc` into `/` with checksum diffing and rolling backups), compose `vmTemplate` with `install*` directives (`installFile`, `installBin`, `installFont`, `installService`, ...), or apply patches from `./patches/` via `packagePatches`, `vmLib.patchPkg`, `kernelPatches`, and `install*` `{ patches = [...]; }`.
 
 ---
@@ -272,7 +272,8 @@ sudo reboot
 │   ├── microvm/               # Multi-backend GUI App VMs (`qemu-kvm`, `microvm`, `cloud-hypervisor`, `crosvm`)
 │   └── cli/                   # `kikko-ctl`, `kikko-clip`, `kikko-broker`, `ai-vm-ctl`, `vmshell`, `vmfind`, `vmgui` & `kikko-doctor`
 ├── rootfs/                    # Rootfs overlay tree (`rsync -dlptD` into `/` on Host and/or VMs)
-├── resources/                 # Static-PIE `musl` C/Janet IPC helpers, dotfiles & `gomplate` `docs/` templates
+├── rust/                      # Zero-crate static-PIE `musl` Rust boundary daemons & Guest IPC (`kikko-wayland-relay`, `kikko-fido2-*`, `kikko-vsock-gate`, `kikko-serial-hub`, `kikko-mcast-join`, `kikko-guest-ipc`)
+├── resources/                 # Static-PIE `musl` Host operator CLIs, dotfiles & `<% ... %>` `docs/` templates
 ├── scripts/                   # Zero-dependency Janet verification & API doc suite (`verify.janet`, `gen-api-docs.janet`)
 ├── tests/                     # Pure-Nix & mock-module evaluation assertions (`eval.nix`)
 ├── .agents/                   # Antigravity lifecycle hooks (`hooks.json`) & procedural skills
@@ -377,7 +378,7 @@ Kikko ships declarative, Nix-managed testing toolchains in [`flake.nix`](./flake
 If you are reviewing a change and only want to run the verification suite without installing anything globally:
 
 ```bash
-# Lightweight reviewer shell (janet + libjanet.a, gcc, gomplate, shellcheck, lua 5.5, nvim, just, jq, git):
+# Lightweight reviewer shell (janet, gcc, rustc + cargo static-musl, shellcheck, lua 5.5, nvim, just, jq, git):
 nix --extra-experimental-features "nix-command flakes" develop .#verify
 
 # Full local dev + x86_64 VM bootstrap testing shell (adds qemu, swtpm, expect, socat, xorriso, mtools, x86_64 OVMF UEFI/SecureBoot/TPM2):
@@ -395,7 +396,7 @@ If you work in this repo regularly (or run Antigravity's [`PreToolUse` / `Stop` 
 mkdir -p ~/.config/nix
 printf 'experimental-features = nix-command flakes\n' >> ~/.config/nix/nix.conf
 
-# Verification-only bundle (janet, gcc, gomplate, shellcheck, lua 5.5, just, jq):
+# Verification-only bundle (janet, gcc, rustc + cargo static-musl, shellcheck, lua 5.5, just, jq):
 nix profile add .#verify-tools
 
 # Full testing bundle (everything above + qemu, swtpm, expect, socat, xorriso, mtools & x86_64 OVMF firmware under ~/.nix-profile/FV/):
@@ -409,7 +410,7 @@ Both `verify-tools` and `dev-tools` intentionally omit host desktop utilities (`
 ```bash
 # Fast 5-stage verification suite (sandbox-safe; checks all .janet, .sh + shellcheck,
 # 9 C/Janet IPC binaries with gcc -Werror + --self-test, all .nix ASTs, RFC 145 nixdoc,
-# 49+ pure-Nix/mock assertions in tests/eval.nix, live gomplate renders, nvim, helix, hypr, docs):
+# 57 pure-Nix/mock assertions in tests/eval.nix, Rust cargo test + 7 static-PIE self-tests, live template renders, nvim, helix, hypr, docs):
 janet ./scripts/verify.janet
 just verify                       # Aliases: `just check`, `just test`
 

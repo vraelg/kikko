@@ -41,7 +41,7 @@ let
   /**
     Interactive fuzzy VM finder and action launcher (`vmfind` and `vmf` alias)
     supporting both terminal `fzf` preview mode and Hyprland Fuzzel (`--gui`) mode,
-    reading structured `/etc/kikko/vms/*.jdn` manifests via static-PIE `kikko-vm-cli`.
+    reading structured `/etc/kikko/vms/*.json` manifests via static-PIE Rust `kikko-vm-cli`.
 
     # Type
 
@@ -69,6 +69,22 @@ let
   vmguiCli = pkgs.runCommand "vmgui" {} ''
     mkdir -p "$out/bin"
     ln -s "${pkgs.kikko-ipc-helpers}/bin/kikko-vm-cli" "$out/bin/vmgui"
+  '';
+
+  /**
+    Systemd `--user` supervised Host sidecar manager (`kikko-vm-sidecar`) managing
+    audio, FIDO2, Wayland relay, and CID-verified `waypipe` per VM inside a single
+    cgroup (`KillMode=control-group`, `PartOf=kikko-hyprland-session.target`).
+
+    # Type
+
+    ```nix
+    Derivation
+    ```
+  */
+  kikkoVmSidecarCli = pkgs.runCommand "kikko-vm-sidecar" {} ''
+    mkdir -p "$out/bin"
+    ln -s "${pkgs.kikko-ipc-helpers}/bin/kikko-vm-cli" "$out/bin/kikko-vm-sidecar"
   '';
 
   /**
@@ -511,6 +527,7 @@ in
     vmshellCli
     vmfindCli
     vmguiCli
+    kikkoVmSidecarCli
     kikkoBrokerCli
     kikkoClipCli
     kikkoVmCompletions;

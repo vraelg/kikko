@@ -1,0 +1,9 @@
+[package]
+name = "kikko-sys-cli"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+kikko-sys = { path = "../../crates/kikko-sys" }
+kikko-json = { path = "../../crates/kikko-json" }

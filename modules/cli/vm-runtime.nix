@@ -3,7 +3,7 @@
 # Kikko Per-VM `/etc/kikko/vms` Configs, QEMU Launcher & Licensed Windows KVM
 # =============================================================================
 /**
-  Synthesizes declarative `/etc/kikko/vms/<id>.conf` records, the static
+  Synthesizes declarative `/etc/kikko/vms/<id>.json` records, the static
   `start-ai-vm-instance` QEMU/KVM launcher for `ai-vm@.service` (with root
   ownership validation, `serial=kikko-ro-store` VirtIO drive tagging, and
   explicit `passt` `-t none` / `-u none` port-forward scoping), optional
@@ -35,13 +35,16 @@
 , vmCgroupTasksMax
 , disableIpv6 ? true
 , isolateVmUids ? false
+, winVmUser ? "kikko-win"
 }:
 
 let
+  winRunUser  = if isolateVmUids then winVmUser else devUser;
+  winRunGroup = if isolateVmUids then winVmUser else "kvm";
   vmRuntimeHelpers = import ../../lib/vm-runtime-helpers.nix { inherit lib; };
 
   /**
-    Declarative `/etc/kikko/vms/<id>.jdn` entries decoupling Guest VM store
+    Declarative `/etc/kikko/vms/<id>.json` entries decoupling Guest VM store
     paths and runtime topology from `ai-vm@.service` so `nixos-rebuild switch`
     stages updated VM profiles without restarting active sessions. Consumed
     directly by static-PIE `kikko-vm-cli` with zero Bash or `source`.
@@ -87,10 +90,10 @@ let
       ) (vm.network.forwardPorts or []);
     in
     {
-      name = "kikko/vms/${vm.id}.jdn";
+      name = "kikko/vms/${vm.id}.json";
       value = {
         mode = "0644";
-        text = vmLib.toJdn {
+        text = builtins.toJSON {
           schemaVersion     = 1;
           kind              = "sandbox";
           id                = vm.id;
@@ -139,14 +142,14 @@ let
           langCsv           = lib.concatStringsSep "," enabledLangList;
           lspsStr           = if !(vm.lsp.enable or true) then "disabled" else lib.concatStringsSep ", " enabledLspList;
           lspCsv            = if !(vm.lsp.enable or true) then "none" else lib.concatStringsSep "," enabledLspList;
-        };
+        } + "\n";
       };
     }
   ) normalizedVms);
 
   /**
-    Static-PIE `musl` Janet+C QEMU/KVM launcher (`start-ai-vm-instance`) invoked
-    by `ai-vm@.service`, validating root ownership on `/etc/kikko/vms/<instance>.jdn`
+    Static-PIE `musl` Rust QEMU/KVM launcher (`start-ai-vm-instance`) invoked
+    by `ai-vm@.service`, validating root ownership on `/etc/kikko/vms/<instance>.json`
     via TOCTOU-free `open`+`fstat`, sizing guest resources via `sysinfo(2)`/`sysconf`,
     and supervising `virtiofsd`/`passt` helpers with `inotify(7)` (zero Bash).
 
@@ -346,7 +349,7 @@ let
         fi
         echo "kikko-win-vm: Windows KVM subsystem is disabled by default to keep the Host store lean." >&2
         echo "Enable 'windowsKvm = true;' under 'host = vmLib.defineHost { ... };' in /etc/nixos/kikko.nix, then run:" >&2
-        echo "  sudo nixos-rebuild switch --flake /etc/nixos#workstation" >&2
+        echo "  ${privCmd} nixos-rebuild switch --flake /etc/nixos#workstation" >&2
         exit 1
       ''
     else
@@ -364,7 +367,7 @@ let
         }
 
         as_dev_kvm() {
-          ${pkgs.util-linux}/bin/setpriv --reuid=${devUser} --regid=kvm --clear-groups "$@"
+          ${pkgs.util-linux}/bin/setpriv --reuid=${winRunUser} --regid=${winRunGroup} --clear-groups "$@"
         }
 
         validate_name() {
@@ -519,7 +522,7 @@ let
                 mkdir -p "$STATE_DIR"
               ''}
             fi
-            chown -h ${devUser}:kvm "$STATE_DIR"
+            chown -h ${winRunUser}:${winRunGroup} "$STATE_DIR"
             chmod 0750 "$STATE_DIR"
             ${lib.optionalString (storagePlan.filesystem == "bcachefs") ''
               ${pkgs.bcachefs-tools}/bin/bcachefs set-file-option \
@@ -768,20 +771,8 @@ EOF
         esac
       '';
 
-  acpiStopWinVm = pkgs.writeShellScript "kikko-acpi-stop-win-vm" ''
-    set -u
-    qmp_sock="/run/kikko-win-''${1:-}/qmp.sock"
-    if [ -S "$qmp_sock" ]; then
-      printf '{"execute":"qmp_capabilities"}\n{"execute":"system_powerdown"}\n' \
-        | ${pkgs.socat}/bin/socat -T2 -t2 - "UNIX-CONNECT:''${qmp_sock}" >/dev/null 2>&1 || true
-      for _ in $(${pkgs.coreutils}/bin/seq 1 50); do
-        if [ -n "''${MAINPID:-}" ] && ! kill -0 "$MAINPID" 2>/dev/null; then
-          exit 0
-        fi
-        [ -S "$qmp_sock" ] || exit 0
-        ${pkgs.coreutils}/bin/sleep 0.5
-      done
-    fi
+  acpiStopWinVm = pkgs.runCommand "kikko-acpi-stop" {} ''
+    ln -s ${pkgs.kikko-ipc-helpers}/bin/kikko-vm-cli "$out"
   '';
 
   systemdServices =
@@ -794,15 +785,15 @@ EOF
         serviceConfig = {
           Type = "simple";
           Slice = "ai-sandbox.slice";
-          User = devUser;
-          Group = "kvm";
-          SupplementaryGroups = [ "users" ];
+          User = winRunUser;
+          Group = winRunGroup;
+          SupplementaryGroups = if isolateVmUids then [ "kvm" ] else [ "users" ];
           UMask = "0007";
 
           RuntimeDirectory = "kikko-win-%i";
           RuntimeDirectoryMode = "0750";
           ExecStart = "${startWindowsKvmInstance} %i";
-          ExecStop = "${acpiStopWinVm} %i";
+          ExecStop = "${acpiStopWinVm} win %i";
           TimeoutStopSec = 35;
           KillMode = "mixed";
           Restart = "on-failure";

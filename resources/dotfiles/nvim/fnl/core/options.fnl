@@ -35,7 +35,7 @@
 (each [k v (pairs opts)]
   (tset vim.opt k v))
 
-;; Filetype detection for Clojure dialects (Carp/ClojureDart/Jank/Jolt/let-go), ReScript, F#, Gambit/Scheme, Hare, Hyprland, Janet, Nim, QuickShell QML, Scala, Swift, V & Windows GUI
+;; Filetype detection for Clojure dialects (Carp/ClojureDart/Jank/Jolt/let-go), F#, Gambit/Scheme, Hare, Hyprland, Janet, Nim, QuickShell QML, Scala, Swift, V & Windows GUI
 (vim.filetype.add
   {:extension {:carp     "clojure"
                :cljc     "clojure"

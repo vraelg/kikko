@@ -55,26 +55,109 @@ let
   mkVimPluginEntry = mkVimPluginEntryFor basePkgs;
 
   /**
-    Build the curated `linkFarm` derivation of Guest Neovim plugins against a given
-    `pkgsSet` (allowing `packagePatches."vimPlugins.<name>"` to override plugins per VM
-    and `enableTreesitter = false` to omit Treesitter grammars and context plugins).
+    Map enabled Guest VM `languages.*` keys onto the exact `nvim-treesitter` grammar
+    attribute names shipped in Nixpkgs so developer VMs compile and ship strictly the
+    Treesitter parsers needed for their enabled languages (instead of `withAllGrammars`).
 
     # Type
 
     ```nix
-    { pkgsSet ? AttrSet, enableTreesitter ? Bool } -> Derivation
+    AttrSet -> [String]
     ```
   */
-  mkNvimPluginPack = { pkgsSet ? basePkgs, enableTreesitter ? true }:
+  selectTreesitterGrammarNames = vmLanguages:
+    let
+      coreGrammars = [
+        "bash" "c" "comment" "diff" "dockerfile" "fennel" "fish"
+        "gitcommit" "gitignore" "janet_simple" "json" "lua" "make"
+        "markdown" "markdown_inline" "nix" "query" "regex" "sql" "toml"
+        "vim" "vimdoc" "xml" "yaml"
+      ];
+      langMap = {
+        ada           = [ "ada" ];
+        asm           = [ "asm" "nasm" ];
+        c             = [ "c" "cmake" ];
+        carp          = [ "clojure" "c" ];
+        chicken       = [ "scheme" ];
+        clojure       = [ "clojure" ];
+        clojuredart   = [ "clojure" "dart" ];
+        clojurescript = [ "clojure" "javascript" ];
+        cpp           = [ "cpp" "cmake" ];
+        csharp        = [ "c_sharp" ];
+        d             = [ "d" ];
+        dart          = [ "dart" ];
+        elixir        = [ "elixir" ];
+        elm           = [ "elm" ];
+        erlang        = [ "erlang" ];
+        fsharp        = [ "fsharp" ];
+        gambit        = [ "scheme" ];
+        gleam         = [ "gleam" ];
+        go            = [ "go" "gomod" "gosum" "gowork" ];
+        guile         = [ "scheme" ];
+        hare          = [ "hare" ];
+        haskell       = [ "haskell" ];
+        html          = [ "html" "css" "scss" ];
+        hyprland      = [ "cpp" "hyprlang" "qmljs" ];
+        jank          = [ "clojure" "cpp" ];
+        java          = [ "java" ];
+        javascript    = [ "javascript" "typescript" "tsx" "css" "scss" ];
+        jolt          = [ "clojure" "scheme" ];
+        julia         = [ "julia" ];
+        letgo         = [ "clojure" "go" ];
+        mandrel       = [ "java" ];
+        nim           = [ "nim" ];
+        objc          = [ "objc" "c" ];
+        ocaml         = [ "ocaml" "ocaml_interface" ];
+        perl          = [ "perl" ];
+        php           = [ "php" ];
+        python        = [ "python" ];
+        reason        = [ "ocaml" "ocaml_interface" ];
+        ruby          = [ "ruby" ];
+        rust          = [ "rust" ];
+        sbcl          = [ "commonlisp" ];
+        scala         = [ "scala" ];
+        swift         = [ "swift" ];
+        v             = [ "v" ];
+        zig           = [ "zig" ];
+      };
+      extra = lib.concatMap (
+        k: if (vmLanguages.${k} or false) then (langMap.${k} or []) else []
+      ) (builtins.attrNames langMap);
+    in
+    lib.unique (coreGrammars ++ extra);
+
+  /**
+    Build the curated `linkFarm` derivation of Guest Neovim plugins against a given
+    `pkgsSet` (allowing `packagePatches."vimPlugins.<name>"` to override plugins per VM,
+    `enableTreesitter = false` to omit Treesitter, and `vmLanguages` to gate Treesitter
+    grammars strictly to enabled languages via `nvim-treesitter.withPlugins`).
+
+    # Type
+
+    ```nix
+    { pkgsSet ? AttrSet, enableTreesitter ? Bool, vmLanguages ? AttrSet | null } -> Derivation
+    ```
+  */
+  mkNvimPluginPack = { pkgsSet ? basePkgs, enableTreesitter ? true, vmLanguages ? null }:
     let
       entry = mkVimPluginEntryFor pkgsSet;
+      tsPkg =
+        if vmLanguages == null then
+          pkgsSet.vimPlugins.nvim-treesitter.withAllGrammars
+        else
+          let
+            wanted = selectTreesitterGrammarNames vmLanguages;
+          in
+          pkgsSet.vimPlugins.nvim-treesitter.withPlugins (
+            p: lib.concatMap (g: lib.optional (p ? ${g}) p.${g}) wanted
+          );
       entries =
         [
           { name = "vim-preto"; path = pkgsSet.vimPlugins.preto; }
         ]
         ++ lib.optional enableTreesitter {
           name = "nvim-treesitter";
-          path = pkgsSet.vimPlugins.nvim-treesitter.withAllGrammars;
+          path = tsPkg;
         }
         ++ (entry "lazy.nvim"                   [ "lazy-nvim" ])
         ++ (entry "nfnl"                        [ "nfnl" ])

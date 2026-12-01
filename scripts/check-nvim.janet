@@ -5,6 +5,7 @@
 # Complements Nix build-time AOT `nfnl` + headless `nvim` check (`checks.x86_64-linux.nvim-config`).
 
 (import ./lib/common)
+(import ./render-tmpl :as tmpl)
 
 (defn- extract-nix-string-list
   "Extract string literals inside `<bindingName> = [ ... ];` from a Nix source file."
@@ -197,8 +198,8 @@
         (string rel-path ": unknown `.lsp.providers." k "` (not in `lib/engine.nix` `defaultLspProviders`)")))))
 
 (defn check-repo-nvim
-  "Validate all Fennel modules and Gomplate language/LSP keys under `resources/dotfiles/nvim`."
-  [repo-root]
+  "Validate all Fennel modules and template language/LSP keys under `resources/dotfiles/nvim` (rendering `.fnl.tmpl` live when `:context` is supplied, and compiling with `fennel --compile` when installed)."
+  [repo-root &named context]
   (def errors @[])
   (def engine-src (slurp (common/path-join repo-root "lib/engine.nix")))
   (def lang-keys (extract-nix-string-list engine-src "allLanguageKeys"))
@@ -212,29 +213,76 @@
              (or (string/has-suffix? ".fnl" rel)
                  (string/has-suffix? ".fnl.tmpl" rel))))))
 
+  (def fennel-bin (common/which "fennel"))
+  (var rendered-count 0)
+  (var compiled-count 0)
+  (def rendered-lua @{})
+
   (each rel fnl-files
-    (def src (slurp (common/path-join repo-root rel)))
-    (check-fennel-balance rel src errors)
+    (def raw-src (slurp (common/path-join repo-root rel)))
+    (var effective-src raw-src)
     (when (string/has-suffix? ".tmpl" rel)
-      (check-template-keys rel src lang-keys lsp-keys provider-keys errors)))
+      (check-template-keys rel raw-src lang-keys lsp-keys provider-keys errors)
+      (when context
+        (try
+          (do
+            (set effective-src (tmpl/render-template raw-src context rel))
+            (++ rendered-count))
+          ([err]
+            (array/push errors (string rel ": template render failed: " err))))))
+    (check-fennel-balance rel effective-src errors)
+    (when (and fennel-bin (or (not (string/has-suffix? ".tmpl" rel)) context))
+      (def fres (common/run-proc [fennel-bin "--compile" "-"] :stdin-str effective-src :cwd repo-root))
+      (if (= (get fres :exit-code) 0)
+        (do
+          (++ compiled-count)
+          (put rendered-lua rel (get fres :stdout)))
+        (array/push errors
+          (string rel ": `fennel --compile` failed:\n" (string/trim (get fres :stderr)))))))
 
   (def nvim-bin (common/which "nvim"))
   (when nvim-bin
-    (def res
-      (common/run-proc
-        [nvim-bin "--headless" "--listen" "" "-u" "NONE" "-i" "NONE"
-         "+lua local ok, err = xpcall(function() assert(vim.fn.has('nvim-0.9') == 1, 'nvim >= 0.9 required'); assert(vim.v.errmsg == '', vim.v.errmsg) end, debug.traceback); if ok then vim.cmd('qall!') else io.stderr:write(tostring(err) .. '\\n'); vim.cmd('cquit 1') end"]
-        :cwd "/tmp"
-        :env {"NVIM_LOG_FILE" "/dev/null"
-              "XDG_STATE_HOME" "/tmp"
-              "XDG_DATA_HOME" "/tmp"
-              "XDG_CACHE_HOME" "/tmp"}))
-    (when (not= (get res :exit-code) 0)
-      (array/push errors
-        (string "headless nvim smoke check failed: " (string/trim (get res :stderr))))))
+    (def lua-probe
+      (if (> compiled-count 0)
+        # Validate every compiled Lua chunk actually parses cleanly inside Neovim's LuaJIT VM
+        (let [tmp-dir (string "/tmp/kikko-nvim-check-" (common/unique-tmp-tag))]
+          (os/mkdir tmp-dir)
+          (var idx 0)
+          (eachp [rel lsrc] rendered-lua
+            (++ idx)
+            (spit (string tmp-dir "/m" idx ".lua") lsrc))
+          tmp-dir)
+        nil))
+    (defer (when lua-probe
+             (try (each f (os/dir lua-probe) (os/rm (string lua-probe "/" f))) ([_] nil))
+             (try (os/rmdir lua-probe) ([_] nil)))
+      (def lua-cmd
+        (if lua-probe
+          (string "+lua local ok, err = xpcall(function() "
+                  "assert(vim.fn.has('nvim-0.9') == 1, 'nvim >= 0.9 required'); "
+                  "for _, p in ipairs(vim.fn.glob('" lua-probe "/*.lua', false, true)) do "
+                  "  local fn, lerr = loadfile(p); assert(fn, 'LuaJIT loadfile failed for ' .. p .. ': ' .. tostring(lerr)) "
+                  "end; "
+                  "assert(vim.v.errmsg == '', vim.v.errmsg) "
+                  "end, debug.traceback); "
+                  "if ok then vim.cmd('qall!') else io.stderr:write(tostring(err) .. '\\n'); vim.cmd('cquit 1') end")
+          "+lua local ok, err = xpcall(function() assert(vim.fn.has('nvim-0.9') == 1, 'nvim >= 0.9 required'); assert(vim.v.errmsg == '', vim.v.errmsg) end, debug.traceback); if ok then vim.cmd('qall!') else io.stderr:write(tostring(err) .. '\\n'); vim.cmd('cquit 1') end"))
+      (def res
+        (common/run-proc
+          [nvim-bin "--headless" "--listen" "" "-u" "NONE" "-i" "NONE" lua-cmd]
+          :cwd "/tmp"
+          :env {"NVIM_LOG_FILE" "/dev/null"
+                "XDG_STATE_HOME" "/tmp"
+                "XDG_DATA_HOME" "/tmp"
+                "XDG_CACHE_HOME" "/tmp"}))
+      (when (not= (get res :exit-code) 0)
+        (array/push errors
+          (string "headless nvim verification failed: " (string/trim (get res :stderr)))))))
 
   {:ok (= (length errors) 0)
    :fnl-count (length fnl-files)
+   :rendered-count rendered-count
+   :compiled-count compiled-count
    :nvim-headless (truthy? nvim-bin)
    :errors errors})
 

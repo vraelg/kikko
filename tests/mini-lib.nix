@@ -123,6 +123,7 @@ rec {
     yes      = { tristate = "y"; optional = false; };
     no       = { tristate = "n"; optional = false; };
     module   = { tristate = "m"; optional = false; };
+    unset    = { tristate = null; optional = false; };
     freeform = v: { freeform = v; optional = false; };
     option   = x: x // { optional = true; };
   };
@@ -147,9 +148,53 @@ rec {
   mkForce      = content: { _type = "override"; priority = 50;   inherit content; };
   mkVMOverride = content: { _type = "override"; priority = 10;   inherit content; };
   mkOverride   = priority: content: { _type = "override"; inherit priority content; };
-  mkMerge      = builtins.foldl' recursiveUpdate {};
   mkIf         = condition: content: { _type = "if"; inherit condition content; };
-  mkOption  = attrs: { _type = "option"; } // attrs;
+  mkMerge =
+    let
+      isIf       = v: builtins.isAttrs v && (v._type or null) == "if";
+      isOverride = v: builtins.isAttrs v && (v._type or null) == "override";
+      isPlainSet = v: builtins.isAttrs v && !(isDerivation v) && !(isIf v) && !(isOverride v);
+      prioOf     = v: if isOverride v then (v.priority or 100) else 100;
+      valOf      = v: if isOverride v then v.content else v;
+      unwrapIfs  = xs:
+        builtins.concatMap (
+          x:
+            if isIf x then
+              (if x.condition then unwrapIfs [ x.content ] else [])
+            else
+              [ x ]
+        ) xs;
+      mergeValues = rawList:
+        let
+          items = unwrapIfs rawList;
+        in
+        if items == [] then {}
+        else
+          let
+            minPrio = builtins.foldl' (acc: x: let p = prioOf x; in if p < acc then p else acc) 999999 items;
+            winners = map valOf (builtins.filter (x: prioOf x == minPrio) items);
+          in
+          if builtins.all builtins.isList winners then
+            builtins.concatLists winners
+          else if builtins.all isPlainSet winners then
+            let
+              allKeys = unique (builtins.concatMap builtins.attrNames winners);
+            in
+            builtins.listToAttrs (
+              map (
+                k:
+                  let
+                    defs = builtins.concatMap (s: if s ? ${k} then [ s.${k} ] else []) winners;
+                  in
+                  { name = k; value = mergeValues defs; }
+              ) allKeys
+            )
+          else
+            last winners;
+    in
+    mergeValues;
+  mkOption     = attrs: { _type = "option"; } // attrs;
+  mkRenamedOptionModule = from: to: { _type = "renamed-option-module"; inherit from to; };
 
   mod = base: int: base - (int * (builtins.div base int));
 
@@ -259,6 +304,12 @@ rec {
       _type = "option-type";
       name  = "either";
       check = v: t1.check v || t2.check v;
+    };
+    functionTo = elemType: {
+      _type = "option-type";
+      name  = "functionTo";
+      inherit elemType;
+      check = builtins.isFunction;
     };
     listOf  = elemType: {
       _type = "option-type";

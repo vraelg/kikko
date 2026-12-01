@@ -40,6 +40,336 @@ let
       readOnly = true;
     };
   /**
+    Strict typed `types.submodule` schema validating user-facing Kikko workstation
+    settings (`options.kikko.settings`) via native NixOS option type checking (no
+    `freeformType` on typed sections, so any typo or type mismatch fails at eval).
+
+    # Type
+
+    ```nix
+    OptionType
+    ```
+  */
+  kikkoSettingsSubmoduleType = types.submodule {
+    imports = [
+      (lib.mkRenamedOptionModule [ "sandboxes" ] [ "vms" ])
+    ];
+    options = {
+      storage = mkOption {
+        description = "Storage topology, filesystem, encryption, bootloader, and unlock settings.";
+        default = {};
+        type = types.submodule {
+          options = {
+            targetDisk           = mkOption { type = types.str; default = "/dev/nvme0n1"; };
+            bootDisk             = mkOption { type = types.nullOr types.str; default = null; };
+            portable             = mkOption { type = types.bool; default = false; };
+            espPartitionSize     = mkOption { type = types.str; default = "550M"; };
+            bootPartitionSize    = mkOption { type = types.str; default = "2G"; };
+            rootPartitionSize    = mkOption { type = types.str; default = "100%"; };
+            tmpNoexec            = mkOption { type = types.bool; default = true; };
+            enableWorkspaceQuota = mkOption { type = types.bool; default = true; };
+            filesystem           = mkOption { type = types.enum [ "bcachefs" "zfs" "xfs" "ext4" ]; default = "bcachefs"; };
+            detachedHeader       = mkOption { type = types.bool; default = false; };
+            lvm = mkOption {
+              default = {};
+              type = types.submodule {
+                options = {
+                  enable       = mkOption { type = types.bool; default = false; };
+                  vgName       = mkOption { type = types.str; default = "vg0"; };
+                  thinPool     = mkOption { type = types.bool; default = false; };
+                  thinPoolName = mkOption { type = types.str; default = "kikko_thinpool"; };
+                  volumes      = mkOption { type = types.attrsOf types.str; default = {}; };
+                };
+              };
+            };
+            encryption = mkOption {
+              default = {};
+              type = types.submodule {
+                options = {
+                  mode                   = mkOption { type = types.enum [ "none" "luks" "native" "luks+native" ]; default = "luks"; };
+                  luksVersion            = mkOption { type = types.enum [ "luks1" "luks2" ]; default = "luks2"; };
+                  allowUnencryptedNative = mkOption { type = types.bool; default = false; };
+                };
+              };
+            };
+            boot = mkOption {
+              default = {};
+              type = types.submodule {
+                options = {
+                  loader         = mkOption { type = types.enum [ "grub" "limine" ]; default = "grub"; };
+                  layout         = mkOption { type = types.enum [ "split" "unified" ]; default = "split"; };
+                  encryption     = mkOption { type = types.enum [ "none" "grub-luks1" "grub-luks2" ]; default = "grub-luks1"; };
+                  maxGenerations = mkOption { type = types.int; default = 10; };
+                  limine = mkOption {
+                    default = {};
+                    type = types.submodule {
+                      options = {
+                        biosSupport             = mkOption { type = types.bool; default = false; };
+                        enableEditor            = mkOption { type = types.bool; default = false; };
+                        secureBoot              = mkOption { type = types.bool; default = false; };
+                        panicOnChecksumMismatch = mkOption { type = types.bool; default = true; };
+                      };
+                    };
+                  };
+                };
+              };
+            };
+            unlock = mkOption {
+              default = {};
+              type = types.submodule {
+                options = {
+                  policy = mkOption { type = types.enum [ "none" "two-prompts" "single-prompt" "cryptenroll" ]; default = "two-prompts"; };
+                  cryptenroll = mkOption {
+                    default = {};
+                    type = types.submodule {
+                      options = {
+                        method   = mkOption { type = types.enum [ "tpm2" "tpm2+pin" "fido2" ]; default = "tpm2+pin"; };
+                        tpm2Pcrs = mkOption { type = types.str; default = "0+7"; };
+                      };
+                    };
+                  };
+                };
+              };
+            };
+            luksBoot = mkOption {
+              default = {};
+              type = types.submodule {
+                options = {
+                  mapperName    = mkOption { type = types.str; default = "crypted-boot"; };
+                  cipher        = mkOption { type = types.str; default = "aes-xts-plain64"; };
+                  keySize       = mkOption { type = types.int; default = 512; };
+                  hash          = mkOption { type = types.str; default = "sha512"; };
+                  iterTimeMs    = mkOption { type = types.int; default = 2000; };
+                  payloadOffset = mkOption { type = types.int; default = 0; };
+                  sectorSize    = mkOption { type = types.int; default = 512; };
+                };
+              };
+            };
+            luksRoot = mkOption {
+              default = {};
+              type = types.submodule {
+                options = {
+                  mapperName     = mkOption { type = types.str; default = "crypted-root"; };
+                  cipher         = mkOption { type = types.str; default = "aes-xts-plain64"; };
+                  keySize        = mkOption { type = types.int; default = 512; };
+                  pbkdf          = mkOption { type = types.enum [ "argon2id" "argon2i" "pbkdf2" ]; default = "argon2id"; };
+                  hash           = mkOption { type = types.str; default = "sha512"; };
+                  iterTimeMs     = mkOption { type = types.int; default = 3000; };
+                  pbkdfMemoryKiB = mkOption { type = types.int; default = 1048576; };
+                  pbkdfParallel  = mkOption { type = types.int; default = 4; };
+                  payloadOffset  = mkOption { type = types.int; default = 32768; };
+                  sectorSize     = mkOption { type = types.int; default = 4096; };
+                };
+              };
+            };
+            zfs = mkOption {
+              default = {};
+              type = types.submodule {
+                options = {
+                  poolName = mkOption { type = types.str; default = "rpool"; };
+                  hostId   = mkOption { type = types.nullOr types.str; default = null; };
+                  ashift   = mkOption { type = types.int; default = 12; };
+                };
+              };
+            };
+          };
+        };
+      };
+
+      bootstrap = mkOption {
+        description = "Multi-phase bootstrap, retry, substituter, and LiveISO settings.";
+        default = {};
+        type = types.submodule {
+          options = {
+            mode                       = mkOption { type = types.enum [ "two-phase" "single-phase" ]; default = "two-phase"; };
+            phase                      = mkOption { type = types.enum [ "full" "phase1" "stage2a-host" "stage2b-host-full" ]; default = "full"; };
+            maxRetries                 = mkOption { type = types.either types.int (types.enum [ "infinite" ]); default = 8; };
+            retryInitialDelaySec       = mkOption { type = types.int; default = 3; };
+            retryMaxDelaySec           = mkOption { type = types.int; default = 60; };
+            netProbeTimeoutSec         = mkOption { type = types.int; default = 90; };
+            netProbeUrl                = mkOption { type = types.str; default = "https://cache.nixos.org/nix-cache-info"; };
+            fileTransferRetries        = mkOption { type = types.int; default = 6; };
+            stalledDownloadTimeout     = mkOption { type = types.int; default = 20; };
+            connectTimeout             = mkOption { type = types.int; default = 5; };
+            flakyNet                   = mkOption { type = types.bool; default = false; };
+            extraSubstituters          = mkOption { type = types.listOf types.str; default = []; };
+            extraTrustedPublicKeys     = mkOption { type = types.listOf types.str; default = []; };
+            ignoreUpstreamSubstituters = mkOption { type = types.bool; default = false; };
+            persistSubstitutersToHost  = mkOption { type = types.bool; default = true; };
+            allowUnsignedSubstituters  = mkOption { type = types.bool; default = false; };
+            augment                    = mkOption { type = types.bool; default = false; };
+            disableWifiPowerSave       = mkOption { type = types.bool; default = true; };
+            pauseOnExhaustion          = mkOption { type = types.bool; default = true; };
+            bakeIsoPhase1Store         = mkOption { type = types.bool; default = false; };
+            bakeIsoWorkstationStore    = mkOption { type = types.bool; default = false; };
+            fallbackStockKernels       = mkOption { type = types.bool; default = false; };
+            fallbackBinaryFriendly     = mkOption { type = types.bool; default = false; };
+          };
+        };
+      };
+
+      system = mkOption {
+        description = "Host identity, accounts, localization, networking, and security policy settings.";
+        default = {};
+        type = types.submodule {
+          options = {
+            hostName              = mkOption { type = types.str; default = "kikko"; };
+            cpuVendor             = mkOption { type = types.enum [ "intel" "amd" "auto" ]; default = "intel"; };
+            machineId             = mkOption { type = types.nullOr types.str; default = null; };
+            grubUser              = mkOption { type = types.str; default = "grub"; };
+            grubPasswordHash      = mkOption { type = types.str; default = ""; };
+            adminUser             = mkOption { type = types.str; default = "admin"; };
+            adminPasswordHash     = mkOption { type = types.nullOr types.str; default = null; };
+            devUser               = mkOption { type = types.str; default = "dev"; };
+            devPasswordHash       = mkOption { type = types.nullOr types.str; default = null; };
+            sftpUser              = mkOption { type = types.str; default = "sftp"; };
+            sftpPasswordHash      = mkOption { type = types.nullOr types.str; default = null; };
+            rootPasswordHash      = mkOption { type = types.nullOr types.str; default = null; };
+            winVmUser             = mkOption { type = types.str; default = "kikko-win"; };
+            sshAuthorizedKeys     = mkOption { type = types.attrsOf (types.listOf types.str); default = { admin = []; sftp = []; }; };
+            timeZone              = mkOption { type = types.str; default = "America/New_York"; };
+            locale                = mkOption { type = types.str; default = "en_US.UTF-8"; };
+            gitPager              = mkOption { type = types.enum [ "delta" "comview" "difftastic" "diffr" "diff-so-fancy" "less" ]; default = "delta"; };
+            consoleKeyMap         = mkOption { type = types.nullOr types.str; default = null; };
+            xkbLayout             = mkOption { type = types.str; default = "us"; };
+            xkbVariant            = mkOption { type = types.str; default = ""; };
+            xkbOptions            = mkOption { type = types.str; default = "caps:backspace"; };
+            inetInterface         = mkOption { type = types.str; default = "wlan0"; };
+            enableWifi            = mkOption { type = types.bool; default = true; };
+            airgap                = mkOption { type = types.bool; default = false; };
+            allowPrebuiltBinaries = mkOption { type = types.bool; default = true; };
+            sshPort               = mkOption { type = types.int; default = 22; };
+            sshAutoStart          = mkOption { type = types.bool; default = false; };
+            sshPasswordAuth       = mkOption { type = types.bool; default = false; };
+            useDoas               = mkOption { type = types.bool; default = false; };
+            enableDoasSudoShim    = mkOption { type = types.bool; default = true; };
+            disableIpv6           = mkOption { type = types.bool; default = true; };
+            disableThunderbolt    = mkOption { type = types.bool; default = true; };
+            disableBluetooth      = mkOption { type = types.bool; default = true; };
+            enableClassicIfnames  = mkOption { type = types.bool; default = true; };
+            enableNftIncludes     = mkOption { type = types.bool; default = false; };
+            strictOvercommit      = mkOption { type = types.bool; default = false; };
+            isolateVmUids         = mkOption { type = types.bool; default = false; };
+            fileMax               = mkOption { type = types.int; default = 2097152; };
+            sysrqMask             = mkOption { type = types.int; default = 0; };
+            swappiness            = mkOption { type = types.int; default = 100; };
+          };
+        };
+      };
+
+      pam = mkOption {
+        description = "Host PAM hardening, lockout, U2F, and password quality settings.";
+        default = {};
+        type = types.submodule {
+          options = {
+            sshUsePam           = mkOption { type = types.bool; default = false; };
+            denyRootConsole     = mkOption { type = types.bool; default = true; };
+            wheelOnlySu         = mkOption { type = types.bool; default = true; };
+            faillockEnable      = mkOption { type = types.bool; default = true; };
+            faillockDeny        = mkOption { type = types.int; default = 5; };
+            faillockIntervalSec = mkOption { type = types.int; default = 900; };
+            faillockUnlockSec   = mkOption { type = types.int; default = 900; };
+            failDelayMicros     = mkOption { type = types.int; default = 2000000; };
+            umask               = mkOption { type = types.str; default = "0027"; };
+            u2fEnable           = mkOption { type = types.bool; default = false; };
+            u2fControl          = mkOption { type = types.enum [ "required" "requisite" "sufficient" "optional" ]; default = "required"; };
+            passwordHash        = mkOption { type = types.enum [ "yescrypt" "sha512" ]; default = "yescrypt"; };
+            passwordRounds      = mkOption { type = types.nullOr types.int; default = null; };
+            passwordMaxDays     = mkOption { type = types.int; default = 99999; };
+            passwordMinDays     = mkOption { type = types.int; default = 0; };
+            passwordWarnAge     = mkOption { type = types.int; default = 7; };
+            pwqualityEnable     = mkOption { type = types.bool; default = false; };
+            pwquality = mkOption {
+              default = {};
+              type = types.submodule {
+                options = {
+                  minlen         = mkOption { type = types.int; default = 14; };
+                  minclass       = mkOption { type = types.int; default = 3; };
+                  dcredit        = mkOption { type = types.int; default = 0; };
+                  ucredit        = mkOption { type = types.int; default = 0; };
+                  lcredit        = mkOption { type = types.int; default = 0; };
+                  ocredit        = mkOption { type = types.int; default = 0; };
+                  maxrepeat      = mkOption { type = types.int; default = 3; };
+                  difok          = mkOption { type = types.int; default = 4; };
+                  retry          = mkOption { type = types.int; default = 3; };
+                  enforceForRoot = mkOption { type = types.bool; default = true; };
+                };
+              };
+            };
+          };
+        };
+      };
+
+      serialConsole = mkOption {
+        description = "Host and Guest serial console configuration.";
+        default = {};
+        type = types.submodule {
+          options = {
+            host     = mkOption { type = types.bool; default = false; };
+            guests   = mkOption { type = types.bool; default = true; };
+            hostPort = mkOption { type = types.str; default = "ttyS0"; };
+            hostBaud = mkOption { type = types.int; default = 115200; };
+            hostUnit = mkOption { type = types.int; default = 0; };
+          };
+        };
+      };
+
+      host = mkOption {
+        description = "Host hypervisor kernel, GPU, minimal profile, and extra package customization.";
+        default = {};
+        type = types.submodule {
+          options = {
+            kernel            = mkOption { type = types.nullOr (types.either types.str (types.either (types.functionTo types.raw) (types.attrsOf types.raw))); default = "hardened-lts"; };
+            theme             = mkOption { type = types.str; default = "preto"; };
+            minimal           = mkOption { type = types.bool; default = false; };
+            enableXwayland    = mkOption { type = types.bool; default = true; };
+            windowsKvm        = mkOption { type = types.bool; default = false; };
+            disableSmt        = mkOption { type = types.bool; default = false; };
+            gpu = mkOption {
+              default = {};
+              type = types.submodule {
+                options = {
+                  driver                = mkOption { type = types.enum [ "auto" "modesetting" "intel" "amd" "nvidia" "nvidia-open" "none" ]; default = "auto"; };
+                  hardwareVideoAccel    = mkOption { type = types.bool; default = true; };
+                  nvidiaPackage         = mkOption { type = types.enum [ "stable" "beta" "production" ]; default = "stable"; };
+                  nvidiaSettings        = mkOption { type = types.bool; default = false; };
+                  nvidiaPowerManagement = mkOption { type = types.bool; default = false; };
+                  prime = mkOption {
+                    default = {};
+                    type = types.submodule {
+                      options = {
+                        enable      = mkOption { type = types.bool; default = false; };
+                        mode        = mkOption { type = types.enum [ "offload" "sync" "reverse-sync" ]; default = "offload"; };
+                        nvidiaBusId = mkOption { type = types.str; default = ""; };
+                        intelBusId  = mkOption { type = types.str; default = ""; };
+                        amdgpuBusId = mkOption { type = types.str; default = ""; };
+                      };
+                    };
+                  };
+                };
+              };
+            };
+            kernelPatches     = mkOption { type = types.listOf types.raw; default = []; };
+            extraKernelParams = mkOption { type = types.listOf types.str; default = []; };
+            extraSysctl       = mkOption { type = types.attrsOf types.raw; default = {}; };
+            extraPackages     = mkOption { type = types.listOf types.raw; default = []; };
+            packagePatches    = mkOption { type = types.attrsOf types.raw; default = {}; };
+            provision         = mkOption { type = types.listOf types.raw; default = []; };
+            env               = mkOption { type = types.attrsOf types.str; default = {}; };
+            shellAliases      = mkOption { type = types.attrsOf types.str; default = {}; };
+            bootScript        = mkOption { type = types.str; default = ""; };
+            userInitScript    = mkOption { type = types.str; default = ""; };
+          };
+        };
+      };
+
+      vms     = mkOption { type = types.raw; default = {}; description = "Configured Sandbox Guest VMs."; };
+      appVms  = mkOption { type = types.raw; default = {}; description = "Configured Desktop GUI App VMs."; };
+      palette = mkOption { type = types.attrsOf types.str; default = {}; description = "Monochrome grayscale palette."; };
+    };
+  };
+
+  /**
     Typed `types.submodule` schema validating the core fields of `kikkoVars`
     (`config.kikko.vars`) while permitting lazy combinator/catalog pass-through
     fields (`vmLib`, `guests`, `vms`, `appVms`, `rootfs`) via `freeformType`.
@@ -56,6 +386,7 @@ let
       adminUser             = mkReadOnlyOpt types.str "Host administrator account name.";
       devUser               = mkReadOnlyOpt types.str "Unprivileged developer & VM account name.";
       sftpUser              = mkReadOnlyOpt types.str "Chrooted SFTP dropbox account name.";
+      winVmUser             = mkReadOnlyOpt types.str "Locked system account name for isolated Windows KVM instances.";
       grubUser              = mkReadOnlyOpt types.str "GRUB2 superuser identifier.";
       hostName              = mkReadOnlyOpt types.str "Workstation hostname.";
       cpuVendor             = mkReadOnlyOpt (types.enum [ "intel" "amd" "auto" ]) "Host x86_64 CPU vendor (\"auto\" enables dual Intel+AMD microcode & dynamic KVM).";
@@ -106,6 +437,12 @@ let
 in
 {
   options.kikko = {
+    settings = mkOption {
+      type        = kikkoSettingsSubmoduleType;
+      default     = {};
+      description = "Strictly typed user-facing Kikko workstation settings (`kikko.nix`).";
+    };
+
     vars = mkReadOnlyOpt kikkoVarsSubmoduleType
       "Normalized Single Source of Truth workstation and VM fleet specification (`kikkoVars`).";
 
@@ -184,13 +521,15 @@ in
       mkRootfsSyncBundle = mkReadOnlyOpt types.raw
         "Declarative `./rootfs` + `provision` overlay staging & `rsync -rlptDc` activation script builder.";
       mkCommonPackages = mkReadOnlyOpt types.raw
-        "Constructor for the shared Host/Guest CLI & scripting quartet package list.";
+        "Constructor for the Desktop Host CLI & unconditional Host scripting quartet package list.";
       commonPackages = mkReadOnlyOpt (types.listOf types.package)
-        "Shared Host/Guest CLI & scripting quartet packages resolved against Host `pkgs`.";
+        "Desktop Host CLI & unconditional scripting quartet packages resolved against Host `pkgs`.";
+      mkGuestMinimalPackages = mkReadOnlyOpt types.raw
+        "Constructor for the lean App VM / minimal Guest package base (no dev/host bloat or extra shells).";
+      mkGuestDevPackages = mkReadOnlyOpt types.raw
+        "Constructor for Sandbox developer Guest CLI + language-gated scripting quartet packages.";
       minimalHostPackages = mkReadOnlyOpt (types.listOf types.package)
         "Stripped-down minimal Host CLI package set active when `host.minimal = true`.";
-      hostFhsBinFarm = mkReadOnlyOpt types.package
-        "Immutable `/bin` and `/usr/bin` symlink farm derivation synced onto the FUSE-free Host.";
       commonMonochromeCliEnv = mkReadOnlyOpt (types.attrsOf types.str)
         "Shared XDG Base Directory and `vim-preto` monochrome environment variables.";
       i18nCfg = mkReadOnlyOpt types.attrs
@@ -248,6 +587,10 @@ in
         "Interactive `fzf` / Fuzzel Guest VM fuzzy finder and action launcher (`vmfind` / `vmf`).";
       vmguiCli = mkReadOnlyOpt types.package
         "Unprivileged Host `waypipe` over `AF_VSOCK` listener CLI (`vmgui`).";
+      kikkoVmSidecarCli = mkReadOnlyOpt types.package
+        "Systemd `--user` supervised per-VM Host sidecar manager (`kikko-vm-sidecar`).";
+      kikkoHyprlandWrapper = mkReadOnlyOpt types.package
+        "Polkit-free Hyprland session launcher with clean `kikko-hyprland-session.target` exit teardown (`kikko-hyprland`).";
       kikkoBrokerCli = mkReadOnlyOpt types.package
         "Host cross-realm `AF_VSOCK` URL confirmation broker (`kikko-broker`).";
       kikkoClipCli = mkReadOnlyOpt types.package

@@ -89,6 +89,7 @@ let
       vmCgroupTasksMax;
     disableIpv6 = kikkoVars.disableIpv6 or true;
     isolateVmUids = kikkoVars.isolateVmUids or false;
+    winVmUser = kikkoVars.winVmUser or "kikko-win";
     inherit (adminClis) kikkoCtlCli;
   };
 
@@ -105,6 +106,7 @@ let
     kikkoThemesBundle
     kikkoThemeCli
     kikkoHyprCli
+    kikkoHyprlandWrapper
     kikkoMenuCli
     waybarVmStatusCli
     waybarDesktopStatusCli
@@ -136,6 +138,7 @@ let
     vmshellCli
     vmfindCli
     vmguiCli
+    kikkoVmSidecarCli
     kikkoBrokerCli
     kikkoClipCli
     kikkoVmCompletions;
@@ -148,12 +151,14 @@ in
       vmshellCli
       vmfindCli
       vmguiCli
+      kikkoVmSidecarCli
       kikkoBrokerCli
       kikkoClipCli
       kikkoMenuCli
       kikkoThemeCli
       kikkoThemesBundle
       kikkoHyprCli
+      kikkoHyprlandWrapper
       kikkoOsdCli
       kikkoCaptureCli
       kikkoNightlightCli
@@ -200,11 +205,13 @@ in
       kikkoCaptureCli
       kikkoClipCli
       kikkoHyprCli
+      kikkoHyprlandWrapper
       kikkoKeybindingsCli
       kikkoMenuCli
       kikkoNightlightCli
       kikkoOsdCli
       kikkoThemeCli
+      kikkoVmSidecarCli
       waybarDesktopStatusCli
       waybarVmStatusCli
     ]

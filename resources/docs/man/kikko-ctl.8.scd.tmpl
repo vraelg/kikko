@@ -46,7 +46,7 @@ kikko-tmp  [status | window [<dur>] | up [--ttl <dur>] | exec | down | noexec | 
 
 # FILES
 
-- */etc/kikko/ctl.jdn*: Root-owned (*0644*) declarative JDN (Janet Data Notation) manifest verified via *fstat*(2) and parsed directly via *libjanet*'s C parser by the static-PIE *musl* *kikko-sys-cli* multicall binary.
+- */etc/kikko/ctl.json*: Root-owned (*0644*) declarative RFC 8259 JSON manifest verified via *fstat*(2) and parsed directly by the zero-crate static-PIE *musl* Rust *kikko-sys-cli* multicall binary.
 
 # SEE ALSO
 

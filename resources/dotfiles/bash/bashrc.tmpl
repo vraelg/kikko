@@ -16,6 +16,10 @@ export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
 if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -w "${XDG_RUNTIME_DIR}" ]; then
   export TMUX_TMPDIR="${XDG_RUNTIME_DIR}"
 fi
+if command -v tty >/dev/null 2>&1; then
+  GPG_TTY="$(tty 2>/dev/null || true)"
+  [ -n "$GPG_TTY" ] && export GPG_TTY
+fi
 
 export HISTFILE="${XDG_STATE_HOME}/bash/history"
 export HISTSIZE=50000

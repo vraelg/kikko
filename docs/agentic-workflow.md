@@ -75,7 +75,7 @@ Adapted from Wes McKinney's *Agentic Engineering* and *Clanker Constitution*, Ki
 | [`scripts/check-nvim.janet`](../scripts/check-nvim.janet) | Verifies balanced Fennel forms/strings across all 13 `resources/dotfiles/nvim/fnl/` files, 1:1 `.languages.<k>` & `.lsp.servers.<k>` parity with `lib/engine.nix`, and runs a headless `nvim` check. |
 | [`scripts/check-helix.janet`](../scripts/check-helix.janet) | Verifies balanced Steel Scheme forms, 15 required Steel plugins, quote-safe Lisp `auto-pairs`, monochrome `vim-preto` theme tokens, and 1:1 `.languages.<k>` / `.lsp.servers.<k>` / `.helix.<k>` parity across `resources/dotfiles/helix/`. |
 | [`scripts/check-hypr.janet`](../scripts/check-hypr.janet) | Executes `resources/dotfiles/hypr/hyprland.lua.tmpl` inside a mock Hyprland 0.55 Lua compositor harness (checking key chords, same-desktop swap guard, and terminal clipboard translation) and validates all 16 bundled `resources/themes/*/colors.toml` palettes. |
-| [`scripts/check-gomplate.janet`](../scripts/check-gomplate.janet) | Validates `<% ... %>` syntax and dot-path parity across `resources/{etc,dotfiles,docs}/**/*.tmpl` and live-renders Host, Guest, and LVM contexts through `gomplate`. |
+| [`scripts/check-gomplate.janet`](../scripts/check-gomplate.janet) | Validates `<% ... %>` syntax and dot-path parity across `resources/{etc,dotfiles,docs}/**/*.tmpl` and live-renders Host, Guest, and LVM contexts via zero-dep [`scripts/render-tmpl.janet`](../scripts/render-tmpl.janet). |
 | [`scripts/check-docs.janet`](../scripts/check-docs.janet) | Verifies relative Markdown links, GFM `#heading` anchors, 51-language parity (`lib/engine.nix` ↔ `guests/sandbox/default.nix` ↔ `docs/languages-and-editor.md`), and Guest blueprint docs. |
 | [`scripts/lib/json.janet`](../scripts/lib/json.janet) & [`scripts/lib/common.janet`](../scripts/lib/common.janet) | Self-contained RFC 8259 PEG JSON codec, fiber-safe subprocess runner, sandbox `--store` fallback, and SHA-256 worktree digest helpers. |
 | [`tests/eval.nix`](../tests/eval.nix), [`tests/mini-lib.nix`](../tests/mini-lib.nix), [`tests/mock-pkgs.nix`](../tests/mock-pkgs.nix) | Offline pure-Nix & mock-module evaluation suite covering `lib/`, all 47 `guests/` blueprints, all 11 `guests.presets.*`, `kikko.nix`, `kconfig.nix`, and all NixOS modules. |
@@ -107,7 +107,7 @@ When `janet ./scripts/verify.janet` passes, human reviewers do **not** need to m
 ## 4. Running, Enforcing Outside Antigravity & Troubleshooting
 
 ### Provisioning the Verification Toolchain with Nix (`x86_64-linux` & `aarch64-linux`)
-All tools needed for the 5-stage suite (`janet` + `libjanet.a`, `gcc`, `gomplate`, `shellcheck`, `lua 5.5`, `neovim`, `just`, `jq`) and local `x86_64` VM bootstrap testing (`qemu`, `swtpm`, `expect`, `socat`, `xorriso`, `mtools`, `x86_64` `OVMFFull.fd`) are exported declaratively from [`flake.nix`](../flake.nix):
+All tools needed for the 5-stage suite (`janet`, `gcc`, `rustc` + `cargo` static-musl, `shellcheck`, `lua 5.5`, `neovim`, `just`, `jq`) and local `x86_64` VM bootstrap testing (`qemu`, `swtpm`, `expect`, `socat`, `xorriso`, `mtools`, `x86_64` `OVMFFull.fd`) are exported declaratively from [`flake.nix`](../flake.nix):
 
 ```bash
 # Ephemeral reviewer shell (verification tools only; no QEMU download):

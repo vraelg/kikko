@@ -39,19 +39,18 @@ let
     vmSliceMemoryHigh
     vmSliceMemoryMax
     enableWorkspaceQuota
-    languages
-    lsp
-    gui
-    cross
     palette;
-
-  helix = kikkoVars.helix or {
-    enable  = true;
-    vimMode = false;
-  };
 
   vmLib      = kikkoVars.vmLib or (import (repoRoot + "/lib") { inherit lib pkgs; });
   storageLib = vmLib.storage or (import (repoRoot + "/lib/storage.nix") { inherit lib; });
+
+  # Explicit Guest-default fallbacks (never coupled to `primaryVm` or Host package sets!)
+  defaultGuestSpec = vmLib.defaultVmDict;
+  languages        = defaultGuestSpec.languages;
+  lsp              = defaultGuestSpec.lsp;
+  gui              = defaultGuestSpec.gui;
+  cross            = defaultGuestSpec.cross;
+  helix            = defaultGuestSpec.helix;
 
   storagePlan = storageLib.resolveStoragePlan kikkoVars;
   rawPamCfg   = if builtins.isAttrs (kikkoVars.pam or null) then kikkoVars.pam else {};
@@ -68,14 +67,10 @@ let
     else
       vmLib.defaultSerialConsoleDict // (kikkoVars.serialConsole or {});
 
-  hasPkg = set: attr:
-    builtins.isAttrs set && (set ? ${attr}) && (builtins.tryEval set.${attr}).success;
-  optPkg = set: attr:
-    lib.optional (hasPkg set attr) set.${attr};
-
   tmpNoexec           = storagePlan.tmpNoexec;
   isPortable          = storagePlan.portable or false;
   grubUser            = kikkoVars.grubUser          or "grub";
+  winVmUser           = kikkoVars.winVmUser         or "kikko-win";
   adminPasswordHash   = kikkoVars.adminPasswordHash or null;
   devPasswordHash     = kikkoVars.devPasswordHash   or null;
   sftpPasswordHash    = kikkoVars.sftpPasswordHash  or null;
@@ -145,10 +140,7 @@ let
   hostEnableGuiForwarding =
     (!hostMinimal)
     && hasAnyVm
-    && (
-      (gui.enable or (cross.guiForwarding or true))
-      || (lib.any (v: v.gui.enable or false) (normalizedVms ++ normalizedAppVms))
-    );
+    && (lib.any (v: v.gui.enable or false) (normalizedVms ++ normalizedAppVms));
 
   # Radio-stripped firmware bundle for permanently air-gapped Hosts (`system.airgap = true`):
   # retains GPU (i915/xe/amdgpu/nvidia), wired NIC, and storage firmware while deleting
@@ -249,8 +241,7 @@ let
       devUser
       adminUser
       useDoas
-      enableDoasSudoShim
-      languages;
+      enableDoasSudoShim;
     inherit (docsLib) mkKikkoDocsCli;
   };
 
@@ -330,9 +321,9 @@ let
     hostResolvedExtraPackages
     mkCommonPackages
     commonPackages
-    minimalHostPackages
-    hostFhsBinFarm
-    hostFhsActivationScript;
+    mkGuestMinimalPackages
+    mkGuestDevPackages
+    minimalHostPackages;
 
   inherit (i18nLib)
     i18nCfg
@@ -390,8 +381,9 @@ in
       mkRootfsSyncBundle
       mkCommonPackages
       commonPackages
+      mkGuestMinimalPackages
+      mkGuestDevPackages
       minimalHostPackages
-      hostFhsBinFarm
       commonMonochromeCliEnv
       i18nCfg
       i18nLocales
@@ -415,6 +407,55 @@ in
     {
       assertion = !config.security.polkit.enable;
       message = "Polkit is strictly forbidden on this system (security.polkit.enable must be false).";
+    }
+    {
+      assertion =
+        let
+          u = config.users.users.${devUser} or {};
+          procMembers = (config.users.groups.proc or {}).members or [];
+        in
+        !(builtins.elem "proc" (u.extraGroups or []))
+        && (u.group or "") != "proc"
+        && !(builtins.elem devUser procMembers);
+      message = "Security invariant violated: unprivileged devUser ('${devUser}') must never belong to the 'proc' group (which bypasses /proc hidepid=2 and exposes root/cross-VM process tables).";
+    }
+    {
+      assertion =
+        let
+          reservedNames = [
+            "root" adminUser devUser sftpUser
+            "proc" "kvm" "wheel" "users" "vmconsole" "fido" "kikko-vm-ws"
+            "seat" "video" "audio" "input" "render" "nobody"
+          ] ++ map (v: v.vmUser) (normalizedVms ++ normalizedAppVms);
+        in
+        builtins.isString winVmUser
+        && builtins.match "^[a-z_][a-z0-9_-]{0,31}$" winVmUser != null
+        && builtins.match "^kikko-vm-[0-9]+$" winVmUser == null
+        && !(builtins.elem winVmUser reservedNames);
+      message = "system.winVmUser (${builtins.toJSON winVmUser}) must be a valid POSIX username distinct from root, Host accounts, reserved system groups (proc/kvm/fido/vmconsole/...), and VM UID users.";
+    }
+    {
+      # Force typed `config.kikko.settings` submodule validation during real NixOS builds
+      # so type mismatches inside `storage`, `bootstrap`, `system`, `pam`, `serialConsole`,
+      # `host`, and `rootfs` fail loudly during `nixos-rebuild`.
+      assertion =
+        let
+          s = (config.kikko or {}).settings or null;
+        in
+        s == null
+        || (
+          builtins.isString s.storage.filesystem
+          && builtins.isInt s.bootstrap.maxRetries
+          && builtins.isInt s.system.fileMax
+          && builtins.isString s.system.winVmUser
+          && builtins.isString s.pam.u2fControl
+          && builtins.isInt s.pam.pwquality.minlen
+          && builtins.isInt s.serialConsole.hostBaud
+          && builtins.isBool s.host.minimal
+          && builtins.isString s.host.gpu.driver
+          && builtins.isAttrs s.palette
+        );
+      message = "config.kikko.settings failed typed submodule validation.";
     }
   ];
 
@@ -457,7 +498,7 @@ in
   hardware.wirelessRegulatoryDatabase = effectiveEnableWifi;
   hardware.firmware = lib.mkIf airgapHost (
     [ airgapRadioFreeFirmware ]
-    ++ lib.optionals (!hostMinimal) (optPkg pkgs "sof-firmware")
+    ++ lib.optional (!hostMinimal) pkgs.sof-firmware
   );
   hardware.cpu.intel.updateMicrocode = effectiveCpuVendor == "intel" || effectiveCpuVendor == "auto";
   hardware.cpu.amd.updateMicrocode   = effectiveCpuVendor == "amd"   || effectiveCpuVendor == "auto";
@@ -488,25 +529,25 @@ in
           hostGpu.driver == "intel"
           || autoNeedsIntelVaapi
           || (isNvidiaGpu && (hostGpu.prime.enable or false) && (hostGpu.prime.intelBusId or "") != "")
-        ) (
-          optPkg pkgs "intel-media-driver"
-          ++ optPkg pkgs "vpl-gpu-rt"
-          ++ optPkg pkgs "intel-vaapi-driver"
-          ++ optPkg pkgs "libva-vdpau-driver"
-          ++ optPkg pkgs "libvdpau-va-gl"
-        )
+        ) (with pkgs; [
+          intel-media-driver
+          vpl-gpu-rt
+          intel-vaapi-driver
+          libva-vdpau-driver
+          libvdpau-va-gl
+        ])
         ++ lib.optionals (
           hostGpu.driver == "amd"
           || autoNeedsAmdVaapi
           || (isNvidiaGpu && (hostGpu.prime.enable or false) && (hostGpu.prime.amdgpuBusId or "") != "")
-        ) (
-          optPkg pkgs "libva-vdpau-driver"
-          ++ optPkg pkgs "libvdpau-va-gl"
-        )
-        ++ lib.optionals isNvidiaGpu (
-          optPkg pkgs "nvidia-vaapi-driver"
-          ++ optPkg pkgs "libva-vdpau-driver"
-        )
+        ) (with pkgs; [
+          libva-vdpau-driver
+          libvdpau-va-gl
+        ])
+        ++ lib.optionals isNvidiaGpu (with pkgs; [
+          nvidia-vaapi-driver
+          libva-vdpau-driver
+        ])
       );
     };
   services.xserver.videoDrivers = lib.mkIf isNvidiaGpu [ "nvidia" ];
@@ -811,7 +852,7 @@ in
     extraArgs = [
       "-g"
       "--avoid" "(^|/)(systemd|Hyprland|hyprlock|seatd|waybar|foot|tmux|zellij|vim|bcachefs|dnscrypt-proxy|chronyd|wpa_supplicant|dhcpcd)$"
-      "--prefer" "(^|/)(qemu-system-x86_64|cc1plus|cc1|clang\\+\\+|lld|ld\\.lld|rustc|rust-analyzer|java|node)$"
+      "--prefer" "(^|/)(qemu-system-x86_64|cloud-hypervisor|crosvm|nix-daemon|nix|waypipe)$"
     ];
   };
 
@@ -829,6 +870,9 @@ in
         name = vm.vmUser;
         value = { gid = vm.vmUid; };
       }) (normalizedVms ++ normalizedAppVms))
+      // lib.optionalAttrs (hostConfig.windowsKvm or false) {
+        ${winVmUser}.gid = 959;
+      }
     );
 
   boot.specialFileSystems."/proc" = {
@@ -1159,7 +1203,7 @@ in
     fi
   '';
 
-  # 6. Declarative `/etc` entries (merging `hostRootfsBundle.etcEntries`, `netLib.etcEntries`, PAM, quotas & `ctl.jdn`)
+  # 6. Declarative `/etc` entries (merging `hostRootfsBundle.etcEntries`, `netLib.etcEntries`, PAM, quotas & `ctl.json`)
   environment.etc = lib.mkMerge [
     hostRootfsBundle.etcEntries
     netLib.etcEntries
@@ -1215,9 +1259,9 @@ in
         } + "\n";
       };
 
-      "kikko/ctl.jdn" = {
+      "kikko/ctl.json" = {
         mode = "0644";
-        text = vmLib.toJdn {
+        text = builtins.toJSON {
           schemaVersion = 1;
           inherit
             hostName
@@ -1286,10 +1330,10 @@ in
           ) {
             crosvm = "${pkgs.crosvm}/bin/crosvm";
           };
-        };
+        } + "\n";
       };
 
-      "kikko/vm-runtime.jdn" =
+      "kikko/vm-runtime.json" =
         let
           allFleetVms = normalizedVms ++ normalizedAppVms;
           hasChVm     = lib.any (v: (v.hypervisor or "qemu-kvm") == "cloud-hypervisor") normalizedAppVms;
@@ -1303,7 +1347,7 @@ in
         in
         {
           mode = "0644";
-          text = vmLib.toJdn {
+          text = builtins.toJSON {
             schemaVersion = 1;
             inherit
               adminUser
@@ -1355,7 +1399,7 @@ in
               zfs               = if storagePlan.filesystem == "zfs" then "${pkgs.zfs}/bin/zfs" else "";
               bash              = "${pkgs.bashInteractive}/bin/bash";
             };
-          };
+          } + "\n";
         };
 
       "projid".text =
@@ -1431,6 +1475,7 @@ in
         extraGroups =
           [ "vmconsole" "fido" ]
           ++ lib.optionals (!hostMinimal) [ "seat" "video" "audio" "input" "render" ]
+          ++ lib.optional (!hostMinimal && effectiveEnableWifi) "wpa_supplicant"
           ++ lib.optionals (hostMinimal && enableHostGraphics) [ "video" "render" ]
           ++ lib.optionals isolateVmUids (map (vm: vm.vmUser) (normalizedVms ++ normalizedAppVms));
         shell = pkgs.bashInteractive;
@@ -1464,6 +1509,15 @@ in
           description = "Isolated Kikko hypervisor account for VM ${vm.appKey or vm.id}";
         };
       }) (normalizedVms ++ normalizedAppVms))
+      // lib.optionalAttrs (hostConfig.windowsKvm or false) {
+        ${winVmUser} = {
+          isSystemUser = true;
+          uid = 959;
+          group = winVmUser;
+          extraGroups = [ "kvm" ];
+          description = "Isolated Kikko hypervisor account for Windows KVM VMs";
+        };
+      }
     );
 
   hjem = {
@@ -1511,7 +1565,17 @@ in
           { command = "/run/current-system/sw/bin/systemctl suspend"; options = [ "NOPASSWD" ]; }
         ];
       }
-    ];
+    ] ++ lib.optional (!hostMinimal) {
+      # Allow desktop `devUser` session controls (power/suspend) without unrestricted `wheel` root.
+      users = [ devUser ];
+      commands = [
+        { command = "/run/current-system/sw/bin/reboot"; options = [ "NOPASSWD" ]; }
+        { command = "/run/current-system/sw/bin/shutdown"; options = [ "NOPASSWD" ]; }
+        { command = "/run/current-system/sw/bin/poweroff"; options = [ "NOPASSWD" ]; }
+        { command = "/run/current-system/sw/bin/halt"; options = [ "NOPASSWD" ]; }
+        { command = "/run/current-system/sw/bin/systemctl suspend"; options = [ "NOPASSWD" ]; }
+      ];
+    };
   };
 
   security.doas = {
@@ -1528,6 +1592,16 @@ in
       { groups = [ "wheel" ]; runAs = "root"; noPass = true; cmd = "/run/current-system/sw/bin/halt";     args = []; }
       { groups = [ "wheel" ]; runAs = "root"; noPass = true; cmd = "systemctl"; args = [ "suspend" ]; }
       { groups = [ "wheel" ]; runAs = "root"; noPass = true; cmd = "/run/current-system/sw/bin/systemctl"; args = [ "suspend" ]; }
+    ] ++ lib.optionals (!hostMinimal) [
+      # Allow desktop `devUser` session power controls without granting unrestricted `wheel` root.
+      { users = [ devUser ]; runAs = "root"; noPass = true; cmd = "reboot";   args = []; }
+      { users = [ devUser ]; runAs = "root"; noPass = true; cmd = "/run/current-system/sw/bin/reboot";   args = []; }
+      { users = [ devUser ]; runAs = "root"; noPass = true; cmd = "poweroff"; args = []; }
+      { users = [ devUser ]; runAs = "root"; noPass = true; cmd = "/run/current-system/sw/bin/poweroff"; args = []; }
+      { users = [ devUser ]; runAs = "root"; noPass = true; cmd = "halt";     args = []; }
+      { users = [ devUser ]; runAs = "root"; noPass = true; cmd = "/run/current-system/sw/bin/halt";     args = []; }
+      { users = [ devUser ]; runAs = "root"; noPass = true; cmd = "systemctl"; args = [ "suspend" ]; }
+      { users = [ devUser ]; runAs = "root"; noPass = true; cmd = "/run/current-system/sw/bin/systemctl"; args = [ "suspend" ]; }
     ];
   };
 
@@ -1625,11 +1699,11 @@ in
   ]
   ++ hostRootfsBundle.tmpfilesRules;
 
-  # Syncs immutable `/bin` & `/usr/bin` symlink farm (`hostFhsBinFarm`) on the FUSE-free Host
-  system.activationScripts.kikkoHostFhsBin = lib.stringAfter [ "binsh" "usrbinenv" ] hostFhsActivationScript;
+  # Note: `/bin/sh` and `/usr/bin/env` are managed atomically by NixOS (`binsh` / `usrbinenv`);
+  # non-atomic `rsync --delete` symlink farms over `/bin` & `/usr/bin` are retired.
 
   # Syncs mutable `./rootfs` / `host.provision` state paths (`/var`, `/srv`, `/opt`, `/home`, `/root`)
-  system.activationScripts.kikkoRootfs = lib.stringAfter [ "users" "groups" "etc" "usrbinenv" "kikkoHostFhsBin" ] hostRootfsBundle.syncScript;
+  system.activationScripts.kikkoRootfs = lib.stringAfter [ "users" "groups" "etc" "usrbinenv" ] hostRootfsBundle.syncScript;
 
   system.activationScripts.kikkoRecoveryDoc = lib.stringAfter [ "users" "groups" "etc" ] ''
     ${pkgs.coreutils}/bin/install -d -m 0700 -o root -g root /root
@@ -1678,7 +1752,6 @@ in
     }
     // lib.optionalAttrs (!hostMinimal && isNvidiaGpu && !((hostGpu.prime.enable or false) && (hostGpu.prime.mode or "offload") == "offload")) {
       LIBVA_DRIVER_NAME         = "nvidia";
-      GBM_BACKEND               = "nvidia-drm";
       __GLX_VENDOR_LIBRARY_NAME = "nvidia";
     }
     // (hostConfig.env or {});
@@ -1696,8 +1769,6 @@ in
     ++ [
       hostDocsBundle
     ]
-    ++ lib.optional (effectiveCpuVendor == "intel" || effectiveCpuVendor == "auto") pkgs.microcode-intel
-    ++ lib.optional (effectiveCpuVendor == "amd"   || effectiveCpuVendor == "auto") pkgs.microcode-amd
     ++ lib.optional hasAnyVm pkgs.qemu_kvm
     ++ lib.optionals (!hostMinimal) (with pkgs; [
       acpi
@@ -1725,10 +1796,6 @@ in
       parted
       playerctl
       powertop
-      qt6.qtbase
-      qt6.qtdeclarative
-      qt6.qtsvg
-      qt6.qtwayland
       satty
       seatd
       slurp
@@ -1751,8 +1818,8 @@ in
     ++ lib.optional storagePlan.boot.isLimine pkgs.limine
     ++ lib.optional (storagePlan.boot.isLimine && storagePlan.boot.limine.secureBoot) pkgs.sbctl
     ++ lib.optional (pamCfg.u2fEnable or false) pkgs.pam_u2f
-    ++ lib.optionals (pamCfg.pwqualityEnable or false) (optPkg pkgs "libpwquality")
-    ++ lib.optional ((!hostMinimal) && (pkgs ? quickshell) && (builtins.tryEval pkgs.quickshell).success) pkgs.quickshell
+    ++ lib.optional (pamCfg.pwqualityEnable or false) pkgs.libpwquality
+    ++ lib.optional (!hostMinimal) pkgs.quickshell
     ++ hostResolvedExtraPackages;
 
   system.stateVersion = "26.05";

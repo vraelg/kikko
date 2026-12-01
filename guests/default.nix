@@ -59,9 +59,14 @@ let
     && !(lib.hasPrefix "." name)
     && builtins.pathExists (./. + "/${name}/default.nix");
 
+  catalogGuests = import ./catalog.nix {
+    inherit lib vmLib pkgs;
+  };
+
   /**
-    Attribute set mapping each discovered `./guests/<name>` directory name to its
-    imported Guest VM definition (`mkVm` or `mkVmGroup` functor).
+    Attribute set merging built-in `guests/catalog.nix` definitions with every
+    filesystem-discovered `./guests/<name>/default.nix` directory (`guests/sandbox`
+    and any custom user blueprint carrying co-located `./files/` or `./patches/`).
 
     # Type
 
@@ -69,12 +74,14 @@ let
     AttrSet
     ```
   */
-  discoveredGuests = lib.mapAttrs (
-    name: _type:
-      import (./. + "/${name}") {
-        inherit lib vmLib pkgs;
-      }
-  ) (lib.filterAttrs isGuestDir entries);
+  discoveredGuests =
+    catalogGuests
+    // (lib.mapAttrs (
+      name: _type:
+        import (./. + "/${name}") {
+          inherit lib vmLib pkgs;
+        }
+    ) (lib.filterAttrs isGuestDir entries));
 
   # CamelCase & ergonomic aliases alongside kebab-case directory names
   /**

@@ -1,0 +1,10 @@
+[package]
+name = "kikko-guest-ipc"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+kikko-sys = { path = "../../crates/kikko-sys" }
+kikko-secbuf = { path = "../../crates/kikko-secbuf" }
+kikko-json = { path = "../../crates/kikko-json" }

@@ -1,0 +1,8 @@
+[package]
+name = "kikko-fido2-guest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+kikko-sys = { path = "../../crates/kikko-sys" }

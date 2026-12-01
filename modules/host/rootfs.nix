@@ -28,7 +28,6 @@
 , adminUser
 , useDoas
 , enableDoasSudoShim
-, languages
 }:
 
 let
@@ -470,9 +469,9 @@ let
             let d = item.d; in
             if item.kind == "installService" && ((d.enable or false) || (d.start or false)) then [
               (if (d.isUserService or false) then
-                "systemctl --user --global enable ${lib.escapeShellArg (d.unitName or "")} 2>/dev/null || true"
+                "${pkgs.systemd}/bin/systemctl --user --global enable ${lib.escapeShellArg (d.unitName or "")} 2>/dev/null || true"
               else
-                "if [ -d /run/systemd/system ]; then systemctl daemon-reload 2>/dev/null || true; systemctl enable ${lib.optionalString (d.start or false) "--now "}${lib.escapeShellArg (d.unitName or "")} 2>/dev/null || true; else systemctl enable ${lib.escapeShellArg (d.unitName or "")} 2>/dev/null || true; fi")
+                "if [ -d /run/systemd/system ]; then ${pkgs.systemd}/bin/systemctl daemon-reload 2>/dev/null || true; ${pkgs.systemd}/bin/systemctl enable ${lib.optionalString (d.start or false) "--now "}${lib.escapeShellArg (d.unitName or "")} 2>/dev/null || true; else ${pkgs.systemd}/bin/systemctl enable ${lib.escapeShellArg (d.unitName or "")} 2>/dev/null || true; fi")
             ] else []
         ) classifiedDirectives
       );
@@ -496,6 +495,11 @@ let
         hasNonEmptyStaticRootfs
         || (builtins.attrNames matchedSubtreeRoutes != [])
         || (mutableItems != []);
+
+      hasMutableEtcPayload =
+        builtins.any (item: lib.hasPrefix "/etc/" item.finalTargetPath || item.finalTargetPath == "/etc") mutableItems
+        || builtins.any (rel: rel == "etc" || lib.hasPrefix "etc/" rel) (builtins.attrNames matchedSubtreeRoutes)
+        || (includeFullRootfs && ((rootfsConfig.build or null) != null || !(builtins.isPath baseSrc)));
 
       needsAutoPatchelf =
         (includeFullRootfs && (rootfsConfig.autoPatchelf or false))
@@ -564,7 +568,12 @@ let
               esac
               ${postExtractPatchCommands}
               find "${destInOut}" -type d -exec chmod 0755 {} +
-              find "${destInOut}" -type f -exec chmod ${mode} {} +
+              ${if (d ? mode) then ''
+                find "${destInOut}" -type f -exec chmod ${mode} {} +
+              '' else ''
+                # Preserve executable bits (`+x`) on extracted binaries/scripts while ensuring readable perms
+                find "${destInOut}" -type f -exec chmod u+rw,go+r,go-w {} +
+              ''}
             elif [ "${lib.boolToString (d.compileScdoc or false)}" = "true" ] && [[ "${toString builtSrc}" == *.scd ]]; then
               scdoc < "${builtSrc}" > "${lib.removeSuffix ".scd" destInOut}"
               chmod ${mode} "${lib.removeSuffix ".scd" destInOut}"
@@ -586,16 +595,16 @@ let
               strip "${destInOut}" 2>/dev/null || true
             ''}
             if [ ! -d "${destInOut}" ]; then
-              echo "chmod ${mode} ${lib.escapeShellArg finalTargetPath} 2>/dev/null || true" >> "$out/.kikko-chown-manifest"
+              printf '%s\n' ${lib.escapeShellArg "${pkgs.coreutils}/bin/chmod ${mode} ${lib.escapeShellArg finalTargetPath} 2>/dev/null || true"} >> "$out/.kikko-chown-manifest"
             fi
             ${lib.optionalString (owner != null || group != null) ''
-              echo "chown -R ${ownerStr}:${groupStr} ${lib.escapeShellArg finalTargetPath} 2>/dev/null || true" >> "$out/.kikko-chown-manifest"
+              printf '%s\n' ${lib.escapeShellArg "${pkgs.coreutils}/bin/chown -R ${ownerStr}:${groupStr} ${lib.escapeShellArg finalTargetPath} 2>/dev/null || true"} >> "$out/.kikko-chown-manifest"
             ''}
             ${lib.optionalString (kind == "installTmpfiles") ''
-              echo "systemd-tmpfiles --create ${lib.escapeShellArg finalTargetPath} 2>/dev/null || true" >> "$out/.kikko-chown-manifest"
+              printf '%s\n' ${lib.escapeShellArg "${pkgs.systemd}/bin/systemd-tmpfiles --create ${lib.escapeShellArg finalTargetPath} 2>/dev/null || true"} >> "$out/.kikko-chown-manifest"
             ''}
             ${lib.optionalString (kind == "installSysusers") ''
-              echo "systemd-sysusers ${lib.escapeShellArg finalTargetPath} 2>/dev/null || true" >> "$out/.kikko-chown-manifest"
+              printf '%s\n' ${lib.escapeShellArg "${pkgs.systemd}/bin/systemd-sysusers ${lib.escapeShellArg finalTargetPath} 2>/dev/null || true"} >> "$out/.kikko-chown-manifest"
             ''}
           ''
       ) mutableItems;
@@ -718,6 +727,7 @@ let
             ${pkgs.rsync}/bin/rsync ${rsyncFlagsStr} \
               --backup \
               --backup-dir="''${BACKUP_DIR}" \
+              ${lib.optionalString (!hasMutableEtcPayload) "--exclude='/etc' --exclude='/etc/**'"} \
               --exclude='.keep' \
               --exclude='.gitignore' \
               --exclude='.kikko-chown-manifest' \
@@ -795,9 +805,185 @@ let
   hostResolvedExtraPackages = resolvePackageList (hostConfig.extraPackages or []);
 
   /**
-    Construct the core CLI and scripting package set from a given `pkgsSet` so
-    Guest VMs with `packagePatches` can evaluate `commonPackages` against their
-    patched `pkgs` instance while unpatched VMs share the Host list directly.
+    Construct the lean minimal Guest VM package base used by compartmentalized
+    desktop GUI App VMs (`isAppVm = true`) and stripped-down minimal Guests.
+    Omits extra shells, Host storage/firewall admin tools, terminal multiplexers,
+    and the Host scripting quartet so App VM SquashFS/EROFS closures stay compact.
+
+    # Type
+
+    ```nix
+    AttrSet -> [Package]
+    ```
+  */
+  mkGuestMinimalPackages = pkgsSet:
+    (with pkgsSet; [
+      cacert
+      coreutils
+      curl
+      diffutils
+      file
+      findutils
+      gawk
+      gnugrep
+      gnused
+      gnutar
+      gzip
+      iproute2
+      iputils
+      kbd
+      less
+      ncurses
+      openresolv
+      openssh
+      procps
+      psmisc
+      util-linux
+      vim
+      which
+      xz
+      zstd
+    ])
+    ++ lib.optionals (useDoas && enableDoasSudoShim) [ pkgsSet.doas-sudo-shim ];
+
+  /**
+    Construct the Sandbox developer Guest VM CLI base paired with the shared
+    scripting quartet gated explicitly on `vmLanguages` (never coupled to Host
+    defaults or another VM's `primaryVm`).
+
+    # Type
+
+    ```nix
+    { pkgsSet ? AttrSet, vmLanguages :: AttrSet } -> [Package]
+    ```
+  */
+  mkGuestDevPackages = { pkgsSet ? pkgs, vmLanguages }:
+    (with pkgsSet; [
+      alacritty.terminfo
+      aria2
+      ast-grep
+      bat
+      bc
+      bottom
+      bubblewrap
+      bzip2
+      cacert
+      chawan
+      choose
+      coreutils
+      curl
+      delta
+      diffr
+      diffutils
+      dnsutils
+      dos2unix
+      duf
+      dust
+      ed
+      elvish
+      eza
+      fd
+      file
+      findutils
+      fish
+      foot.terminfo
+      fzf
+      gawk
+      gettext
+      git
+      git-prole
+      glow
+      gnugrep
+      gnupg
+      gnused
+      gnutar
+      groff
+      gzip
+      htop
+      icdiff
+      iproute2
+      iputils
+      jq
+      just
+      kbd
+      (mkKikkoDocsCli pkgsSet)
+      kitty.terminfo
+      less
+      lsof
+      lz4
+      man-pages
+      man-pages-posix
+      moreutils
+      ncurses
+      nushell
+      openresolv
+      openssh
+      openssl
+      ouch
+      p7zip
+      patch
+      peru
+      pinentry-tty
+      prek
+      procps
+      procs
+      prose
+      proxychains-ng
+      psmisc
+      pv
+      pwgen
+      ripgrep
+      rlwrap
+      rsync
+      scdoc
+      sd
+      shellcheck
+      socat
+      spleen
+      sqlite-interactive
+      strace
+      tealdeer
+      texinfo
+      tmux
+      tree
+      units
+      unzip
+      util-linux
+      vim
+      watchexec
+      wezterm.terminfo
+      wget
+      which
+      whois
+      xz
+      zellij
+      zellij-send-keys
+      zip
+      zstd
+    ])
+    # Guest-scoped scripting quartet strictly honoring this VM's `languages.*`
+    ++ lib.optionals (vmLanguages.lua or false) (with pkgsSet; [
+      lua lua5_5 luajit
+    ])
+    ++ lib.optionals (vmLanguages.fennel or false) [
+      pkgsSet.luaPackages.fennel
+    ]
+    ++ lib.optionals (vmLanguages.janet or false) [
+      pkgsSet.janet
+    ]
+    ++ lib.optionals (vmLanguages.perl or false) (with pkgsSet; [
+      perl perlPackages.Appcpanminus perlPackages.PerlCritic perlPackages.PerlTidy
+      rakudo zef
+    ])
+    ++ lib.optionals (useDoas && enableDoasSudoShim) [ pkgsSet.doas-sudo-shim ]
+    ++ lib.optional ((pkgsSet ? comview) && (builtins.tryEval pkgsSet.comview).success) pkgsSet.comview
+    ++ lib.optional ((kikkoVars.gitPager or "delta") == "difftastic" && (pkgsSet ? difftastic) && (builtins.tryEval pkgsSet.difftastic).success) pkgsSet.difftastic
+    ++ lib.optional ((kikkoVars.gitPager or "delta") == "diff-so-fancy" && (pkgsSet ? diff-so-fancy) && (builtins.tryEval pkgsSet.diff-so-fancy).success) pkgsSet.diff-so-fancy;
+
+  /**
+    Construct the Desktop Host core CLI and unconditional Host scripting quartet
+    (`lua`, `lua5_5`, `luajit`, `fennel`, `janet`, `perl`, `cpanm`, `perlcritic`,
+    `perltidy`, `rakudo`, `zef`) — strictly decoupled from any Guest VM's `languages`.
 
     Note: eBPF kprobe tracers (`pwru`) are intentionally omitted here because the
     Host kernel enforces `KPROBES = no`; `pwru` lives in Guest `domains.netadmin`/`pentest`.
@@ -853,7 +1039,6 @@ let
       gnupg
       gnused
       gnutar
-      gomplate
       gptfdisk
       groff
       gzip
@@ -927,20 +1112,18 @@ let
       zellij-send-keys
       zip
       zstd
-    ])
-    # Host & Guest shared scripting languages: strictly Lua, Fennel, Janet, and Perl (+ Raku)
-    ++ lib.optionals languages.lua (with pkgsSet; [
-      lua lua5_5 luajit
-    ])
-    ++ lib.optionals languages.fennel [
-      pkgsSet.luaPackages.fennel
-    ]
-    ++ lib.optionals languages.janet [
-      pkgsSet.janet
-    ]
-    ++ lib.optionals languages.perl (with pkgsSet; [
-      perl perlPackages.Appcpanminus perlPackages.PerlCritic perlPackages.PerlTidy
-      rakudo zef
+      # Unconditional Host scripting quartet: Lua, Fennel, Janet, Perl + Raku
+      lua
+      lua5_5
+      luajit
+      luaPackages.fennel
+      janet
+      perl
+      perlPackages.Appcpanminus
+      perlPackages.PerlCritic
+      perlPackages.PerlTidy
+      rakudo
+      zef
     ])
     ++ lib.optionals (useDoas && enableDoasSudoShim) [ pkgsSet.doas-sudo-shim ]
     ++ lib.optional ((pkgsSet ? comview) && (builtins.tryEval pkgsSet.comview).success) pkgsSet.comview
@@ -996,7 +1179,7 @@ let
       janet
       jq
       kbd
-      (mkKikkoDocsCli pkgs)
+      (mkKikkoDocsCli { pkgsSet = pkgs; minimal = true; })
       kmod
       less
       linuxquota
@@ -1024,85 +1207,6 @@ let
       zstd
     ])
     ++ lib.optionals (useDoas && enableDoasSudoShim) [ pkgs.doas-sudo-shim ];
-
-  hostSysPath =
-    if (config ? system) && (config.system ? path) then config.system.path else null;
-
-  hostWrapperNames =
-    if (config ? security) && (config.security ? wrappers) then
-      builtins.attrNames config.security.wrappers
-    else
-      [ "mount" "ping" "su" "umount" ]
-      ++ lib.optional (!useDoas) "sudo"
-      ++ lib.optional useDoas "doas";
-
-  /**
-    Build-time immutable `/bin` and `/usr/bin` symlink farm for the FUSE-free Host
-    hypervisor (`FUSE_FS = no`), derived automatically from `config.security.wrappers`
-    and `${config.system.path}/bin` with zero hand-maintained binary lists and zero
-    dangling symlinks across generation switches.
-
-    # Type
-
-    ```nix
-    Derivation
-    ```
-  */
-  hostFhsBinFarm = pkgs.runCommand "kikko-host-fhs-bin" {
-    nativeBuildInputs = [ pkgs.coreutils ];
-  } ''
-    mkdir -p "$out/bin" "$out/usr-bin"
-
-    # Cross-link /bin/env and /usr/bin/sh while leaving /bin/sh and /usr/bin/env
-    # exclusively to NixOS's atomic `binsh` and `usrbinenv` activation snippets
-    ln -s /usr/bin/env "$out/bin/env"
-    ln -s /bin/sh "$out/usr-bin/sh"
-
-    # 1. Setuid / capability wrappers from `config.security.wrappers` take precedence
-    for w in ${lib.escapeShellArgs hostWrapperNames}; do
-      if [ "$w" != "sh" ] && [ "$w" != "env" ]; then
-        ln -sfn "/run/wrappers/bin/$w" "$out/bin/$w"
-        ln -sfn "/run/wrappers/bin/$w" "$out/usr-bin/$w"
-      fi
-    done
-
-    # 2. All executables present in `config.system.path/bin`
-    ${lib.optionalString (hostSysPath != null) ''
-      if [ -d "${hostSysPath}/bin" ]; then
-        for entry in "${hostSysPath}/bin/"*; do
-          [ -e "$entry" ] || [ -L "$entry" ] || continue
-          name="''${entry##*/}"
-          case "$name" in
-            sh|env|.*) continue ;;
-          esac
-          if [ ! -L "$out/bin/$name" ]; then
-            ln -s "/run/current-system/sw/bin/$name" "$out/bin/$name"
-          fi
-          if [ ! -L "$out/usr-bin/$name" ]; then
-            ln -s "/run/current-system/sw/bin/$name" "$out/usr-bin/$name"
-          fi
-        done
-      fi
-    ''}
-  '';
-
-  /**
-    Fast (< 2 ms) FUSE-free Host activation snippet syncing `hostFhsBinFarm` into
-    `/bin` and `/usr/bin` via `rsync -dlptD --delete`, pruning removed tools on
-    generation switch/rollback while protecting NixOS-managed `/bin/sh` and `/usr/bin/env`.
-
-    # Type
-
-    ```nix
-    String
-    ```
-  */
-  hostFhsActivationScript = ''
-    ${pkgs.coreutils}/bin/install -d -m 0755 /bin /usr/bin
-    ${pkgs.rsync}/bin/rsync -dlptD --delete --exclude='/sh' "${hostFhsBinFarm}/bin/" /bin/
-    ${pkgs.rsync}/bin/rsync -dlptD --delete --exclude='/env' "${hostFhsBinFarm}/usr-bin/" /usr/bin/
-    ${pkgs.systemd}/bin/systemd-tmpfiles --create --prefix=/bin --prefix=/usr/bin 2>/dev/null || true
-  '';
 in
 {
   inherit
@@ -1114,7 +1218,7 @@ in
     hostResolvedExtraPackages
     mkCommonPackages
     commonPackages
-    minimalHostPackages
-    hostFhsBinFarm
-    hostFhsActivationScript;
+    mkGuestMinimalPackages
+    mkGuestDevPackages
+    minimalHostPackages;
 }

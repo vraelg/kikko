@@ -5,6 +5,7 @@
 # Complements Nix build-time Gomplate + Steel validation (`checks.x86_64-linux.helix-config`).
 
 (import ./lib/common)
+(import ./render-tmpl :as tmpl)
 
 (defn- extract-nix-string-list
   "Extract string literals inside `<bindingName> = [ ... ];` from a Nix source file."
@@ -262,9 +263,32 @@
    "extend-sibling.hx/extend-sibling.scm"
    "flash.hx/flash.scm"])
 
+(defn- check-rendered-toml
+  "Parse rendered TOML text via Python 3.11+ `tomllib` (plus balanced quote/bracket fallback) to catch syntax errors and duplicate keys."
+  [rel-path rendered-src errors]
+  (def py-bin (common/which "python3"))
+  (if py-bin
+    (do
+      (def pres
+        (common/run-proc
+          [py-bin "-c" "import sys, tomllib; data = tomllib.loads(sys.stdin.read()); assert isinstance(data, dict)"]
+          :stdin-str rendered-src))
+      (when (not= (get pres :exit-code) 0)
+        (array/push errors
+          (string rel-path ": rendered TOML failed `tomllib.loads`:\n"
+                  (string/trim (string (get pres :stdout) (get pres :stderr)))))))
+    (do
+      # Zero-dependency fallback: verify non-empty lines have valid section headers or `key = val` syntax
+      (def lines (string/split "\n" rendered-src))
+      (for idx 0 (length lines)
+        (def ln (string/trim (get lines idx)))
+        (when (and (> (length ln) 0) (not (string/has-prefix? "#" ln)))
+          (when (and (string/has-prefix? "[" ln) (not (string/has-suffix? "]" ln)))
+            (array/push errors (string rel-path ":" (+ idx 1) ": unclosed TOML table header"))))))))
+
 (defn check-repo-helix
-  "Validate all Steel Scheme modules, plugins, monochrome theme rules, and Gomplate keys under `resources/dotfiles/helix`."
-  [repo-root]
+  "Validate all Steel Scheme modules, plugins, monochrome theme rules, rendered TOML syntax, and template keys under `resources/dotfiles/helix`."
+  [repo-root &named context]
   (def errors @[])
   (def engine-src (slurp (common/path-join repo-root "lib/engine.nix")))
   (def lang-keys (extract-nix-string-list engine-src "allLanguageKeys"))
@@ -277,14 +301,27 @@
         (string/has-prefix? "resources/dotfiles/helix/" rel))))
 
   (var scm-count 0)
+  (var toml-parsed-count 0)
   (each rel helix-files
     (def src (slurp (common/path-join repo-root rel)))
     (when (or (string/has-suffix? ".scm" rel)
               (string/has-suffix? ".scm.tmpl" rel))
       (++ scm-count)
-      (check-scheme-balance rel src errors))
+      (def effective-scm
+        (if (and (string/has-suffix? ".tmpl" rel) context)
+          (try (tmpl/render-template src context rel)
+            ([err] (array/push errors (string rel ": template render failed: " err)) src))
+          src))
+      (check-scheme-balance rel effective-scm errors))
     (when (string/has-suffix? ".tmpl" rel)
-      (check-template-keys rel src lang-keys lsp-keys provider-keys errors)))
+      (check-template-keys rel src lang-keys lsp-keys provider-keys errors)
+      (when (and context (string/has-suffix? ".toml.tmpl" rel))
+        (try
+          (let [rendered (tmpl/render-template src context rel)]
+            (check-rendered-toml rel rendered errors)
+            (++ toml-parsed-count))
+          ([err]
+            (array/push errors (string rel ": template render failed: " err)))))))
 
   # Verify all 15 Steel plugins are required in `resources/dotfiles/helix/helix.scm`
   # and every `:cmd` bound in `config.toml.tmpl` is exported in `(provide ...)`
@@ -328,7 +365,38 @@
                          (not (get provided cmd)))
                 (array/push errors
                   (string cfg-rel ":" (+ idx 1) ": bound command `:" cmd
-                          "` is not exported in `" helix-scm-rel "` `(provide ...)`")))))))))
+                          "` is not exported in `" helix-scm-rel "` `(provide ...)`"))))))
+        # Verify every non-internal `(define (<fn> ...))` in `helix.scm` is exported in `(provide ...)`
+        (def def-peg
+          (peg/compile
+            ~{:tok (some (+ (range "az" "AZ" "09") "-" "_" "!" "?" "*"))
+              :main (any (+ (* "\n(define (" (<- :tok) (+ " " ")")) 1))}))
+        (each def-sym (or (peg/match def-peg helix-scm-src) @[])
+          (when (and (not (string/has-prefix? "kikko-" def-sym))
+                     (not (get provided def-sym)))
+            (array/push errors
+              (string helix-scm-rel ": top-level `(define (" def-sym " ...))` is missing from `(provide ...)`")))))))
+
+  # Verify every `(require "<cog>/...")` in `helix.scm` and `init.scm.tmpl` matches a cog installed by `pkgs/editors-and-ai.nix`
+  (def editors-pkg-path (common/path-join repo-root "pkgs/editors-and-ai.nix"))
+  (when (common/file-exists? editors-pkg-path)
+    (def ed-src (slurp editors-pkg-path))
+    (def installed-cogs @{"helix" true "context" true "flash.hx" true})
+    (def cog-peg
+      (peg/compile
+        ~{:main (any (+ (* "name = \"" (<- (to "\"")) "\";") 1))}))
+    (each cname (or (peg/match cog-peg ed-src) @[])
+      (put installed-cogs cname true))
+    (def req-peg
+      (peg/compile
+        ~{:main (any (+ (* "(require" (some (set " \t\n(")) (opt (* (+ "only-in" "prefix-in") (some (set " \t")) (to "\""))) "\"" (<- (to "/")) "/" (to "\"") "\"") 1))}))
+    (each scm-rel ["resources/dotfiles/helix/helix.scm" "resources/dotfiles/helix/init.scm.tmpl"]
+      (def sp (common/path-join repo-root scm-rel))
+      (when (common/file-exists? sp)
+        (each cog (or (peg/match req-peg (slurp sp)) @[])
+          (when (not (get installed-cogs cog))
+            (array/push errors
+              (string scm-rel ": `(require \"" cog "/...\")` references unknown Steel cog (not in `pkgs/editors-and-ai.nix`)")))))))
 
   # Verify quote-safe Lisp `auto-pairs` in `languages.toml.tmpl`
   (def langs-rel "resources/dotfiles/helix/languages.toml.tmpl")
@@ -380,6 +448,7 @@
   {:ok (= (length errors) 0)
    :file-count (length helix-files)
    :scm-count scm-count
+   :toml-parsed-count toml-parsed-count
    :errors errors})
 
 (defn main

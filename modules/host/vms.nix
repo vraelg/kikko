@@ -42,7 +42,7 @@ let
     Activation garbage-collector pruning obsolete `/nix/.kikko-vm-closures/<profileKey>`
     directories (and abandoned `.staging-*` / `.lock-*` leftovers) that do not belong to
     any Sandbox or App VM in the currently activated Host generation or any live
-    `booted.jdn` previous-generation VM, backed by static-PIE `kikko-vm-cli`.
+    `booted.json` previous-generation VM, backed by static-PIE Rust `kikko-vm-cli`.
 
     # Type
 
@@ -60,8 +60,8 @@ let
     strictly from `guestClosureInfo/store-paths` via same-mount `bcachefs` `FICLONE`
     CoW reflinks whenever `:storeBackend == "hardlink-virtiofs"`.
 
-    Verifies `0:0` root ownership on the `.jdn` manifest via TOCTOU-free `open`+`fstat`
-    inside static-PIE `kikko-vm-cli` without Bash or `source`.
+    Verifies `0:0` root ownership on the `.json` manifest via TOCTOU-free `open`+`fstat`
+    inside static-PIE Rust `kikko-vm-cli` without Bash or `source`.
 
     # Type
 
@@ -298,7 +298,7 @@ let
 
         RuntimeDirectory = "ai-vm-%i";
         RuntimeDirectoryMode = "0750";
-        ExecStartPre  = "+${prepareVmClosureStore} /etc/kikko/vms/%i.jdn";
+        ExecStartPre  = "+${prepareVmClosureStore} /etc/kikko/vms/%i.json";
         ExecStart     = "${kikkoCli.startAiVmInstance} %i";
         ExecStop      = "${acpiStopAiVm} sandbox %i";
         TimeoutStopSec = 35;

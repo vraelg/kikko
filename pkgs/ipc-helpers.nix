@@ -1,6 +1,6 @@
 # pkgs/ipc-helpers.nix
 # =============================================================================
-# Static-PIE musl C/Janet IPC Binaries, Zellij CLI & Webdev Templates
+# Static-PIE musl Rust Boundary Daemons, Guest IPC & Host Operator CLIs
 # =============================================================================
 /**
   Constructs Kikko's static-PIE `musl` Host/Guest IPC & system CLI derivation
@@ -27,151 +27,92 @@
 { repoRoot, ... }:
 final: prev:
 {
-  # Static-PIE `musl` Host/Guest boundary IPC, Wayland `SCM_RIGHTS`, CTAPHID & System CLI:
-  #   - Pure static-PIE `musl` C data-plane relays (`kikko-wayland-relay`,
-  #     `kikko-serial-hub`, `kikko-vsock-gate`, `kikko-fido2-guest`, `kikko-mcast-join`)
-  #   - Static-PIE `musl` embedded `libjanet.a` + C control-plane & multicall CLI
-  #     (`kikko-fido2-broker`, `kikko-sys-cli`)
+  # Static-PIE `musl` Host/Guest boundary IPC, Wayland `SCM_RIGHTS`, CTAPHID & Operator CLIs:
+  #   - All 9 binaries built from `rust/` as zero-external-crate static-PIE `musl` Rust
+  #     (`kikko-wayland-relay`, `kikko-serial-hub`, `kikko-vsock-gate`,
+  #     `kikko-fido2-guest`, `kikko-mcast-join`, `kikko-fido2-broker`,
+  #     `kikko-guest-ipc`, `kikko-sys-cli`, `kikko-vm-cli`) — zero crates.io vendoring,
+  #     zero C source files, zero embedded `libjanet.a`.
   # Zero `PT_INTERP` dynamic linker, zero `DT_NEEDED` shared libraries, zero `dlopen()`,
-  # and zero runtime `/nix/store` references.
+  # and zero runtime `/nix/store` references (`allowedReferences = []`).
   kikko-ipc-helpers =
     let
-      muslPkgs       = final.pkgsMusl;
-      cSrc           = repoRoot + "/resources/c";
-      janetBrokerSrc = repoRoot + "/resources/bin/kikko-fido2-broker.janet";
-      jsonLibSrc     = repoRoot + "/scripts/lib/json.janet";
-      janetCtlSrc    = repoRoot + "/resources/bin/kikko-ctl.janet";
-      janetDoctorSrc = repoRoot + "/resources/bin/kikko-doctor.janet";
-      janetZellijSrc = repoRoot + "/resources/bin/zellij-send-keys.janet";
-      janetVmLaunchSrc = repoRoot + "/resources/bin/kikko-vm-launch.janet";
-      janetVmToolsSrc  = repoRoot + "/resources/bin/kikko-vm-tools.janet";
-      janetVsockCliSrc = repoRoot + "/resources/bin/kikko-vsock-cli.janet";
-      janetGuestIpcSrc = repoRoot + "/resources/bin/kikko-guest-ipc.janet";
-      janetStaticMusl = muslPkgs.janet.overrideAttrs (old: {
-        pname = "janet-static-musl";
-        mesonFlags = (builtins.filter
-          (f: !(prev.lib.hasPrefix "-Ddefault_library=" f
-             || prev.lib.hasPrefix "-Dshared=" f
-             || prev.lib.hasPrefix "-Ddynamic_modules=" f
-             || prev.lib.hasPrefix "-Dffi=" f
-             || prev.lib.hasPrefix "-Ddocstrings=" f))
-          (old.mesonFlags or [])) ++ [
-          "-Ddefault_library=static"
-          "-Dshared=false"
-          "-Ddynamic_modules=false"
-          "-Dffi=false"
-          "-Ddocstrings=false"
-        ];
-        env = (old.env or {}) // {
-          NIX_CFLAGS_COMPILE =
-            ((old.env.NIX_CFLAGS_COMPILE or "") + " -fPIE -ffunction-sections -fdata-sections");
-        };
-        doCheck = false;
-      });
+      staticPkgs  = final.pkgsStatic;
+      rustTarget  = staticPkgs.stdenv.hostPlatform.rust.rustcTarget;
+      staticCc    = staticPkgs.stdenv.cc;
+      rustcStatic = staticPkgs.buildPackages.rustc.out;
+      cargoStatic = staticPkgs.buildPackages.cargo.out;
+      rustSrc     = prev.lib.cleanSourceWith {
+        src = repoRoot + "/rust";
+        filter = path: type: !(type == "directory" && baseNameOf path == "target");
+      };
     in
-    muslPkgs.stdenv.mkDerivation {
+    staticPkgs.stdenv.mkDerivation {
       pname = "kikko-ipc-helpers";
-      version = "0.1.0";
+      version = "0.3.0";
       dontUnpack = true;
       strictDeps = true;
       doCheck = true;
       allowedReferences = [];
       nativeBuildInputs = [
-        final.buildPackages.janet
+        rustcStatic
+        cargoStatic
         final.buildPackages.binutils
         final.buildPackages.removeReferencesTo
       ];
-      buildInputs = [
-        janetStaticMusl
-        muslPkgs.linuxHeaders
-      ];
       buildPhase = ''
         runHook preBuild
-        mkdir -p build
+        mkdir -p build build/cargo-home build/rust-target
 
-        janet -e '
-          (defn emit-c-array [buf sym path]
-            (def src (slurp path))
-            (buffer/push-string buf "static const unsigned char " sym "[] = {")
-            (for i 0 (length src)
-              (when (= (% i 16) 0) (buffer/push-string buf "\n  "))
-              (buffer/push-string buf (string/format "0x%02x, " (get src i))))
-            (buffer/push-string buf "0x00\n};\n\n"))
-
-          (def broker-out @"")
-          (emit-c-array broker-out "kikko_fido2_broker_janet_src" "${janetBrokerSrc}")
-          (spit "build/kikko-fido2-broker-src.h" broker-out)
-
-          (def cli-out @"")
-          (emit-c-array cli-out "kikko_json_janet_src" "${jsonLibSrc}")
-          (emit-c-array cli-out "kikko_ctl_janet_src" "${janetCtlSrc}")
-          (emit-c-array cli-out "kikko_doctor_janet_src" "${janetDoctorSrc}")
-          (emit-c-array cli-out "kikko_zellij_send_keys_janet_src" "${janetZellijSrc}")
-          (spit "build/kikko-sys-cli-src.h" cli-out)
-
-          (def vm-out @"")
-          (emit-c-array vm-out "kikko_vm_launch_janet_src" "${janetVmLaunchSrc}")
-          (emit-c-array vm-out "kikko_vm_tools_janet_src" "${janetVmToolsSrc}")
-          (emit-c-array vm-out "kikko_vsock_cli_janet_src" "${janetVsockCliSrc}")
-          (spit "build/kikko-vm-cli-src.h" vm-out)
-
-          (def guest-out @"")
-          (emit-c-array guest-out "kikko_guest_ipc_janet_src" "${janetGuestIpcSrc}")
-          (spit "build/kikko-guest-ipc-src.h" guest-out)
-        '
-
-        CFLAGS_COMMON="-std=c11 -O2 -DNDEBUG -fstack-protector-strong -I${cSrc} -ffile-prefix-map=${cSrc}=src -Wall -Wextra -Werror -ffunction-sections -fdata-sections"
-        LDFLAGS_COMMON="-Wl,--gc-sections -Wl,-z,relro,-z,now"
-        PIE_FLAGS="-fPIE -static-pie"
-        cat > build/pie_probe.c <<'EOF'
-        static int probe_fn(void) { return 42; }
-        int (*volatile g_probe_fp)(void) = probe_fn;
-        int main(void) { return g_probe_fp() == 42 ? 0 : 1; }
-        EOF
-        if ! "$CC" $CFLAGS_COMMON $PIE_FLAGS build/pie_probe.c $LDFLAGS_COMMON -o build/pie_probe \
-           || ! ./build/pie_probe; then
-          echo "FAIL: musl toolchain does not produce working -static-pie (refusing silent non-PIE downgrade)" >&2
-          exit 1
-        fi
-        rm -f build/pie_probe.c build/pie_probe
-
-        for name in kikko-wayland-relay kikko-serial-hub kikko-vsock-gate kikko-fido2-guest kikko-mcast-join; do
-          "$CC" $CFLAGS_COMMON -pedantic $PIE_FLAGS \
-            "${cSrc}/''${name}.c" \
-            $LDFLAGS_COMMON -o "build/''${name}"
+        # Strip Nixpkgs pkgsStatic's default `-static` from NIX_LDFLAGS / NIX_CFLAGS_LINK
+        # so GCC links musl `rcrt1.o` (true `-static-pie` ET_DYN) rather than `crt1.o`.
+        clean_ldflags=""
+        for tok in ''${NIX_LDFLAGS:-}; do
+          [ "$tok" = "-static" ] && continue
+          clean_ldflags="''${clean_ldflags} ''${tok}"
         done
+        export NIX_LDFLAGS="$clean_ldflags"
+        clean_cflags_link=""
+        for tok in ''${NIX_CFLAGS_LINK:-}; do
+          [ "$tok" = "-static" ] && continue
+          clean_cflags_link="''${clean_cflags_link} ''${tok}"
+        done
+        export NIX_CFLAGS_LINK="$clean_cflags_link"
 
-        "$CC" $CFLAGS_COMMON $PIE_FLAGS \
-          -Ibuild -I"${janetStaticMusl}/include" -I"${janetStaticMusl}/include/janet" \
-          "${cSrc}/kikko-fido2-broker-main.c" \
-          "${janetStaticMusl}/lib/libjanet.a" \
-          $LDFLAGS_COMMON -lm -lpthread \
-          -o build/kikko-fido2-broker
+        # Build all 9 zero-crate static-PIE musl Rust boundary daemons, Guest IPC & Host CLIs
+        RUST_TARGET="${rustTarget}"
+        STATIC_CC="${staticCc}/bin/${staticCc.targetPrefix}cc"
+        cat > build/static-pie-cc <<EOF
+        #!${final.buildPackages.bash}/bin/bash
+        set -euo pipefail
+        args=()
+        for a in "\$@"; do
+          case "\$a" in
+            -Wl,-Bdynamic|-lgcc_s|-pie) ;;
+            *) args+=("\$a") ;;
+          esac
+        done
+        exec "$STATIC_CC" -static-pie "\''${args[@]}" -Wl,-Bstatic -lgcc -lc
+        EOF
+        chmod +x build/static-pie-cc
 
-        "$CC" $CFLAGS_COMMON $PIE_FLAGS \
-          -Ibuild -I"${janetStaticMusl}/include" -I"${janetStaticMusl}/include/janet" \
-          "${cSrc}/kikko-sys-cli-main.c" \
-          "${janetStaticMusl}/lib/libjanet.a" \
-          $LDFLAGS_COMMON -lm -lpthread \
-          -o build/kikko-sys-cli
+        CARGO_TARGET_UPPER="$(printf '%s' "$RUST_TARGET" | tr 'a-z-' 'A-Z_')"
+        export "CARGO_TARGET_''${CARGO_TARGET_UPPER}_LINKER=$PWD/build/static-pie-cc"
+        export CARGO_HOME="$PWD/build/cargo-home"
+        export CARGO_TARGET_DIR="$PWD/build/rust-target"
+        export RUSTFLAGS="-D warnings -C target-feature=-crt-static -C relocation-model=pie -C link-arg=-Wl,-z,relro,-z,now --remap-path-prefix=${rustSrc}=src"
 
-        "$CC" $CFLAGS_COMMON $PIE_FLAGS \
-          -Ibuild -I"${janetStaticMusl}/include" -I"${janetStaticMusl}/include/janet" \
-          "${cSrc}/kikko-vm-cli-main.c" \
-          "${janetStaticMusl}/lib/libjanet.a" \
-          $LDFLAGS_COMMON -lm -lpthread \
-          -o build/kikko-vm-cli
+        cargo build \
+          --offline \
+          --locked \
+          --manifest-path "${rustSrc}/Cargo.toml" \
+          --workspace \
+          --release \
+          --target "$RUST_TARGET"
 
-        "$CC" $CFLAGS_COMMON $PIE_FLAGS -DKIKKO_GUEST_IPC_ONLY \
-          -Ibuild -I"${janetStaticMusl}/include" -I"${janetStaticMusl}/include/janet" \
-          "${cSrc}/kikko-vm-cli-main.c" \
-          "${janetStaticMusl}/lib/libjanet.a" \
-          $LDFLAGS_COMMON -lm -lpthread \
-          -o build/kikko-guest-ipc
-
-        for bin in build/kikko-*; do
-          [ -x "$bin" ] || continue
-          "$STRIP" --strip-all -R .comment "$bin"
+        for name in kikko-wayland-relay kikko-serial-hub kikko-vsock-gate kikko-fido2-guest kikko-mcast-join kikko-fido2-broker kikko-guest-ipc kikko-sys-cli kikko-vm-cli; do
+          cp "build/rust-target/''${RUST_TARGET}/release/''${name}" "build/''${name}"
+          "$STRIP" --strip-all -R .comment "build/''${name}"
         done
         runHook postBuild
       '';
@@ -191,13 +132,15 @@ final: prev:
             echo "FAIL: ''${name} is not PIE (expected ET_DYN ELF header)" >&2
             exit 1
           fi
-          if [ "$name" = "kikko-fido2-broker" ]; then
-            "./''${bin}" --self-test --require-sys
-          elif [ "$name" = "kikko-sys-cli" ] || [ "$name" = "kikko-vm-cli" ] || [ "$name" = "kikko-guest-ipc" ]; then
-            "./''${bin}" --self-test-all
-          else
-            "./''${bin}" --self-test
-          fi
+          ${prev.lib.optionalString (staticPkgs.stdenv.buildPlatform.canExecute staticPkgs.stdenv.hostPlatform) ''
+            if [ "$name" = "kikko-fido2-broker" ]; then
+              "./''${bin}" --self-test --require-sys
+            elif [ "$name" = "kikko-sys-cli" ] || [ "$name" = "kikko-vm-cli" ] || [ "$name" = "kikko-guest-ipc" ]; then
+              "./''${bin}" --self-test-all
+            else
+              "./''${bin}" --self-test
+            fi
+          ''}
         done
         runHook postCheck
       '';
@@ -207,17 +150,20 @@ final: prev:
         for name in kikko-wayland-relay kikko-serial-hub kikko-vsock-gate kikko-fido2-guest kikko-mcast-join kikko-fido2-broker kikko-sys-cli kikko-vm-cli kikko-guest-ipc; do
           install -Dm0755 "build/''${name}" "$out/bin/''${name}"
           remove-references-to \
-            -t "${cSrc}" \
-            -t "${janetStaticMusl}" \
-            -t "${muslPkgs.musl}" \
-            -t "${muslPkgs.stdenv.cc.cc}" \
+            -t "${rustSrc}" \
+            -t "${staticPkgs.musl}" \
+            -t "${staticPkgs.stdenv.cc.cc}" \
+            -t "${staticCc}" \
             "$out/bin/''${name}"
         done
         runHook postInstall
       '';
+      postFixup = ''
+        rm -rf "$out/nix-support"
+      '';
       meta = {
-        description = "Static-PIE musl AF_VSOCK, Wayland SCM_RIGHTS, CTAPHID/FIDO2, and System CLI binaries for Kikko";
-        platforms = prev.lib.platforms.linux;
+        description = "Static-PIE musl Rust boundary daemons, Guest IPC, and Host operator CLIs for Kikko";
+        platforms = [ "x86_64-linux" "aarch64-linux" ];
       };
     };
 

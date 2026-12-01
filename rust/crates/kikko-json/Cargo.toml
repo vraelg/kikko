@@ -1,0 +1,8 @@
+[package]
+name = "kikko-json"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency strict RFC 8259 JSON parser and serializer for Kikko manifests and IPC"
+
+[dependencies]

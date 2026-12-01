@@ -192,8 +192,9 @@
       (string/trim (get head-res :stdout))
       "no-head"))
   (def status-res (run-proc ["git" "-c" "safe.directory=*" "status" "--porcelain=v1" "-z" "-uall"] :cwd repo-root))
+  (def git-ok? (= (get status-res :exit-code) 0))
   (def raw-porcelain
-    (if (= (get status-res :exit-code) 0)
+    (if git-ok?
       (get status-res :stdout)
       ""))
   (def cached-res (run-proc ["git" "-c" "safe.directory=*" "diff" "--cached"] :cwd repo-root))
@@ -201,11 +202,12 @@
     (if (= (get cached-res :exit-code) 0)
       (get cached-res :stdout)
       ""))
-  (def dirty? (not= raw-porcelain ""))
+  # Fail closed when `git status` fails so hooks never treat an unreadable repo as clean.
+  (def dirty? (or (not git-ok?) (not= raw-porcelain "")))
   (def hash-buf @"")
-  (buffer/push-string hash-buf "HEAD:" head-sha "\nSTATUS:\n" raw-porcelain "\nCACHED:\n" cached-diff "\n")
+  (buffer/push-string hash-buf "HEAD:" head-sha "\nGITOK:" (if git-ok? "1" "0") "\nSTATUS:\n" raw-porcelain "\nCACHED:\n" cached-diff "\n")
   (def porcelain-lines @[])
-  (when dirty?
+  (when (and git-ok? dirty?)
     (def entries (string/split "\0" raw-porcelain))
     (var idx 0)
     (while (< idx (length entries))
@@ -226,14 +228,17 @@
           (buffer/push-string hash-buf "\nENDFILE\n")))))
   (def sha-bin (which "sha256sum"))
   (def digest
-    (if sha-bin
-      (do
-        (def r (run-proc [sha-bin] :stdin-str (string hash-buf)))
-        (if (= (get r :exit-code) 0)
-          (first (string/split " " (string/trim (get r :stdout))))
-          (fnv1a-hex (string hash-buf))))
-      (fnv1a-hex (string hash-buf))))
+    (if (not git-ok?)
+      "git-status-error"
+      (if sha-bin
+        (do
+          (def r (run-proc [sha-bin] :stdin-str (string hash-buf)))
+          (if (= (get r :exit-code) 0)
+            (first (string/split " " (string/trim (get r :stdout))))
+            (fnv1a-hex (string hash-buf))))
+        (fnv1a-hex (string hash-buf)))))
   {:head head-sha
+   :git-ok git-ok?
    :porcelain (string/join porcelain-lines "\n")
    :dirty dirty?
    :digest digest})

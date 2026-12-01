@@ -63,15 +63,19 @@ let
   steelCoreOutputHash = "sha256-o8/8x5B+ZXOBlf3+s74hvN/pDXl0ed2xKyYh9hs5aRI=";
 
   nreplAlignedCargoLock =
-    builtins.toFile "steel-nrepl-Cargo.lock" (
-      builtins.replaceStrings
+    let
+      orig = builtins.readFile "${hx-plugin-nrepl}/Cargo.lock";
+      updated = builtins.replaceStrings
         [ "d92320e4040e11d3b1cd06a3a3dda3dbd4fbaa2d" ]
         [ steelCoreRev ]
-        (builtins.readFile "${hx-plugin-nrepl}/Cargo.lock")
-    );
+        orig;
+    in
+    assert updated != orig;
+    builtins.toFile "steel-nrepl-Cargo.lock" updated;
 
   fileWatcherAlignedCargoLock =
     let
+      orig = builtins.readFile "${hx-plugin-file-watcher}/Cargo.lock";
       revUpdated =
         builtins.replaceStrings
           [
@@ -88,7 +92,7 @@ let
             "name = \"steel-gen\"\nversion = \"0.8.3\""
             "name = \"steel-parser\"\nversion = \"0.8.3\""
           ]
-          (builtins.readFile "${hx-plugin-file-watcher}/Cargo.lock");
+          orig;
       quickscopeUpdated =
         builtins.replaceStrings
           [
@@ -99,6 +103,8 @@ let
           ]
           revUpdated;
     in
+    assert revUpdated != orig;
+    assert quickscopeUpdated != revUpdated;
     builtins.toFile "helix-file-watcher-Cargo.lock" quickscopeUpdated;
 
   clojureContextQuery = final.writeText "clojure.tsq" ''

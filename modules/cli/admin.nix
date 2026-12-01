@@ -23,8 +23,7 @@ let
   /**
     Storage stack alignment verifier (`alignment-validator`) checking 4096-byte
     alignment across NVMe/block LBA, GPT partitions, LUKS1 `/boot` + LUKS2 `/`, and `bcachefs`
-    via the static-PIE `musl` `kikko-sys-cli` multicall binary (`./resources/bin/kikko-doctor.janet`
-    + `./resources/c/kikko-sys-cli-main.c`).
+    via the static-PIE `musl` Rust `kikko-sys-cli` multicall binary.
 
     # Type
 
@@ -40,7 +39,7 @@ let
   /**
     Read-only Host post-boot security, 4096-byte storage alignment, provenance,
     and flake verification health audit CLI (`kikko-doctor`), backed by the
-    static-PIE `musl` `kikko-sys-cli` multicall binary (`./resources/bin/kikko-doctor.janet`).
+    static-PIE `musl` Rust `kikko-sys-cli` multicall binary.
 
     # Type
 
@@ -54,11 +53,11 @@ let
   '';
 
   /**
-    Unified static-PIE `musl` Janet+C Workstation Control Center (`kikko-ctl`),
+    Unified static-PIE `musl` Rust Workstation Control Center (`kikko-ctl`),
     full SSH+SFTP airlock controller (`kikko-ssh`), strict SFTP-only dropbox
     controller (`kikko-sftp`), LAN app port airlock controller (`kikko-lan`),
     `/tmp` `noexec` airlock controller (`kikko-tmp`), and Sandbox Guest VM
-    lifecycle & resolver CLI (`ai-vm-ctl`), reading root-owned `/etc/kikko/ctl.jdn`.
+    lifecycle & resolver CLI (`ai-vm-ctl`), reading root-owned `/etc/kikko/ctl.json`.
 
     # Type
 
@@ -79,7 +78,7 @@ let
   /**
     Host lifecycle CLI (`ai-vm-ctl`) supporting `list`, `start`, `stop`, `restart`,
     `restart-updated`, `status`, and `logs` across configured Sandbox Guest VMs
-    (implemented by the unified Janet `kikkoCtlCli` multicall bundle).
+    (implemented by the unified Rust `kikkoCtlCli` multicall bundle).
 
     # Type
 
@@ -92,11 +91,10 @@ let
   /**
     Voidvault-ported Host WireGuard server `PostUp` / `PostDown` helpers
     (`kikko-wg-server-up` and `kikko-wg-server-down`), implemented directly inside
-    the static-PIE `musl` `kikko-sys-cli` multicall binary (`kikko-ctl wg {up|down|status}`),
+    the static-PIE `musl` Rust `kikko-sys-cli` multicall binary (`kikko-ctl wg {up|down|status}`),
     activating `/etc/nftables/wireguard` includes, writing `/proc/sys/net/*` forwarding
     knobs directly, reloading `nftables` in-process while preserving live `@ssh_allowed_ports`
-    and `@app_*_allowed_ports` Netlink sets, and rewriting `dnscrypt-proxy` TOML via
-    built-in Janet PEG without Bash.
+    and `@app_*_allowed_ports` Netlink sets, and rewriting `dnscrypt-proxy` TOML without Bash.
 
     # Type
 

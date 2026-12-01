@@ -7,7 +7,7 @@
 # never install on the Host hypervisor. Instead, they run inside isolated App VMs
 # and forward their Wayland windows to Host Hyprland over `AF_VSOCK` (`waypipe`).
 /**
-  Compartmentalized desktop GUI App VM synthesis, structured `/etc/kikko/app-vms/*.jdn`
+  Compartmentalized desktop GUI App VM synthesis, structured `/etc/kikko/app-vms/*.json`
   manifests, systemd template units (`kikko-app-vm@.service`), Fuzzel `.desktop`
   launchers, and static-PIE `kikko-vm-cli` launchers (`start-kikko-app-vm-instance`,
   `kikko-app`).
@@ -80,9 +80,9 @@ let
       else acc // { ${vmSpec.profileKey} = mkGuestVmProfile vmSpec; }
   ) {} normalizedAppVms;
 
-  # Per-App-VM declarative JDN manifest in `/etc/kikko/app-vms/<appKey>.jdn` so
+  # Per-App-VM declarative JSON manifest in `/etc/kikko/app-vms/<appKey>.json` so
   # `kikko-app-vm@.service` stays static across `./guests` edits and `nixos-rebuild switch`
-  # never kills open GUI apps. Consumed directly by static-PIE `kikko-vm-cli`.
+  # never kills open GUI apps. Consumed directly by static-PIE Rust `kikko-vm-cli`.
   appVmEtcEntries = builtins.listToAttrs (map (vm:
     let
       prof         = appVmProfiles.${vm.profileKey};
@@ -97,10 +97,10 @@ let
       };
     in
     {
-      name = "kikko/app-vms/${vm.appKey}.jdn";
+      name = "kikko/app-vms/${vm.appKey}.json";
       value = {
         mode = "0644";
-        text = vmLib.toJdn {
+        text = builtins.toJSON {
           schemaVersion     = 1;
           kind              = "app";
           appKey            = vm.appKey;
@@ -140,15 +140,15 @@ let
           passtFwdArgs      = compiledNet.passtFwdArgsList;
           shareArgs         = compiledNet.extraShareArgsList;
           chShares          = compiledNet.chSharesList;
-        };
+        } + "\n";
       };
     }
   ) normalizedAppVms);
 
   /**
-    Static-PIE `musl` Janet+C multi-backend VMM launcher (`qemu-kvm`, QEMU x86
+    Static-PIE `musl` Rust multi-backend VMM launcher (`qemu-kvm`, QEMU x86
     `microvm`, Rust `cloud-hypervisor`, and Rust `crosvm` + `virtio-gpu` cross-domain)
-    invoked by `kikko-app-vm@.service`, reading root-verified `/etc/kikko/app-vms/<instance>.jdn`
+    invoked by `kikko-app-vm@.service`, reading root-verified `/etc/kikko/app-vms/<instance>.json`
     while preserving zero Host `/nix/store` sharing across all `storeBackend` modes.
 
     # Type
@@ -307,6 +307,18 @@ in
                 chmod 0750 "$work_dir"
               ''}
 
+              # Host-owned per-App-VM socket directory (2750 devUser:vmGroup, setgid) so Host relays
+              # (`kikko-wayland-relay` for crosvm-gpu) create sockets group-owned by vmGroup without
+              # ever binding/unlinking inside a VM-owned `/run` dir.
+              host_sock_dir="/run/kikko-host-app-${vm.appKey}"
+              if [ -L "$host_sock_dir" ]; then
+                echo "kikko-app-vm-storage: refusing symlinked host socket dir ($host_sock_dir)" >&2
+                exit 1
+              fi
+              install -d -m 2750 -o ${devUser} -g ${if isolateVmUids then vm.vmUser else "vmconsole"} "$host_sock_dir"
+              chown -h ${devUser}:${if isolateVmUids then vm.vmUser else "vmconsole"} "$host_sock_dir"
+              chmod 2750 "$host_sock_dir"
+
               ${lib.optionalString enableWorkspaceQuota (
                 if storagePlan.filesystem == "zfs" then ''
                   chattr -p "${toString projid}" +P "$work_dir" 2>/dev/null || true
@@ -339,7 +351,7 @@ in
 
           RuntimeDirectory = "kikko-app-%i";
           RuntimeDirectoryMode = "2770";
-          ExecStartPre  = "+${prepareVmClosureStore} /etc/kikko/app-vms/%i.jdn";
+          ExecStartPre  = "+${prepareVmClosureStore} /etc/kikko/app-vms/%i.json";
           ExecStart     = "${startKikkoAppVmInstance} %i";
           ExecStop      = "${acpiStopAppVm} app %i";
           TimeoutStopSec = 35;
@@ -387,6 +399,7 @@ in
           SystemCallArchitectures = "native";
           BindPaths = [
             "/run/kikko-app-%i"
+            "-/run/kikko-host-app-%i"
             "-${vmBaseStateDir}/%i"
             "-${devWorkspacesDir}/%i"
           ];

@@ -438,7 +438,7 @@
   (printf "     Narinfos   : %d verified SHA-256 digests" (length (keys (get digests :files))))
   (printf "     Tree SHA256: %s" (get digests :cacheTreeSha256))
   (printf "\nOn the air-gapped Kikko Host, run:")
-  (printf "  sudo kikko-sync-bundle apply --src %s%s"
+  (printf "  doas/sudo kikko-sync-bundle apply --src %s%s"
           abs-dest
           (if ssh-sign-key " --allowed-signers /etc/kikko/bundle-signers --require-sig" "")))
 

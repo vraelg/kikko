@@ -20,8 +20,6 @@
 , vmLib
 , devUser
 , vmRangeLabel
-, hasPkg
-, optPkg
 }:
 
 let
@@ -206,9 +204,9 @@ let
       '';
 
       guestBrokerEtcEntries = {
-        "kikko/guest-broker.jdn" = {
+        "kikko/guest-broker.json" = {
           mode = "0644";
-          text = vmLib.toJdn {
+          text = builtins.toJSON {
             schemaVersion    = 1;
             inherit devUser isAppVm isCrosvmGpu appCommand;
             vmName           = vmSpec.name or "sandbox";
@@ -223,7 +221,7 @@ let
               sleep   = "${pkgs.coreutils}/bin/sleep";
               sh      = "${pkgs.bash}/bin/bash";
             };
-          };
+          } + "\n";
         };
       };
 
@@ -294,7 +292,7 @@ let
           ${guestWinePkg}/bin/wine reg add "HKCU\\Control Panel\\Desktop" /v FontSmoothingType /t REG_DWORD /d 2 /f >/dev/null 2>&1 || true
           ${guestWinePkg}/bin/wine reg add "HKCU\\Software\\Wine\\Drivers" /v Graphics /t REG_SZ /d "wayland,x11" /f >/dev/null 2>&1 || true
           if [ -f "$WINE_PREFIX_DIR/system.reg" ]; then
-            ${lib.optionalString (enableGuestWineDxvk && (hasPkg pkgs "dxvk")) ''
+            ${lib.optionalString enableGuestWineDxvk ''
               if [ -x "${pkgs.dxvk}/bin/setup_dxvk.sh" ]; then
                 WINEPREFIX="$WINE_PREFIX_DIR" PATH="${guestWinePkg}/bin:$PATH" \
                   "${pkgs.dxvk}/bin/setup_dxvk.sh" install --symlink --with-d3d10 -p "$WINE_PREFIX_DIR" >/dev/null 2>&1 || true
@@ -438,7 +436,7 @@ EOF
             wineInstallCli
             wineGuiCli
           ]
-          ++ lib.optionals enableGuestWineDxvk (optPkg pkgs "dxvk" ++ optPkg pkgs "vkd3d")
+          ++ lib.optionals enableGuestWineDxvk [ pkgs.dxvk pkgs.vkd3d ]
         );
 
       systemdServices = {
@@ -525,6 +523,12 @@ EOF
             VM_ID="$(${pkgs.gnused}/bin/sed -n 's/.*kikko\.vm_id=\([A-Za-z0-9._-]*\).*/\1/p' /proc/cmdline 2>/dev/null | ${pkgs.gnused}/bin/sed 's/_/-/g; s/^[.-]*//; s/[.-]*$//' | ${pkgs.coreutils}/bin/cut -c1-63 || true)"
             if [ -n "$VM_ID" ] && [ -w /proc/sys/kernel/hostname ]; then
               printf '%s\n' "$VM_ID" > /proc/sys/kernel/hostname || true
+              # Keep `/etc/hosts` synchronized with the transient hostname when writable so local
+              # tools resolving `$HOSTNAME` without nss_myhostname never stall or fail.
+              VM_ID_RE="$(printf '%s' "$VM_ID" | ${pkgs.gnused}/bin/sed 's/[.[\*^$+?(){}|\\]/\\&/g')"
+              if [ -w /etc/hosts ] && ! ${pkgs.gnugrep}/bin/grep -Eq "[[:space:]]''${VM_ID_RE}([[:space:]]|$)" /etc/hosts 2>/dev/null; then
+                printf '127.0.0.1 %s\n' "$VM_ID" >> /etc/hosts || true
+              fi
             fi
           '';
         };
@@ -562,7 +566,11 @@ EOF
           after = [ "local-fs.target" "network.target" ];
           serviceConfig = {
             Type = "simple";
+            User = "tailscaled";
+            Group = "tailscaled";
             NoNewPrivileges = true;
+            ProtectSystem = "strict";
+            PrivateTmp = true;
             StateDirectory = "tailscale";
             StateDirectoryMode = "0700";
             RuntimeDirectory = "tailscale";

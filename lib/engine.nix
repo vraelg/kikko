@@ -839,8 +839,28 @@ let
           throw "vmLib.defineHost: Unsupported Host attribute(s) [${lib.concatStringsSep ", " unknownKeys}] (allowed: ${lib.concatStringsSep ", " (builtins.attrNames defaultHostDict)}; Guest-only options belong on Guest VMs and root overlays belong in top-level `rootfs`)."
         else
           null;
-      rawGpu = if builtins.isAttrs (spec.gpu or null) then spec.gpu else {};
-      rawPrime = if builtins.isAttrs (rawGpu.prime or null) then rawGpu.prime else {};
+      rawGpu =
+        if !(spec ? gpu) || spec.gpu == null then {}
+        else if builtins.isAttrs spec.gpu then
+          let
+            badGpu = builtins.filter (k: !(defaultHostDict.gpu ? ${k})) (builtins.attrNames spec.gpu);
+          in
+          if badGpu != [] then
+            throw "vmLib.defineHost: Unsupported host.gpu attribute(s) [${lib.concatStringsSep ", " badGpu}] (allowed: ${lib.concatStringsSep ", " (builtins.attrNames defaultHostDict.gpu)})."
+          else spec.gpu
+        else
+          throw "vmLib.defineHost: host.gpu must be an attribute set ({ driver = \"...\"; ... }), got ${builtins.typeOf spec.gpu}.";
+      rawPrime =
+        if !(rawGpu ? prime) || rawGpu.prime == null then {}
+        else if builtins.isAttrs rawGpu.prime then
+          let
+            badPrime = builtins.filter (k: !(defaultHostDict.gpu.prime ? ${k})) (builtins.attrNames rawGpu.prime);
+          in
+          if badPrime != [] then
+            throw "vmLib.defineHost: Unsupported host.gpu.prime attribute(s) [${lib.concatStringsSep ", " badPrime}] (allowed: ${lib.concatStringsSep ", " (builtins.attrNames defaultHostDict.gpu.prime)})."
+          else rawGpu.prime
+        else
+          throw "vmLib.defineHost: host.gpu.prime must be an attribute set ({ enable = ...; }), got ${builtins.typeOf rawGpu.prime}.";
     in
     builtins.seq _checkType (builtins.seq _checkKeys (defaultHostDict // spec // {
       gpu = defaultHostDict.gpu // rawGpu // {
@@ -964,7 +984,13 @@ let
       adminU = cfg.adminUser or "admin";
       devU   = cfg.devUser   or "dev";
       sftpU  = cfg.sftpUser  or "sftp";
+      winVmU = cfg.winVmUser or "kikko-win";
       grubU  = cfg.grubUser  or "grub";
+      reservedWinVmNames = [
+        "root" adminU devU sftpU
+        "proc" "kvm" "wheel" "users" "vmconsole" "fido" "kikko-vm-ws"
+        "seat" "video" "audio" "input" "render" "nobody"
+      ];
 
       rawPam = if builtins.isAttrs (cfg.pam or null) then cfg.pam else {};
       pamCfg = defaultPamDict // rawPam // {
@@ -1000,7 +1026,7 @@ let
       allowedSystemKeys = [
         "hostName" "cpuVendor" "machineId" "grubUser" "grubPasswordHash"
         "adminUser" "adminPasswordHash" "devUser" "devPasswordHash"
-        "sftpUser" "sftpPasswordHash" "rootPasswordHash" "sshAuthorizedKeys"
+        "sftpUser" "sftpPasswordHash" "winVmUser" "rootPasswordHash" "sshAuthorizedKeys"
         "pam" "serialConsole" "i18n" "gitPager" "timeZone" "locale" "consoleKeyMap"
         "xkbLayout" "xkbVariant" "xkbOptions" "inetInterface"
         "enableWifi" "airgap" "allowPrebuiltBinaries"
@@ -1109,6 +1135,8 @@ let
       "system.sftpUser ('${toString sftpU}') must be a valid non-root POSIX username."
     ++ lib.optional (adminU == devU || adminU == sftpU || devU == sftpU)
       "system.{adminUser,devUser,sftpUser} ('${adminU}', '${devU}', '${sftpU}') must be distinct account names."
+    ++ lib.optional (!validPosixUser winVmU || builtins.match "^kikko-vm-[0-9]+$" (if builtins.isString winVmU then winVmU else "") != null || builtins.elem winVmU reservedWinVmNames)
+      "system.winVmUser (${builtins.toJSON winVmU}) must be a valid POSIX username distinct from root, Host accounts, reserved system groups, and kikko-vm-<uid>."
     ++ lib.optional (!validCryptHash (cfg.adminPasswordHash or null))
       "system.adminPasswordHash must be null, \"*\", \"!\", or a salted crypt(3) hash starting with $y$, $6$, $5$, or $2b$ (generate via `mkpasswd -m yescrypt`; plaintext passwords are rejected)."
     ++ lib.optional (!validCryptHash (cfg.devPasswordHash or null))
@@ -3304,61 +3332,6 @@ let
       }
     ) rawNormalized);
 
-  /**
-    Serializes a pure Nix value (`null`, `bool`, `int`, `float`, `string`, `path`,
-    `list`, or `AttrSet`) into formatted Janet Data Notation (JDN) text consumable
-    directly by Janet's built-in C parser (`parser/new`) without JSON PEG parsing.
-
-    # Type
-
-    ```nix
-    toJdn :: Any -> String
-    ```
-
-    # Inputs
-
-    `value`
-    : Pure Nix scalar, list, or attribute set to serialize as inert JDN.
-
-    # Examples
-
-    ```nix
-    toJdn { schemaVersion = 1; hostName = "kikko"; vms = [ "vm1" ]; }
-    ```
-  */
-  toJdn =
-    let
-      isKeywordIdent = s: builtins.match "[A-Za-z0-9_.*+!?/-]+" s != null;
-      renderKey = k: if isKeywordIdent k then ":${k}" else builtins.toJSON k;
-      go = indent: v:
-        let
-          t = builtins.typeOf v;
-          nextIndent = "${indent}  ";
-        in
-        if v == null then
-          "nil"
-        else if t == "bool" || t == "int" || t == "float" then
-          builtins.toJSON v
-        else if t == "string" || t == "path" then
-          builtins.toJSON (toString v)
-        else if t == "list" then
-          if v == [] then
-            "[]"
-          else
-            "[\n${builtins.concatStringsSep "\n" (map (x: "${nextIndent}${go nextIndent x}") v)}\n${indent}]"
-        else if t == "set" then
-          let
-            keys = builtins.attrNames v;
-          in
-          if keys == [] then
-            "{}"
-          else
-            "{\n${builtins.concatStringsSep "\n" (map (k: "${nextIndent}${renderKey k} ${go nextIndent v.${k}}") keys)}\n${indent}}"
-        else
-          throw "Kikko toJdn: unsupported Nix value of type '${t}'";
-    in
-    value: "${go "" value}\n";
-
 in
 {
   inherit
@@ -3427,8 +3400,7 @@ in
     mkVmGroup
     allocateHashOffsets
     normalizeFleet
-    normalizeAppVms
-    toJdn;
+    normalizeAppVms;
 
   /**
     Merges a list of partial VM override or mixin attribute sets into a single plain attribute set (`combineDicts {}`).

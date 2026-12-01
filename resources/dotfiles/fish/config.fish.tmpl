@@ -14,6 +14,12 @@ set -q XDG_CACHE_HOME;  or set -gx XDG_CACHE_HOME  "$HOME/.cache"
 if test -n "$XDG_RUNTIME_DIR"; and test -w "$XDG_RUNTIME_DIR"
     set -gx TMUX_TMPDIR "$XDG_RUNTIME_DIR"
 end
+if status is-interactive; and command -sq tty
+    set -l _tty (command tty 2>/dev/null)
+    if test -n "$_tty"
+        set -gx GPG_TTY "$_tty"
+    end
+end
 
 set -gx BAT_CONFIG_PATH       "$XDG_CONFIG_HOME/bat/config"
 set -gx BAT_THEME             "ansi"

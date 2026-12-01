@@ -7,8 +7,8 @@
 # canonical `storagePlan` IR consumed uniformly across:
 #   - `modules/storage/disko.nix` (`disko-config.nix`)
 #   - `modules/kernel/{kconfig,default}.nix` (whittled Kconfig, GRUB2 & systemd Stage-1)
-#   - `modules/host/default.nix` (Softpanorama mount-policy table & `/etc/kikko/ctl.jdn`)
-#   - `resources/c/kikko-sys-cli-main.c` & `resources/bin/kikko-{ctl,doctor}.janet`
+#   - `modules/host/default.nix` (Softpanorama mount-policy table & `/etc/kikko/ctl.json`)
+#   - `rust/bins/kikko-sys-cli/src/{ctl,doctor,storage_ops}.rs`
 #   - `flake.nix` (`kikko-install` preflight, disk-capacity check & future TUI)
 # =============================================================================
 /**
@@ -873,8 +873,8 @@ let
           "storage.portable must be a boolean."
         ++ lib.optional (portable == true && usesCryptenroll && (cryptenrollMethod == "tpm2" || cryptenrollMethod == "tpm2+pin"))
           "storage.portable = true forbids host-bound TPM2 unlock ('${cryptenrollMethod}'): portable removable media must boot across arbitrary x86_64 hosts (use \"fido2\", \"single-prompt\", or \"two-prompts\")."
-        ++ lib.optional (portable == true && detachedHeader && (!(builtins.isString targetDisk) || !(lib.hasPrefix "/dev/disk/by-" targetDisk)))
-          "storage.portable = true with storage.detachedHeader = true forbids volatile kernel path '${toString targetDisk}': use a stable /dev/disk/by-id/... or /dev/disk/by-partuuid/... path."
+        ++ lib.optional (detachedHeader && (!(builtins.isString targetDisk) || !(lib.hasPrefix "/dev/disk/by-" targetDisk)))
+          "storage.detachedHeader = true forbids volatile kernel path '${toString targetDisk}' (partitionless raw-ciphertext disks have no PARTUUID/UUID): use a stable /dev/disk/by-id/... path."
         ++ lib.optional (portable == true && usesSeparateBootDisk && (!(builtins.isString bootDisk) || !(lib.hasPrefix "/dev/disk/by-" bootDisk)))
           "storage.portable = true with storage.bootDisk forbids volatile kernel path '${toString bootDisk}': use a stable /dev/disk/by-id/... or /dev/disk/by-partuuid/... path."
         ++ lib.optional (detachedHeader && (!hasLuks || isUnified || !usesSeparateBootDisk))
@@ -1071,7 +1071,7 @@ let
           usesSelfBindMounts;
       };
 
-      # Compact inert-data summary embedded directly into `/etc/kikko/ctl.jdn` (`:storage`)
+      # Compact inert-data summary embedded directly into `/etc/kikko/ctl.json` (`"storage"`)
       _rawStorageInput = storage;
       ctlSummary = {
         inherit

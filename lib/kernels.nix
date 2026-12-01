@@ -58,6 +58,7 @@ let
   */
   optionPitches = {
     # Slab & Page Allocator Hardening
+    RUST                            = "Disabled (`option no`) to omit `rustc-unwrapped` and `rust-bindgen-unwrapped` from kernel build closures.";
     SLAB_MERGE_DEFAULT              = "Prevents cross-cache slab aliasing so heap overflows in one kernel object type cannot corrupt adjacent caches.";
     SLAB_FREELIST_RANDOM            = "Randomizes initial SLUB freelist order per page to defeat deterministic heap-feng-shui grooming.";
     SLAB_FREELIST_HARDENED          = "XOR-obfuscates SLUB freelist pointers with a per-cache secret to catch use-after-free and double-free corruption.";
@@ -77,21 +78,27 @@ let
     RANDOMIZE_KSTACK_OFFSET_DEFAULT = "Enables per-syscall kernel stack offset randomization unconditionally at boot.";
     STRICT_KERNEL_RWX               = "Enforces W^X page permissions across core kernel text and read-only data sections.";
     STRICT_MODULE_RWX               = "Enforces W^X page permissions on every loaded kernel module (.ko).";
-    PAGE_TABLE_ISOLATION            = "Isolates user/kernel page tables (KPTI) to mitigate Meltdown-class rogue data cache loads.";
+    PAGE_TABLE_ISOLATION            = "Isolates user/kernel page tables (KPTI) to mitigate Meltdown-class rogue data cache loads (pre-6.9 symbol name).";
+    MITIGATION_PAGE_TABLE_ISOLATION = "Isolates user/kernel page tables (KPTI) to mitigate Meltdown-class rogue data cache loads (Linux 6.9+ symbol name).";
     RANDOMIZE_BASE                  = "Randomizes kernel image physical/virtual base address (KASLR) on every boot.";
     RANDOMIZE_MEMORY                = "Randomizes kernel direct-map, vmalloc, and vmemmap virtual base addresses.";
     LIST_HARDENED                   = "Validates linked-list prev/next pointers during insertion/deletion to catch heap corruption.";
     BUG_ON_DATA_CORRUPTION          = "Immediately traps corrupted kernel data structures rather than continuing in an exploited state.";
 
     # Confidentiality Lockdown & Syscall Surface
-    MODULE_SIG                      = "Disabled intentionally so NixOS out-of-tree modules (bcachefs/zfs/nvidia from immutable /nix/store) load cleanly under lockdown=confidentiality.";
-    MODULE_SIG_FORCE                = "Disabled alongside MODULE_SIG so ephemeral build keys never reject immutable /nix/store out-of-tree .ko modules.";
+    MODULE_SIG                      = "Selected unconditionally by SECURITY_LOCKDOWN_LSM in Linux 6.18+; in-tree .ko modules are auto-signed (MODULE_SIG_ALL=y), while MODULE_SIG_FORCE=n allows out-of-tree Host modules before kikko-kernel-lockdown.service latches lockdown.";
+    MODULE_SIG_FORCE                = "Disabled so out-of-tree NixOS .ko modules (bcachefs/zfs/nvidia from immutable /nix/store) load cleanly before kikko-kernel-lockdown.service latches lockdown.";
     SECURITY_YAMA                   = "Enables Yama LSM ptrace_scope restrictions blocking sibling-process memory inspection.";
     SECURITY_LOCKDOWN_LSM           = "Compiles in the Linux Lockdown LSM protecting kernel memory and runtime image integrity from root.";
     SECURITY_LOCKDOWN_LSM_EARLY     = "Activates Lockdown LSM early in boot before userspace starts.";
-    LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY = "Forces strict confidentiality lockdown preventing root from reading kernel memory, kcore, or raw MSRs.";
+    LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY = "Forces strict confidentiality lockdown from early boot on kernels without out-of-tree modules (Guests & in-tree ext4/xfs Hosts).";
+    LOCK_DOWN_KERNEL_FORCE_NONE     = "Defers lockdown latch to kikko-kernel-lockdown.service on Hosts with out-of-tree kmods (bcachefs/zfs/nvidia) so Stage-1 initrd can load them.";
     KEXEC                           = "Removed to block hot-replacing the running signed/verified kernel image in memory.";
     KEXEC_FILE                      = "Removed alongside KEXEC to close the file-descriptor kernel replacement vector.";
+    KEXEC_HANDOVER                  = "Removed so Linux 6.18 KHO never re-selects KEXEC_FILE or DEBUG_FS.";
+    CRASH_DUMP                      = "Removed so crash-dump machinery never re-selects KEXEC_FILE.";
+    AFS_FS                          = "Removed so Andrew File System never re-selects AF_RXRPC.";
+    X86_PLATFORM_DEVICES            = "Stripped from VirtIO-only Guest VMs (removes physical laptop WMI/backlight/LED platform drivers).";
     HIBERNATION                     = "Removed so encrypted RAM contents and LUKS keys are never written out to unverified swap images.";
     DEVMEM                          = "Removes /dev/mem physical memory interface.";
     DEVKMEM                         = "Removes /dev/kmem virtual kernel memory interface.";
@@ -206,11 +213,14 @@ let
           toString unwrapped;
       isOpt = builtins.isAttrs unwrapped && (unwrapped.optional or false);
     in
-    if isOpt then "opt-${tristate}" else tristate;
+    if tristate == null then null
+    else if isOpt then "opt-${tristate}"
+    else tristate;
 
   /**
     Serialize a structured `lib.kernel` Kconfig attribute set into a flat
-    JSON-safe `{ <SYMBOL> = "y" | "m" | "n" | "opt-y"; }` attribute set.
+    JSON-safe `{ <SYMBOL> = "y" | "m" | "n" | "opt-y"; }` attribute set
+    (filtering out internal `lib.kernel.unset` entries).
 
     # Type
 
@@ -219,7 +229,7 @@ let
     ```
   */
   serializeKconfig = cfg:
-    lib.mapAttrs (_: serializeKconfigValue) cfg;
+    lib.filterAttrs (_: v: v != null) (lib.mapAttrs (_: serializeKconfigValue) cfg);
 
   /**
     Compute a deterministic, sorted algorithmic diff between two structured or
@@ -313,7 +323,7 @@ let
           _: v:
             if builtins.isAttrs v && (v._type or null) == "override" then v else lib.mkForce v
         ) structuredExtraConfig;
-        ignoreConfigErrors = true;
+        ignoreConfigErrors = false;
       };
     in
     pkgs.linuxPackagesFor whittledKernel;
@@ -332,8 +342,8 @@ let
     strict-hardened = {
       id             = "strict-hardened";
       hostKernelValue = "hardened-lts";
-      title          = "Strict Hardened (PlagueOS + KSPP + linux-hardened LTS — Kikko Default)";
-      summary        = "Maximum compile-time attack-surface reduction: slab/page/stack/KASLR hardening, early confidentiality lockdown, zero debugfs/ftrace/kprobes/kexec/hibernation, zero legacy protocols/FS/DMA/webcams.";
+      title          = "Strict Hardened (PlagueOS + KSPP Whittled Linux 6.18 LTS — Kikko Default)";
+      summary        = "Maximum compile-time attack-surface reduction on Nixpkgs' Linux 6.18 LTS kernel (or linux-hardened if available): slab/page/stack/KASLR hardening, Confidentiality Lockdown, zero debugfs/ftrace/kprobes/kexec/hibernation, zero legacy protocols/FS/DMA/webcams.";
       cacheNote      = "Custom compiled once and published to a local/LAN/cloud Nix binary cache via `kikko-kernel build` or `kikko-kernel publish-matrix`.";
       kconfig        = serializeKconfig kconfig.hostHardenedKconfig;
     };

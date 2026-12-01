@@ -45,20 +45,26 @@
 { lib }:
 
 let
-  inherit (lib.kernel) yes no module option;
+  inherit (lib.kernel) yes no module option unset;
+
+  # Unset Nixpkgs `common-config.nix` child symbols whose parent subsystem Kikko
+  # intentionally strips so `generate-config.pl` succeeds cleanly with
+  # `ignoreConfigErrors = false`.
+  unsetAll = names: lib.genAttrs names (_: lib.mkForce unset);
 
   #############################################################################
-  # 1. SHARED PLAGUEOS + KSPP + LINUX-HARDENED BASELINE KCONFIG
+  # 1. SHARED PLAGUEOS + KSPP BASELINE KCONFIG
   #############################################################################
   /**
-    Shared PlagueOS, KSPP, and `linux-hardened` baseline structured Kconfig
-    enforcing slab/page allocator hardening, stack/KASLR protections,
-    confidentiality lockdown (`MODULE_SIG = no` for NixOS out-of-tree modules),
-    and compile-time removal of `debugfs`, `kprobes`, `ftrace`, `kexec`,
-    legacy network protocols, obsolete filesystems, and high-risk DMA buses
-    (`IPV6 = yes` is retained so `CONFIG_NF_TABLES_INET` / `table inet filter`
-    remains functional while `disableIpv6 = true` disables IPv6 at runtime via
-    `ipv6.disable=1` and sysctls).
+    Shared PlagueOS and KSPP baseline structured Kconfig enforcing slab/page
+    allocator hardening, stack/KASLR protections, Lockdown LSM (`MODULE_SIG = yes`
+    selected by `SECURITY_LOCKDOWN_LSM` with `MODULE_SIG_FORCE = no` so out-of-tree
+    Host modules load before `kikko-kernel-lockdown.service` latches lockdown),
+    `RUST = option no` (omits `rustc`/`bindgen` from kernel builds), and
+    compile-time removal of `debugfs`, `kprobes`, `ftrace`, `kexec`, legacy
+    network protocols, obsolete filesystems, and high-risk DMA buses (`IPV6 = yes`
+    is retained so `CONFIG_NF_TABLES_INET` / `table inet filter` remains functional
+    while `disableIpv6 = true` disables IPv6 at runtime via `ipv6.disable=1`).
 
     # Type
 
@@ -67,6 +73,12 @@ let
     ```
   */
   commonHardenedKconfig = {
+    # --- Omit Rust-in-kernel toolchain (`rustc-unwrapped` / `rust-bindgen-unwrapped`) ---
+    # `generic.nix` checks `settings.RUST.tristate == "y"`, so `option no` drops Rust
+    # from kernel `nativeBuildInputs` without triggering `unused option: RUST` under
+    # `ignoreConfigErrors = false` when `RUST_IS_AVAILABLE=n`.
+    RUST                           = lib.mkForce (option no);
+
     # --- Slab & Page Allocator Hardening ---
     SLAB_MERGE_DEFAULT             = lib.mkForce no;
     SLAB_FREELIST_RANDOM           = yes;
@@ -87,23 +99,21 @@ let
     RANDOMIZE_KSTACK_OFFSET_DEFAULT = yes;
     STRICT_KERNEL_RWX              = yes;
     STRICT_MODULE_RWX              = yes;
-    PAGE_TABLE_ISOLATION           = yes;
+    MITIGATION_PAGE_TABLE_ISOLATION = option yes;
+    PAGE_TABLE_ISOLATION           = option yes;
     RANDOMIZE_BASE                 = yes;
     RANDOMIZE_MEMORY               = yes;
     LIST_HARDENED                  = yes;
     BUG_ON_DATA_CORRUPTION         = yes;
 
-    # --- Confidentiality Lockdown & Syscall / Memory Attack-Surface Reduction ---
-    # Note on `MODULE_SIG` under `lockdown=confidentiality` on NixOS:
-    # `linux-hardened` defaults to `CONFIG_MODULE_SIG_FORCE=y` with an ephemeral build-time
-    # signing key (`certs/signing_key.pem`) that is discarded after the kernel build finishes.
-    # Because NixOS compiles `boot.extraModulePackages` in separate derivations after the kernel
-    # build, those `.ko` files do not have access to the throwaway key and would fail to load at
-    # boot (`-EKEYREJECTED: Lockdown: unsigned module loading is restricted`) if `MODULE_SIG` is enabled.
-    # On NixOS, `/lib/modules` resides in the immutable `/nix/store` (and Stage-1 initrd on LUKS `/boot`),
-    # so we disable `MODULE_SIG` / `MODULE_SIG_FORCE` and compile critical rootfs drivers (`BCACHEFS_FS`)
-    # directly into the Host kernel (`= yes`).
-    MODULE_SIG                     = lib.mkForce no;
+    # --- Lockdown LSM & Syscall / Memory Attack-Surface Reduction ---
+    # Note: In Linux 6.18+, `SECURITY_LOCKDOWN_LSM` unconditionally selects
+    # `MODULE_SIG if MODULES` (`security/lockdown/Kconfig:4`). Keep `MODULE_SIG = yes`
+    # and `MODULE_SIG_FORCE = no`; in-tree `.ko` modules are signed automatically
+    # (`MODULE_SIG_ALL = y`), while Hosts with out-of-tree kmods (`bcachefs.ko`,
+    # `zfs.ko`, `nvidia.ko`) use `LOCK_DOWN_KERNEL_FORCE_NONE = yes` and latch
+    # confidentiality/integrity post-udev via `kikko-kernel-lockdown.service`.
+    MODULE_SIG                     = yes;
     MODULE_SIG_FORCE               = lib.mkForce no;
     SECURITY                       = yes;
     SECURITY_YAMA                  = yes;
@@ -112,9 +122,12 @@ let
     LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY = yes;
     KEXEC                          = lib.mkForce no;
     KEXEC_FILE                     = lib.mkForce no;
+    KEXEC_HANDOVER                 = lib.mkForce (option no);
+    CRASH_DUMP                     = lib.mkForce (option no);
+    PROC_VMCORE                    = lib.mkForce (option no);
     HIBERNATION                    = lib.mkForce no;
     DEVMEM                         = lib.mkForce no;
-    DEVKMEM                        = lib.mkForce no;
+    DEVKMEM                        = lib.mkForce (option no);
     PROC_KCORE                     = lib.mkForce no;
     COMPAT_VDSO                    = lib.mkForce no;
     LEGACY_VSYSCALL_NONE           = yes;
@@ -122,20 +135,32 @@ let
     USERFAULTFD                    = lib.mkForce no;
     LEGACY_PTYS                    = lib.mkForce no;
     MAGIC_SYSRQ                    = lib.mkForce no;
-    ACPI_CUSTOM_METHOD             = lib.mkForce no;
+    ACPI_CUSTOM_METHOD             = lib.mkForce (option no);
     ACPI_TABLE_UPGRADE             = lib.mkForce no;
 
     # --- PlagueOS Debug / Tracing / Profiling Removal ---
     DEBUG_FS                       = lib.mkForce no;
+    PM_DEBUG                       = lib.mkForce no;
+    PM_ADVANCED_DEBUG              = lib.mkForce (option no);
+    DYNAMIC_DEBUG                  = lib.mkForce no;
+    DAMON                          = lib.mkForce no;
+    MEM_ALLOC_PROFILING            = lib.mkForce no;
+    CFG80211_DEBUGFS               = lib.mkForce (option no);
+    MAC80211_DEBUGFS               = lib.mkForce (option no);
+    EDAC                           = lib.mkForce no;
+    PUNIT_ATOM_DEBUG               = lib.mkForce (option no);
+    GPIO_VIRTUSER                  = lib.mkForce (option no);
+    DRM_I915_GVT                   = lib.mkForce (option no);
+    SUNRPC_DEBUG                   = lib.mkForce (option no);
     KPROBES                        = lib.mkForce no;
-    UPROBES                        = lib.mkForce no;
+    UPROBES                        = lib.mkForce (option no);
     FTRACE                         = lib.mkForce no;
-    FUNCTION_TRACER                = lib.mkForce no;
-    STACK_TRACER                   = lib.mkForce no;
+    FUNCTION_TRACER                = lib.mkForce (option no);
+    STACK_TRACER                   = lib.mkForce (option no);
     KALLSYMS_ALL                   = lib.mkForce no;
     PROFILING                      = lib.mkForce no;
     KGDB                           = lib.mkForce no;
-    LKDTM                          = lib.mkForce no;
+    LKDTM                          = lib.mkForce (option no);
 
     # --- Modern Queue Discipline, BBR & Optional 8250 Serial Console (`ttyS0`) ---
     SERIAL_8250                    = yes;
@@ -150,19 +175,20 @@ let
     # stays functional and users can toggle `system.disableIpv6` purely at runtime
     # via `ipv6.disable=1` + sysctls without recompiling the kernel.
     IPV6                           = yes;
-    IP_DCCP                        = lib.mkForce no;
+    IP_DCCP                        = lib.mkForce (option no);
     IP_SCTP                        = lib.mkForce no;
     RDS                            = lib.mkForce no;
     TIPC                           = lib.mkForce no;
     N_HDLC                         = lib.mkForce no;
-    AX25                           = lib.mkForce no;
-    NETROM                         = lib.mkForce no;
-    ROSE                           = lib.mkForce no;
+    AFS_FS                         = lib.mkForce no;
+    AX25                           = lib.mkForce (option no);
+    NETROM                         = lib.mkForce (option no);
+    ROSE                           = lib.mkForce (option no);
     X25                            = lib.mkForce no;
     LAPB                           = lib.mkForce no;
-    DECNET                         = lib.mkForce no;
-    ECONET                         = lib.mkForce no;
-    AF_802154                      = lib.mkForce no;
+    DECNET                         = lib.mkForce (option no);
+    ECONET                         = lib.mkForce (option no);
+    AF_802154                      = lib.mkForce (option no);
     ATM                            = lib.mkForce no;
     CAN                            = lib.mkForce no;
     BT                             = lib.mkForce no;
@@ -178,7 +204,7 @@ let
 
     # --- Compile-Time Removal of Obsolete / Unused Filesystems ---
     CRAMFS                         = lib.mkForce no;
-    FREEVXFS_FS                    = lib.mkForce no;
+    FREEVXFS_FS                    = lib.mkForce (option no);
     JFFS2_FS                       = lib.mkForce no;
     HFS_FS                         = lib.mkForce no;
     HFSPLUS_FS                     = lib.mkForce no;
@@ -189,7 +215,7 @@ let
     NFSD                           = lib.mkForce no;
     GFS2_FS                        = lib.mkForce no;
     OCFS2_FS                       = lib.mkForce no;
-    REISERFS_FS                    = lib.mkForce no;
+    REISERFS_FS                    = lib.mkForce (option no);
     JFS_FS                         = lib.mkForce no;
     NILFS2_FS                      = lib.mkForce no;
     F2FS_FS                        = lib.mkForce no;
@@ -199,7 +225,7 @@ let
     QNX4FS_FS                      = lib.mkForce no;
     QNX6FS_FS                      = lib.mkForce no;
     ROMFS_FS                       = lib.mkForce no;
-    SYSV_FS                        = lib.mkForce no;
+    SYSV_FS                        = lib.mkForce (option no);
     UFS_FS                         = lib.mkForce no;
     AFFS_FS                        = lib.mkForce no;
     BEFS_FS                        = lib.mkForce no;
@@ -209,17 +235,38 @@ let
 
     # --- Compile-Time Removal of High-Risk DMA & Legacy Hardware Buses ---
     FIREWIRE                       = lib.mkForce no;
-    THUNDERBOLT                    = lib.mkForce no;
+    THUNDERBOLT                    = lib.mkForce (option no);
     USB4                           = lib.mkForce no;
-    PCMCIA                         = lib.mkForce no;
+    PCMCIA                         = lib.mkForce (option no);
     PCCARD                         = lib.mkForce no;
     PARPORT                        = lib.mkForce no;
-    GAMEPORT                       = lib.mkForce no;
     FPGA                           = lib.mkForce no;
     MOST                           = lib.mkForce no;
     GREYBUS                        = lib.mkForce no;
     STAGING                        = lib.mkForce no;
-  };
+  }
+  // unsetAll [
+    # Rust-in-kernel children (`RUST = option no`)
+    "DRM_PANIC_SCREEN_QR_CODE" "DRM_NOVA" "NOVA_CORE"
+    # `DEVMEM = no` children
+    "STRICT_DEVMEM" "IO_STRICT_DEVMEM"
+    # `DEBUG_FS = no` / `FTRACE = no` / `KPROBES = no` / `DAMON = no` / `MEM_ALLOC_PROFILING = no` children
+    "BPF_EVENTS" "FTRACE_SYSCALLS" "FUNCTION_GRAPH_RETVAL" "FUNCTION_PROFILER"
+    "SCHED_TRACER" "HID_BPF" "NET_DROP_MONITOR" "RING_BUFFER_BENCHMARK"
+    "DAMON_LRU_SORT" "DAMON_PADDR" "DAMON_RECLAIM" "DAMON_STAT" "DAMON_SYSFS" "DAMON_VADDR"
+    "DRM_I915_GVT_KVMGT" "MEM_ALLOC_PROFILING_ENABLED_BY_DEFAULT"
+    "PRINTK_INDEX" "RAS_CEC" "PM_TRACE_RTC" "DRM_AMD_SECURE_DISPLAY"
+    # Stripped network/FS/bus children from Nixpkgs `common-config.nix`
+    "CEPH_FSCACHE" "CEPH_FS_POSIX_ACL"
+    "CIFS_DFS_UPCALL" "CIFS_FSCACHE" "CIFS_UPCALL" "CIFS_XATTR"
+    "F2FS_FS_COMPRESSION" "FSCACHE_STATS"
+    "INFINIBAND_IPOIB" "INFINIBAND_IPOIB_CM"
+    "NFSD_V3_ACL" "NFSD_V4" "NFSD_V4_SECURITY_LABEL"
+    "NFS_FSCACHE" "NFS_LOCALIO" "NFS_SWAP" "NFS_V3_ACL" "NFS_V4_1" "NFS_V4_2" "NFS_V4_SECURITY_LABEL"
+    "SCSI_LOWLEVEL_PCMCIA" "STAGING_MEDIA"
+    # Optional x86 CPU feature gated on binutils/gcc support in cross-builds
+    "X86_USER_SHADOW_STACK"
+  ];
 
   #############################################################################
   # 2. WHITTLED HOST HYPERVISOR KCONFIG (`mkHostHardenedKconfig` & `hostHardenedKconfig`)
@@ -254,11 +301,22 @@ let
       disableBluetooth   = storagePlan.disableBluetooth or true;
       disableThunderbolt = storagePlan.disableThunderbolt or true;
       enableWifi         = storagePlan.enableWifi or true;
+      hasOutOfTreeKmods  = (storagePlan.hasOutOfTreeKmods or false) || fs == "bcachefs" || fs == "zfs";
       needsExt4          = fs == "ext4" || (!isUnified && !isLimine);
       needsDm         = hasLuks || hasGrubLuks || lvmEnable;
       needsDmCrypt    = hasLuks || hasGrubLuks;
     in
     commonHardenedKconfig
+    // lib.optionalAttrs hasOutOfTreeKmods {
+      # Out-of-tree Host modules (`bcachefs.ko` on 6.18+, `zfs.ko`, `nvidia.ko`) are
+      # built in separate Nix derivations without the kernel's ephemeral signing key.
+      # Because `SECURITY_LOCKDOWN_LSM` selects `MODULE_SIG` in Linux 6.18+, forcing
+      # early lockdown rejects unsigned `.ko` loads in Stage-1 initrd (`-EPERM`).
+      # Defer lockdown activation to `kikko-kernel-lockdown.service` right after
+      # `systemd-modules-load.service` + `systemd-udev-settle.service` finish.
+      LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY = lib.mkForce no;
+      LOCK_DOWN_KERNEL_FORCE_NONE            = yes;
+    }
     // {
       # KVM Hypervisor, AF_VSOCK & IOMMU DMA Isolation
       VIRTUALIZATION                 = yes;
@@ -282,21 +340,32 @@ let
       NLS_UTF8                       = yes;
       NVME_CORE                      = yes;
       BLK_DEV_NVME                   = yes;
+      NVME_AUTH                      = yes;
       ZRAM                           = module;
 
       # Host nftables Firewall (`table inet` + NAT/masquerade for WireGuard), optional BT/TB4 & FIDO2 CTAPHID (`/dev/hidraw*`)
       IPV6                           = yes;
       BT                             = if disableBluetooth then lib.mkForce no else module;
-      THUNDERBOLT                    = if disableThunderbolt then lib.mkForce no else module;
+      THUNDERBOLT                    = if disableThunderbolt then lib.mkForce (option no) else option module;
       USB4                           = if disableThunderbolt then lib.mkForce no else module;
     }
-    // lib.optionalAttrs (!enableWifi) {
-      # Strip wireless radio stack completely on wired-only / air-gapped Hosts
-      WLAN                           = lib.mkForce no;
-      WIRELESS                       = lib.mkForce no;
-      CFG80211                       = lib.mkForce no;
-      MAC80211                       = lib.mkForce no;
-    }
+    // lib.optionalAttrs disableBluetooth (unsetAll [
+      "BT_HCIBTUSB_AUTOSUSPEND" "BT_HCIBTUSB_MTK"
+      "BT_HCIUART" "BT_HCIUART_QCA" "BT_HCIUART_SERDEV" "BT_QCA"
+      "NVIDIA_SHIELD_FF"
+    ])
+    // lib.optionalAttrs (!enableWifi) (
+      {
+        # Strip wireless radio stack completely on wired-only / air-gapped Hosts
+        WLAN                         = lib.mkForce no;
+        WIRELESS                     = lib.mkForce no;
+        CFG80211                     = lib.mkForce (option no);
+        MAC80211                     = lib.mkForce (option no);
+      }
+      // unsetAll [
+        "RT2800USB_RT53XX" "RT2800USB_RT55XX" "RTW88" "RTW88_8822BE" "RTW88_8822CE"
+      ]
+    )
     // {
       NETFILTER                      = yes;
       NF_CONNTRACK                   = yes;
@@ -322,16 +391,23 @@ let
 
       # Strip Guest Paravirtualization, Intel MEI & Webcam/Capture Subsystems on the Host
       INTEL_MEI                      = lib.mkForce no;
-      INTEL_MEI_ME                   = lib.mkForce no;
+      INTEL_MEI_ME                   = lib.mkForce (option no);
       XEN                            = lib.mkForce no;
       HYPERV                         = lib.mkForce no;
       VMWARE_BALLOON                 = lib.mkForce no;
       VBOXGUEST                      = lib.mkForce no;
       MEDIA_SUPPORT                  = lib.mkForce no;
-      USB_VIDEO_CLASS                = lib.mkForce no;
+      USB_VIDEO_CLASS                = lib.mkForce (option no);
       SLIP                           = lib.mkForce no;
       PPP                            = lib.mkForce no;
     }
+    // unsetAll [
+      # Host-stripped `HYPERV`, `MEDIA_SUPPORT`, `PPP`, `SLIP`, and Nouveau SVM children
+      "DRM_HYPERV" "FB_HYPERV" "DRM_NOUVEAU_SVM"
+      "MEDIA_ANALOG_TV_SUPPORT" "MEDIA_ATTACH" "MEDIA_CAMERA_SUPPORT" "MEDIA_CONTROLLER"
+      "MEDIA_DIGITAL_TV_SUPPORT" "MEDIA_PCI_SUPPORT" "MEDIA_USB_SUPPORT"
+      "PPP_FILTER" "PPP_MULTILINK" "SLIP_COMPRESSED" "SLIP_SMART"
+    ]
     // lib.optionalAttrs (!disableBluetooth) {
       BT_BREDR                       = yes;
       BT_LE                          = yes;
@@ -380,10 +456,12 @@ let
       XFS_POSIX_ACL                  = yes;
     }
     // lib.optionalAttrs needsDm {
-      BLK_DEV_DM                     = yes;
+      # `BLK_DEV_DM` depends on `DAX || DAX=n` (where `AUTO_MODULES=1` selects `DAX=m`),
+      # so device-mapper + `dm-crypt` build cleanly as modules loaded by Stage-1 initrd.
+      BLK_DEV_DM                     = module;
     }
     // lib.optionalAttrs needsDmCrypt {
-      DM_CRYPT                       = yes;
+      DM_CRYPT                       = module;
     }
     // lib.optionalAttrs (lvmEnable && lvmThin) {
       DM_SNAPSHOT                    = module;
@@ -409,7 +487,7 @@ let
 
   /**
     Constructs Kikko's `"balanced"` Host Kconfig tier atop `mkHostHardenedKconfig`:
-    preserves all KSPP slab/page/stack/KASLR protections, confidentiality lockdown,
+    preserves all KSPP slab/page/stack/KASLR protections, Lockdown LSM,
     and compile-time legacy protocol/filesystem/DMA stripping while retaining
     `DEBUG_FS`, `FTRACE`, `KPROBES`, `UPROBES`, `PROFILING`, `MAGIC_SYSRQ`, and
     USB webcam (`MEDIA_SUPPORT` / `USB_VIDEO_CLASS`) support for observability
@@ -427,22 +505,30 @@ let
     : Compiled storage plan from `lib/storage.nix` (empty `{}` selects Kikko's default `bcachefs` + LUKS2 profile).
   */
   mkHostBalancedKconfig = storagePlan:
+    let
+      fs = storagePlan.filesystem or "bcachefs";
+      hasOutOfTreeKmods = (storagePlan.hasOutOfTreeKmods or false) || fs == "bcachefs" || fs == "zfs";
+    in
     (mkHostHardenedKconfig storagePlan)
     // {
       # Use integrity lockdown (not confidentiality) so debugfs, ftrace, kprobes,
-      # uprobes, perf, and /proc/kallsyms actually work at runtime on the balanced tier.
+      # uprobes, perf, and /proc/kallsyms actually work at runtime on the balanced tier;
+      # defer to `kikko-kernel-lockdown.service` when out-of-tree kmods are present.
       LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY = lib.mkForce no;
-      LOCK_DOWN_KERNEL_FORCE_INTEGRITY       = yes;
+      LOCK_DOWN_KERNEL_FORCE_INTEGRITY       = if hasOutOfTreeKmods then lib.mkForce no else yes;
+      LOCK_DOWN_KERNEL_FORCE_NONE            = if hasOutOfTreeKmods then yes else lib.mkForce no;
       DEBUG_FS        = yes;
       FTRACE          = yes;
       FUNCTION_TRACER = yes;
       KPROBES         = yes;
       UPROBES         = yes;
       PROFILING       = yes;
-      KALLSYMS_ALL    = yes;
-      MAGIC_SYSRQ     = yes;
-      MEDIA_SUPPORT   = module;
-      USB_VIDEO_CLASS = module;
+      KALLSYMS_ALL         = yes;
+      MAGIC_SYSRQ          = yes;
+      MEDIA_SUPPORT        = module;
+      MEDIA_CAMERA_SUPPORT = yes;
+      MEDIA_USB_SUPPORT    = yes;
+      USB_VIDEO_CLASS      = module;
     };
 
   /**
@@ -535,37 +621,88 @@ let
 
       # --- Strip All Physical Hardware Subsystems from Guest VMs ---
       SUSPEND                        = lib.mkForce no;
-      PM_SLEEP                       = lib.mkForce no;
+      PM_SLEEP                       = lib.mkForce (option no);
+      SCHED_MC_PRIO                  = lib.mkForce no;
       CPU_FREQ                       = lib.mkForce no;
+      X86_PLATFORM_DEVICES           = lib.mkForce no;
       SOUND                          = lib.mkForce no;
-      SND                            = lib.mkForce no;
+      SND                            = lib.mkForce (option no);
       DRM                            = if enableGpu then module else lib.mkForce no;
       FB                             = lib.mkForce no;
-      BACKLIGHT_CLASS_DEVICE         = lib.mkForce no;
+      BACKLIGHT_CLASS_DEVICE         = if enableGpu then lib.mkForce unset else lib.mkForce (option no);
       USB_SUPPORT                    = lib.mkForce no;
-      USB                            = lib.mkForce no;
+      USB                            = lib.mkForce (option no);
       MMC                            = lib.mkForce no;
       MEMSTICK                       = lib.mkForce no;
-      NEW_LEDS                       = lib.mkForce no;
+      NEW_LEDS                       = lib.mkForce (option no);
+      GAMEPORT                       = lib.mkForce no;
       INPUT_JOYSTICK                 = lib.mkForce no;
       INPUT_TABLET                   = lib.mkForce no;
       INPUT_TOUCHSCREEN              = lib.mkForce no;
       WLAN                           = lib.mkForce no;
       WIRELESS                       = lib.mkForce no;
-      CFG80211                       = lib.mkForce no;
-      MAC80211                       = lib.mkForce no;
+      CFG80211                       = lib.mkForce (option no);
+      MAC80211                       = lib.mkForce (option no);
       ETHERNET                       = lib.mkForce no;
       ATA                            = lib.mkForce no;
-      SATA_AHCI                      = lib.mkForce no;
+      SATA_AHCI                      = lib.mkForce (option no);
       SCSI_LOWLEVEL                  = lib.mkForce no;
       BLK_DEV_NVME                   = lib.mkForce no;
       MD                             = lib.mkForce no;
-      BLK_DEV_DM                     = lib.mkForce no;
+      BLK_DEV_DM                     = lib.mkForce (option no);
       MEDIA_SUPPORT                  = lib.mkForce no;
       XEN                            = lib.mkForce no;
       HYPERV                         = lib.mkForce no;
-      VBOXGUEST                      = lib.mkForce no;
+      VBOXGUEST                      = lib.mkForce (option no);
     }
+    // unsetAll [
+      # Nixpkgs `common-config.nix` children of Guest-stripped physical hardware subsystems
+      "8139TOO_8129" "8139TOO_PIO"
+      "AIC79XX_DEBUG_ENABLE" "AIC7XXX_DEBUG_ENABLE" "AIC94XX_DEBUG" "MEGARAID_NEWGEN"
+      "ATA_BMDMA" "ATA_SFF" "SATA_MOBILE_LPM_POLICY" "SCSI_SAS_ATA"
+      "BT_HCIBTUSB_AUTOSUSPEND" "BT_HCIBTUSB_MTK"
+      "BT_HCIUART" "BT_HCIUART_QCA" "BT_HCIUART_SERDEV" "BT_QCA"
+      "CPU_FREQ_DEFAULT_GOV_SCHEDUTIL" "CPU_FREQ_GOV_SCHEDUTIL" "CPU_FREQ_STAT"
+      "UCLAMP_TASK" "UCLAMP_TASK_GROUP"
+      "AMD_HFI" "AMD_WBRF" "INTEL_TURBO_MAX_3" "BXT_WC_PMIC_OPREGION" "TPS68470_PMIC_OPREGION"
+      "X86_AMD_PSTATE" "X86_INTEL_PSTATE"
+      "X86_PLATFORM_DRIVERS_DELL" "X86_PLATFORM_DRIVERS_HP" "CHROMEOS_LAPTOP" "CHROMEOS_PSTORE" "CHROMEOS_TBMC" "CHROME_PLATFORMS"
+      "CROS_EC" "CROS_EC_I2C" "CROS_EC_ISHTP" "CROS_EC_LPC" "CROS_EC_SPI" "CROS_KBD_LED_BACKLIGHT"
+      "FB_3DFX_ACCEL" "FB_ATY_CT" "FB_ATY_GX" "FB_EFI" "FB_HYPERV" "FB_NVIDIA_I2C"
+      "FB_RIVA_I2C" "FB_SAVAGE_ACCEL" "FB_SAVAGE_I2C" "FB_SIS_300" "FB_SIS_315" "FB_VESA"
+      "FRAMEBUFFER_CONSOLE" "FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER"
+      "FRAMEBUFFER_CONSOLE_DETECT_PRIMARY" "FRAMEBUFFER_CONSOLE_ROTATION"
+      "FONT_8x16" "FONT_8x8" "FONTS" "FONT_TER16x32" "LOGO" "SYSFB_SIMPLEFB"
+      "DRAGONRISE_FF" "GREENASIA_FF" "HID_ACRUX_FF" "HOLTEK_FF" "JOYSTICK_PSXPAD_SPI_FF"
+      "LOGIG940_FF" "LOGIRUMBLEPAD2_FF" "LOGITECH_FF" "LOGIWHEELS_FF"
+      "NINTENDO_FF" "NVIDIA_SHIELD_FF" "PLAYSTATION_FF" "SMARTJOYPLUS_FF"
+      "SONY_FF" "THRUSTMASTER_FF" "ZEROPLUS_FF"
+      "MEDIA_ANALOG_TV_SUPPORT" "MEDIA_ATTACH" "MEDIA_CAMERA_SUPPORT" "MEDIA_CEC_RC"
+      "MEDIA_CONTROLLER" "MEDIA_DIGITAL_TV_SUPPORT" "MEDIA_PCI_SUPPORT" "MEDIA_USB_SUPPORT"
+      "MMC_BLOCK_MINORS" "NVME_AUTH" "NVME_HOST_AUTH" "NVME_HWMON" "NVME_MULTIPATH"
+      "NVME_TARGET" "NVME_TARGET_AUTH" "NVME_TARGET_PASSTHRU" "NVME_TARGET_TCP_TLS" "NVME_TCP_TLS"
+      "PM_TRACE_RTC" "PM_WAKELOCKS"
+      "RT2800USB_RT53XX" "RT2800USB_RT55XX" "RTW88" "RTW88_8822BE" "RTW88_8822CE"
+      "SND_AC97_POWER_SAVE" "SND_AC97_POWER_SAVE_DEFAULT" "SND_DYNAMIC_MINORS"
+      "SND_HDA_CODEC_CS8409" "SND_HDA_INPUT_BEEP" "SND_HDA_PATCH_LOADER"
+      "SND_HDA_POWER_SAVE_DEFAULT" "SND_HDA_RECONFIG" "SND_OSSEMUL"
+      "SND_SOC_INTEL_SOUNDWIRE_SOF_MACH" "SND_SOC_INTEL_USER_FRIENDLY_LONG_NAMES"
+      "SND_SOC_SOF_ACPI" "SND_SOC_SOF_APOLLOLAKE" "SND_SOC_SOF_CANNONLAKE"
+      "SND_SOC_SOF_COFFEELAKE" "SND_SOC_SOF_COMETLAKE" "SND_SOC_SOF_ELKHARTLAKE"
+      "SND_SOC_SOF_GEMINILAKE" "SND_SOC_SOF_HDA_AUDIO_CODEC" "SND_SOC_SOF_HDA_LINK"
+      "SND_SOC_SOF_ICELAKE" "SND_SOC_SOF_INTEL_TOPLEVEL" "SND_SOC_SOF_JASPERLAKE"
+      "SND_SOC_SOF_MERRIFIELD" "SND_SOC_SOF_PCI" "SND_SOC_SOF_TIGERLAKE" "SND_SOC_SOF_TOPLEVEL"
+      "SND_USB_AUDIO_MIDI_V2" "SND_USB_CAIAQ_INPUT"
+      "USB_DWC2_DUAL_ROLE" "USB_DWC3_DUAL_ROLE" "USB_EHCI_ROOT_HUB_TT" "USB_EHCI_TT_NEWSCHED"
+      "USB_HIDDEV" "USB_SERIAL" "USB_SERIAL_CONSOLE" "USB_SERIAL_GENERIC"
+      "USB_XHCI_SIDEBAND" "U_SERIAL_CONSOLE"
+      "DRM_HYPERV" "DRM_ACCEL" "DRM_AMD_ACP" "DRM_AMD_DC_FP" "DRM_AMD_DC_SI"
+      "DRM_AMDGPU_CIK" "DRM_AMDGPU_SI" "DRM_AMDGPU_USERPTR" "DRM_AMD_ISP" "DRM_AMD_SECURE_DISPLAY"
+      "DRM_DISPLAY_DP_AUX_CEC" "DRM_DISPLAY_DP_AUX_CHARDEV" "DRM_FBDEV_EMULATION"
+      "DRM_GMA500" "DRM_I915_GVT" "DRM_LOAD_EDID_FIRMWARE" "DRM_NOUVEAU_SVM"
+      "DRM_PANIC" "DRM_PANIC_SCREEN" "DRM_SIMPLEDRM"
+      "VGA_SWITCHEROO" "HSA_AMD" "HSA_AMD_P2P" "HMM_MIRROR" "AGP"
+    ]
     // lib.optionalAttrs enableCan {
       CAN_VCAN                       = module;
       CAN_RAW                        = module;
@@ -579,7 +716,8 @@ let
       DRM_RADEON                     = lib.mkForce no;
       DRM_NOUVEAU                    = lib.mkForce no;
       DRM_I915                       = lib.mkForce no;
-      DRM_XE                         = lib.mkForce no;
+      DRM_XE                         = lib.mkForce (option no);
+      DRM_GMA500                     = lib.mkForce no;
     };
 
   /**

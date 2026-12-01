@@ -29,7 +29,6 @@ let
   inherit (inputs)
     carp-src
     clojuredart-src
-    jank-src
     jolt-src
     let-go-src
     let-go-dist;
@@ -159,6 +158,8 @@ in
   jank =
     let
       jankRev = "a013d8dfe6b6ab18618ac20d73a5e99f50af2433";
+      flakeLock = builtins.fromJSON (builtins.readFile ../flake.lock);
+      lockedJankRev = (((flakeLock.nodes or {}).jank-src or {}).locked or {}).rev or null;
       llvmPkgs =
         if hasPkg final "llvmPackages_23" then final.llvmPackages_23
         else if hasPkg final "llvmPackages_22" then final.llvmPackages_22
@@ -183,13 +184,12 @@ in
         hash = "sha256-tNFWIT9ydfozB8dWcmTMuZLCQmQudTFJIkSr0aG7S44=";
       };
     in
-    assert (jank-src ? rev) -> (jank-src.rev == jankRev);
+    assert (lockedJankRev != null) -> (lockedJankRev == jankRev);
     llvmPkgs.stdenv.mkDerivation {
       pname = "jank";
       version = "0.1-unstable-2026-11";
       src = jankFullSrc;
       passthru = {
-        lockedSrc    = jank-src;
         extraFodSrcs = [ jankFullSrc libdwarfLiteSrc zstdFetchSrc ];
       };
       strictDeps = true;
@@ -342,11 +342,11 @@ in
         nativeBuildInputs = [ final.makeBinaryWrapper ];
         installPhase = ''
           runHook preInstall
-          mkdir -p "$out/bin" "$out/share/let-go"
+          mkdir -p "$out/bin"
           install -Dm0755 "$(find . -maxdepth 2 -type f -name lg | head -n 1)" "$out/bin/.lg-unwrapped"
-          cp -r --no-preserve=mode ${let-go-src}/. "$out/share/let-go/"
+          # Release binaries pin their own versioned Go module; do NOT override LETGO_SRC
+          # with a mismatched post-v1.13.0 `let-go-src` checkout.
           makeWrapper "$out/bin/.lg-unwrapped" "$out/bin/lg" \
-            --set-default LETGO_SRC "$out/share/let-go" \
             --prefix PATH : "${final.lib.makeBinPath [ goPkg ]}"
           runHook postInstall
         '';
@@ -361,13 +361,13 @@ in
     else
       buildGo127 {
         pname = "let-go";
-        version = "1.13.0";
+        version = "1.13.0-unstable-e37ed20";
         src = let-go-src;
         vendorHash = "sha256-nif2xb36bFTnXp5Kz+JI6GWATQkSV/yCZZipmsyJoPI=";
         subPackages = [ "." ];
         allowGoReference = true;
         env.CGO_ENABLED = 0;
-        ldflags = [ "-s" "-w" "-X" "main.version=1.13.0" ];
+        ldflags = [ "-s" "-w" "-X" "main.version=1.13.0-unstable-e37ed20" ];
         doCheck = false;
         nativeBuildInputs = [ final.makeBinaryWrapper ];
         postInstall = ''

@@ -131,10 +131,16 @@ let
       window-pop)
         W="''${2:-1300}"
         H="''${3:-900}"
+        case "$W" in ""|*[!0-9]*) echo "kikko-hypr: invalid width '$W'" >&2; exit 2 ;; esac
+        case "$H" in ""|*[!0-9]*) echo "kikko-hypr: invalid height '$H'" >&2; exit 2 ;; esac
         ACTIVE="$("$HYPRCTL" activewindow -j)"
         ADDR="$(printf '%s' "$ACTIVE" | "$JQ" -r '.address // empty')"
         PINNED="$(printf '%s' "$ACTIVE" | "$JQ" -r '.pinned // false')"
         [ -n "$ADDR" ] || exit 0
+        if ! [[ "$ADDR" =~ ^0x[0-9a-fA-F]+$ ]]; then
+          echo "kikko-hypr: invalid window address '$ADDR'" >&2
+          exit 1
+        fi
         WIN="address:''${ADDR}"
         if [ "$PINNED" = "true" ]; then
           hypr_try_lua "hl.dsp.window.pin({ window = \"$WIN\" })" pin "$WIN"
@@ -159,6 +165,10 @@ let
       transparency-toggle)
         ADDR="$("$HYPRCTL" activewindow -j | "$JQ" -r '.address // empty')"
         [ -n "$ADDR" ] || exit 0
+        if ! [[ "$ADDR" =~ ^0x[0-9a-fA-F]+$ ]]; then
+          echo "kikko-hypr: invalid window address '$ADDR'" >&2
+          exit 1
+        fi
         hypr_try_lua "hl.dsp.window.set_prop({ window = \"address:''${ADDR}\", prop = \"opaque\", value = \"toggle\" })" setprop "address:''${ADDR} opaque toggle"
         ;;
       gaps-status)
@@ -262,7 +272,7 @@ let
     for id in ${lib.escapeShellArgs vmIds}; do
       if systemctl is-active --quiet "ai-vm@''${id}.service"; then
         ACTIVE=$((ACTIVE + 1))
-        if [ -r "/run/ai-vm-''${id}/booted.jdn" ] && ! ${pkgs.diffutils}/bin/cmp -s "/etc/kikko/vms/''${id}.jdn" "/run/ai-vm-''${id}/booted.jdn"; then
+        if [ -r "/run/ai-vm-''${id}/booted.json" ] && ! ${pkgs.diffutils}/bin/cmp -s "/etc/kikko/vms/''${id}.json" "/run/ai-vm-''${id}/booted.json"; then
           PENDING=$((PENDING + 1))
           DOTS="''${DOTS}◈"
         else
@@ -294,10 +304,13 @@ let
   waybarDesktopStatusCli = pkgs.writeShellScriptBin "waybar-desktop-status" ''
     FLAGS=()
     TIPS=()
-    REC_PID_FILE="''${XDG_RUNTIME_DIR:-/tmp}/kikko-wf-recorder.pid"
-    if [ -f "$REC_PID_FILE" ] && kill -0 "$(cat "$REC_PID_FILE" 2>/dev/null)" 2>/dev/null; then
-      FLAGS+=("REC")
-      TIPS+=("Screen recording active")
+    REC_PID_FILE="''${XDG_RUNTIME_DIR:-}/kikko-wf-recorder.pid"
+    if [ -n "''${XDG_RUNTIME_DIR:-}" ] && [ -f "$REC_PID_FILE" ]; then
+      REC_PID="$(cat "$REC_PID_FILE" 2>/dev/null || true)"
+      if [[ "$REC_PID" =~ ^[0-9]+$ ]] && [ -r "/proc/''${REC_PID}/comm" ] && [ "$(cat "/proc/''${REC_PID}/comm" 2>/dev/null || true)" = "wf-recorder" ]; then
+        FLAGS+=("REC")
+        TIPS+=("Screen recording active")
+      fi
     fi
     if systemctl --user is-active --quiet hyprsunset.service 2>/dev/null; then
       FLAGS+=("NIGHT")
@@ -343,7 +356,7 @@ let
     WOB_SOCK="''${XDG_RUNTIME_DIR:-}/wob.sock"
     push_wob() {
       local val="$1"
-      if [ -n "''${XDG_RUNTIME_DIR:-}" ] && [ -p "$WOB_SOCK" -o -S "$WOB_SOCK" ]; then
+      if [ -n "''${XDG_RUNTIME_DIR:-}" ] && [ -p "$WOB_SOCK" ]; then
         printf '%s\n' "$val" > "$WOB_SOCK" 2>/dev/null || true
       fi
     }
@@ -415,8 +428,12 @@ let
     set -euo pipefail
     SHOT_DIR="''${XDG_PICTURES_DIR:-$HOME/Pictures}/Screenshots"
     CAST_DIR="''${XDG_VIDEOS_DIR:-$HOME/Videos}/Screencasts"
-    REC_PID_FILE="''${XDG_RUNTIME_DIR:-/tmp}/kikko-wf-recorder.pid"
-    REC_OUT_FILE="''${XDG_RUNTIME_DIR:-/tmp}/kikko-wf-recorder.path"
+    if [ -z "''${XDG_RUNTIME_DIR:-}" ] || [ ! -d "$XDG_RUNTIME_DIR" ]; then
+      echo "kikko-capture: XDG_RUNTIME_DIR is unset or unavailable." >&2
+      exit 1
+    fi
+    REC_PID_FILE="''${XDG_RUNTIME_DIR}/kikko-wf-recorder.pid"
+    REC_OUT_FILE="''${XDG_RUNTIME_DIR}/kikko-wf-recorder.path"
     mkdir -p "$SHOT_DIR" "$CAST_DIR"
     TS="$(${pkgs.coreutils}/bin/date +%Y%m%d-%H%M%S)"
 
@@ -454,14 +471,18 @@ let
         ${pkgs.libnotify}/bin/notify-send "Fullscreen Captured" "Copied & saved to ''${OUT#$HOME/}" 2>/dev/null || true
         ;;
       record)
-        if [ -f "$REC_PID_FILE" ] && kill -0 "$(cat "$REC_PID_FILE" 2>/dev/null)" 2>/dev/null; then
-          PID="$(cat "$REC_PID_FILE")"
+        REC_PID=""
+        if [ -f "$REC_PID_FILE" ]; then
+          REC_PID="$(cat "$REC_PID_FILE" 2>/dev/null || true)"
+        fi
+        if [[ "$REC_PID" =~ ^[0-9]+$ ]] && [ -r "/proc/''${REC_PID}/comm" ] && [ "$(cat "/proc/''${REC_PID}/comm" 2>/dev/null || true)" = "wf-recorder" ]; then
           SAVED="$(cat "$REC_OUT_FILE" 2>/dev/null || echo "$CAST_DIR")"
-          kill -INT "$PID" 2>/dev/null || true
+          kill -INT "$REC_PID" 2>/dev/null || true
           rm -f "$REC_PID_FILE" "$REC_OUT_FILE"
           ${signalWaybarDesktop}
           ${pkgs.libnotify}/bin/notify-send "Recording Saved" "''${SAVED#$HOME/}" 2>/dev/null || true
         else
+          rm -f "$REC_PID_FILE" "$REC_OUT_FILE"
           GEOM="$(${pkgs.slurp}/bin/slurp -b 080808aa -cffffff -w 1)" || exit 0
           [ -n "$GEOM" ] || exit 0
           OUT="$CAST_DIR/screencast-''${TS}.mp4"
@@ -646,12 +667,33 @@ LUA
       exec sh -c "$CMD"
     fi
   '';
+  /**
+    Polkit-free Hyprland session launcher (`kikko-hyprland`) that cleanly stops
+    `kikko-hyprland-session.target` (and all bound Wayland daemons & VM sidecars)
+    when Hyprland exits, preventing crash-restart loops and stale targets on re-login.
+
+    # Type
+
+    ```nix
+    Derivation
+    ```
+  */
+  kikkoHyprlandWrapper = pkgs.writeShellScriptBin "kikko-hyprland" ''
+    set -u
+    cleanup_session() {
+      ${pkgs.systemd}/bin/systemctl --user stop kikko-hyprland-session.target 2>/dev/null || true
+      ${pkgs.systemd}/bin/systemctl --user unset-environment WAYLAND_DISPLAY DISPLAY HYPRLAND_INSTANCE_SIGNATURE 2>/dev/null || true
+    }
+    trap cleanup_session EXIT INT TERM
+    ${pkgs.hyprland}/bin/Hyprland "$@"
+  '';
 in
 {
   inherit
     kikkoThemesBundle
     kikkoThemeCli
     kikkoHyprCli
+    kikkoHyprlandWrapper
     kikkoMenuCli
     waybarVmStatusCli
     waybarDesktopStatusCli

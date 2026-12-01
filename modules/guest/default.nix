@@ -41,6 +41,8 @@ let
     commonUserXdgTmpfilesRules
     mkCommonPackages
     commonPackages
+    mkGuestMinimalPackages
+    mkGuestDevPackages
     commonMonochromeCliEnv
     i18nLocales
     i18nFontconfigDefaults
@@ -57,7 +59,6 @@ let
 
   brokersLib = import ./brokers.nix {
     inherit basePkgs lib vmLib devUser vmRangeLabel;
-    inherit (toolchainsLib) hasPkg optPkg;
   };
 
   inherit (editorsLib)
@@ -110,24 +111,32 @@ let
           basePkgs.extend (vmLib.mkPackagePatchesOverlay rawPackagePatches)
         else
           basePkgs;
-      enableTreesitter = vmSpec.lsp.treesitter or true;
-      guestWinePkg = if hasPackagePatches then (mkGuestWinePkg pkgs) else baseGuestWinePkg;
-      nvimPluginPack =
-        if hasPackagePatches then
-          mkNvimPluginPack { pkgsSet = pkgs; inherit enableTreesitter; }
-        else if enableTreesitter then
-          baseNvimPluginPack
-        else
-          baseNvimPluginPackNoTs;
-      profileCommonPackages = if hasPackagePatches then (mkCommonPackages pkgs) else commonPackages;
-
       isAppVm              = (vmSpec.isAppVm or false) || ((vmSpec.appCommand or "") != "");
       appCommand           = vmSpec.appCommand or "";
       # Compartmentalized App VMs (`isAppVm = true`) strip developer compilers,
-      # debuggers, C headers, cross-compilers, LSPs, Neovim, Helix, and AI agents
-      # so browser/messenger VMs remain lean while preserving explicit `domains.*`
-      # and `extraPackages`.
+      # debuggers, C headers, cross-compilers, LSPs, Neovim, Helix, AI agents,
+      # nix-ld, envfs, gnupg-agent, and extra shells so browser/messenger VMs
+      # remain lean while preserving explicit `domains.*` and `extraPackages`.
       languages            = if isAppVm then lib.mapAttrs (_: _: false) vmSpec.languages else vmSpec.languages;
+      enableTreesitter     = (!isAppVm) && (vmSpec.lsp.treesitter or true);
+      guestWinePkg = if hasPackagePatches then (mkGuestWinePkg pkgs) else baseGuestWinePkg;
+      nvimPluginPack =
+        if isAppVm || !enableTreesitter then
+          (if hasPackagePatches then mkNvimPluginPack { pkgsSet = pkgs; enableTreesitter = false; } else baseNvimPluginPackNoTs)
+        else
+          mkNvimPluginPack {
+            pkgsSet          = pkgs;
+            enableTreesitter = true;
+            vmLanguages      = languages;
+          };
+      profileCommonPackages =
+        if isAppVm then
+          mkGuestMinimalPackages pkgs
+        else
+          mkGuestDevPackages {
+            pkgsSet     = pkgs;
+            vmLanguages = languages;
+          };
       domains              = vmSpec.domains or vmLib.mkAllFalseDomains;
       remoteDomains        = domains.remote or {
         filen     = false;
@@ -238,6 +247,7 @@ let
       guestHjemUserConfig = mkHjemUserConfig {
         isHost        = false;
         isDesktopUser = false;
+        inherit isAppVm;
         pkgsSet       = pkgs;
         inherit profileTag;
         nvimPluginPack       = if isAppVm then null else nvimPluginPack;
@@ -390,9 +400,9 @@ EOF
           }
         ];
 
-        # Dynamic FUSE-backed `/bin` & `/usr/bin` resolving every executable in `$PATH`
-        # (`system.path` + `/run/wrappers/bin`) without 500+ manual `L+` tmpfiles rules
-        services.envfs.enable = true;
+        # Dynamic FUSE-backed `/bin` & `/usr/bin` for developer Sandbox VMs; App VMs
+        # run NixOS-packaged desktop apps directly without FUSE `envfs` overhead.
+        services.envfs.enable = !isAppVm;
 
         networking.hostName = "ai-sandbox-guest";
         networking.useDHCP = true;
@@ -473,7 +483,9 @@ EOF
         time.timeZone = kikkoVars.timeZone or "America/New_York";
         i18n = {
           defaultLocale = kikkoVars.locale or "en_US.UTF-8";
-          extraLocales  = i18nLocales;
+          # Retain UTF-8 locales on GUI App VMs (Firefox, LibreOffice, Signal, Obsidian)
+          # so multilingual collation & formatting work alongside installed fonts/Hunspell dicts.
+          extraLocales  = if (isAppVm && !(gui.enable or false)) then [] else i18nLocales;
         };
         services.xserver.xkb = {
           layout  = kikkoVars.xkbLayout or "us";
@@ -635,7 +647,14 @@ EOF
             };
         }) guestExtraShares));
 
-        environment.etc = guestRootfsBundle.etcEntries // brokersAndGui.guestBrokerEtcEntries;
+        environment.etc =
+          guestRootfsBundle.etcEntries
+          // brokersAndGui.guestBrokerEtcEntries
+          // {
+            # Keep `/etc/hosts` a writable regular file (0644) rather than a `/nix/store`
+            # symlink so `kikko-guest-hostname` updates it cleanly without touching overlayfs store.
+            hosts.mode = "0644";
+          };
 
         environment.localBinInPath = true;
         environment.extraOutputsToInstall = if isAppVm then [ "out" ] else [ "dev" "out" "man" ];
@@ -716,69 +735,70 @@ EOF
         documentation.dev.enable = !isAppVm;
 
         programs.nix-ld = {
-          enable = true;
-          libraries = (with pkgs; [
-            blas
-            bzip2
-            curl
-            glib
-            glibc
-            gmp
-            icu
-            lapack
-            libev
-            libevent
-            libffi
-            libgit2
-            libmpc
-            libuv
-            libxml2
-            libxslt
-            libyaml
-            lz4
-            mpfr
-            ncurses
-            oniguruma
-            openssl
-            pcre2
-            readline
-            sqlite
-            stdenv.cc.cc
-            xz
-            zlib
-            zstd
-          ]) ++ lib.optionals languages.hyprland (with pkgs; [
-            aquamarine
-            cairo
-            hyprcursor
-            hyprgraphics
-            hyprlang
-            hyprutils
-            libdisplay-info
-            libdrm
-            libGL
-            libglvnd
-            libinput
-            libliftoff
-            libxkbcommon
-            mesa
-            pango
-            pixman
-            qt6.qtbase
-            qt6.qtdeclarative
-            qt6.qtwayland
-            seatd
-            udev
-            vulkan-loader
-            wayland
-            libxcb
-          ]);
+          enable = !isAppVm;
+          libraries = lib.optionals (!isAppVm) (
+            (with pkgs; [
+              blas
+              bzip2
+              curl
+              glib
+              glibc
+              gmp
+              icu
+              lapack
+              libev
+              libevent
+              libffi
+              libgit2
+              libmpc
+              libuv
+              libxml2
+              libxslt
+              libyaml
+              lz4
+              mpfr
+              ncurses
+              oniguruma
+              openssl
+              pcre2
+              readline
+              sqlite
+              stdenv.cc.cc
+              xz
+              zlib
+              zstd
+            ]) ++ lib.optionals languages.hyprland (with pkgs; [
+              aquamarine
+              cairo
+              hyprcursor
+              hyprgraphics
+              hyprlang
+              hyprutils
+              libdisplay-info
+              libdrm
+              libGL
+              libglvnd
+              libinput
+              libliftoff
+              libxkbcommon
+              mesa
+              pango
+              pixman
+              qt6.qtbase
+              qt6.qtdeclarative
+              qt6.qtwayland
+              seatd
+              udev
+              vulkan-loader
+              wayland
+              libxcb
+            ])
+          );
         };
 
         systemd.tmpfiles.rules =
-          [
+          lib.optional (!isAppVm)
             "L+ /usr/share/doc/kikko - - - - /run/current-system/sw/share/doc/kikko"
-          ]
           ++ webdevTemplateTmpfilesRules
           ++ helixSteelTmpfilesRules
           ++ guestRootfsBundle.tmpfilesRules;
@@ -829,6 +849,12 @@ EOF
         );
 
         users.groups.fido = lib.mkIf enableGuestFido2 {};
+        users.groups.tailscaled = lib.mkIf (remoteDomains.tailscale or false) {};
+        users.users.tailscaled = lib.mkIf (remoteDomains.tailscale or false) {
+          isSystemUser = true;
+          group = "tailscaled";
+          description = "Unprivileged Kikko Guest Tailscale Userspace Daemon";
+        };
 
         systemd.services =
           brokersAndGui.systemdServices
@@ -862,17 +888,17 @@ EOF
           };
 
         programs.gnupg.agent = {
-          enable = true;
-          enableSSHSupport = true;
+          enable = !isAppVm;
+          enableSSHSupport = !isAppVm;
           pinentryPackage = pkgs.pinentry-tty;
         };
 
         users.defaultUserShell = pkgs.bashInteractive;
         programs.zsh.enable = false;
-        programs.bash.completion.enable = true;
-        programs.fish.enable = true;
+        programs.bash.completion.enable = !isAppVm;
+        programs.fish.enable = !isAppVm;
         documentation.man.cache.enable = false;
-        environment.shells = [ pkgs.fish pkgs.nushell pkgs.elvish ];
+        environment.shells = if isAppVm then [] else [ pkgs.fish pkgs.nushell pkgs.elvish ];
         programs.bash.interactiveShellInit = ''
           if [ -r "''${XDG_CONFIG_HOME:-$HOME/.config}/bash/bashrc" ]; then
             . "''${XDG_CONFIG_HOME:-$HOME/.config}/bash/bashrc"
@@ -939,7 +965,7 @@ EOF
 
         environment.systemPackages =
           profileCommonPackages
-          ++ [ guestDocsBundle guestCliCompletions ]
+          ++ lib.optionals (!isAppVm) [ guestDocsBundle guestCliCompletions ]
           ++ guestDevPackages
           ++ guestLspPackages
           ++ guestDomainPackages

@@ -11,7 +11,7 @@
   Kannada, Malayalam, Punjabi, Kashmiri, Nepali), Hebrew (RTL), Arabic (RTL),
   and Russian (Cyrillic).
 
-  Produces `tryEval`-safe font lists (`mkI18nFonts`), verified glibc `SUPPORTED`
+  Produces font lists (`mkI18nFonts`), verified glibc `SUPPORTED`
   UTF-8 locales (`i18nLocales`), Latin-first multilingual `fontconfig` fallback
   chains (`i18nFontconfigDefaults`), Host Wayland `fcitx5` IME configuration
   (`fcitx5InputMethodConfig`), and LibreOffice `hunspellDicts` (`mkI18nHunspellDicts`).
@@ -29,12 +29,6 @@
 }:
 
 let
-  hasPkg = set: attr:
-    builtins.isAttrs set && (set ? ${attr}) && (builtins.tryEval set.${attr}).success;
-
-  optPkg = set: attr:
-    lib.optional (hasPkg set attr) set.${attr};
-
   /**
     Normalized `i18n` configuration derived from `kikkoVars.i18n` and `vmLib.defaultI18nDict`.
 
@@ -77,58 +71,49 @@ let
     if !anyPackEnabled then
       []
     else
-      let
-        lohitSet = if hasPkg pkgsSet "lohit-fonts" then pkgsSet.lohit-fonts else {};
-      in
       lib.unique (
         # Core Pan-Unicode Noto (Latin/Vietnamese, Cyrillic, Hebrew, Arabic, Nastaliq Urdu,
         # Devanagari, Bengali, Sinhala, Tamil, Gujarati, Gurmukhi, Kannada, Malayalam, Thai,
         # Lao, Myanmar, Tibetan) + monochrome emoji + broad DejaVu fallback
-        optPkg pkgsSet "noto-fonts"
-        ++ optPkg pkgsSet "noto-fonts-monochrome-emoji"
-        ++ optPkg pkgsSet "dejavu_fonts"
+        [
+          pkgsSet.noto-fonts
+          pkgsSet.noto-fonts-monochrome-emoji
+          pkgsSet.dejavu_fonts
+        ]
         # CJK: Chinese (Simplified & Traditional), Japanese, Korean (+ monospace CJK for terminals/editors)
-        ++ lib.optionals (packs.cjk or false) (
-          optPkg pkgsSet "noto-fonts-cjk-sans"
-          ++ optPkg pkgsSet "noto-fonts-cjk-serif"
-          ++ optPkg pkgsSet "sarasa-gothic"
-        )
+        ++ lib.optionals (packs.cjk or false) [
+          pkgsSet.noto-fonts-cjk-sans
+          pkgsSet.noto-fonts-cjk-serif
+          pkgsSet.sarasa-gothic
+        ]
         # Southeast Asian: Burmese/Myanmar OpenType shaping (Thai, Lao, Vietnamese, Bahasa Indonesia covered by Noto/IBM Plex)
-        ++ lib.optionals (packs.southeastAsian or false) (
-          optPkg pkgsSet "sil-padauk"
-        )
+        ++ lib.optional (packs.southeastAsian or false) pkgsSet.sil-padauk
         # Tibetan
-        ++ lib.optionals (packs.tibetan or false) (
-          optPkg pkgsSet "tibetan-machine"
-        )
+        ++ lib.optional (packs.tibetan or false) pkgsSet.tibetan-machine
         # South Asian: Hindi, Bengali/Bangla, Marathi, Sinhala, Tamil, Gujarati, Urdu, Kannada, Malayalam, Punjabi, Kashmiri, Nepali
-        ++ lib.optionals (packs.southAsian or false) (
-          optPkg pkgsSet "lklug-sinhala"
-          ++ optPkg pkgsSet "amiri"
-          ++ optPkg pkgsSet "scheherazade-new"
-          ++ lib.concatMap (k: optPkg lohitSet k) [
-            "devanagari"
-            "bengali"
-            "marathi"
-            "tamil"
-            "gujarati"
-            "kannada"
-            "malayalam"
-            "gurmukhi"
-            "kashmiri"
-            "nepali"
-          ]
-        )
+        ++ lib.optionals (packs.southAsian or false) [
+          pkgsSet.lklug-sinhala
+          pkgsSet.amiri
+          pkgsSet.scheherazade-new
+          pkgsSet.lohit-fonts.devanagari
+          pkgsSet.lohit-fonts.bengali
+          pkgsSet.lohit-fonts.marathi
+          pkgsSet.lohit-fonts.tamil
+          pkgsSet.lohit-fonts.gujarati
+          pkgsSet.lohit-fonts.kannada
+          pkgsSet.lohit-fonts.malayalam
+          pkgsSet.lohit-fonts.gurmukhi
+          pkgsSet.lohit-fonts.kashmiri
+          pkgsSet.lohit-fonts.nepali
+        ]
         # Hebrew (RTL)
-        ++ lib.optionals (packs.hebrew or false) (
-          optPkg pkgsSet "culmus"
-        )
+        ++ lib.optional (packs.hebrew or false) pkgsSet.culmus
         # Arabic (RTL)
-        ++ lib.optionals (packs.arabic or false) (
-          optPkg pkgsSet "amiri"
-          ++ optPkg pkgsSet "scheherazade-new"
-          ++ optPkg pkgsSet "vazir-fonts"
-        )
+        ++ lib.optionals (packs.arabic or false) [
+          pkgsSet.amiri
+          pkgsSet.scheherazade-new
+          pkgsSet.vazir-fonts
+        ]
       );
 
   /**
@@ -273,7 +258,6 @@ let
       []
     else
       let
-        qt6Set = if hasPkg pkgsSet "qt6Packages" then pkgsSet.qt6Packages else {};
         needsM17n =
           (packs.southeastAsian or false)
           || (packs.tibetan or false)
@@ -290,23 +274,21 @@ let
       lib.unique (
         # Note: `qt6Packages.fcitx5-with-addons` already bundles `fcitx5-gtk` and
         # `fcitx5-configtool` (with `kcmSupport = false` via `pkgs/dev-tools.nix`).
-        optPkg pkgsSet "fcitx5-black-simplicity"
-        ++ lib.optionals (packs.cjk or false) (
-          optPkg qt6Set "fcitx5-chinese-addons"
-          ++ optPkg pkgsSet "fcitx5-rime"
-          ++ optPkg pkgsSet "fcitx5-chewing"
-          ++ optPkg pkgsSet "fcitx5-mozc"
-          ++ optPkg pkgsSet "fcitx5-hangul"
-        )
-        ++ lib.optionals (packs.southeastAsian or false) (
-          optPkg qt6Set "fcitx5-unikey"
-          ++ optPkg pkgsSet "fcitx5-bamboo"
-        )
-        ++ lib.optionals (packs.southAsian or false) (
-          optPkg pkgsSet "fcitx5-openbangla-keyboard"
-        )
-        ++ lib.optionals needsM17n (optPkg pkgsSet "fcitx5-m17n")
-        ++ lib.optionals needsTableOther (optPkg pkgsSet "fcitx5-table-other")
+        [ pkgsSet.fcitx5-black-simplicity ]
+        ++ lib.optionals (packs.cjk or false) [
+          pkgsSet.qt6Packages.fcitx5-chinese-addons
+          pkgsSet.fcitx5-rime
+          pkgsSet.fcitx5-chewing
+          pkgsSet.fcitx5-mozc
+          pkgsSet.fcitx5-hangul
+        ]
+        ++ lib.optionals (packs.southeastAsian or false) [
+          pkgsSet.qt6Packages.fcitx5-unikey
+          pkgsSet.fcitx5-bamboo
+        ]
+        ++ lib.optional (packs.southAsian or false) pkgsSet.fcitx5-openbangla-keyboard
+        ++ lib.optional needsM17n pkgsSet.fcitx5-m17n
+        ++ lib.optional needsTableOther pkgsSet.fcitx5-table-other
       );
 
   hostFcitx5Addons = mkFcitx5Addons pkgs;
@@ -324,12 +306,8 @@ let
   hostFcitx5Pkg =
     if !enableInputMethod then
       null
-    else if (hasPkg pkgs "qt6Packages") && (hasPkg pkgs.qt6Packages "fcitx5-with-addons") && (pkgs.qt6Packages.fcitx5-with-addons ? override) then
-      pkgs.qt6Packages.fcitx5-with-addons.override { addons = hostFcitx5Addons; }
-    else if hasPkg pkgs "fcitx5" then
-      pkgs.fcitx5
     else
-      null;
+      pkgs.qt6Packages.fcitx5-with-addons.override { addons = hostFcitx5Addons; };
 
   defaultXkbLayout =
     let
@@ -429,20 +407,17 @@ let
     ```
   */
   mkI18nHunspellDicts = pkgsSet:
-    if !anyPackEnabled || !(hasPkg pkgsSet "hunspellDicts") then
+    if !anyPackEnabled then
       []
     else
       let
         hd = pkgsSet.hunspellDicts;
       in
       lib.unique (
-        lib.optionals (packs.cjk or false) (optPkg hd "ko_KR")
-        ++ lib.optionals (packs.southeastAsian or false) (
-          optPkg hd "th_TH"
-          ++ optPkg hd "id_ID"
-        )
-        ++ lib.optionals (packs.hebrew or false) (optPkg hd "he_IL")
-        ++ lib.optionals (packs.russian or false) (optPkg hd "ru_RU")
+        lib.optional (packs.cjk or false) hd.ko_KR
+        ++ lib.optionals (packs.southeastAsian or false) [ hd.th_TH hd.id_ID ]
+        ++ lib.optional (packs.hebrew or false) hd.he_IL
+        ++ lib.optional (packs.russian or false) hd.ru_RU
       );
 in
 {

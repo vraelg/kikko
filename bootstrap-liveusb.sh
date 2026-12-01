@@ -10,6 +10,27 @@ FILESYSTEM="${2:-bcachefs}"
 NEEDS_KEYFILE="${3:-1}"
 ZFS_HOST_ID="${4:-8425e349}"
 
+if [ "$FILESYSTEM" = "zfs" ] && ! [[ "$ZFS_HOST_ID" =~ ^[0-9a-fA-F]{8}$ ]]; then
+  echo "ERROR: Invalid ZFS hostId '${ZFS_HOST_ID}' (expected exactly 8 hex characters)." >&2
+  exit 1
+fi
+
+inject_live_import() {
+  local mod_file="$1"
+  if [ ! -f /etc/nixos/configuration.nix ]; then
+    echo "ERROR: /etc/nixos/configuration.nix does not exist on this LiveISO; build Kikko's install-iso with 'nix build .#install-iso'." >&2
+    exit 1
+  fi
+  if grep -qF "$mod_file" /etc/nixos/configuration.nix; then
+    return 0
+  fi
+  if ! grep -qE 'imports[[:space:]]*=[[:space:]]*\[' /etc/nixos/configuration.nix; then
+    echo "ERROR: /etc/nixos/configuration.nix has no 'imports = [' block to inject ${mod_file}; build Kikko's install-iso instead." >&2
+    exit 1
+  fi
+  run_root sed -i -E "0,/imports[[:space:]]*=[[:space:]]*\[/s|imports[[:space:]]*=[[:space:]]*\[|imports = [ ${mod_file} |" /etc/nixos/configuration.nix
+}
+
 run_root() {
   if [ "$(id -u)" -eq 0 ]; then
     "$@"
@@ -44,9 +65,7 @@ case "$FILESYSTEM" in
   environment.systemPackages = with pkgs; [ bcachefs-tools e2fsprogs linuxquota nvme-cli parted ];
 }
 EOF
-          if ! grep -q "bcachefs-live.nix" /etc/nixos/configuration.nix; then
-            run_root sed -i 's|imports = \[|imports = [ ./bcachefs-live.nix |' /etc/nixos/configuration.nix
-          fi
+          inject_live_import "./bcachefs-live.nix"
           run_root nixos-rebuild test
           run_root modprobe bcachefs
         else
@@ -82,9 +101,7 @@ EOF
   environment.systemPackages = with pkgs; [ zfs e2fsprogs nvme-cli parted ];
 }
 EOF
-          if ! grep -q "zfs-live.nix" /etc/nixos/configuration.nix; then
-            run_root sed -i 's|imports = \[|imports = [ ./zfs-live.nix |' /etc/nixos/configuration.nix
-          fi
+          inject_live_import "./zfs-live.nix"
           run_root nixos-rebuild test
           run_root modprobe zfs
         else
@@ -100,6 +117,7 @@ EOF
       exit 1
     fi
     if command -v zgenhostid >/dev/null 2>&1; then
+      run_root rm -f /etc/hostid
       run_root zgenhostid -f "$ZFS_HOST_ID"
     fi
     ;;
@@ -120,7 +138,10 @@ EOF
     ;;
 esac
 
-printf '%s\n' "$FS_MOD_SOURCE" > /tmp/kikko-bcachefs-mode
+(
+  umask 0077
+  printf '%s\n' "$FS_MOD_SOURCE" > /tmp/kikko-bcachefs-mode
+)
 chmod 0600 /tmp/kikko-bcachefs-mode
 echo "==> [3/5] Verified: ${FILESYSTEM} (${FS_MOD_SOURCE}) is active in kernel $(uname -r)."
 

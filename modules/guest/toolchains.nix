@@ -37,18 +37,6 @@ let
     && (builtins.tryEval pkgsSet.${attr}).success;
 
   /**
-    Return `[ pkgsSet.${attr} ]` when `hasPkg pkgsSet attr` holds, else `[]`.
-
-    # Type
-
-    ```nix
-    AttrSet -> String -> [Package]
-    ```
-  */
-  optPkg = pkgsSet: attr:
-    lib.optional (hasPkg pkgsSet attr) pkgsSet.${attr};
-
-  /**
     Assemble a cross-compilation toolchain and target sysroot bundle (`bin/` links
     plus `share/kikko-sysroots/<name>/{include,lib,bin}`) from a Nixpkgs cross `ccPkg`
     and optional target libraries.
@@ -180,7 +168,7 @@ let
 
       enableCrossQemuUser     = cross.enable && (cross.qemuUser or true);
       enableCrossElfBinfmt    = enableCrossQemuUser && (cross.binfmt or true);
-      enableCrossZigbuild     = cross.enable && (cross.zigbuild or true) && languages.rust && languages.zig && (hasPkg pkgs "cargo-zigbuild");
+      enableCrossZigbuild     = cross.enable && (cross.zigbuild or true) && languages.rust && languages.zig;
       enableCrossMingw        = cross.enable && cross.targets.mingw;
       enableCrossMsvcSdk      = enableCrossMingw && (cross.windows.msvcSdk or true);
       enableCrossWinPackaging = enableCrossMingw && (cross.windows.packaging or true);
@@ -203,11 +191,8 @@ let
       guestPythonEnv =
         if !languages.python && pythonLibAttrs == [] then
           []
-        else if (hasPkg pkgs "python3") && (pkgs.python3 ? withPackages) then
-          [ (pkgs.python3.withPackages (ps: lib.concatMap (a: optPkg ps a) pythonLibAttrs)) ]
         else
-          (optPkg pkgs "python3")
-          ++ lib.concatMap (a: optPkg (pkgs.python3Packages or {}) a) pythonLibAttrs;
+          [ (pkgs.python3.withPackages (ps: map (a: ps.${a}) pythonLibAttrs)) ];
 
       allowPrebuiltBinaries  = kikkoVars.allowPrebuiltBinaries or true;
       fallbackBinaryFriendly = (kikkoVars.bootstrap or {}).fallbackBinaryFriendly or false;
@@ -256,14 +241,13 @@ let
             pkgs.parinfer-rust
             pkgs.scooter
             pkgs.silicon
+            pkgs.codesnap
           ]
-          ++ optPkg pkgs "codesnap"
           ++ lib.optional (gui.enable or true) pkgs.wl-clipboard
         )
-        ++ lib.optionals languages.ada (
-          [ pkgs.gnat pkgs.gprbuild ]
-          ++ optPkg pkgs "alire"
-        )
+        ++ lib.optionals languages.ada [
+          pkgs.gnat pkgs.gprbuild pkgs.alire
+        ]
         ++ lib.optionals languages.asm (with pkgs; [
           fasm nasm yasm
         ])
@@ -275,24 +259,17 @@ let
           ++ [ gmakeCompatPkg ]
         )
         ++ lib.optionals languages.carp [ pkgs.carp ]
-        ++ lib.optionals languages.cpp (
-          (with pkgs; [
-            boost catch2_3 cppcheck fmt gtest include-what-you-use nlohmann_json spdlog valgrind
-          ])
-          ++ optPkg pkgs "conan"
-        )
+        ++ lib.optionals languages.cpp (with pkgs; [
+          boost catch2_3 conan cppcheck fmt gtest include-what-you-use nlohmann_json spdlog valgrind
+        ])
         ++ lib.optionals languages.chicken [ pkgs.chicken ]
-        ++ lib.optionals (languages.clojure || languages.clojurescript || languages.clojuredart || languages.jolt) (
-          (with pkgs; [ clojure babashka leiningen clj-kondo neil ])
-          ++ optPkg pkgs "cljfmt"
-        )
+        ++ lib.optionals (languages.clojure || languages.clojurescript || languages.clojuredart || languages.jolt) (with pkgs; [
+          clojure babashka leiningen clj-kondo neil cljfmt
+        ])
         ++ lib.optionals languages.clojuredart [ pkgs.clojuredart ]
-        ++ lib.optionals languages.clojurescript (
-          optPkg pkgs "nbb"
-          ++ optPkg pkgs "shadow-cljs"
-        )
+        # Note: `shadow-cljs` and `nbb` are not packaged in Nixpkgs 26.05 (use `npx shadow-cljs` / `npx nbb` via `nodejs_22` in-project).
         ++ lib.optionals (languages.csharp || languages.fsharp) [
-          (pkgs.dotnet-sdk_9 or pkgs.dotnet-sdk_8 or pkgs.dotnet-sdk)
+          pkgs.dotnet-sdk_9
         ]
         ++ lib.optionals languages.d (with pkgs; [
           dfmt dmd dtools dub ldc
@@ -307,22 +284,17 @@ let
           erlang rebar3
         ])
         ++ lib.optionals languages.elixir [ pkgs.elixir ]
-        ++ lib.optionals languages.fennel (optPkg pkgs "fnlfmt")
-        ++ lib.optionals languages.fsharp (
-          optPkg pkgs "fable"
-          ++ optPkg pkgs "fantomas"
-        )
+        ++ lib.optionals languages.fennel [ pkgs.fnlfmt ]
+        ++ lib.optionals languages.fsharp [ pkgs.fable pkgs.fantomas ]
         ++ lib.optionals (languages.gambit || languages.jolt) [ pkgs.gambit ]
         ++ lib.optionals languages.gleam  [ pkgs.gleam ]
         ++ lib.optionals (languages.go || languages.letgo) [ pkgs.go ]
-        ++ lib.optionals languages.guile (
-          [ (pkgs.guile_3_0 or pkgs.guile) ]
-          ++ optPkg pkgs "guile-hall"
-        )
-        ++ lib.optionals languages.hare (
-          [ pkgs.hare pkgs.qbe ]
-          ++ optPkg pkgs "harec"
-        )
+        ++ lib.optionals languages.guile [
+          pkgs.guile_3_0 pkgs.guile-hall
+        ]
+        ++ lib.optionals languages.hare [
+          pkgs.hare pkgs.qbe pkgs.harec
+        ]
         ++ lib.optionals languages.haskell (with pkgs; [
           cabal-install ghc stack
         ])
@@ -330,63 +302,58 @@ let
           (with pkgs; [ hashlink haxe neko ])
           ++ lib.optional (!(languages.javascript || languages.clojurescript || languages.fsharp)) pkgs.nodejs_22
         )
-        ++ lib.optionals languages.html (
-          optPkg pkgs "superhtml"
-          ++ optPkg pkgs "prettier"
-        )
-        ++ lib.optionals languages.hyprland (
-          (with pkgs; [
-            aquamarine
-            cairo
-            hwdata
-            hyprcursor
-            hyprgraphics
-            hyprlang
-            hyprutils
-            hyprwayland-scanner
-            libdisplay-info
-            libdrm
-            libGL
-            libglvnd
-            libinput
-            libliftoff
-            libxkbcommon
-            mesa
-            pango
-            pixman
-            qt6.qt5compat
-            qt6.qtbase
-            qt6.qtdeclarative
-            qt6.qtmultimedia
-            qt6.qtshadertools
-            qt6.qtsvg
-            qt6.qttools
-            qt6.qtwayland
-            re2
-            seatd
-            tomlplusplus
-            udev
-            vulkan-headers
-            vulkan-loader
-            wayland
-            wayland-protocols
-            wayland-scanner
-            libxcb
-            libxcb-util
-            libxcb-errors
-            libxcb-render-util
-            libxcb-wm
-            xwayland
-          ])
-          ++ optPkg pkgs "quickshell"
-          ++ optPkg pkgs "hyprland-qtutils"
-          ++ optPkg pkgs "hyprland-qt-support"
-        )
-        ++ lib.optionals languages.janet (
-          [ pkgs.janet ]
-          ++ optPkg pkgs "janet-spork"
-          ++ optPkg pkgs "nrepl-janet"
-        )
+        ++ lib.optionals languages.html [
+          pkgs.superhtml pkgs.prettier
+        ]
+        ++ lib.optionals languages.hyprland (with pkgs; [
+          aquamarine
+          cairo
+          hwdata
+          hyprcursor
+          hyprgraphics
+          hyprlang
+          hyprutils
+          hyprwayland-scanner
+          libdisplay-info
+          libdrm
+          libGL
+          libglvnd
+          libinput
+          libliftoff
+          libxkbcommon
+          mesa
+          pango
+          pixman
+          qt6.qt5compat
+          qt6.qtbase
+          qt6.qtdeclarative
+          qt6.qtmultimedia
+          qt6.qtshadertools
+          qt6.qtsvg
+          qt6.qttools
+          qt6.qtwayland
+          re2
+          seatd
+          tomlplusplus
+          udev
+          vulkan-headers
+          vulkan-loader
+          wayland
+          wayland-protocols
+          wayland-scanner
+          libxcb
+          libxcb-util
+          libxcb-errors
+          libxcb-render-util
+          libxcb-wm
+          xwayland
+          quickshell
+          hyprland-qtutils
+          hyprland-qt-support
+        ])
+        ++ lib.optionals languages.janet [
+          pkgs.janet pkgs.janet-spork pkgs.nrepl-janet
+        ]
         ++ lib.optionals languages.jank [ pkgs.jank ]
         ++ lib.optionals (languages.java || languages.clojuredart || (languages.scala && !languages.mandrel)) [ pkgs.jdk25 ]
         ++ lib.optionals (languages.javascript || languages.clojurescript || languages.fsharp) (with pkgs; [
@@ -396,34 +363,29 @@ let
           pkgs.jolt
           pkgs.chez
         ]
-        ++ lib.optionals languages.julia [ (pkgs.julia-bin or pkgs.julia) ]
+        ++ lib.optionals languages.julia [ pkgs.julia-bin ]
         ++ lib.optionals languages.letgo [ pkgs.let-go ]
         ++ lib.optionals languages.mandrel [
           pkgs.graalvmPackages.graalvm-ce
           pkgs.glibc.static
           pkgs.zlib.static
         ]
-        ++ lib.optionals languages.nim (
-          [ pkgs.nim ]
-          ++ optPkg pkgs "nimble"
-        )
-        ++ lib.optionals languages.objc (
-          optPkg pkgs "gnustep-base"
-          ++ optPkg pkgs "gnustep-make"
-          ++ optPkg pkgs "libobjc"
-        )
+        ++ lib.optionals languages.nim [
+          pkgs.nim pkgs.nimble
+        ]
+        ++ lib.optionals languages.objc [
+          pkgs.gnustep-base pkgs.gnustep-make pkgs.gnustep-libobjc
+        ]
         ++ lib.optionals (languages.ocaml || languages.reason) (with pkgs; [
           ocaml opam dune_3 ocamlPackages.findlib ocamlPackages.utop
         ])
-        ++ lib.optionals languages.php (
-          [
-            (pkgs.php84 or pkgs.php)
-            pkgs.php84Packages.composer
-          ]
-          ++ optPkg pkgs "phpstan"
-          ++ optPkg pkgs.php84Packages "php-cs-fixer"
-          ++ optPkg pkgs.php84Packages "psalm"
-        )
+        ++ lib.optionals languages.php [
+          pkgs.php84
+          pkgs.php84Packages.composer
+          pkgs.phpstan
+          pkgs.php84Packages.php-cs-fixer
+          pkgs.php84Packages.psalm
+        ]
         ++ lib.optionals languages.reason [ pkgs.ocamlPackages.reason ]
         ++ guestPythonEnv
         ++ lib.optionals languages.python [ pkgs.uv ]
@@ -432,10 +394,10 @@ let
         ])
         ++ lib.optionals languages.rust (
           (with pkgs; [ rustc cargo rustfmt clippy ])
-          ++ optPkg pkgs "rust-docs"
+          ++ lib.optional (pkgs.rustc ? doc) pkgs.rustc.doc
         )
         ++ lib.optionals languages.sbcl [
-          (if (pkgs.sbcl ? withPackages) then (pkgs.sbcl.withPackages (ps: optPkg ps "swank")) else pkgs.sbcl)
+          (if (pkgs.sbcl ? withPackages) then (pkgs.sbcl.withPackages (ps: [ ps.swank ])) else pkgs.sbcl)
           pkgs.roswell
         ]
         ++ lib.optionals languages.scala (with pkgs; [
@@ -444,25 +406,18 @@ let
         ++ lib.optionals languages.sml (with pkgs; [
           smlnj polyml lunarml mlton
         ])
-        ++ lib.optionals languages.swift (
-          (with pkgs; [ swift swiftpm ])
-          ++ optPkg pkgs "swiftformat"
-          ++ optPkg pkgs "swiftlint"
-        )
-        ++ lib.optionals (languages.swift || languages.objc) (
-          (with pkgs; [ libimobiledevice libplist usbmuxd ])
-          ++ optPkg pkgs "rcodesign"
-          ++ optPkg pkgs "ideviceinstaller"
-          ++ optPkg pkgs "ifuse"
-        )
+        ++ lib.optionals languages.swift (with pkgs; [
+          swift swiftpm swiftformat swiftlint
+        ])
+        ++ lib.optionals (languages.swift || languages.objc) (with pkgs; [
+          libimobiledevice libplist usbmuxd rcodesign ideviceinstaller ifuse
+        ])
         ++ lib.optionals languages.v   [ pkgs.vlang ]
-        ++ lib.optionals languages.zig (
-          [ pkgs.zig ]
-          ++ optPkg pkgs "zigdoc"
-          ++ optPkg pkgs "ziglint"
-        )
-        ++ lib.optionals (effectiveGitPager == "difftastic") (optPkg pkgs "difftastic")
-        ++ lib.optionals (effectiveGitPager == "diff-so-fancy") (optPkg pkgs "diff-so-fancy");
+        ++ lib.optionals languages.zig [
+          pkgs.zig pkgs.zigdoc pkgs.ziglint
+        ]
+        ++ lib.optional (effectiveGitPager == "difftastic") pkgs.difftastic
+        ++ lib.optional (effectiveGitPager == "diff-so-fancy") pkgs.diff-so-fancy;
 
       clojureFamilyLspEnabled =
         (languages.clojure       && lsp.servers.clojure)
@@ -489,142 +444,97 @@ let
       # their `$out/bin/*` entrypoints carry full `PYTHONPATH` closure at runtime.
       toPyApp = name:
         let
-          pyPkgs = pkgs.python3Packages or {};
+          pyPkgs = pkgs.python3Packages;
         in
-        if hasPkg pyPkgs name then
-          if pyPkgs ? toPythonApplication then
-            [ (pyPkgs.toPythonApplication pyPkgs.${name}) ]
-          else
-            [ pyPkgs.${name} ]
+        if pyPkgs ? toPythonApplication then
+          [ (pyPkgs.toPythonApplication pyPkgs.${name}) ]
         else
-          [];
+          [ pyPkgs.${name} ];
 
       perlLanguageServerPkg =
         let
-          perlWithLs =
-            if (hasPkg pkgs "perl") && (pkgs.perl ? withPackages) then
-              pkgs.perl.withPackages (ps: optPkg ps "PerlLanguageServer")
-            else
-              pkgs.perl;
+          perlWithLs = pkgs.perl.withPackages (ps: [ ps.PerlLanguageServer ]);
         in
         pkgs.writeShellScriptBin "perlls" ''
           exec ${perlWithLs}/bin/perl -MPerl::LanguageServer -e Perl::LanguageServer::run -- --nostdio 0 "$@"
         '';
 
+      # Note: `ada-language-server`, `chicken-lsp-server`/`scheme-langserver`, `dcd`,
+      # `haxe-language-server`, `cl-lsp`, and `v-analyzer` are not packaged in Nixpkgs 26.05;
+      # editor LSP configs remain wired so user-installed binaries in `~/.local/bin` auto-attach.
       guestLspPackages =
-           lib.optionals (lsp.enable && languages.ada        && lsp.servers.ada)        (optPkg pkgs "ada-language-server")
-        ++ lib.optionals (lsp.enable && languages.asm        && lsp.servers.asm)        (optPkg pkgs "asm-lsp")
-        ++ lib.optionals (lsp.enable && cFamilyNeedsCcls)                               (optPkg pkgs "ccls")
-        ++ lib.optionals (lsp.enable && languages.chicken    && lsp.servers.chicken)    (optPkg pkgs "scheme-langserver" ++ optPkg pkgs "chicken-lsp-server")
-        ++ lib.optionals (lsp.enable && clojureFamilyLspEnabled) (
-             if lspProviders.clojure == "clojure-lsp" then
-               [ pkgs.clojure-lsp ]
-             else
-               optPkg pkgs "clj-pulse"
-           )
-        ++ lib.optionals (lsp.enable && languages.csharp     && lsp.servers.csharp) (
-             if lspProviders.csharp == "omnisharp" then
-               optPkg pkgs "omnisharp-roslyn"
-             else if lspProviders.csharp == "roslyn" then
-               optPkg pkgs "roslyn-ls"
-             else
-               optPkg pkgs "csharp-ls"
-           )
-        ++ lib.optionals (lsp.enable && (languages.javascript || languages.html) && lsp.servers.css) [ pkgs.vscode-langservers-extracted ]
-        ++ lib.optionals (lsp.enable && languages.d          && lsp.servers.d)          (optPkg pkgs "serve-d" ++ optPkg pkgs "dcd")
-        ++ lib.optionals (lsp.enable && languages.elixir     && lsp.servers.elixir) (
-             if lspProviders.elixir == "expert" then
-               optPkg (pkgs.beamPackages or {}) "expert"
-             else
-               [ pkgs.elixir-ls ]
-           )
-        ++ lib.optionals (lsp.enable && languages.elm        && lsp.servers.elm)        [ pkgs.elmPackages.elm-language-server ]
-        ++ lib.optionals (lsp.enable && languages.erlang     && lsp.servers.erlang)     [ pkgs.erlang-language-platform ]
-        ++ lib.optionals (lsp.enable && languages.fennel     && lsp.servers.fennel)     [ pkgs.fennel-ls ]
-        ++ lib.optionals (lsp.enable && languages.fsharp     && lsp.servers.fsharp)     (optPkg pkgs "fsautocomplete")
-        ++ lib.optionals (lsp.enable && languages.go         && lsp.servers.go)         [ pkgs.gopls ]
-        ++ lib.optionals (lsp.enable && languages.guile      && lsp.servers.guile)      (optPkg pkgs "guile-lsp-server")
-        ++ lib.optionals (lsp.enable && languages.haskell    && lsp.servers.haskell)    [ pkgs.haskell-language-server ]
-        ++ lib.optionals (lsp.enable && languages.haxe       && lsp.servers.haxe)       (optPkg pkgs "haxe-language-server")
-        ++ lib.optionals (lsp.enable && languages.html       && lsp.servers.html) (
-             (if lspProviders.html == "superhtml" then
-                optPkg pkgs "superhtml"
-              else
-                [ pkgs.vscode-langservers-extracted ])
-             ++ optPkg pkgs "tailwindcss-language-server"
-             ++ optPkg pkgs "emmet-language-server"
-           )
-        ++ lib.optionals (lsp.enable && languages.hyprland   && lsp.servers.hyprland)   (optPkg pkgs "hyprls")
-        ++ lib.optionals (lsp.enable && languages.janet      && lsp.servers.janet)      (optPkg pkgs "janet-lsp")
-        ++ lib.optionals (lsp.enable && ((languages.java && lsp.servers.java) || (languages.mandrel && lsp.servers.mandrel))) [ pkgs.jdt-language-server ]
-        ++ lib.optionals (lsp.enable && jsFamilyLspEnabled) (
-             (if lspProviders.javascript == "vtsls" then
-                optPkg pkgs "vtsls"
+           lib.optional (lsp.enable && languages.asm        && lsp.servers.asm)        pkgs.asm-lsp
+        ++ lib.optional (lsp.enable && cFamilyNeedsCcls)                               pkgs.ccls
+        ++ lib.optionals (lsp.enable && clojureFamilyLspEnabled) [
+             (if lspProviders.clojure == "clojure-lsp" then pkgs.clojure-lsp else pkgs.clj-pulse)
+           ]
+        ++ lib.optionals (lsp.enable && languages.csharp     && lsp.servers.csharp) [
+             (if lspProviders.csharp == "omnisharp" then pkgs.omnisharp-roslyn
+              else if lspProviders.csharp == "roslyn" then pkgs.roslyn-ls
+              else pkgs.csharp-ls)
+           ]
+        ++ lib.optional (lsp.enable && (languages.javascript || languages.html) && lsp.servers.css) pkgs.vscode-langservers-extracted
+        ++ lib.optional (lsp.enable && languages.d          && lsp.servers.d)          pkgs.serve-d
+        ++ lib.optionals (lsp.enable && languages.elixir     && lsp.servers.elixir) [
+             (if lspProviders.elixir == "expert" then pkgs.beamPackages.expert else pkgs.elixir-ls)
+           ]
+        ++ lib.optional (lsp.enable && languages.elm        && lsp.servers.elm)        pkgs.elmPackages.elm-language-server
+        ++ lib.optional (lsp.enable && languages.erlang     && lsp.servers.erlang)     pkgs.erlang-language-platform
+        ++ lib.optional (lsp.enable && languages.fennel     && lsp.servers.fennel)     pkgs.fennel-ls
+        ++ lib.optional (lsp.enable && languages.fsharp     && lsp.servers.fsharp)     pkgs.fsautocomplete
+        ++ lib.optional (lsp.enable && languages.go         && lsp.servers.go)         pkgs.gopls
+        ++ lib.optional (lsp.enable && languages.guile      && lsp.servers.guile)      pkgs.guile-lsp-server
+        ++ lib.optional (lsp.enable && languages.haskell    && lsp.servers.haskell)    pkgs.haskell-language-server
+        ++ lib.optionals (lsp.enable && languages.html       && lsp.servers.html) [
+             (if lspProviders.html == "superhtml" then pkgs.superhtml else pkgs.vscode-langservers-extracted)
+             pkgs.tailwindcss-language-server
+             pkgs.emmet-language-server
+           ]
+        ++ lib.optional (lsp.enable && languages.hyprland   && lsp.servers.hyprland)   pkgs.hyprls
+        ++ lib.optional (lsp.enable && languages.janet      && lsp.servers.janet)      pkgs.janet-lsp
+        ++ lib.optional (lsp.enable && ((languages.java && lsp.servers.java) || (languages.mandrel && lsp.servers.mandrel))) pkgs.jdt-language-server
+        ++ lib.optionals (lsp.enable && jsFamilyLspEnabled) [
+             (if lspProviders.javascript == "vtsls" then pkgs.vtsls
               else if lspProviders.javascript == "tsgo" then
                 # `typescript-go` symlinks `$out/bin/tsc -> tsgo`; mark lowPrio so it
                 # never collides with `pkgs.typescript`'s `$out/bin/tsc` in `buildEnv`.
-                lib.optional (hasPkg pkgs "typescript-go") (lib.lowPrio pkgs.typescript-go)
-              else
-                [ pkgs.typescript-language-server ])
-             ++ [ pkgs.vscode-langservers-extracted ]
-           )
-        ++ lib.optionals (lsp.enable && languages.lua        && lsp.servers.lua) (
-             if lspProviders.lua == "emmylua-ls" then
-               optPkg pkgs "emmylua-ls"
-             else
-               [ pkgs.lua-language-server ]
-           )
-        ++ lib.optionals (lsp.enable && languages.nim        && lsp.servers.nim) (
-             if lspProviders.nim == "nimlsp" then
-               optPkg pkgs "nimlsp"
-             else
-               optPkg pkgs "nimlangserver"
-           )
-        ++ lib.optionals (lsp.enable && ((languages.ocaml && lsp.servers.ocaml) || (languages.reason && lsp.servers.reason))) [ pkgs.ocamlPackages.ocaml-lsp ]
-        ++ lib.optionals (lsp.enable && languages.perl       && lsp.servers.perl) (
-             if lspProviders.perl == "perlnavigator" then
-               optPkg pkgs "perlnavigator"
-             else if lspProviders.perl == "perl-languageserver" then
-               lib.optional ((hasPkg pkgs "perlPackages") && (hasPkg pkgs.perlPackages "PerlLanguageServer")) perlLanguageServerPkg
-             else
-               [ pkgs.perlPackages.PLS ]
-           )
-        ++ lib.optionals (lsp.enable && languages.php        && lsp.servers.php) (
-             if lspProviders.php == "intelephense" then
-               optPkg pkgs "intelephense"
-             else
-               optPkg pkgs "phpactor"
-           )
+                lib.lowPrio pkgs.typescript-go
+              else pkgs.typescript-language-server)
+             pkgs.vscode-langservers-extracted
+           ]
+        ++ lib.optionals (lsp.enable && languages.lua        && lsp.servers.lua) [
+             (if lspProviders.lua == "emmylua-ls" then pkgs.emmylua-ls else pkgs.lua-language-server)
+           ]
+        ++ lib.optionals (lsp.enable && languages.nim        && lsp.servers.nim) [
+             (if lspProviders.nim == "nimlsp" then pkgs.nimlsp else pkgs.nimlangserver)
+           ]
+        ++ lib.optional (lsp.enable && ((languages.ocaml && lsp.servers.ocaml) || (languages.reason && lsp.servers.reason))) pkgs.ocamlPackages.ocaml-lsp
+        ++ lib.optionals (lsp.enable && languages.perl       && lsp.servers.perl) [
+             (if lspProviders.perl == "perlnavigator" then pkgs.perlnavigator
+              else if lspProviders.perl == "perl-languageserver" then perlLanguageServerPkg
+              else pkgs.perlPackages.PLS)
+           ]
+        ++ lib.optionals (lsp.enable && languages.php        && lsp.servers.php) [
+             (if lspProviders.php == "intelephense" then pkgs.intelephense else pkgs.phpactor)
+           ]
         ++ lib.optionals (lsp.enable && languages.python     && lsp.servers.python) (
-             (if lspProviders.python == "basedpyright" then
-                optPkg pkgs "basedpyright"
-              else if lspProviders.python == "ty" then
-                optPkg pkgs "ty"
-              else if lspProviders.python == "pyrefly" then
-                optPkg pkgs "pyrefly"
-              else if lspProviders.python == "zuban" then
-                optPkg pkgs "zuban"
-              else if lspProviders.python == "pylsp" then
-                toPyApp "python-lsp-server"
-              else if lspProviders.python == "jedi" then
-                toPyApp "jedi-language-server"
-              else
-                [ pkgs.pyright ])
+             (if lspProviders.python == "basedpyright" then [ pkgs.basedpyright ]
+              else if lspProviders.python == "ty" then [ pkgs.ty ]
+              else if lspProviders.python == "pyrefly" then [ pkgs.pyrefly ]
+              else if lspProviders.python == "zuban" then [ pkgs.zuban ]
+              else if lspProviders.python == "pylsp" then toPyApp "python-lsp-server"
+              else if lspProviders.python == "jedi" then toPyApp "jedi-language-server"
+              else [ pkgs.pyright ])
              ++ [ pkgs.ruff ]
            )
-        ++ lib.optionals (lsp.enable && languages.ruby       && lsp.servers.ruby) (
-             if lspProviders.ruby == "solargraph" then
-               optPkg pkgs "solargraph"
-             else
-               [ pkgs.ruby-lsp ]
-           )
-        ++ lib.optionals (lsp.enable && languages.rust       && lsp.servers.rust)       [ pkgs.rust-analyzer ]
-        ++ lib.optionals (lsp.enable && languages.sbcl       && lsp.servers.sbcl)       (optPkg pkgs "cl-lsp")
-        ++ lib.optionals (lsp.enable && languages.scala      && lsp.servers.scala)      (optPkg pkgs "metals")
-        ++ lib.optionals (lsp.enable && languages.sml        && lsp.servers.sml)        [ pkgs.millet ]
-        ++ lib.optionals (lsp.enable && ((languages.swift && lsp.servers.swift) || (languages.objc && lsp.servers.objc))) (optPkg pkgs "sourcekit-lsp")
-        ++ lib.optionals (lsp.enable && languages.v          && lsp.servers.v)          (optPkg pkgs "v-analyzer")
-        ++ lib.optionals (lsp.enable && languages.zig        && lsp.servers.zig)        [ pkgs.zls ];
+        ++ lib.optionals (lsp.enable && languages.ruby       && lsp.servers.ruby) [
+             (if lspProviders.ruby == "solargraph" then pkgs.solargraph else pkgs.ruby-lsp)
+           ]
+        ++ lib.optional (lsp.enable && languages.rust       && lsp.servers.rust)       pkgs.rust-analyzer
+        ++ lib.optional (lsp.enable && languages.scala      && lsp.servers.scala)      pkgs.metals
+        ++ lib.optional (lsp.enable && languages.sml        && lsp.servers.sml)        pkgs.millet
+        ++ lib.optional (lsp.enable && ((languages.swift && lsp.servers.swift) || (languages.objc && lsp.servers.objc))) pkgs.sourcekit-lsp
+        ++ lib.optional (lsp.enable && languages.zig        && lsp.servers.zig)        pkgs.zls;
 
       guestDomainPackages =
         lib.optionals (domains.qa or false) (with pkgs; [
@@ -638,20 +548,18 @@ let
           trivy
           vegeta
         ])
-        ++ lib.optionals (domains.ux or false) (
-          (with pkgs; [
-            gimp
-            imagemagick
-            inkscape
-            krita
-            libavif
-            libwebp
-            lighthouse
-            playwright-driver
-            playwright-test
-          ])
-          ++ optPkg pkgs "freerdp"
-        )
+        ++ lib.optionals (domains.ux or false) (with pkgs; [
+          gimp
+          imagemagick
+          inkscape
+          krita
+          libavif
+          libwebp
+          lighthouse
+          playwright-driver
+          playwright-test
+          freerdp
+        ])
         ++ lib.optionals (domains.dba or false) (with pkgs; [
           atlas
           clickhouse
@@ -671,104 +579,95 @@ let
           usql
           valkey
         ])
-        ++ lib.optionals (domains.gamedev or false) (
-          (with pkgs; [
-            SDL2
-            blender
-            glslang
-            godot_4
-            libresprite
-            love
-            raylib
-            sdl3
-            shaderc
-            spirv-tools
-            tiled
-          ])
-          ++ optPkg pkgs "vulkan-tools"
-        )
-        ++ lib.optionals (domains.netadmin or false) (
-          (with pkgs; [
-            bandwhich
-            dnsutils
-            doggo
-            frr
-            ipcalc
-            iperf3
-            mtr
-            net-snmp
-            netcat-gnu
-            nftables
-            nmap
-            socat
-            tcpdump
-            termshark
-            trippy
-            tshark
-            wireguard-tools
-            wireshark
-          ])
-          ++ optPkg pkgs "pwru"
-        )
-        ++ lib.optionals (domains.pentest or false) (
-          (with pkgs; [
-            aircrack-ng
-            bettercap
-            binwalk
-            bloodhound-ce
-            bloodhound-py
-            burpsuite
-            caido-cli
-            caido-desktop
-            cyberchef
-            feroxbuster
-            ffuf
-            flashrom
-            fq
-            frida-tools
-            gdb
-            gef
-            ghidra
-            gobuster
-            hackrf
-            hashcat
-            httpx
-            iaito
-            imhex
-            john
-            kismet
-            masscan
-            metasploit
-            mitmproxy
-            netexec
-            nmap
-            nuclei
-            radare2
-            responder
-            rizin
-            rtl-sdr
-            rustscan
-            sqlmap
-            subfinder
-            thc-hydra
-            urh
-            yara
-            zap
-          ])
-          ++ optPkg pkgs "pwru"
-        )
+        ++ lib.optionals (domains.gamedev or false) (with pkgs; [
+          SDL2
+          blender
+          glslang
+          godot_4
+          libresprite
+          love
+          raylib
+          sdl3
+          shaderc
+          spirv-tools
+          tiled
+          vulkan-tools
+        ])
+        ++ lib.optionals (domains.netadmin or false) (with pkgs; [
+          bandwhich
+          dnsutils
+          doggo
+          frr
+          ipcalc
+          iperf3
+          mtr
+          net-snmp
+          netcat-gnu
+          nftables
+          nmap
+          pwru
+          socat
+          tcpdump
+          termshark
+          trippy
+          tshark
+          wireguard-tools
+          wireshark
+        ])
+        ++ lib.optionals (domains.pentest or false) (with pkgs; [
+          aircrack-ng
+          bettercap
+          binwalk
+          bloodhound-ce
+          bloodhound-py
+          burpsuite
+          caido-cli
+          caido-desktop
+          cyberchef
+          feroxbuster
+          ffuf
+          flashrom
+          fq
+          frida-tools
+          gdb
+          gef
+          ghidra
+          gobuster
+          hackrf
+          hashcat
+          httpx
+          iaito
+          imhex
+          john
+          kismet
+          masscan
+          metasploit
+          mitmproxy
+          netexec
+          nmap
+          nuclei
+          pwru
+          radare2
+          responder
+          rizin
+          rtl-sdr
+          rustscan
+          sqlmap
+          subfinder
+          thc-hydra
+          urh
+          yara
+          zap
+        ])
         ++ lib.optionals (domains.streaming or false) [
-          (if (hasPkg pkgs "wrapOBS") && (lib.isFunction pkgs.wrapOBS) then
-            (pkgs.wrapOBS {
-              plugins = with pkgs.obs-studio-plugins; [
-                wlrobs
-                obs-vkcapture
-                obs-pipewire-audio-capture
-                obs-websocket
-              ];
-            })
-           else
-            pkgs.obs-studio)
+          (pkgs.wrapOBS {
+            plugins = with pkgs.obs-studio-plugins; [
+              wlrobs
+              obs-vkcapture
+              obs-pipewire-audio-capture
+              obs-websocket
+            ];
+          })
           pkgs.ffmpeg-full
           pkgs.mpv
           pkgs.streamlink
@@ -794,10 +693,7 @@ let
           pkgs.luarocks
           pkgs.maven
           pkgs.openresty
-          (if (hasPkg pkgs "perl") && (pkgs.perl ? withPackages) then
-            lib.hiPrio (pkgs.perl.withPackages (ps: optPkg ps "Mojolicious"))
-           else
-            pkgs.perlPackages.Mojolicious)
+          (lib.hiPrio (pkgs.perl.withPackages (ps: [ ps.Mojolicious ])))
         ]
         ++ lib.optionals (domains.webmaster or false) (with pkgs; [
           caddy
@@ -859,14 +755,14 @@ let
             qpdf
             xournalpp
           ])
-          ++ lib.optional ((hasPkg pkgs "hunspellDicts") && (hasPkg pkgs.hunspellDicts "en_US")) pkgs.hunspellDicts.en_US
+          ++ [ pkgs.hunspellDicts.en_US ]
           ++ mkI18nHunspellDicts pkgs
         )
         ++ lib.optionals (remoteDomains.tailscale or false) [ pkgs.tailscale ]
-        ++ lib.optionals (remoteDomains.syncthing or false) (
-          [ pkgs.syncthing ]
-          ++ optPkg pkgs "syncthingtray-minimal"
-        )
+        ++ lib.optionals (remoteDomains.syncthing or false) [
+          pkgs.syncthing
+          pkgs.syncthingtray-minimal
+        ]
         ++ lib.optionals (remoteDomains.localsend or false) [ pkgs.localsend ]
         ++ lib.optionals (remoteDomains.filen     or false) [ pkgs.filen-cli pkgs.filen-desktop ];
 
@@ -957,23 +853,21 @@ let
                 name = "x86_64-w64-mingw32";
                 ccPkg = pkgs.pkgsCross.mingwW64.stdenv.cc;
                 voidPrefixes = [ "x86_64-w64-mingw32" ];
-                extraTargetPkgs =
-                  [
-                    pkgs.pkgsCross.mingwW64.windows.pthreads
-                    pkgs.pkgsCross.mingwW64.stdenv.cc.cc
-                  ]
-                  ++ optPkg pkgs.pkgsCross.mingwW64.windows "mcfgthreads";
+                extraTargetPkgs = [
+                  pkgs.pkgsCross.mingwW64.windows.pthreads
+                  pkgs.pkgsCross.mingwW64.stdenv.cc.cc
+                  pkgs.pkgsCross.mingwW64.windows.mcfgthreads
+                ];
               })
               (mkCrossToolchain {
                 name = "i686-w64-mingw32";
                 ccPkg = pkgs.pkgsCross.mingw32.stdenv.cc;
                 voidPrefixes = [ "i686-w64-mingw32" ];
-                extraTargetPkgs =
-                  [
-                    pkgs.pkgsCross.mingw32.windows.pthreads
-                    pkgs.pkgsCross.mingw32.stdenv.cc.cc
-                  ]
-                  ++ optPkg pkgs.pkgsCross.mingw32.windows "mcfgthreads";
+                extraTargetPkgs = [
+                  pkgs.pkgsCross.mingw32.windows.pthreads
+                  pkgs.pkgsCross.mingw32.stdenv.cc.cc
+                  pkgs.pkgsCross.mingw32.windows.mcfgthreads
+                ];
               })
             ]
             ++ lib.optionals enableCrossMsvcSdk (
@@ -981,19 +875,17 @@ let
                 pkgs.clang
                 pkgs.lld
                 pkgs.llvm
+                pkgs.xwin
               ]
-              ++ optPkg pkgs "xwin"
-              ++ lib.optionals languages.rust (optPkg pkgs "cargo-xwin")
+              ++ lib.optional languages.rust pkgs.cargo-xwin
             )
-            ++ lib.optionals enableCrossWinPackaging (
-              [
-                pkgs.icoutils
-                pkgs.msitools
-                pkgs.nsis
-                pkgs.osslsigncode
-              ]
-              ++ optPkg pkgs "pev"
-            )
+            ++ lib.optionals enableCrossWinPackaging [
+              pkgs.icoutils
+              pkgs.msitools
+              pkgs.nsis
+              pkgs.osslsigncode
+              pkgs.pev
+            ]
           )
           ++ lib.optionals cross.targets.avr [
             (mkCrossToolchain {
@@ -1002,10 +894,9 @@ let
               voidPrefixes = [ "avr" ];
             })
           ]
-          ++ lib.optionals cross.targets.wasi (
-            [ pkgs.binaryen pkgs.wabt pkgs.wasmtime ]
-            ++ optPkg pkgs "wasmer"
-          )
+          ++ lib.optionals cross.targets.wasi [
+            pkgs.binaryen pkgs.wabt pkgs.wasmtime pkgs.wasmer
+          ]
         );
     in
     {
@@ -1022,7 +913,6 @@ in
 {
   inherit
     hasPkg
-    optPkg
     mkCrossToolchain
     qemuUserStaticPkg
     mkGuestToolchainPackages;

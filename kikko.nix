@@ -70,7 +70,7 @@ in
 {
   # 1. Storage Topology, Encryption, Bootloader Unlock & Filesystem (`lib/storage.nix`)
   #    Compiled into a single validated `storagePlan` IR before Disko, NixOS modules,
-  #    `/etc/kikko/ctl.jdn`, or `nix run .#install` (Step [0/9]) ever touch `targetDisk`.
+  #    `/etc/kikko/ctl.json`, or `nix run .#install` (Step [0/9]) ever touch `targetDisk`.
   #    An optional pure-data `./kikko-bootstrap.json` override file (for TUI wizards) is
   #    merged automatically over this file when present (`flake.lib.storage.tuiSchema`).
   storage = {
@@ -245,6 +245,10 @@ in
     sftpUser             = "sftp";
     sftpPasswordHash     = null;
     rootPasswordHash     = null;
+    # Locked `nologin` system account (`isSystemUser = true`, UID/GID 959, no password)
+    # used to isolate `kikko-win-vm@.service` when both `isolateVmUids = true` and
+    # `host.windowsKvm = true`. Customizable to any valid non-colliding Unix username.
+    winVmUser            = "kikko-win";
     sshAuthorizedKeys = {
       admin = []; # e.g. [ "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI..." ]
       sftp  = [];

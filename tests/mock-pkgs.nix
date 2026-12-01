@@ -62,7 +62,7 @@ let
     self;
 
   topPkgNames = [
-    "SDL2" "acpi" "age" "aircrack-ng" "alacritty" "alire" "amiri" "ante" "aquamarine" "aria2" "ast-grep"
+    "SDL2" "acpi" "age" "aircrack-ng" "alacritty" "alire" "amiri" "ante" "aquamarine" "aria2" "asm-lsp" "ast-grep"
     "atlas" "audacity" "autoconf" "automake" "avrdude" "babashka" "bandwhich" "basedpyright" "bash" "bashInteractive" "bat" "bats" "bc"
     "bcachefs-tools" "bear" "bettercap" "binaryen" "binwalk" "biome" "bison" "blas" "blender" "bloodhound-ce" "bloodhound-py" "bootiso"
     "boost" "borgbackup" "bottom" "brightnessctl" "bubblewrap" "bullet" "bundler" "burpsuite"
@@ -79,7 +79,7 @@ let
     "firefox" "fish" "flashrom" "flex" "flutter" "fmt" "fnlfmt" "fnott" "fontconfig" "foot" "fq" "freerdp" "frei0r" "frida-tools" "frr" "fsautocomplete"
     "fuzzel" "fzf" "gambit" "gatus" "gawk" "gcc" "gdb" "gef" "gettext" "ghc" "ghidra" "gimp" "git"
     "git-prole" "gleam" "glib" "glibc" "glow" "glslang" "gmp" "gnat" "gnugrep"
-    "gnum4" "gnumake" "gnupg" "gnused" "gnustep-base" "gnustep-make" "gnutar"
+    "gnum4" "gnumake" "gnupg" "gnused" "gnustep-base" "gnustep-libobjc" "gnustep-make" "gnutar"
     "go" "goaccess" "gobuster" "godot_4" "gomplate" "gopls" "gprbuild" "gptfdisk" "gradle" "grim"
     "groff" "grub2" "gtest" "guile" "guile_3_0" "guile-hall" "guile-lsp-server"
     "gzip" "hackrf" "handbrake" "hare" "harec" "harlequin" "hashcat" "hashlink" "haskell-language-server" "haxe" "haxe-language-server" "helix-steel"
@@ -316,9 +316,28 @@ let
           "textobj-diagnostic-nvim" "tiny-inline-diagnostic-nvim"
           "trouble-nvim" "which-key-nvim"
         ] (n: mkDrv "vimplugin-${n}" {}) // {
-          nvim-treesitter = (mkDrv "nvim-treesitter" {}) // {
-            withAllGrammars = mkDrv "nvim-treesitter-all-grammars" {};
-          };
+          nvim-treesitter =
+            let
+              mockGrammars = lib.genAttrs [
+                "ada" "asm" "bash" "c" "c_sharp" "clojure" "cmake" "comment" "commonlisp" "cpp" "css"
+                "d" "dart" "diff" "dockerfile" "elixir" "elm" "erlang" "fennel" "fish"
+                "fortran" "fsharp" "gitcommit" "gitignore" "gleam" "go" "gomod" "gosum" "gowork"
+                "hare" "haskell" "html" "hyprlang" "janet_simple" "java" "javascript" "json" "julia"
+                "kotlin" "lua" "make" "markdown" "markdown_inline" "nasm" "nim" "nix" "objc"
+                "ocaml" "ocaml_interface" "odin" "perl" "php" "prolog" "python" "qmljs" "query"
+                "r" "racket" "regex" "ruby" "rust" "scala" "scheme" "scss" "sql"
+                "swift" "tcl" "toml" "tsx" "typescript" "v" "vim" "vimdoc" "xml" "yaml" "zig"
+              ] (g: mkDrv "ts-grammar-${g}" {});
+            in
+            (mkDrv "nvim-treesitter" {}) // {
+              builtGrammars   = mockGrammars;
+              withAllGrammars = mkDrv "nvim-treesitter-all-grammars" {};
+              withPlugins     = fn:
+                let gs = fn mockGrammars; in
+                mkDrv "nvim-treesitter-gated" {
+                  selectedGrammars = map (g: g.pname) gs;
+                };
+            };
         };
 
         luaPackages = {
