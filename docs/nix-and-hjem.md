@@ -24,8 +24,9 @@ Rather than letting Hjem install packages or synthesize ad-hoc wrapper scripts�
 
 | Target Principal | `isHost` | `isDesktopUser` | Editors & Multiplexers | Shells (`fish`, `bash`, `nu`, `elvish`) & Modern CLIs | Hyprland Configs, `mimeapps.list` & `systemd --user` Desktop Units | Neovim, Steel Helix & AI Harnesses (`ante`, `herdr`, `kwt`) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Host `admin` & `dev`** | `true` | `true` | `vim`, `tmux`, `zellij` | Yes | **Yes** (`kikko-hyprland-session.target`) | Forbidden |
-| **Host `root`** | `true` | `false` | `vim`, `tmux`, `zellij` | Yes | Omitted | Forbidden |
+| **Host `admin` & `dev`** *(full desktop)* | `true` | `true` | `vim`, `tmux`, `zellij` | Yes | **Yes** (`kikko-hyprland-session.target`) | Forbidden |
+| **Host `admin` & `dev`** *(`host.minimal = true`)* | `true` | `false` | `vim`, `tmux`, `zellij` | Bash only | Omitted | Forbidden |
+| **Host `root`** | `true` | `false` | `vim`, `tmux`, `zellij` | Yes *(Bash only if `host.minimal`)* | Omitted | Forbidden |
 | **Guest VM `root`, `admin`, `dev`** | `false` | `false` | `nvim`, `hx` (`helix.enable`), `vim`, `tmux`, `zellij` | Yes | Omitted | **Yes** |
 
 ---
@@ -113,10 +114,14 @@ Defined in `hostDesktopUserSystemd` inside [`modules/host/desktop.nix`](../modul
 - **`kikko-tmp` & Softpanorama Protective Mount Regimen**: Host `/proc` (`hidepid=2`), `/dev/shm`, `/tmp`, `/boot`, `/boot/efi`, `/.snapshots`, `/srv`, `/var`, `/var/{log,opt,spool,tmp}`, `/var/lib/sftp`, and `/var/lib/ai-vms` enforce `nodev,nosuid,noexec`, while `/nix`, `/home`, `/root`, `/opt`, and `/mnt` enforce `nodev,nosuid`. Because `noexec` on `/tmp` (`storage.tmpNoexec = true`) blocks tools that `execve()` or `dlopen()` (`PROT_EXEC`) directly from `/tmp` (`mise`, `cpanm`, `zef`, AppImages, PyInstaller binaries, and unsandboxed `nix build --option sandbox false` — standard sandboxed `nix-daemon` builds are unaffected), `sudo kikko-tmp window 15m` (`kikko-ctl tmp`) remounts `/tmp` `nodev,nosuid,exec` via `MS_REMOUNT | MS_BIND` and automatically restores `noexec` when the timer expires.
 - **Declarative Linux-PAM & `sshd` `UsePAM` Hardening (`pam` in [`kikko.nix`](../kikko.nix))**: Enforces Gomplate-rendered `/etc/securetty` (`pam_securetty.so noconsole`) + `/etc/security/access.conf` (`pam_access.so`), `:wheel`-only `su` (`pam_wheel.so`), `pam_faillock.so` (`/etc/security/faillock.conf`), `pam_faildelay.so`, `pam_umask.so`, and opt-in `pam_u2f.so` MFA, while keeping OpenSSH `UsePAM no` by default (`pam.sshUsePam = false`, with explicit NixOS `SetEnv PATH`).
 
+### D. Upgrading a Headless `host.minimal` Host to the Full Hyprland Desktop
+When `host.minimal = true` (or `vmLib.hostPresets.{minimal,hypervisor}`) is active, NixOS omits Hyprland, `seatd`, PipeWire, `xdg-desktop-portal-hyprland`, `fcitx5`, and the extra interactive shells (`fish`/`nushell`/`elvish`), while `mkHjemUserConfig` sets `isDesktopUser = false` so zero desktop dotfiles or `kikko-hyprland-session.target` units are projected. Because the underlying encrypted storage layout and `/etc/nixos/kikko.nix` flake are identical, you can upgrade in-place at any time by flipping `host.minimal = false` (removing `hostPresets.*`, configuring `host.gpu.driver` and at least one Sandbox VM in `vms`) and running either `sudo kikko-hydrate --force` or `sudo nixos-rebuild switch --flake path:/etc/nixos#workstation` — followed by a TTY re-login (or reboot if changing GPU driver/kernel) and launching `Hyprland`. See **[docs/bootstrap.md — Section 5](./bootstrap.md#5-upgrading-a-hostminimal-installation-to-the-full-hyprland-desktop)** for the full step-by-step runbook.
+
 ---
 
 ## Related Guides
 
+- [Multi-Phase Bootstrap, Hydration & Minimal-to-Hyprland Upgrade](./bootstrap.md)
 - [Languages, Fennel Neovim, Steel Helix & Editor Integration](./languages-and-editor.md)
 - [Guest VM Profiles, Mixins & Fleet Combinators](./vm-profiles.md)
 - [Cross-Compilation, Wine & GUI Forwarding](./cross-compilation.md)
