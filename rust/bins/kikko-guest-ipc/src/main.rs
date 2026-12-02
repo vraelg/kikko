@@ -852,6 +852,13 @@ fn handle_clip_daemon(cfg: &GuestConfig) -> i32 {
         if cmd == "PING" {
             let _ = kikko_secbuf::write_fd(raw_fd, b"PONG\n", 5000);
             unsafe { sys::shutdown(raw_fd, SHUT_WR) };
+        } else if cmd == "SYNC" {
+            // Host-only (`VMADDR_CID_HOST == 2`) pre-checkpoint dirty page-cache flush:
+            // unprivileged `sync(2)` flushes Guest ext4 dirty buffers to `virtio-blk`
+            // without the root-deadlock hazard of `FIFREEZE`.
+            unsafe { sys::sync() };
+            let _ = kikko_secbuf::write_fd(raw_fd, b"OK\n", 5000);
+            unsafe { sys::shutdown(raw_fd, SHUT_WR) };
         } else if enable_clip && (cmd == "PUSH" || cmd.starts_with("PUSH ")) {
             let req_mime = cmd
                 .strip_prefix("PUSH ")

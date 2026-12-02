@@ -258,7 +258,7 @@ vmLib.mkVm {
     userInitScript    = "";
     extraShares       = [];
     network = {
-      mode         = "slirp";
+      mode         = "passt"; # Rootless out-of-process NAT (`--no-map-gw --map-host-loopback none`); opt into `"slirp"` / `"tap"` / `"offline"` per VM
       forwardPorts = [];
     };
   };

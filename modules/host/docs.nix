@@ -67,7 +67,7 @@ let
         maxCpuPercent
         maxRamPercent;
       kernel = if builtins.isString (vm.kernel or "hardened-lts") then vm.kernel else "custom-kernel";
-      networkMode = vm.network.mode or "slirp";
+      networkMode = vm.network.mode or "passt";
       guiEnable = vm.gui.enable or true;
       windowsGui = vm.gui.windows.enable or false;
       crossEnable = vm.cross.enable or false;
@@ -108,7 +108,7 @@ let
       in {
         inherit shortAlias appKey;
         description = vm.description or "Compartmentalized App VM '${appKey}'";
-        networkMode = vm.network.mode or "slirp";
+        networkMode = vm.network.mode or "passt";
       }
     ) normApps;
 
@@ -135,7 +135,7 @@ let
     windowsGui = false;
     headlessShot = false;
     crossEnable = false;
-    enabledLanguagesCsv = "lua, fennel, janet, perl";
+    enabledLanguagesCsv = "(none on Host)";
     enabledDomainsCsv = "(none on Host)";
     enabledLspServersCsv = "(none on Host)";
     enabledCrossTargetsCsv = "(none on Host)";

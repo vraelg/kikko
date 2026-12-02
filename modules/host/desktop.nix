@@ -16,6 +16,7 @@
 */
 { pkgs
 , lib
+, repoRoot
 , kikkoCli
 , hostExtraShells ? []
 , mkRenderedDotfilesDir
@@ -32,7 +33,9 @@
 
 let
   /**
-    Build-time orthodox `vim-preto` monochrome geometric grain wallpaper (`3840x2400`).
+    Build-time orthodox `vim-preto` monochrome geometric grain wallpaper (`640x400`,
+    16:10 scaled cleanly by `swaybg -m fill`), synthesized directly via pure-Janet
+    RFC 2083 PNG generation with zero `imagemagick` dependency.
 
     # Type
 
@@ -41,17 +44,10 @@ let
     ```
   */
   pretoWallpaper = pkgs.runCommand "preto-wallpaper.png" {
-    nativeBuildInputs = [ pkgs.imagemagick ];
+    nativeBuildInputs = [ pkgs.janet ];
   } ''
-    magick -seed 1337 -size 3840x2400 xc:"${palette.gray01}" \
-      -attenuate 0.12 +noise Gaussian \
-      -colorspace Gray \
-      -stroke "${palette.gray03}" -strokewidth 1 \
-      -draw "line 0,1200 3840,1200" \
-      -draw "line 1920,0 1920,2400" \
-      -stroke "${palette.gray04}" -fill none \
-      -draw "rectangle 1720,1000 2120,1400" \
-      "$out"
+    janet "${repoRoot + "/resources/bin/kikko-theme.janet"}" \
+      --gen-wallpaper "$out" "${palette.gray01}" "${palette.gray03}" "${palette.gray04}"
   '';
 
   /**

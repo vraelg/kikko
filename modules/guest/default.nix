@@ -231,8 +231,8 @@ let
             if matchingProfileVms == [] then vmSpec.id
             else lib.concatStringsSep ", " (map (v: v.id) matchingProfileVms);
           networkModesCsv =
-            if matchingProfileVms == [] then (vmSpec.network.mode or "slirp")
-            else lib.concatStringsSep ", " (lib.unique (map (v: v.network.mode or "slirp") matchingProfileVms));
+            if matchingProfileVms == [] then (vmSpec.network.mode or "passt")
+            else lib.concatStringsSep ", " (lib.unique (map (v: v.network.mode or "passt") matchingProfileVms));
           guiEnable = gui.enable or true;
           windowsGui = gui.windows.enable or false;
           headlessShot = gui.headlessShot or true;
@@ -389,11 +389,11 @@ EOF
 
       isCloudHypervisor   = (vmSpec.hypervisor or "qemu-kvm") == "cloud-hypervisor";
       isCrosvm            = (vmSpec.hypervisor or "qemu-kvm") == "crosvm";
-      # All Kikko Guest VMs (QEMU, microvm, Cloud-Hypervisor, crosvm) mount `/home/dev/workspace`
-      # and `extraShares` over sandboxed `virtiofs` (`virtiofsd --sandbox=namespace --seccomp=kill`)
-      # rather than legacy `9p`, boosting compiler/git/fs-heavy workloads 5-10x.
-      isVirtioFsGuest     = true;
-      needsVirtioFsInitrd = true;
+      # Default QEMU/KVM Guest VMs use in-process `virtio-9p` (`workspaceBackend = "9p"`) so
+      # the Host avoids spawning `virtiofsd` / `memfd` / `@mount` namespace attack surface;
+      # opt into `virtiofs` via `vmLib.mixins.virtiofsWorkspace` (auto-selected on CH/crosvm).
+      isVirtioFsGuest     = (vmSpec.workspaceBackend or "9p") == "virtiofs" || isCloudHypervisor || isCrosvm;
+      needsVirtioFsInitrd = isVirtioFsGuest || storeBackend == "hardlink-virtiofs";
 
       guestNixos = pkgs.nixos ({ config, lib, pkgs, ... }: {
         imports = [

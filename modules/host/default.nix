@@ -108,6 +108,7 @@ let
   hostConfig          = kikkoVars.host              or {};
   hostKernelSpec      = hostConfig.kernel           or "hardened-lts";
   hostMemoryAllocator = hostConfig.memoryAllocator  or "graphene-hardened-light";
+  hostUsbGuard        = vmLib.defaultHostDict.usbGuard // (if builtins.isAttrs (hostConfig.usbGuard or null) then hostConfig.usbGuard else {});
   isBalancedHostKernel =
     hostKernelSpec == "balanced"
     || hostKernelSpec == "hardened-balanced";
@@ -268,6 +269,7 @@ let
     inherit
       pkgs
       lib
+      repoRoot
       kikkoCli
       hostExtraShells
       languages
@@ -536,10 +538,15 @@ in
   ];
 
   warnings =
+    let
+      slirpVmIds = map (v: v.id) (builtins.filter (v: (v.network.mode or "passt") == "slirp") (normalizedVms ++ normalizedAppVms));
+    in
     lib.optional (!isolateVmUids)
       "Security warning: `system.isolateVmUids = false` collapses Host desktop, App VM, Sandbox VM, and Windows VM hypervisors onto shared `${devUser}` UID 1001. Leave `isolateVmUids = true` (default) for kernel DAC boundaries."
     ++ lib.optional (storagePlan.suspendLock && storagePlan.encryption.hasLuks)
-      "`storage.suspendLock = true` masks Host S3/s2idle sleep targets (`sleep.target`, `suspend.target`, `hibernate.target`, `hybrid-sleep.target`) so cold-boot LUKS2 keys are never left resident in suspended RAM; use full S5 poweroff instead.";
+      "`storage.suspendLock = true` masks Host S3/s2idle sleep targets (`sleep.target`, `suspend.target`, `hibernate.target`, `hybrid-sleep.target`) so cold-boot LUKS2 keys are never left resident in suspended RAM; use full S5 poweroff instead."
+    ++ lib.optional (slirpVmIds != [])
+      "Security warning: VM(s) [${lib.concatStringsSep ", " slirpVmIds}] explicitly select legacy `network.mode = \"slirp\"` (in-process QEMU NAT cannot block `10.0.2.2` Host loopback exposure; prefer default `network.mode = \"passt\"`).";
 
   # 1. Nix binary-cache policy, firmware, microcode, PAM/login.defs hardening, locale & Spleen TTY console
   nix.settings =
@@ -1003,6 +1010,18 @@ in
   services.chrony           = netLib.chronyConfig;
   services.dnscrypt-proxy   = netLib.dnscryptProxyConfig;
   services.openssh          = netLib.opensshConfig;
+  # Opt-in Polkit-free USBGuard Host USB authorization daemon (`host.usbGuard.enable = true`)
+  services.usbguard = lib.mkIf (hostUsbGuard.enable or false) (
+    {
+      enable               = true;
+      dbus.enable          = false;
+      presentDevicePolicy  = hostUsbGuard.presentDevicePolicy or "allow";
+      implicitPolicyTarget = hostUsbGuard.implicitPolicyTarget or "block";
+    }
+    // lib.optionalAttrs ((hostUsbGuard.rules or "") != "") {
+      rules = hostUsbGuard.rules;
+    }
+  );
 
   # Hardened-Gentoo-inspired system-wide glibc memory allocator (`environment.memoryAllocator.provider`)
   environment.memoryAllocator.provider = hostMemoryAllocator;
@@ -1439,7 +1458,7 @@ in
           allFleetVms = normalizedVms ++ normalizedAppVms;
           hasChVm     = lib.any (v: (v.hypervisor or "qemu-kvm") == "cloud-hypervisor") normalizedAppVms;
           hasCrosvmVm = lib.any (v: (v.hypervisor or "qemu-kvm") == "crosvm") normalizedAppVms;
-          hasVfsVm    = hasAnyVm || hasChVm || hasCrosvmVm || lib.any (v: (v.storeBackend or "squashfs") == "hardlink-virtiofs") allFleetVms;
+          hasVfsVm    = hasChVm || hasCrosvmVm || lib.any (v: (v.workspaceBackend or "9p") == "virtiofs" || (v.storeBackend or "squashfs") == "hardlink-virtiofs") allFleetVms;
           hasPasstVm  = hasChVm || hasCrosvmVm || lib.any (v: (v.network.mode or "passt") == "passt") allFleetVms;
           appAliasMap = builtins.listToAttrs (lib.concatMap (vm: [
             { name = vm.shortAlias; value = vm.appKey; }
@@ -1958,7 +1977,6 @@ in
       hyprlock
       hyprpicker
       hyprsunset
-      imagemagick
       imv
       libnotify
       lm_sensors

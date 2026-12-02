@@ -596,6 +596,7 @@ let
     description       = "Kikko Sandbox Guest VM";
     hypervisor        = "qemu-kvm"; # VMM backend: "qemu-kvm" (default), "microvm" (QEMU x86 microvm), "cloud-hypervisor" (Rust VMM + virtiofsd), or "crosvm" (Rust VMM + virtio-gpu cross-domain)
     storeBackend      = "squashfs"; # Isolated Guest `/nix/.ro-store` backend: "squashfs" (default virtio-blk), "erofs" (fast LZ4HC virtio-blk), or "hardlink-virtiofs" (closure-scoped reflink/hardlink dir via virtiofsd; NEVER shares Host `/nix/store`)
+    workspaceBackend  = "9p";       # Host<->Guest workspace & `extraShares` transport: "9p" (default in-process QEMU virtio-9p; zero `virtiofsd` / `memfd` / `@mount` overhead) or "virtiofs" (opt-in `virtiofsd` FUSE-DAX; auto-selected for `cloud-hypervisor`/`crosvm`)
     diskSizeGiB       = 64;
     swapFileGiB       = 16;
     workspaceQuotaGiB = 64;
@@ -798,8 +799,15 @@ let
     minimal           = false;   # Stripped-down headless/TTY-only Host mode (omits Hyprland, XWayland, PipeWire, seatd, fcitx5, extra shells, desktop UX)
     enableXwayland    = true;    # Enable rootless XWayland legacy X11 bridge on Hyprland (ignored when `minimal = true`; set `false` for pure Wayland Host)
     windowsKvm        = false;   # Enable Polkit-free licensed Windows 10/11 QEMU/KVM + OVMF SecureBoot + TPM 2.0 + VirtIO + loopback FreeRDP (`kikko-win-vm`)
-    disableSmt        = false;   # Opt-in SMT/Hyper-Threading disable (`nosmt=force`, `mds=full,nosmt`, `tsx_async_abort=full,nosmt` Voidvault parity)
+    disableSmt        = false;   # Opt-in SMT/Hyper-Threading disable (`nosmt=force`, `mds=full,nosmt`, `tsx_async_abort=full,nosmt`, `l1tf=full,force`)
     enableWebcam      = false;   # Opt-in Host USB UVC webcam (`MEDIA_SUPPORT`/`uvcvideo`) on `strict-hardened` without switching to `"balanced"`
+    enableIntelMei    = false;   # Opt-in Intel Management Engine Interface (`INTEL_MEI`/`INTEL_MEI_ME`) for `fwupd` CSME updates & Intel 11th-15th gen S0ix residency
+    usbGuard = {
+      enable               = false;   # Opt-in Polkit-free USBGuard Host USB authorization daemon (`services.usbguard`, `dbus.enable = false`)
+      presentDevicePolicy  = "allow"; # Boot-time policy for already-attached USB devices: "allow" | "block" | "reject" | "keep" | "apply-policy"
+      implicitPolicyTarget = "block"; # Hotplug default for unrecognized USB devices: "block" | "reject" | "allow"
+      rules                = "";      # Optional explicit USBGuard allow/block rules (`/etc/usbguard/rules.conf`)
+    };
     dnscryptCache     = false;   # Opt-in local in-memory DNS response cache in `dnscrypt-proxy` (`false` = paranoid default)
     dnscryptForceTcp  = true;    # Force DNSCrypt/DoH upstream queries over TCP (`true` = paranoid default; set `false` for lower-latency UDP DNSCrypt)
     extraShells       = [];      # Opt-in extra Host shells (`"nushell"`, `"elvish"` — omitted by default so Host stays lean with Bash + Fish)
@@ -888,11 +896,23 @@ let
           else rawGpu.prime
         else
           throw "vmLib.defineHost: host.gpu.prime must be an attribute set ({ enable = ...; }), got ${builtins.typeOf rawGpu.prime}.";
+      rawUsbGuard =
+        if !(spec ? usbGuard) || spec.usbGuard == null then {}
+        else if builtins.isAttrs spec.usbGuard then
+          let
+            badUg = builtins.filter (k: !(defaultHostDict.usbGuard ? ${k})) (builtins.attrNames spec.usbGuard);
+          in
+          if badUg != [] then
+            throw "vmLib.defineHost: Unsupported host.usbGuard attribute(s) [${lib.concatStringsSep ", " badUg}] (allowed: ${lib.concatStringsSep ", " (builtins.attrNames defaultHostDict.usbGuard)})."
+          else spec.usbGuard
+        else
+          throw "vmLib.defineHost: host.usbGuard must be an attribute set ({ enable = ...; }), got ${builtins.typeOf spec.usbGuard}.";
     in
     builtins.seq _checkType (builtins.seq _checkKeys (defaultHostDict // spec // {
       gpu = defaultHostDict.gpu // rawGpu // {
         prime = defaultHostDict.gpu.prime // rawPrime;
       };
+      usbGuard = defaultHostDict.usbGuard // rawUsbGuard;
       packagePatches = mergePackagePatches defaultHostDict.packagePatches (spec.packagePatches or {});
     }));
 
@@ -1069,7 +1089,7 @@ let
         "xkbLayout" "xkbVariant" "xkbOptions" "inetInterface"
         "enableWifi" "airgap" "allowPrebuiltBinaries" "allowUnfree"
         "sshPort" "sshAutoStart" "sshPasswordAuth" "useDoas" "enableDoasSudoShim"
-        "disableIpv6" "disableThunderbolt" "disableBluetooth" "randomizeMac"
+        "disableIpv6" "disableThunderbolt" "disableBluetooth" "randomizeMac" "blockVmLanEgress"
         "enableClassicIfnames" "enableNftIncludes" "strictOvercommit"
         "fileMax" "sysrqMask" "swappiness" "vmBaseStateDir" "devWorkspacesDir"
         "sftpChrootDir" "vmCgroupCpuWeight" "vmCgroupMemoryHigh" "vmCgroupMemoryMax"
@@ -1103,14 +1123,18 @@ let
       hostEnableXway   = hostCfg.enableXwayland or true;
       rawHostGpu       = if builtins.isAttrs (hostCfg.gpu or null) then hostCfg.gpu else {};
       rawHostPrime     = if builtins.isAttrs (rawHostGpu.prime or null) then rawHostGpu.prime else {};
+      rawHostUsbGuard  = if builtins.isAttrs (hostCfg.usbGuard or null) then hostCfg.usbGuard else {};
       hostGpu          = defaultHostDict.gpu // rawHostGpu // {
         prime = defaultHostDict.gpu.prime // rawHostPrime;
       };
+      hostUsbGuard     = defaultHostDict.usbGuard // rawHostUsbGuard;
       allowedGpuKeys   = builtins.attrNames defaultHostDict.gpu;
       allowedPrimeKeys = builtins.attrNames defaultHostDict.gpu.prime;
+      allowedUgKeys    = builtins.attrNames defaultHostDict.usbGuard;
       allowedPwqKeys   = builtins.attrNames defaultPamDict.pwquality;
       badGpuKeys       = unknownFromSet allowedGpuKeys rawHostGpu;
       badPrimeKeys     = unknownFromSet allowedPrimeKeys rawHostPrime;
+      badUgKeys        = unknownFromSet allowedUgKeys rawHostUsbGuard;
       badPwqKeys       = if builtins.isAttrs (rawPam.pwquality or null) then unknownFromSet allowedPwqKeys rawPam.pwquality else [];
       pwqCfg           = pamCfg.pwquality;
       cpuVendorVal     = cfg.cpuVendor or "intel";
@@ -1225,8 +1249,8 @@ let
       "bootstrap.ignoreUpstreamSubstituters = true requires at least one custom binary cache in bootstrap.extraSubstituters (cannot disable cache.nixos.org with zero replacements)."
     ++ lib.optional (ignoreUpstream && hasHttpSub && !allowUnsigned && builtins.isList extraKeys && extraKeys == [])
       "bootstrap.ignoreUpstreamSubstituters = true with HTTP(S) substituters requires bootstrap.extraTrustedPublicKeys (or set bootstrap.allowUnsignedSubstituters = true explicitly)."
-    ++ lib.optional (!(builtins.isBool (cfg.enableWifi or true)) || !(builtins.isBool (cfg.airgap or false)) || !(builtins.isBool (cfg.allowPrebuiltBinaries or false)) || !(builtins.isBool (cfg.allowUnfree or false)))
-      "system.{enableWifi,airgap,allowPrebuiltBinaries,allowUnfree} must be booleans."
+    ++ lib.optional (!(builtins.isBool (cfg.enableWifi or true)) || !(builtins.isBool (cfg.airgap or false)) || !(builtins.isBool (cfg.allowPrebuiltBinaries or false)) || !(builtins.isBool (cfg.allowUnfree or false)) || !(builtins.isBool (cfg.blockVmLanEgress or true)))
+      "system.{enableWifi,airgap,allowPrebuiltBinaries,allowUnfree,blockVmLanEgress} must be booleans."
     ++ lib.optional (
       let es = (cfg.host or {}).extraShells or []; in
       !(builtins.isList es) || !(lib.all (s: builtins.elem s [ "nushell" "elvish" ]) es)
@@ -1236,8 +1260,18 @@ let
       "system.cpuVendor ('${toString cpuVendorVal}') must be \"intel\", \"amd\", or \"auto\"."
     ++ lib.optional (!validMachineId)
       "system.machineId ('${toString machineIdVal}') must be null, \"whonix\", or a non-zero 32-character lowercase hexadecimal string."
-    ++ lib.optional (!(builtins.isBool hostDisableSmt) || !(builtins.isBool hostMinimal) || !(builtins.isBool hostEnableXway) || !(builtins.isBool (hostCfg.enableWebcam or false)) || !(builtins.isBool (hostCfg.dnscryptCache or false)) || !(builtins.isBool (hostCfg.dnscryptForceTcp or true)))
-      "host.{disableSmt,minimal,enableXwayland,enableWebcam,dnscryptCache,dnscryptForceTcp} must be booleans."
+    ++ lib.optional (!(builtins.isBool hostDisableSmt) || !(builtins.isBool hostMinimal) || !(builtins.isBool hostEnableXway) || !(builtins.isBool (hostCfg.enableWebcam or false)) || !(builtins.isBool (hostCfg.enableIntelMei or false)) || !(builtins.isBool (hostCfg.dnscryptCache or false)) || !(builtins.isBool (hostCfg.dnscryptForceTcp or true)))
+      "host.{disableSmt,minimal,enableXwayland,enableWebcam,enableIntelMei,dnscryptCache,dnscryptForceTcp} must be booleans."
+    ++ lib.optional (badUgKeys != [])
+      "host.usbGuard contains unknown option(s): ${lib.concatStringsSep ", " badUgKeys}."
+    ++ lib.optional (!(builtins.isBool (hostUsbGuard.enable or false)))
+      "host.usbGuard.enable must be a boolean."
+    ++ lib.optional (!(builtins.elem (hostUsbGuard.presentDevicePolicy or "allow") [ "allow" "block" "reject" "keep" "apply-policy" ]))
+      "host.usbGuard.presentDevicePolicy ('${toString (hostUsbGuard.presentDevicePolicy or "")}') must be one of: allow, block, reject, keep, apply-policy."
+    ++ lib.optional (!(builtins.elem (hostUsbGuard.implicitPolicyTarget or "block") [ "block" "reject" "allow" ]))
+      "host.usbGuard.implicitPolicyTarget ('${toString (hostUsbGuard.implicitPolicyTarget or "")}') must be one of: block, reject, allow."
+    ++ lib.optional (!(builtins.isString (hostUsbGuard.rules or "")))
+      "host.usbGuard.rules must be a string."
     ++ lib.optional (!(builtins.elem (hostCfg.kernelToolchain or "gcc") [ "gcc" "clang-cfi" ]))
       "host.kernelToolchain ('${toString (hostCfg.kernelToolchain or "")}') must be \"gcc\" or \"clang-cfi\"."
     ++ lib.optional (!(builtins.elem (hostCfg.memoryAllocator or "graphene-hardened-light") [ "graphene-hardened-light" "graphene-hardened" "scudo" "libc" ]))
@@ -3167,9 +3201,10 @@ let
                 ) (rootfs.routes or {});
               };
 
-          guiAccel     = merged.gui.accel or "waypipe";
-          guiClipboard = merged.gui.clipboard or "shared";
-          storeBackend = merged.storeBackend or "squashfs";
+          guiAccel         = merged.gui.accel or "waypipe";
+          guiClipboard     = merged.gui.clipboard or "shared";
+          storeBackend     = merged.storeBackend or "squashfs";
+          rawWorkspaceBack = merged.workspaceBackend or "9p";
 
           _checkGuiAccel =
             if builtins.elem guiAccel [ "waypipe" "crosvm-gpu" ] then
@@ -3189,6 +3224,12 @@ let
             else
               throw "kikkoVars.${if allowAppVmBackends then "appVms" else "vms"}.${id}: Unsupported storeBackend '${toString storeBackend}' (expected 'squashfs', 'erofs', or 'hardlink-virtiofs').";
 
+          _checkWorkspaceBackend =
+            if builtins.elem rawWorkspaceBack [ "9p" "virtiofs" ] then
+              null
+            else
+              throw "kikkoVars.${if allowAppVmBackends then "appVms" else "vms"}.${id}: Unsupported workspaceBackend '${toString rawWorkspaceBack}' (expected '9p' or 'virtiofs').";
+
           rawHypervisorId = merged.hypervisor or "qemu-kvm";
           hypervisorId =
             if allowAppVmBackends && guiAccel == "crosvm-gpu" && rawHypervisorId == "qemu-kvm" then
@@ -3196,29 +3237,37 @@ let
             else
               rawHypervisorId;
 
+          workspaceBackend =
+            if builtins.elem hypervisorId [ "cloud-hypervisor" "crosvm" ] then
+              "virtiofs"
+            else
+              builtins.seq _checkWorkspaceBackend rawWorkspaceBack;
+
           _checkHypervisor =
             builtins.seq _checkGuiAccel (
               builtins.seq _checkGuiClipboard (
                 builtins.seq _checkStoreBackend (
-                  if allowAppVmBackends then
-                    (if !(builtins.elem hypervisorId [ "qemu-kvm" "microvm" "cloud-hypervisor" "crosvm" ]) then
-                      throw "kikkoVars.appVms.${id}: Unsupported hypervisor '${toString hypervisorId}' (expected 'qemu-kvm', 'microvm', 'cloud-hypervisor', or 'crosvm')."
-                     else if guiAccel == "crosvm-gpu" && hypervisorId != "crosvm" then
-                      throw "kikkoVars.appVms.${id}: gui.accel = 'crosvm-gpu' requires hypervisor = 'crosvm' (got '${toString hypervisorId}')."
-                     else
-                      null)
-                  else
-                    (if guiAccel == "crosvm-gpu" then
-                      throw "kikkoVars.vms.${id}: gui.accel = 'crosvm-gpu' applies only to `appVms` running on 'crosvm'; Sandbox Guest VMs keep DRM disabled and use 'waypipe'."
-                     else if hypervisorId == "qemu-kvm" then
-                      null
-                     else
-                      throw "kikkoVars.vms.${id}: Sandbox Guest VMs use 'qemu-kvm' (got '${toString hypervisorId}'; 'microvm', 'cloud-hypervisor', and 'crosvm' apply to `appVms`).")
+                  builtins.seq _checkWorkspaceBackend (
+                    if allowAppVmBackends then
+                      (if !(builtins.elem hypervisorId [ "qemu-kvm" "microvm" "cloud-hypervisor" "crosvm" ]) then
+                        throw "kikkoVars.appVms.${id}: Unsupported hypervisor '${toString hypervisorId}' (expected 'qemu-kvm', 'microvm', 'cloud-hypervisor', or 'crosvm')."
+                       else if guiAccel == "crosvm-gpu" && hypervisorId != "crosvm" then
+                        throw "kikkoVars.appVms.${id}: gui.accel = 'crosvm-gpu' requires hypervisor = 'crosvm' (got '${toString hypervisorId}')."
+                       else
+                        null)
+                    else
+                      (if guiAccel == "crosvm-gpu" then
+                        throw "kikkoVars.vms.${id}: gui.accel = 'crosvm-gpu' applies only to `appVms` running on 'crosvm'; Sandbox Guest VMs keep DRM disabled and use 'waypipe'."
+                       else if hypervisorId == "qemu-kvm" then
+                        null
+                       else
+                        throw "kikkoVars.vms.${id}: Sandbox Guest VMs use 'qemu-kvm' (got '${toString hypervisorId}'; 'microvm', 'cloud-hypervisor', and 'crosvm' apply to `appVms`).")
+                  )
                 )
               )
             );
 
-          netMode = merged.network.mode or "slirp";
+          netMode = merged.network.mode or "passt";
           rawTapIface  = (merged.network or {}).tapIface or "";
           rawTapBridge = (merged.network or {}).tapBridge or "";
           resolvedTapIface =
@@ -3307,9 +3356,10 @@ let
           isAppVm            = allowAppVmBackends || ((merged.appCommand or "") != "");
 
           profileIdentity = {
-            hypervisor    = builtins.seq _checkHypervisor hypervisorId;
-            storeBackend  = builtins.seq _checkStoreBackend (builtins.seq _checkSwapVsDisk storeBackend);
-            serialConsole = builtins.seq _checkSerialConsole resolvedSerialConsole;
+            hypervisor       = builtins.seq _checkHypervisor hypervisorId;
+            storeBackend     = builtins.seq _checkStoreBackend (builtins.seq _checkSwapVsDisk storeBackend);
+            workspaceBackend = workspaceBackend;
+            serialConsole    = builtins.seq _checkSerialConsole resolvedSerialConsole;
             gitPager      = builtins.seq _checkGitPager resolvedGitPager;
             lsp           = normalizedLsp;
             inherit isAppVm;
@@ -3362,9 +3412,10 @@ let
             vmUid
             vmUser
             profileKey;
-          hypervisor    = builtins.seq _checkHypervisor hypervisorId;
-          storeBackend  = builtins.seq _checkStoreBackend storeBackend;
-          serialConsole = builtins.seq _checkSerialConsole resolvedSerialConsole;
+          hypervisor       = builtins.seq _checkHypervisor hypervisorId;
+          storeBackend     = builtins.seq _checkStoreBackend storeBackend;
+          workspaceBackend = workspaceBackend;
+          serialConsole    = builtins.seq _checkSerialConsole resolvedSerialConsole;
           gitPager      = builtins.seq _checkGitPager resolvedGitPager;
           lsp           = normalizedLsp;
           ephemeral     = builtins.seq _checkEphemeral isEphemeral;

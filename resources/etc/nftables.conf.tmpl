@@ -173,6 +173,16 @@ table inet filter {
     udp dport @app_udp_allowed_ports accept
     ct direction reply tcp sport @app_tcp_allowed_ports accept
     ct direction reply udp sport @app_udp_allowed_ports accept
+    <%- if and .isolateVmUids .blockVmLanEgress %>
+
+    # block Sandbox & App VM hypervisor UIDs (10000..20699) from pivoting to Host physical LAN / RFC1918 / link-local
+    # (loopback `lo`, local `dnscrypt-proxy`, and explicit `kikko-lan` ports are already accepted above;
+    #  opt out via `system.blockVmLanEgress = false` for corporate intranet VMs)
+    meta skuid 10000-20699 ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } counter drop
+    <%- if not .disableIpv6 %>
+    meta skuid 10000-20699 ip6 daddr { fc00::/7, fe80::/10 } counter drop
+    <%- end %>
+    <%- end %>
 
     # bidirectional LAN radio silence when `kikko-lan` is closed (evaluated BEFORE IGMP & `ct state established`
     # so `kikko-lan down` or TTL expiry immediately severs active LAN peer flows and suppresses IGMP 224.0.0.167):

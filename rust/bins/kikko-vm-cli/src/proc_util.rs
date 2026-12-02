@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 
 use kikko_sys::{
     self as sys, EAGAIN, ECHILD, EINTR, ENOTSOCK, EWOULDBLOCK, LOCK_EX, LOCK_UN, MSG_NOSIGNAL,
-    O_CLOEXEC, O_CREAT, O_NOFOLLOW, O_RDWR, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd,
-    SHUT_WR, SIGCHLD, SIGHUP, SIGINT, SIGKILL, SIGPIPE, SIGTERM, SOCK_CLOEXEC, STDERR_FILENO,
-    STDIN_FILENO, STDOUT_FILENO, TCSANOW, Termios, WaitPathKind,
+    O_CLOEXEC, O_CREAT, O_NOFOLLOW, O_NONBLOCK, O_RDWR, POLLERR, POLLHUP, POLLIN, POLLNVAL,
+    POLLOUT, PollFd, SA_NOCLDSTOP, SHUT_WR, SIGCHLD, SIGHUP, SIGINT, SIGKILL, SIGPIPE, SIGTERM,
+    SOCK_CLOEXEC, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, TCSANOW, Termios, WaitPathKind,
 };
 
 // =============================================================================
@@ -369,12 +369,26 @@ pub fn spawn_detached(prog: &str, argv: &[String], opts: &SpawnOpts) -> Option<i
 
 static SUPERVISE_CHILD: AtomicI32 = AtomicI32::new(0);
 static SUPERVISE_SIG: AtomicI32 = AtomicI32::new(0);
+static SUPERVISE_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn supervise_sig_handler(sig: c_int) {
     SUPERVISE_SIG.store(sig, Ordering::SeqCst);
     let c = SUPERVISE_CHILD.load(Ordering::SeqCst);
     if c > 0 {
         unsafe { sys::kill(c, sig) };
+    }
+    let wfd = SUPERVISE_WAKE_FD.load(Ordering::Acquire);
+    if wfd >= 0 {
+        let byte: u8 = 1;
+        let _ = unsafe { sys::write(wfd, &byte as *const u8 as *const c_void, 1) };
+    }
+}
+
+extern "C" fn supervise_chld_handler(_sig: c_int) {
+    let wfd = SUPERVISE_WAKE_FD.load(Ordering::Acquire);
+    if wfd >= 0 {
+        let byte: u8 = 2;
+        let _ = unsafe { sys::write(wfd, &byte as *const u8 as *const c_void, 1) };
     }
 }
 
@@ -572,37 +586,63 @@ pub fn supervise_group(
     }
 }
 
-/// Wait for `SIGTERM`/`SIGINT`/`SIGHUP` while supervising background helpers (in-process
-/// replacement for `supervise sleep infinity` in `kikko-vm-sidecar`).
+/// Wait for `SIGTERM`/`SIGINT`/`SIGHUP` while supervising background helpers via a
+/// race-free POSIX self-pipe + `poll(2)` + `WNOHANG` `waitpid(-1)` loop (zero timer
+/// wakeups, zero polling, and immune to lost signals arriving before syscall entry).
 pub fn supervise_until_signal(helper_pids: &[i32]) -> i32 {
     let mut alive: Vec<i32> = helper_pids.iter().copied().filter(|&p| p > 0).collect();
     if alive.is_empty() {
         return 0;
     }
+    let mut pfds = [-1i32; 2];
+    if unsafe { sys::pipe2(pfds.as_mut_ptr(), O_NONBLOCK | O_CLOEXEC) } != 0 {
+        supervise_helpers_teardown(&alive);
+        return 1;
+    }
+    let wake_rd = unsafe { OwnedFd::from_raw_fd(pfds[0]) };
+    let wake_wr = unsafe { OwnedFd::from_raw_fd(pfds[1]) };
+
     SUPERVISE_CHILD.store(0, Ordering::SeqCst);
     SUPERVISE_SIG.store(0, Ordering::SeqCst);
+    SUPERVISE_WAKE_FD.store(wake_wr.as_raw_fd(), Ordering::Release);
+
     let old_term = sys::install_signal_handler_save(SIGTERM, supervise_sig_handler, 0).ok();
     let old_int = sys::install_signal_handler_save(SIGINT, supervise_sig_handler, 0).ok();
     let old_hup = sys::install_signal_handler_save(SIGHUP, supervise_sig_handler, 0).ok();
+    let old_chld = sys::install_signal_handler_save(SIGCHLD, supervise_chld_handler, SA_NOCLDSTOP).ok();
 
-    while SUPERVISE_SIG.load(Ordering::SeqCst) == 0 {
-        alive.retain(|&h| {
+    let mut drain = [0u8; 64];
+    loop {
+        loop {
             let mut st: c_int = 0;
-            let w = unsafe { sys::waitpid(h, &mut st, sys::WNOHANG) };
-            // Retain only children still running (`w == 0`); drop already-reaped PIDs so we never
-            // later kill a recycled PID during teardown.
-            !(w == h || (w < 0 && sys::last_errno() == ECHILD))
-        });
-        if alive.is_empty() {
+            let w = unsafe { sys::waitpid(-1, &mut st, sys::WNOHANG) };
+            if w > 0 {
+                alive.retain(|&h| h != w);
+                continue;
+            }
+            if w < 0 && sys::last_errno() == ECHILD {
+                alive.clear();
+            }
             break;
         }
-        thread::sleep(Duration::from_millis(200));
+        if SUPERVISE_SIG.load(Ordering::SeqCst) != 0 || alive.is_empty() {
+            break;
+        }
+        let mut pfd = PollFd { fd: wake_rd.as_raw_fd(), events: POLLIN, revents: 0 };
+        let pr = unsafe { sys::poll(&mut pfd, 1, -1) };
+        if pr > 0 {
+            while unsafe { sys::read(wake_rd.as_raw_fd(), drain.as_mut_ptr() as *mut c_void, drain.len()) } > 0 {}
+        }
     }
 
+    SUPERVISE_WAKE_FD.store(-1, Ordering::Release);
+    if let Some(o) = old_chld { sys::restore_signal_handler(SIGCHLD, &o); }
     supervise_helpers_teardown(&alive);
     if let Some(o) = old_term { sys::restore_signal_handler(SIGTERM, &o); }
     if let Some(o) = old_int { sys::restore_signal_handler(SIGINT, &o); }
     if let Some(o) = old_hup { sys::restore_signal_handler(SIGHUP, &o); }
+    drop(wake_wr);
+    drop(wake_rd);
     0
 }
 

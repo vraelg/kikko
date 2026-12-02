@@ -320,7 +320,16 @@ fn spawn_qemu_virtiofs_share(
     ])
 }
 
-fn clone_or_copy_file(src: &Path, dst: &Path) -> Result<(), String> {
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum StageMode {
+    /// Prefer CoW reflink (`FICLONE` on `bcachefs`/`xfs`) so Guest store trees share ZERO
+    /// Host `/nix/store` inode metadata (`st_nlink`), falling back to `hard_link` -> `copy`.
+    FicloneFirst,
+    HardlinkFallback,
+    CopyFallback,
+}
+
+fn try_ficlone_file(src: &Path, dst: &Path) -> Result<bool, String> {
     let in_f = fs::File::open(src).map_err(|e| format!("open {}: {}", src.display(), e))?;
     let out_f = fs::OpenOptions::new()
         .write(true)
@@ -330,18 +339,21 @@ fn clone_or_copy_file(src: &Path, dst: &Path) -> Result<(), String> {
     let cloned = unsafe { sys::ioctl(out_f.as_raw_fd(), FICLONE, in_f.as_raw_fd() as c_ulong) } == 0;
     drop(in_f);
     drop(out_f);
-    if !cloned {
-        fs::copy(src, dst).map_err(|e| format!("copy {} -> {}: {}", src.display(), dst.display(), e))?;
+    if cloned {
+        if let Ok(meta) = fs::symlink_metadata(src) {
+            let _ = fs::set_permissions(dst, meta.permissions());
+        }
+        Ok(true)
+    } else {
+        let _ = fs::remove_file(dst);
+        Ok(false)
     }
-    if let Ok(meta) = fs::symlink_metadata(src) {
-        let _ = fs::set_permissions(dst, meta.permissions());
-    }
-    Ok(())
 }
 
-/// Fast in-process recursive store-path stager (`hard_link` -> `FICLONE` -> `fs::copy`),
-/// eliminating thousands of per-path `fork()+exec(cp -al)` subprocesses on cold VM start.
-fn stage_store_tree(src: &Path, dst: &Path, use_hardlink: &mut bool) -> Result<(), String> {
+/// Fast in-process recursive store-path stager (`FICLONE` CoW reflink -> `hard_link` -> `fs::copy`),
+/// isolating Host `/nix/store` inode metadata on CoW filesystems (`bcachefs`/`xfs`) while eliminating
+/// thousands of per-path `fork()+exec(cp)` subprocesses on cold VM start.
+fn stage_store_tree(src: &Path, dst: &Path, mode: &mut StageMode) -> Result<(), String> {
     let meta = fs::symlink_metadata(src).map_err(|e| format!("lstat {}: {}", src.display(), e))?;
     let ft = meta.file_type();
     if ft.is_symlink() {
@@ -356,19 +368,27 @@ fn stage_store_tree(src: &Path, dst: &Path, use_hardlink: &mut bool) -> Result<(
         for ent in rd {
             let ent = ent.map_err(|e| format!("dirent {}: {}", src.display(), e))?;
             let name = ent.file_name();
-            stage_store_tree(&src.join(&name), &dst.join(&name), use_hardlink)?;
+            stage_store_tree(&src.join(&name), &dst.join(&name), mode)?;
         }
         let _ = fs::set_permissions(dst, meta.permissions());
         return Ok(());
     }
     if ft.is_file() {
-        if *use_hardlink {
+        if *mode == StageMode::FicloneFirst {
+            if try_ficlone_file(src, dst)? {
+                return Ok(());
+            }
+            *mode = StageMode::HardlinkFallback;
+        }
+        if *mode == StageMode::HardlinkFallback {
             if fs::hard_link(src, dst).is_ok() {
                 return Ok(());
             }
-            *use_hardlink = false;
+            *mode = StageMode::CopyFallback;
         }
-        return clone_or_copy_file(src, dst);
+        fs::copy(src, dst).map_err(|e| format!("copy {} -> {}: {}", src.display(), dst.display(), e))?;
+        let _ = fs::set_permissions(dst, meta.permissions());
+        return Ok(());
     }
     Ok(())
 }
@@ -439,18 +459,28 @@ pub fn handle_start_ai_vm(args: &[String]) -> i32 {
     let guest_mem_mib = compute_guest_mem_mib(host_mem_kib, vm.max_ram_percent, 4096);
     let cmdline = build_guest_cmdline(&vm, &rt, false);
 
+    let use_virtiofs_ws = vm.workspace_backend == "virtiofs";
+    let needs_vfs = use_virtiofs_ws || vm.store_backend == "hardlink-virtiofs";
     let vfs_bin = bin_of(&rt, "virtiofsd", "");
-    if vfs_bin.is_empty() || !Path::new(vfs_bin).exists() {
-        eprintln!("start-ai-vm-instance: virtiofsd binary unavailable (required for virtiofs workspace)");
+    if needs_vfs && (vfs_bin.is_empty() || !Path::new(vfs_bin).exists()) {
+        eprintln!("start-ai-vm-instance: virtiofsd binary unavailable (required for virtiofs workspace/store)");
         return 1;
     }
 
     let mut helpers: Vec<i32> = Vec::new();
-    let machine_spec = String::from("q35,accel=kvm,memory-backend=mem");
-    let mut store_args: Vec<String> = vec![
-        "-object".into(),
-        format!("memory-backend-memfd,id=mem,size={}M,share=on", guest_mem_mib),
-    ];
+    let machine_spec = if needs_vfs {
+        String::from("q35,accel=kvm,memory-backend=mem")
+    } else {
+        String::from("q35,accel=kvm")
+    };
+    let mut store_args: Vec<String> = if needs_vfs {
+        vec![
+            "-object".into(),
+            format!("memory-backend-memfd,id=mem,size={}M,share=on", guest_mem_mib),
+        ]
+    } else {
+        Vec::new()
+    };
 
     if vm.store_backend == "hardlink-virtiofs" {
         if !valid_profile_key(&vm.profile_key) {
@@ -491,36 +521,16 @@ pub fn handle_start_ai_vm(args: &[String]) -> i32 {
         ]);
     }
 
-    match spawn_qemu_virtiofs_share(
-        vfs_bin,
-        &mut helpers,
-        &run_dir,
-        "vfs-workspace.sock",
-        &work_dir,
-        "workspace",
-        false,
-        "char_workspace",
-        false,
-    ) {
-        Ok(args) => store_args.extend(args),
-        Err(e) => {
-            eprintln!("start-ai-vm-instance: {}", e);
-            return 1;
-        }
-    }
-
-    for (idx, sh) in vm.ch_shares.iter().enumerate() {
-        let chr_id = format!("char_share_{}", idx);
-        let sock_name = format!("vfs-{}.sock", sh.tag);
+    if use_virtiofs_ws {
         match spawn_qemu_virtiofs_share(
             vfs_bin,
             &mut helpers,
             &run_dir,
-            &sock_name,
-            Path::new(&sh.host_path),
-            &sh.tag,
-            sh.mode == "ro",
-            &chr_id,
+            "vfs-workspace.sock",
+            &work_dir,
+            "workspace",
+            false,
+            "char_workspace",
             false,
         ) {
             Ok(args) => store_args.extend(args),
@@ -529,6 +539,36 @@ pub fn handle_start_ai_vm(args: &[String]) -> i32 {
                 return 1;
             }
         }
+
+        for (idx, sh) in vm.ch_shares.iter().enumerate() {
+            let chr_id = format!("char_share_{}", idx);
+            let sock_name = format!("vfs-{}.sock", sh.tag);
+            match spawn_qemu_virtiofs_share(
+                vfs_bin,
+                &mut helpers,
+                &run_dir,
+                &sock_name,
+                Path::new(&sh.host_path),
+                &sh.tag,
+                sh.mode == "ro",
+                &chr_id,
+                false,
+            ) {
+                Ok(args) => store_args.extend(args),
+                Err(e) => {
+                    eprintln!("start-ai-vm-instance: {}", e);
+                    return 1;
+                }
+            }
+        }
+    } else {
+        store_args.extend([
+            "-fsdev".into(),
+            format!("local,id=fsdev0,path={},security_model=mapped-xattr", work_dir.display()),
+            "-device".into(),
+            "virtio-9p-pci,fsdev=fsdev0,mount_tag=workspace".into(),
+        ]);
+        store_args.extend(vm.share_args.clone());
     }
 
     if vm.net_mode == "passt" {
@@ -701,23 +741,30 @@ pub fn handle_start_app_vm(args: &[String]) -> i32 {
         "qemu-kvm" | "microvm" => {
             let qemu_bin = bin_of(&rt, "qemu", "");
             let vfs_bin = bin_of(&rt, "virtiofsd", "");
+            let use_virtiofs_ws = vm.workspace_backend == "virtiofs";
+            let needs_vfs = use_virtiofs_ws || vm.store_backend == "hardlink-virtiofs";
             if qemu_bin.is_empty() || !Path::new(qemu_bin).exists() {
                 eprintln!("start-kikko-app-vm-instance: QEMU binary unavailable");
                 return 1;
             }
-            if vfs_bin.is_empty() || !Path::new(vfs_bin).exists() {
+            if needs_vfs && (vfs_bin.is_empty() || !Path::new(vfs_bin).exists()) {
                 eprintln!("start-kikko-app-vm-instance: virtiofsd binary unavailable");
                 return 1;
             }
-            let machine_spec = if vm.hypervisor == "microvm" {
-                String::from("microvm,accel=kvm,acpi=on,pcie=on,pit=off,pic=off,rtc=on,memory-backend=mem0")
-            } else {
-                String::from("q35,accel=kvm,memory-backend=mem0")
+            let machine_spec = match (vm.hypervisor == "microvm", needs_vfs) {
+                (true, true) => String::from("microvm,accel=kvm,acpi=on,pcie=on,pit=off,pic=off,rtc=on,memory-backend=mem0"),
+                (true, false) => String::from("microvm,accel=kvm,acpi=on,pcie=on,pit=off,pic=off,rtc=on"),
+                (false, true) => String::from("q35,accel=kvm,memory-backend=mem0"),
+                (false, false) => String::from("q35,accel=kvm"),
             };
-            let mut store_args: Vec<String> = vec![
-                "-object".into(),
-                format!("memory-backend-memfd,id=mem0,size={}M,share=on", guest_mem_mib),
-            ];
+            let mut store_args: Vec<String> = if needs_vfs {
+                vec![
+                    "-object".into(),
+                    format!("memory-backend-memfd,id=mem0,size={}M,share=on", guest_mem_mib),
+                ]
+            } else {
+                Vec::new()
+            };
             if vm.store_backend == "hardlink-virtiofs" {
                 if !valid_profile_key(&vm.profile_key) {
                     eprintln!("start-kikko-app-vm-instance: invalid profileKey");
@@ -754,36 +801,16 @@ pub fn handle_start_app_vm(args: &[String]) -> i32 {
                 ]);
             }
 
-            match spawn_qemu_virtiofs_share(
-                vfs_bin,
-                &mut helpers,
-                &run_dir,
-                "vfs-workspace.sock",
-                &work_dir,
-                "workspace",
-                false,
-                "chr_workspace",
-                false,
-            ) {
-                Ok(args) => store_args.extend(args),
-                Err(e) => {
-                    eprintln!("start-kikko-app-vm-instance: {}", e);
-                    return 1;
-                }
-            }
-
-            for (idx, sh) in vm.ch_shares.iter().enumerate() {
-                let chr_id = format!("chr_share_{}", idx);
-                let sock_name = format!("vfs-{}.sock", sh.tag);
+            if use_virtiofs_ws {
                 match spawn_qemu_virtiofs_share(
                     vfs_bin,
                     &mut helpers,
                     &run_dir,
-                    &sock_name,
-                    Path::new(&sh.host_path),
-                    &sh.tag,
-                    sh.mode == "ro",
-                    &chr_id,
+                    "vfs-workspace.sock",
+                    &work_dir,
+                    "workspace",
+                    false,
+                    "chr_workspace",
                     false,
                 ) {
                     Ok(args) => store_args.extend(args),
@@ -792,6 +819,36 @@ pub fn handle_start_app_vm(args: &[String]) -> i32 {
                         return 1;
                     }
                 }
+
+                for (idx, sh) in vm.ch_shares.iter().enumerate() {
+                    let chr_id = format!("chr_share_{}", idx);
+                    let sock_name = format!("vfs-{}.sock", sh.tag);
+                    match spawn_qemu_virtiofs_share(
+                        vfs_bin,
+                        &mut helpers,
+                        &run_dir,
+                        &sock_name,
+                        Path::new(&sh.host_path),
+                        &sh.tag,
+                        sh.mode == "ro",
+                        &chr_id,
+                        false,
+                    ) {
+                        Ok(args) => store_args.extend(args),
+                        Err(e) => {
+                            eprintln!("start-kikko-app-vm-instance: {}", e);
+                            return 1;
+                        }
+                    }
+                }
+            } else {
+                store_args.extend([
+                    "-fsdev".into(),
+                    format!("local,id=fsdev0,path={},security_model=mapped-xattr", work_dir.display()),
+                    "-device".into(),
+                    "virtio-9p-pci,fsdev=fsdev0,mount_tag=workspace".into(),
+                ]);
+                store_args.extend(vm.share_args.clone());
             }
 
             if vm.net_mode == "passt" {
@@ -1359,7 +1416,7 @@ pub fn handle_prepare_closure_store(args: &[String]) -> i32 {
         return 1;
     };
 
-    let mut use_hardlink = true;
+    let mut stage_mode = StageMode::FicloneFirst;
     for raw_line in paths_raw.lines() {
         let sp = raw_line.trim();
         if sp.is_empty() || !sp.starts_with("/nix/store/") || fs::symlink_metadata(sp).is_err() {
@@ -1370,7 +1427,7 @@ pub fn handle_prepare_closure_store(args: &[String]) -> i32 {
             continue;
         }
         let dst = stage_dir.join(rel);
-        if let Err(e) = stage_store_tree(Path::new(sp), &dst, &mut use_hardlink) {
+        if let Err(e) = stage_store_tree(Path::new(sp), &dst, &mut stage_mode) {
             let _ = fs::remove_dir_all(&stage_dir);
             flock_unlock_file(lock_fd);
             eprintln!("kikko-prepare-vm-closure-store: failed to stage {}: {}", sp, e);
@@ -1603,8 +1660,8 @@ pub fn run_launch_self_test() -> Result<(), String> {
     fs::create_dir_all(src_dir.join("sub")).map_err(|e| e.to_string())?;
     fs::write(src_dir.join("sub/hello.txt"), b"kikko-stage").map_err(|e| e.to_string())?;
     unix_symlink("sub/hello.txt", src_dir.join("link")).map_err(|e| e.to_string())?;
-    let mut use_hl = true;
-    stage_store_tree(&src_dir, &dst_dir, &mut use_hl)?;
+    let mut stage_mode = StageMode::FicloneFirst;
+    stage_store_tree(&src_dir, &dst_dir, &mut stage_mode)?;
     let staged_body = fs::read_to_string(dst_dir.join("sub/hello.txt")).map_err(|e| e.to_string())?;
     let staged_link = fs::read_link(dst_dir.join("link")).map_err(|e| e.to_string())?;
     let _ = fs::remove_dir_all(&tmp);

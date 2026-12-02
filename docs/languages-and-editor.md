@@ -2,7 +2,7 @@
 
 **Kikko** (亀甲) enforces a strict architectural separation between the **Host hypervisor** and its **named QEMU/KVM Guest VMs (`ai-vm@<name>.service`)**:
 
-* **Host Hypervisor (`workstation`)**: Omits Neovim, Helix, Steel, compilers, C headers, `nix-ld`, language servers, cross-compilers, and AI coding agents from the default closure for Qubes-style compartmentalization (discouraged on Host, not forbidden — opt into any extra Host package via `host.extraPackages` or extra shells via `host.extraShells = [ "nushell" "elvish" ]`). The default Host ships standalone **Vim** (`EDITOR=vim`, styled with the orthodox 24-step grayscale `preto` palette), **Lua (`lua`, `lua5.5`, `luajit`) & Fennel (`fennel`)**, `bash` + `fish`, repository utilities (`just`, `peru`, `git`, `git-prole`, `prek`, `prose`), and the lean Hyprland Wayland desktop.
+* **Host Hypervisor (`workstation`)**: Omits Neovim, Helix, Steel, compilers, C headers, `nix-ld`, Lua/LuaJIT/Fennel, ImageMagick, language servers, cross-compilers, and AI coding agents from the default closure for Qubes-style compartmentalization (discouraged on Host, not forbidden — opt into any extra Host package via `host.extraPackages` or extra shells via `host.extraShells = [ "nushell" "elvish" ]`). The default Host ships standalone **Vim** (`EDITOR=vim`, styled with the orthodox 24-step grayscale `preto` palette), `bash` + `fish`, repository utilities (`just`, `peru`, `git`, `git-prole`, `prek`, `prose`), and the lean Hyprland Wayland desktop.
 * **Guest Sandbox VMs (`ai-vm@<name>.service`)**: Provide the lean default workbench (`lua`, `fennel`, `git`, modern CLI, AOT-compiled `nfnl` Fennel **Neovim** with `fzf-lua` + `oil.nvim`, `tmux`, and open-source Apache-2.0 **Google Gemini CLI (`gemini-cli`)**), plus 48 gated language toolchains, 41 bundled LSPs, `/bin` & `/usr/bin` FHS compatibility (`services.envfs` + `nix-ld`), opt-in `ante`/`herdr`/`kwt` harnesses, and opt-in **Helix (`hx`, `helix.enable = true` / `vmLib.mixins.helix`)** built from the experimental **Steel (Scheme in Rust)** plugin branch (`mattwparas/helix` `steel-event-system`) with 15 pre-bundled Steel plugins.
 
 For cross-compilation toolchains, Windows GUI SDK support, and Guest-to-Host `waypipe` display forwarding, see [Cross-Compilation, Windows GUI SDK & Guest-to-Host Display Architecture](./cross-compilation.md).
@@ -22,8 +22,8 @@ All Guest VM language toolchains are controlled per-VM via `languages` (and `lsp
 
 | Key | Default | Compilers, Runtimes & Tooling | LSP Server(s) |
 | :--- | :---: | :--- | :--- |
-| `lua` | `true` | `lua5_4` (`lua`), `lua5_5` (`lua5.5`), `luajit` (also on Host) | `lua-ls` *(default)* or `emmylua-ls` + Conjure REPL |
-| `fennel` | `true` | `fennel` (`luaPackages.fennel`, also on Host), `fnlfmt` | `fennel_ls` (`fennel-ls`) + Conjure stdio REPL + Helix `paredit.hx` |
+| `lua` | `true` | `lua5_4` (`lua`), `lua5_5` (`lua5.5`), `luajit` (Guest VM toolchain) | `lua-ls` *(default)* or `emmylua-ls` + Conjure REPL |
+| `fennel` | `true` | `fennel` (`luaPackages.fennel`), `fnlfmt` | `fennel_ls` (`fennel-ls`) + Conjure stdio REPL + Helix `paredit.hx` |
 
 *(Need a full polyglot dev kit immediately? Compose `guests.sandbox vmLib.mixins.pragmatic` or pick a specialized blueprint such as `guests.rust`, `guests.web`, `guests.cpp`, or `guests.systems`.)*
 

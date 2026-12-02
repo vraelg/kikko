@@ -344,17 +344,27 @@ let
         RestrictSUIDSGID = true;
         LockPersonality = true;
         SystemCallArchitectures = "native";
-        # Deny high-risk kernel syscall classes while retaining user/mount namespaces for `virtiofsd --sandbox=namespace`
-        SystemCallFilter = [
-          "~@clock"
-          "~@cpu-emulation"
-          "~@debug"
-          "~@module"
-          "~@obsolete"
-          "~@raw-io"
-          "~@reboot"
-          "~@swap"
-        ];
+        # Deny high-risk kernel syscall classes (also block `@mount` whenever no Sandbox VM needs
+        # mount namespaces for `passt` (`pivot_root`) or `virtiofsd --sandbox=namespace`)
+        SystemCallFilter =
+          let
+            anySandboxNeedsMount = lib.any (v:
+              (v.workspaceBackend or "9p") == "virtiofs"
+              || (v.storeBackend or "squashfs") == "hardlink-virtiofs"
+              || (v.network.mode or "passt") == "passt"
+            ) normalizedVms;
+          in
+          [
+            "~@clock"
+            "~@cpu-emulation"
+            "~@debug"
+            "~@module"
+            "~@obsolete"
+            "~@raw-io"
+            "~@reboot"
+            "~@swap"
+          ]
+          ++ lib.optional (!anySandboxNeedsMount) "~@mount";
         BindPaths = [
           "/run/ai-vm-%i"
           "-${vmBaseStateDir}/%i"

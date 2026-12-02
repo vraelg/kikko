@@ -23,7 +23,7 @@ zellij-send-keys <send|list|target|pick> [args...]
 
 # DESCRIPTION
 
-*Kikko* is a privilege-separated NixOS workstation hypervisor installed on *<% .targetDisk %>* for host *<% .hostName %>*. The Host runs a monochrome *vim-preto* Hyprland Wayland compositor with kernel *lockdown=confidentiality*, zero Polkit, standalone *vim*(1), *tmux*(1), *zellij*(1) (with native *zellij-send-keys*(1) + floating *fzf* target picker), and the lean Host scripting pair (*lua*, *fennel*).
+*Kikko* is a privilege-separated NixOS workstation hypervisor installed on *<% .targetDisk %>* for host *<% .hostName %>*. The Host runs a monochrome *vim-preto* Hyprland Wayland compositor with kernel *lockdown=confidentiality*, zero Polkit, standalone *vim*(1), *tmux*(1), *zellij*(1) (with native *zellij-send-keys*(1) + floating *fzf* target picker), and static-PIE *musl* Rust operator/boundary daemons (omitting compilers, scripting language toolchains, and ImageMagick from the default Host closure).
 
 Polyglot compilers, language servers, cross-compilers, *nvim*(1), opt-in Steel-enabled *hx*(1), and AI coding agents (*gemini*, opt-in *ante*, *herdr*, *kwt*) run inside isolated QEMU/KVM Guest VMs (*ai-vm@<id>.service*).
 

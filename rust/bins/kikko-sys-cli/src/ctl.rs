@@ -26,7 +26,8 @@ use crate::config::{
 };
 use crate::storage_ops::{
     SnapshotBackend, bch_subvol_create, bch_subvol_destroy, bch_subvol_rollback,
-    ch_live_bch_snapshot, open_verified_ctrl_sock_dir, qmp_live_bch_snapshot, read_secret_line,
+    ch_live_bch_snapshot, guest_vsock_sync, open_verified_ctrl_sock_dir, qmp_live_bch_snapshot,
+    read_secret_line,
 };
 
 fn zeroize_string(s: &mut String) {
@@ -289,13 +290,18 @@ fn ensure_ckpt_root(cfg: &CtlConfig) -> Result<PathBuf, String> {
 }
 
 fn wait_for_socket(sock: &Path, attempts: usize, sleep_ms: u64) -> bool {
-    for _ in 0..attempts {
-        if fs::symlink_metadata(sock).map(|m| m.file_type().is_socket()).unwrap_or(false) {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(sleep_ms));
-    }
-    false
+    let timeout_ms = (attempts as u64)
+        .saturating_mul(sleep_ms)
+        .min(i32::MAX as u64) as i32;
+    sys::wait_path_inotify(sock, sys::WaitPathKind::Socket, timeout_ms, None)
+}
+
+fn read_manifest_vsock_sync_target(manifest_path: &Path) -> Option<(u32, u32)> {
+    let text = sys::read_root_file_string(manifest_path, MAX_CTL_BYTES, false)?;
+    let val = kikko_json::parse(&text).ok()?;
+    let cid = val.get_u64("guestCid").and_then(|v| u32::try_from(v).ok())?;
+    let port = val.get_u64("clipPort").and_then(|v| u32::try_from(v).ok())?;
+    Some((cid, port))
 }
 
 // =============================================================================
@@ -456,6 +462,10 @@ pub fn handle_ai_vm_ctl(cfg: &CtlConfig, args: &[String]) -> i32 {
                 if !wait_for_socket(&qmp, 40, 50) {
                     eprintln!("ai-vm-ctl checkpoint: QMP socket {} unavailable.", qmp.display());
                     return 1;
+                }
+                let vm_manifest = PathBuf::from(format!("{}/vms/{}.json", cfg.etc_kikko_dir, id));
+                if let Some((cid, clip_port)) = read_manifest_vsock_sync_target(&vm_manifest) {
+                    let _ = guest_vsock_sync(cid, clip_port, None, 2500);
                 }
                 match qmp_live_bch_snapshot(
                     &qmp.to_string_lossy(),
@@ -791,38 +801,45 @@ fn handle_app_sub(cfg: &CtlConfig, args: &[String]) -> i32 {
                 let ch_s = app_run.join("ch-api.sock");
                 let cr_s = app_run.join("crosvm.sock");
 
-                let mut chosen: Option<(&str, PathBuf)> = None;
-                for _ in 0..40 {
-                    let is_s = |p: &Path| fs::symlink_metadata(p).map(|m| m.file_type().is_socket()).unwrap_or(false);
+                let is_s = |p: &Path| fs::symlink_metadata(p).map(|m| m.file_type().is_socket()).unwrap_or(false);
+                let pick_existing = || -> Option<(&str, PathBuf)> {
                     if fallback_hv == "cloud-hypervisor" && is_s(&ch_s) {
-                        chosen = Some(("cloud-hypervisor", ch_s.clone()));
-                        break;
+                        return Some(("cloud-hypervisor", ch_s.clone()));
                     } else if fallback_hv == "crosvm" && is_s(&cr_s) {
-                        chosen = Some(("crosvm", cr_s.clone()));
-                        break;
+                        return Some(("crosvm", cr_s.clone()));
                     } else if matches!(fallback_hv.as_str(), "qemu-kvm" | "microvm") && is_s(&qmp_s) {
-                        chosen = Some(("qemu-kvm", qmp_s.clone()));
-                        break;
+                        return Some(("qemu-kvm", qmp_s.clone()));
                     }
-                    if is_s(&qmp_s) {
-                        chosen = Some(("qemu-kvm", qmp_s.clone()));
-                        break;
-                    }
-                    if is_s(&ch_s) {
-                        chosen = Some(("cloud-hypervisor", ch_s.clone()));
-                        break;
-                    }
-                    if is_s(&cr_s) {
-                        chosen = Some(("crosvm", cr_s.clone()));
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(50));
-                }
+                    if is_s(&qmp_s) { return Some(("qemu-kvm", qmp_s.clone())); }
+                    if is_s(&ch_s) { return Some(("cloud-hypervisor", ch_s.clone())); }
+                    if is_s(&cr_s) { return Some(("crosvm", cr_s.clone())); }
+                    None
+                };
+
+                let chosen = pick_existing().or_else(|| {
+                    let pref = match fallback_hv.as_str() {
+                        "cloud-hypervisor" => &ch_s,
+                        "crosvm" => &cr_s,
+                        _ => &qmp_s,
+                    };
+                    let _ = sys::wait_path_inotify(pref, sys::WaitPathKind::Socket, 2000, None);
+                    pick_existing()
+                });
 
                 let Some((hv, ctrl_sock)) = chosen else {
                     eprintln!("kikko-ctl app checkpoint: no live control socket found in {}", app_run.display());
                     return 1;
                 };
+
+                if let Some((cid, clip_port)) = read_manifest_vsock_sync_target(&conf_path) {
+                    let ch_vsock = app_run.join("vsock.sock");
+                    let ch_opt = if hv == "cloud-hypervisor" {
+                        Some(ch_vsock.as_path())
+                    } else {
+                        None
+                    };
+                    let _ = guest_vsock_sync(cid, clip_port, ch_opt, 2500);
+                }
 
                 match hv {
                     "cloud-hypervisor" => match ch_live_bch_snapshot(

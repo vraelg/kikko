@@ -253,6 +253,7 @@ let
             disableThunderbolt    = mkOption { type = types.bool; default = true; };
             disableBluetooth      = mkOption { type = types.bool; default = true; };
             randomizeMac          = mkOption { type = types.bool; default = true; };
+            blockVmLanEgress      = mkOption { type = types.bool; default = true; };
             enableClassicIfnames  = mkOption { type = types.bool; default = true; };
             enableNftIncludes     = mkOption { type = types.bool; default = false; };
             strictOvercommit      = mkOption { type = types.bool; default = false; };
@@ -335,6 +336,18 @@ let
             windowsKvm        = mkOption { type = types.bool; default = false; };
             disableSmt        = mkOption { type = types.bool; default = false; };
             enableWebcam      = mkOption { type = types.bool; default = false; };
+            enableIntelMei    = mkOption { type = types.bool; default = false; };
+            usbGuard = mkOption {
+              default = {};
+              type = types.submodule {
+                options = {
+                  enable               = mkOption { type = types.bool; default = false; };
+                  presentDevicePolicy  = mkOption { type = types.enum [ "allow" "block" "reject" "keep" "apply-policy" ]; default = "allow"; };
+                  implicitPolicyTarget = mkOption { type = types.enum [ "block" "reject" "allow" ]; default = "block"; };
+                  rules                = mkOption { type = types.lines; default = ""; };
+                };
+              };
+            };
             dnscryptCache     = mkOption { type = types.bool; default = false; };
             dnscryptForceTcp  = mkOption { type = types.bool; default = true; };
             extraShells       = mkOption { type = types.listOf (types.enum [ "nushell" "elvish" ]); default = []; };

@@ -64,7 +64,6 @@ let
     export KIKKO_DEFAULT_THEME=${lib.escapeShellArg defaultHostTheme}
     export KIKKO_FUZZEL_BIN="${pkgs.fuzzel}/bin/fuzzel"
     export KIKKO_NOTIFY_BIN="${pkgs.libnotify}/bin/notify-send"
-    export KIKKO_MAGICK_BIN="${pkgs.imagemagick}/bin/magick"
     export PATH="${lib.makeBinPath [ pkgs.coreutils pkgs.procps pkgs.tmux pkgs.hyprland pkgs.systemd ]}:$PATH"
     exec ${pkgs.janet}/bin/janet "${repoRoot + "/resources/bin/kikko-theme.janet"}" "$@"
   '';

@@ -55,7 +55,7 @@ let
   */
   compileVmNetAndShares = { vm, runDir }:
     let
-      netMode      = vm.network.mode or "slirp";
+      netMode      = vm.network.mode or "passt";
       fwdPortsList = vm.network.forwardPorts or [];
       extractGuestPorts = wantProto:
         lib.concatStringsSep "," (lib.concatMap (

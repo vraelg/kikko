@@ -1112,11 +1112,6 @@ let
       zellij-send-keys
       zip
       zstd
-      # Lean Host scripting pair: Lua + Fennel (opt into extra tools via `host.extraPackages`)
-      lua
-      lua5_5
-      luajit
-      luaPackages.fennel
     ])
     ++ lib.optional (builtins.elem "nushell" hostExtraShells) pkgsSet.nushell
     ++ lib.optional (builtins.elem "elvish" hostExtraShells) pkgsSet.elvish
@@ -1126,7 +1121,8 @@ let
     ++ lib.optional ((kikkoVars.gitPager or "delta") == "diff-so-fancy" && (pkgsSet ? diff-so-fancy) && (builtins.tryEval pkgsSet.diff-so-fancy).success) pkgsSet.diff-so-fancy;
 
   /**
-    Core CLI and lean Lua/Fennel scripting package set for the Host hypervisor.
+    Core CLI package set for the Host hypervisor (omits scripting language toolchains
+    and compilers by default for Qubes-style compartmentalization).
 
     # Type
 

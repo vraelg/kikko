@@ -340,6 +340,7 @@
             disableThunderbolt    = true;
             disableBluetooth      = true;
             randomizeMac          = true;
+            blockVmLanEgress      = true;
             enableClassicIfnames  = true;
             enableNftIncludes     = false;
             strictOvercommit      = false;
@@ -369,6 +370,13 @@
               windowsKvm        = false;
               disableSmt        = false;
               enableWebcam      = false;
+              enableIntelMei    = false;
+              usbGuard = {
+                enable               = false;
+                presentDevicePolicy  = "allow";
+                implicitPolicyTarget = "block";
+                rules                = "";
+              };
               dnscryptCache     = false;
               dnscryptForceTcp  = true;
               kernelPatches     = [];
@@ -547,7 +555,7 @@
                 xkbLayout xkbVariant xkbOptions inetInterface enableWifi
                 airgap allowPrebuiltBinaries allowUnfree sshPort sshAutoStart sshPasswordAuth
                 useDoas enableDoasSudoShim disableIpv6 disableThunderbolt
-                disableBluetooth randomizeMac enableClassicIfnames enableNftIncludes
+                disableBluetooth randomizeMac blockVmLanEgress enableClassicIfnames enableNftIncludes
                 strictOvercommit isolateVmUids fileMax sysrqMask swappiness;
             };
             pam           = wsKikkoVars.pam;

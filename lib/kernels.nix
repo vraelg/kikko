@@ -88,6 +88,7 @@ let
     LTO_CLANG_THIN                  = "Compiles custom kernels with Clang ThinLTO (enabled via host.kernelToolchain = \"clang-cfi\").";
     CFI_CLANG                       = "Enables Clang Kernel Control-Flow Integrity (KCFI) indirect-call signature validation (host.kernelToolchain = \"clang-cfi\").";
     EDAC                            = "Retains ECC RAM Error Detection and Correction reporting and CECC page offlining.";
+    IOSCHED_BFQ                     = "Retains BFQ I/O scheduler so rotational HDD / SD-MMC udev rules (`ATTR{queue/scheduler}=\"bfq\"`) apply cleanly without EINVAL.";
     NET_SCH_FQ                      = "Fair Queue packet scheduler paired with TCP BBR pacing.";
 
     # Confidentiality Lockdown & Syscall Surface

@@ -57,9 +57,10 @@ let
   */
   vmSlotEtcEntries = builtins.listToAttrs (map (vm:
     let
-      prof         = uniqueVmProfiles.${vm.profileKey};
-      storeBackend = vm.storeBackend or "squashfs";
-      clipMode     = vm.gui.clipboard or "shared";
+      prof             = uniqueVmProfiles.${vm.profileKey};
+      storeBackend     = vm.storeBackend or "squashfs";
+      workspaceBackend = vm.workspaceBackend or "9p";
+      clipMode         = vm.gui.clipboard or "shared";
       compiledNet  = vmRuntimeHelpers.compileVmNetAndShares {
         inherit vm;
         runDir = "/run/ai-vm-${vm.id}";
@@ -120,7 +121,7 @@ let
           workspaceQuotaGiB = vm.workspaceQuotaGiB;
           maxCpuPercent     = vm.maxCpuPercent;
           maxRamPercent     = vm.maxRamPercent;
-          inherit storeBackend;
+          inherit storeBackend workspaceBackend;
           clipboardMode     = clipMode;
           audioEnable       = vm.audio.enable or false;
           audioMic          = vm.audio.mic or false;

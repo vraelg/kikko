@@ -210,7 +210,7 @@ let
     "inetInterface" "enableWifi" "airgap" "allowPrebuiltBinaries" "allowUnfree"
     "sshPort" "sshAutoStart" "sshPasswordAuth"
     "useDoas" "enableDoasSudoShim"
-    "disableIpv6" "disableThunderbolt" "disableBluetooth" "randomizeMac"
+    "disableIpv6" "disableThunderbolt" "disableBluetooth" "randomizeMac" "blockVmLanEgress"
     "enableClassicIfnames" "enableNftIncludes" "strictOvercommit"
     "isolateVmUids" "fileMax" "sysrqMask" "swappiness"
     "vmBaseStateDir" "devWorkspacesDir" "sftpChrootDir"
@@ -299,6 +299,19 @@ let
   ];
 
   /**
+    Allowed keys inside `host.usbGuard`.
+
+    # Type
+
+    ```nix
+    [String]
+    ```
+  */
+  allowedUsbGuardKeys = [
+    "enable" "presentDevicePolicy" "implicitPolicyTarget" "rules"
+  ];
+
+  /**
     Allowed keys inside `host`.
 
     # Type
@@ -309,7 +322,8 @@ let
   */
   allowedHostKeys = [
     "kernel" "kernelToolchain" "memoryAllocator" "theme" "minimal" "extraShells" "enableXwayland"
-    "windowsKvm" "disableSmt" "enableWebcam" "dnscryptCache" "dnscryptForceTcp" "gpu"
+    "windowsKvm" "disableSmt" "enableWebcam" "enableIntelMei" "usbGuard"
+    "dnscryptCache" "dnscryptForceTcp" "gpu"
     "kernelPatches" "extraKernelParams" "extraSysctl" "extraPackages"
     "packagePatches" "provision" "env" "shellAliases" "bootScript" "userInitScript"
   ];
@@ -433,8 +447,12 @@ let
             _pr = if g ? prime then checkAllowedKeys "kikko.host.gpu.prime" allowedGpuPrimeKeys (expectAttrs "kikko.host.gpu.prime" g.prime) else null;
           in builtins.seq _pr g
         else null;
+      _usbGuard =
+        if h ? usbGuard then
+          checkAllowedKeys "kikko.host.usbGuard" allowedUsbGuardKeys (expectAttrs "kikko.host.usbGuard" h.usbGuard)
+        else null;
     in
-    builtins.seq _gpu h;
+    builtins.seq _gpu (builtins.seq _usbGuard h);
 
   /**
     Strictly validate a raw user workstation configuration attribute set
@@ -576,6 +594,7 @@ in
     allowedHostKeys
     allowedGpuKeys
     allowedGpuPrimeKeys
+    allowedUsbGuardKeys
     allowedRootfsKeys
     allowedFleetKeys;
 }

@@ -97,6 +97,116 @@ fn run_bcachefs_cli(args: &[String]) -> Result<(), OpErr> {
     Ok(())
 }
 
+/// Best-effort Guest-side dirty page-cache flush over `AF_VSOCK` (`SYNC` RPC to
+/// `kikko-guest-clip-daemon`, CID == 2 authenticated) right before pausing vCPUs
+/// for a live CoW checkpoint. Flushes Guest ext4 dirty buffers into `virtio-blk`
+/// without the root-deadlock hazard of `FIFREEZE`.
+pub fn guest_vsock_sync(
+    guest_cid: u32,
+    clip_port: u32,
+    ch_vsock_sock: Option<&Path>,
+    timeout_ms: i32,
+) -> bool {
+    if clip_port == 0 {
+        return false;
+    }
+    let fd = if let Some(sock) = ch_vsock_sock {
+        // TOCTOU-free root control-socket verification (`O_PATH|O_NOFOLLOW` + `/proc/self/fd`
+        // + `SO_PEERCRED`), preventing a compromised VM UID from symlink-swapping `vsock.sock`.
+        let Ok((sdir_fd, sdir_uid, sleaf)) = open_verified_ctrl_sock_dir(&sock.to_string_lossy()) else {
+            return false;
+        };
+        let Ok(f) = connect_verified_ctrl_sock(sdir_fd.as_raw_fd(), sdir_uid, &sleaf) else {
+            return false;
+        };
+        let connect_cmd = format!("CONNECT {}\n", clip_port);
+        if send_all_timeout(f.as_raw_fd(), connect_cmd.as_bytes(), timeout_ms).is_err() {
+            return false;
+        }
+        // Read Cloud-Hypervisor `OK <port>\n` handshake line
+        let mut ack = [0u8; 64];
+        let mut pos = 0usize;
+        let dl = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
+        let mut got_ok = false;
+        while pos < ack.len() && Instant::now() < dl {
+            let rem = dl.saturating_duration_since(Instant::now()).as_millis().min(i32::MAX as u128) as c_int;
+            let mut pfd = PollFd { fd: f.as_raw_fd(), events: POLLIN, revents: 0 };
+            let pr = unsafe { sys::poll(&mut pfd, 1, rem.max(1)) };
+            if pr < 0 {
+                if sys::last_errno() == EINTR { continue; }
+                break;
+            }
+            if pr == 0 {
+                break;
+            }
+            let n = unsafe { sys::recv(f.as_raw_fd(), ack[pos..pos + 1].as_mut_ptr() as *mut c_void, 1, MSG_DONTWAIT) };
+            if n == 1 {
+                let ch = ack[pos];
+                pos += 1;
+                if ch == b'\n' {
+                    got_ok = pos >= 3 && &ack[..2] == b"OK";
+                    break;
+                }
+            } else if n == 0 {
+                break;
+            } else {
+                let e = sys::last_errno();
+                if e != EINTR && e != EAGAIN && e != EWOULDBLOCK {
+                    break;
+                }
+            }
+        }
+        if !got_ok {
+            return false;
+        }
+        f
+    } else {
+        if guest_cid < 3 {
+            return false;
+        }
+        let Ok(f) = sys::vsock_connect(guest_cid, clip_port, timeout_ms) else {
+            return false;
+        };
+        f
+    };
+
+    if send_all_timeout(fd.as_raw_fd(), b"SYNC\n", timeout_ms).is_err() {
+        return false;
+    }
+    unsafe { sys::shutdown(fd.as_raw_fd(), sys::SHUT_WR) };
+
+    let dl = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
+    let mut reply = [0u8; 16];
+    let mut pos = 0usize;
+    while pos < reply.len() && Instant::now() < dl {
+        let rem = dl.saturating_duration_since(Instant::now()).as_millis().min(i32::MAX as u128) as c_int;
+        let mut pfd = PollFd { fd: fd.as_raw_fd(), events: POLLIN, revents: 0 };
+        let pr = unsafe { sys::poll(&mut pfd, 1, rem.max(1)) };
+        if pr < 0 {
+            if sys::last_errno() == EINTR { continue; }
+            break;
+        }
+        if pr == 0 {
+            break;
+        }
+        let n = unsafe { sys::recv(fd.as_raw_fd(), reply[pos..].as_mut_ptr() as *mut c_void, reply.len() - pos, MSG_DONTWAIT) };
+        if n > 0 {
+            pos += n as usize;
+            if reply[..pos].contains(&b'\n') {
+                return pos >= 2 && &reply[..2] == b"OK";
+            }
+        } else if n == 0 {
+            break;
+        } else {
+            let e = sys::last_errno();
+            if e != EINTR && e != EAGAIN && e != EWOULDBLOCK {
+                break;
+            }
+        }
+    }
+    false
+}
+
 /// Flush dirty Host page-cache pages for all regular files directly inside `src_fd`
 /// (e.g. `root.ext4.img` written via QEMU `cache=writeback`) right after VM pause
 /// and before taking a CoW snapshot.

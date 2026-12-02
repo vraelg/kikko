@@ -104,6 +104,7 @@ pub const MADV_WIPEONFORK: c_int = 18;
 
 pub const PR_SET_DUMPABLE: c_int = 4;
 pub const RLIMIT_CORE: c_int = 4;
+pub const RLIMIT_MEMLOCK: c_int = 8;
 
 pub const F_GETFD: c_int = 1;
 pub const F_SETFD: c_int = 2;
@@ -389,7 +390,9 @@ extern "C" {
 
     pub fn sysconf(name: c_int) -> c_long;
     pub fn prctl(option: c_int, ...) -> c_int;
+    pub fn getrlimit(resource: c_int, rlim: *mut RLimit) -> c_int;
     pub fn setrlimit(resource: c_int, rlim: *const RLimit) -> c_int;
+    pub fn sync();
     pub fn signal(signum: c_int, handler: usize) -> usize;
     pub fn sigaction(signum: c_int, act: *const SigAction, oldact: *mut SigAction) -> c_int;
 
@@ -440,6 +443,15 @@ pub fn w_term_sig(status: c_int) -> c_int {
 pub fn page_size() -> usize {
     let ps = unsafe { sysconf(_SC_PAGESIZE) };
     if ps > 0 { ps as usize } else { 4096 }
+}
+
+pub fn get_rlimit(resource: c_int) -> Result<RLimit, c_int> {
+    let mut rl = RLimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { getrlimit(resource, &mut rl) } == 0 {
+        Ok(rl)
+    } else {
+        Err(last_errno())
+    }
 }
 
 pub fn ignore_sigpipe() {

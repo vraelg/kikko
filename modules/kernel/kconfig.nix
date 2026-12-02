@@ -325,6 +325,7 @@ let
       disableThunderbolt = storagePlan.disableThunderbolt or true;
       enableWifi         = storagePlan.enableWifi or true;
       enableWebcam       = storagePlan.enableWebcam or false;
+      enableIntelMei     = storagePlan.enableIntelMei or false;
       sysrqMask          = storagePlan.sysrqMask or 0;
       hasOutOfTreeKmods  = (storagePlan.hasOutOfTreeKmods or false) || fs == "bcachefs" || fs == "zfs";
       needsExt4          = fs == "ext4" || (!isUnified && !isLimine);
@@ -338,7 +339,7 @@ let
       # Because `SECURITY_LOCKDOWN_LSM` selects `MODULE_SIG` in Linux 6.18+, forcing
       # early lockdown rejects unsigned `.ko` loads in Stage-1 initrd (`-EPERM`).
       # Defer lockdown activation to `kikko-kernel-lockdown.service` right after
-      # `systemd-modules-load.service` + `systemd-udev-settle.service` finish.
+      # `systemd-modules-load.service` and `systemd-udev-trigger.service` finish.
       LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY = lib.mkForce no;
       LOCK_DOWN_KERNEL_FORCE_NONE            = yes;
     }
@@ -366,6 +367,7 @@ let
       NVME_CORE                      = yes;
       BLK_DEV_NVME                   = yes;
       NVME_AUTH                      = yes;
+      IOSCHED_BFQ                    = option yes;
       ZRAM                           = module;
 
       # Host nftables Firewall (`table inet` + NAT/masquerade for WireGuard), optional BT/TB4 & FIDO2 CTAPHID (`/dev/hidraw*`)
@@ -414,10 +416,10 @@ let
       HID                            = yes;
       HIDRAW                         = yes;
 
-      # Strip Guest Paravirtualization, Intel MEI & (unless opted in) Webcam/Capture Subsystems on the Host
+      # Strip Guest Paravirtualization & (unless opted in) Intel MEI / Webcam Subsystems on the Host
       MAGIC_SYSRQ                    = if sysrqMask != 0 then yes else lib.mkForce no;
-      INTEL_MEI                      = lib.mkForce no;
-      INTEL_MEI_ME                   = lib.mkForce (option no);
+      INTEL_MEI                      = if enableIntelMei then yes else lib.mkForce no;
+      INTEL_MEI_ME                   = if enableIntelMei then module else lib.mkForce (option no);
       XEN                            = lib.mkForce no;
       HYPERV                         = lib.mkForce no;
       VMWARE_BALLOON                 = lib.mkForce no;

@@ -15,13 +15,14 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use kikko_sys::{
-    self as sys, AF_VSOCK, EAGAIN, EINTR, ENOTSOCK, EWOULDBLOCK, POLLERR, POLLHUP, POLLIN,
-    POLLNVAL, POLLOUT, PollFd, SA_NOCLDSTOP, SHUT_WR, SIGCHLD, SIGPIPE, SOCK_CLOEXEC,
-    STDIN_FILENO, STDOUT_FILENO, SockaddrStorage, SockaddrVm, WNOHANG,
+    self as sys, AF_VSOCK, EAGAIN, EINTR, ENOTSOCK, EWOULDBLOCK, F_GETFL, F_SETFL, O_NONBLOCK,
+    POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, SA_NOCLDSTOP, SHUT_WR, SIGCHLD, SIGPIPE,
+    SOCK_CLOEXEC, SOCK_NONBLOCK, STDIN_FILENO, STDOUT_FILENO, SockaddrStorage, SockaddrVm, WNOHANG,
 };
 
 const MAX_CONCURRENT_CHILDREN: usize = 64;
@@ -394,7 +395,11 @@ fn cmd_ch_connect(uds_path: &str, port_str: &str) -> i32 {
     0
 }
 
-extern "C" fn on_sigchld(_sig: c_int) {}
+static CHLD_PENDING: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_sigchld(_sig: c_int) {
+    CHLD_PENDING.store(true, Ordering::Release);
+}
 
 fn reap_children(active: &mut usize) {
     let mut status: c_int = 0;
@@ -428,13 +433,37 @@ fn run_listen_loop(port_str: &str, want_cid: &str, mode: &str, target: &[String]
             return 1;
         }
     };
+    let srv_fl = unsafe { sys::fcntl(srv.as_raw_fd(), F_GETFL) };
+    if srv_fl >= 0 {
+        let _ = unsafe { sys::fcntl(srv.as_raw_fd(), F_SETFL, srv_fl | O_NONBLOCK) };
+    }
 
     sys::ignore_sigpipe();
+    CHLD_PENDING.store(false, Ordering::Release);
     let _ = sys::install_signal_handler(SIGCHLD, on_sigchld, SA_NOCLDSTOP);
 
     let mut active_children = 0usize;
     loop {
-        reap_children(&mut active_children);
+        if CHLD_PENDING.swap(false, Ordering::AcqRel) {
+            reap_children(&mut active_children);
+        }
+        // Bounded poll(1000ms) + non-blocking accept4 closes the classic SIGCHLD -> blocking
+        // accept4 zombie race while waking immediately on EINTR or incoming connections.
+        let mut pfd = PollFd { fd: srv.as_raw_fd(), events: POLLIN, revents: 0 };
+        let pr = unsafe { sys::poll(&mut pfd, 1, 1000) };
+        if pr < 0 {
+            if sys::last_errno() == EINTR {
+                reap_children(&mut active_children);
+                continue;
+            }
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        if pr == 0 {
+            reap_children(&mut active_children);
+            continue;
+        }
+
         let mut peer_ss: SockaddrStorage = unsafe { zeroed() };
         let mut peer_len = size_of::<SockaddrStorage>() as u32;
         let cli_raw = unsafe {
@@ -442,17 +471,24 @@ fn run_listen_loop(port_str: &str, want_cid: &str, mode: &str, target: &[String]
                 srv.as_raw_fd(),
                 &mut peer_ss as *mut SockaddrStorage as *mut c_void,
                 &mut peer_len,
-                SOCK_CLOEXEC,
+                SOCK_CLOEXEC | SOCK_NONBLOCK,
             )
         };
         if cli_raw < 0 {
-            if sys::last_errno() == EINTR {
+            let e = sys::last_errno();
+            if e == EINTR || e == EAGAIN || e == EWOULDBLOCK {
+                reap_children(&mut active_children);
                 continue;
             }
             thread::sleep(Duration::from_millis(50));
             continue;
         }
         let cli = unsafe { OwnedFd::from_raw_fd(cli_raw) };
+        // Restore blocking mode on accepted client fd before handing it to children
+        let cli_fl = unsafe { sys::fcntl(cli.as_raw_fd(), F_GETFL) };
+        if cli_fl >= 0 {
+            let _ = unsafe { sys::fcntl(cli.as_raw_fd(), F_SETFL, cli_fl & !O_NONBLOCK) };
+        }
         reap_children(&mut active_children);
 
         let Some(peer_cid) = check_vsock_peer(want_cid, &peer_ss, peer_len) else {

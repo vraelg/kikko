@@ -90,9 +90,10 @@ let
     let
       prof         = appVmProfiles.${vm.profileKey};
       appCmd       = vm.appCommand or vm.shortAlias;
-      hv           = vm.hypervisor or "qemu-kvm";
-      storeBackend = vm.storeBackend or "squashfs";
-      guiAccel     = vm.gui.accel or "waypipe";
+      hv               = vm.hypervisor or "qemu-kvm";
+      storeBackend     = vm.storeBackend or "squashfs";
+      workspaceBackend = vm.workspaceBackend or "9p";
+      guiAccel         = vm.gui.accel or "waypipe";
       clipMode     = vm.gui.clipboard or "shared";
       compiledNet  = vmRuntimeHelpers.compileVmNetAndShares {
         inherit vm;
@@ -127,7 +128,7 @@ let
           hwSerial          = (vm.hardware or {}).serial or [];
           hwVfioPci         = (vm.hardware or {}).vfioPci or [];
           hypervisor        = hv;
-          inherit storeBackend guiAccel;
+          inherit storeBackend workspaceBackend guiAccel;
           clipboardMode     = clipMode;
           audioEnable       = vm.audio.enable or false;
           audioMic          = vm.audio.mic or false;
@@ -407,17 +408,28 @@ in
           RestrictSUIDSGID = true;
           LockPersonality = true;
           SystemCallArchitectures = "native";
-          # Deny high-risk kernel syscall classes while retaining user/mount namespaces for `virtiofsd --sandbox=namespace`
-          SystemCallFilter = [
-            "~@clock"
-            "~@cpu-emulation"
-            "~@debug"
-            "~@module"
-            "~@obsolete"
-            "~@raw-io"
-            "~@reboot"
-            "~@swap"
-          ];
+          # Deny high-risk kernel syscall classes (also block `@mount` whenever no App VM needs
+          # mount namespaces for `passt` (`pivot_root`) or `virtiofsd --sandbox=namespace`)
+          SystemCallFilter =
+            let
+              anyAppNeedsMount = lib.any (v:
+                (v.workspaceBackend or "9p") == "virtiofs"
+                || (v.storeBackend or "squashfs") == "hardlink-virtiofs"
+                || (v.network.mode or "passt") == "passt"
+                || builtins.elem (v.hypervisor or "qemu-kvm") [ "cloud-hypervisor" "crosvm" ]
+              ) normalizedAppVms;
+            in
+            [
+              "~@clock"
+              "~@cpu-emulation"
+              "~@debug"
+              "~@module"
+              "~@obsolete"
+              "~@raw-io"
+              "~@reboot"
+              "~@swap"
+            ]
+            ++ lib.optional (!anyAppNeedsMount) "~@mount";
           BindPaths = [
             "/run/kikko-app-%i"
             "-/run/kikko-host-app-%i"

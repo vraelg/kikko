@@ -50,6 +50,7 @@ let
   hostKernelToolchain = hostConfig.kernelToolchain or "gcc";
   hostMemoryAllocator = hostConfig.memoryAllocator or "graphene-hardened-light";
   hostEnableWebcam    = hostConfig.enableWebcam or false;
+  hostEnableIntelMei  = hostConfig.enableIntelMei or false;
   hostSysrqMask       = kikkoVars.sysrqMask or 0;
   isBalancedHostKernel =
     hostKernelSpecEarly == "balanced"
@@ -84,6 +85,7 @@ let
     disableThunderbolt = kikkoVars.disableThunderbolt or true;
     enableWifi         = effectiveEnableWifi;
     enableWebcam       = hostEnableWebcam;
+    enableIntelMei     = hostEnableIntelMei;
     sysrqMask          = hostSysrqMask;
     hasOutOfTreeKmods  = hostHasOutOfTreeKmods;
   };
@@ -106,9 +108,13 @@ let
         + mkBlacklistBlock ([ "msr" ] ++ lib.optional (!(isBalancedHostKernel || hostEnableWebcam)) "uvcvideo"))
       ("# disable floppy drives\n" + mkBlacklistBlock [ "floppy" ])
       ("# disable beeping speakers\n" + mkBlacklistBlock [ "pcspkr" "snd_pcsp" ])
-      ("# disable Intel MEI (CSME management engine interface) & iTCO hardware watchdog\n" + mkBlacklistBlock [
-        "mei" "mei_me" "mei_hdcp" "mei_pxp" "iTCO_wdt"
-      ])
+      ("# disable iTCO hardware watchdog"
+        + lib.optionalString (!hostEnableIntelMei) " & Intel MEI (CSME management engine interface)"
+        + "\n"
+        + mkBlacklistBlock (
+          [ "iTCO_wdt" ]
+          ++ lib.optionals (!hostEnableIntelMei) [ "mei" "mei_me" "mei_hdcp" "mei_pxp" ]
+        ))
       ("# disable firewire (DMA attack vector)\n" + mkBlacklistBlock [
         "firewire-core" "firewire_core" "firewire-ohci" "firewire_ohci"
         "firewire-sbp2" "firewire_sbp2" "ohci1394" "sbp2" "dv1394" "raw1394" "video1394"
@@ -280,7 +286,6 @@ let
   #   - "hardened" / "linux-hardened": Stock nixpkgs `pkgs.linuxPackages_hardened` (falling back to whittled LTS)
   #   - "lts" / "6.18": Stock Linux 6.18 LTS (`pkgs.linuxPackages_6_18`)
   #   - "6.12": Stock Linux 6.12 LTS (`pkgs.linuxPackages_6_12`)
-  #   - "6.6": Stock Linux 6.6 LTS (`pkgs.linuxPackages_6_6`)
   #   - "latest" / "mainline": `pkgs.linuxPackages_latest`
   #   - "zen" / "xanmod" / "rt"
   #   - Or a custom function `pkgs: ...` / kernelPackages attribute set.
@@ -934,7 +939,6 @@ in
       "spectre_v2=on"
       "spec_store_bypass_disable=on"
       "tsx=off"
-      "l1tf=full,force"
       "random.trust_cpu=off"
       "random.trust_bootloader=off"
       "zswap.enabled=0"
@@ -951,9 +955,13 @@ in
     ])
     ++ (if hostDisableSmt then [
       "nosmt=force"
+      "l1tf=full,force"
       "mds=full,nosmt"
       "tsx_async_abort=full,nosmt"
     ] else [
+      # `l1tf=flush` flushes L1D on VMENTER (paired with `kvm-intel.vmentry_l1d_flush=always`)
+      # WITHOUT calling `cpu_smt_disable()` when `host.disableSmt = false`.
+      "l1tf=flush"
       "mds=full"
     ])
     # On whittled `"hardened-lts"` / `"balanced"` Hosts WITHOUT out-of-tree kernel modules

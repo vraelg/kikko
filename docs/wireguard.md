@@ -46,7 +46,11 @@ cat > /etc/wireguard/wg0.conf <<EOF
 # virtual ip address, with subnet mask for vpn
 Address = 10.192.122.2/32
 PrivateKey = $CLIENT_PRIVATE_KEY
-DNS = 10.192.122.1
+# NOTE: On a Kikko Host client (`networking.resolvconf.useLocalResolver = true`),
+# omit or comment out `DNS = ...` so `wg-quick` does not fight local `127.0.0.1`
+# `dnscrypt-proxy` (and remember Kikko's nftables drops outbound port 53 from
+# non-`dnscrypt-proxy` UIDs). Uncomment only for non-Kikko peer clients:
+#DNS = 10.192.122.1
 # true makes commenting, formatting impossible
 SaveConfig = false
 

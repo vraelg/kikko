@@ -552,6 +552,33 @@ pub fn handle_doctor_entry(mode: &str, ctl_override: Option<&str>, args: &[Strin
         push("handbook", "fail", "Offline handbook missing under /usr/share/doc/kikko".into());
     }
 
+    // 13b. RLIMIT_MEMLOCK headroom for `kikko-secbuf` `mlock()` pinning
+    match sys::get_rlimit(sys::RLIMIT_MEMLOCK) {
+        Ok(rl) if rl.rlim_cur == u64::MAX => {
+            push("memlock-rlimit", "pass", "RLIMIT_MEMLOCK is unlimited (SecBuf mlock headroom ok)".into());
+        }
+        Ok(rl) if rl.rlim_cur >= 64 * 1024 * 1024 => {
+            push(
+                "memlock-rlimit",
+                "pass",
+                format!("RLIMIT_MEMLOCK is {} MiB (>= 64 MiB for SecBuf mlock)", rl.rlim_cur / (1024 * 1024)),
+            );
+        }
+        Ok(rl) => {
+            push(
+                "memlock-rlimit",
+                "warn",
+                format!(
+                    "RLIMIT_MEMLOCK is {} KiB (< 64 MiB); large SecBuf clipboard/secret mlock() may fall back to unlocked RAM",
+                    rl.rlim_cur / 1024
+                ),
+            );
+        }
+        Err(e) => {
+            push("memlock-rlimit", "warn", format!("getrlimit(RLIMIT_MEMLOCK) failed (errno {})", e));
+        }
+    }
+
     // 14. workspaces
     if !is_root && !Path::new(&cfg.dev_workspaces_dir).is_dir() {
         push("workspaces", "warn", format!("{} not traversable as current user", cfg.dev_workspaces_dir));

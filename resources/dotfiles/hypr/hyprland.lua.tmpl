@@ -533,6 +533,7 @@ bind("SUPER + SHIFT + SPACE",       "Toggle Top Bar (Waybar)",            "kikko
 bind("SUPER + CTRL + SPACE",        "Cycle Theme Background",             "kikko-theme bg next")
 bind("SUPER + SHIFT + CTRL + SPACE","Color Theme Switcher",               "kikko-theme switcher")
 bind("SUPER + ESCAPE",              "System / Power Menu",                "kikko-menu toggle system")
+-- Guarded inside `kikko-menu` (`hyprlock-active?`) so pressing power while locked never grabs input behind `hyprlock`.
 bind("XF86PowerOff",                "System / Power Menu",                "kikko-menu toggle system")
 
 bind("SUPER + CTRL + C",            "Capture Menu",                       "kikko-menu toggle capture")

@@ -637,6 +637,34 @@ in
     else
       ws.config.system.build.toplevel.drvPath;
 
+  wave5FUsbGuardIntelMeiAndVirtiofsOptIn =
+    let
+      ws = flake.lib.mkWorkstation {
+        system = {
+          grubPasswordHash = testGrubHash;
+          blockVmLanEgress = true;
+        };
+        host = {
+          enableIntelMei = true;
+          usbGuard = {
+            enable               = true;
+            presentDevicePolicy  = "allow";
+            implicitPolicyTarget = "block";
+            rules                = "allow id 1d6b:0002";
+          };
+        };
+        vms = {
+          fast = guests.sandbox [ mixins.virtiofsWorkspace ];
+        };
+      };
+    in
+    if ws.config.security.polkit.enable != false then
+      throw "USBGuard unexpectedly re-enabled Polkit!"
+    else if ws.config.services.usbguard.enable != true || ws.config.services.usbguard.dbus.enable != false then
+      throw "USBGuard Polkit-free service was not configured cleanly!"
+    else
+      ws.config.system.build.toplevel.drvPath;
+
   defaultWorkstationGuard =
     let
       wCfg = flake.nixosConfigurations.workstation.config;

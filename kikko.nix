@@ -282,6 +282,7 @@ in
     disableThunderbolt   = true;
     disableBluetooth     = true;
     randomizeMac         = true;               # Randomize Wi-Fi probe/assoc MAC (`wpa_supplicant`) & Ethernet MAC (`udev` link policy)
+    blockVmLanEgress     = true;               # Drop Guest VM (UIDs 10000..20699) egress to RFC1918/link-local LAN (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`) while keeping internet, loopback `dnscrypt-proxy`, and explicit `kikko-lan` ports working
     enableClassicIfnames = true;
     enableNftIncludes    = false;
     strictOvercommit     = false;
@@ -374,8 +375,15 @@ in
     extraShells       = [];             # Opt-in extra interactive Host shells (`"nushell"`, `"elvish"`); `bash` + `fish` ship by default
     enableXwayland    = true;           # Set `false` for a pure-Wayland Host with zero X11 compatibility bridge (ignored when `minimal = true`)
     windowsKvm        = false;          # Set `true` to enable `kikko-win-vm` (licensed Windows 10/11 KVM + OVMF SecureBoot + swtpm TPM 2.0 + virtio-win.iso + loopback FreeRDP)
-    disableSmt        = false;          # Opt-in SMT/Hyper-Threading disable (`nosmt=force`, `mds=full,nosmt`, `tsx_async_abort=full,nosmt`)
+    disableSmt        = false;          # Opt-in SMT/Hyper-Threading disable (`nosmt=force`, `mds=full,nosmt`, `tsx_async_abort=full,nosmt`, `l1tf=full,force`)
     enableWebcam      = false;          # Opt-in Host USB UVC webcam (`MEDIA_SUPPORT`/`uvcvideo`) on `strict-hardened` without switching to `"balanced"`
+    enableIntelMei    = false;          # Opt-in Intel Management Engine Interface (`INTEL_MEI`/`INTEL_MEI_ME`) for `fwupd` CSME updates & Intel 11th-15th gen S0ix residency
+    usbGuard = {
+      enable               = false;     # Opt-in Polkit-free USBGuard Host USB authorization daemon (`services.usbguard`, `dbus.enable = false`)
+      presentDevicePolicy  = "allow";   # Boot-time policy for already-attached USB devices: "allow" | "block" | "reject" | "keep" | "apply-policy"
+      implicitPolicyTarget = "block";   # Hotplug default for unrecognized USB devices: "block" | "reject" | "allow"
+      rules                = "";        # Optional explicit USBGuard allow/block rules (`/etc/usbguard/rules.conf`)
+    };
     dnscryptCache     = false;          # Opt-in in-memory DNS cache in `dnscrypt-proxy` (`false` = paranoid default)
     dnscryptForceTcp  = true;           # Force TCP for DNSCrypt/DoH upstream queries (`true` = paranoid default; `false` allows lower-latency UDP DNSCrypt)
     gpu = {

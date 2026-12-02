@@ -81,6 +81,22 @@
   []
   (not (nil? (read-menu-fuzzel-pid))))
 
+(defn- hyprlock-active?
+  "Return true when a `hyprlock` screen-locker process owned by the current user
+   is active, preventing `XF86PowerOff` or other bindings from spawning an
+   invisible input-grabbing Fuzzel layer behind the lock screen."
+  []
+  (var locked false)
+  (when-let [entries (try (os/dir "/proc") ([_] nil))]
+    (each e entries
+      (when (and (not locked) (> (length e) 0))
+        (def b0 (get e 0))
+        (when (and (>= b0 (chr "0")) (<= b0 (chr "9")))
+          (when-let [comm (try (string/trim (string (slurp (string "/proc/" e "/comm")))) ([_] nil))]
+            (when (= comm "hyprlock")
+              (set locked true)))))))
+  locked)
+
 (defn- close-fuzzel!
   []
   (when-let [pid (read-menu-fuzzel-pid)]
@@ -548,6 +564,9 @@
   (when (nil? route)
     (eprint "kikko-menu: unknown menu route '" route-raw "'.")
     (os/exit 2))
+
+  (when (hyprlock-active?)
+    (os/exit 0))
 
   (when (and toggle-mode? (fuzzel-running?))
     (os/exit (close-fuzzel!)))

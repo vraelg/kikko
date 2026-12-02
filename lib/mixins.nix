@@ -311,6 +311,37 @@ rec {
   */
   fastStore = hardlinkVirtiofsStore;
 
+  /**
+    Opts a QEMU/KVM Guest VM into sandboxed `virtiofs` (`virtiofsd --sandbox=namespace
+    --seccomp=kill` + `memory-backend-memfd,share=on`) for `/home/dev/workspace` and
+    `extraShares` (`workspaceBackend = "virtiofs"`). Default QEMU VMs use in-process
+    `virtio-9p-pci` (`workspaceBackend = "9p"`) to avoid extra FUSE daemons and mount
+    namespaces by default.
+
+    # Type
+
+    ```nix
+    virtiofsWorkspace :: AttrSet
+    ```
+  */
+  virtiofsWorkspace = {
+    workspaceBackend = "virtiofs";
+  };
+
+  /**
+    Explicitly selects in-process QEMU `virtio-9p-pci` (`9p2000.L`) for Guest workspaces
+    and shares (`workspaceBackend = "9p"`, the default on QEMU Sandboxes and App VMs).
+
+    # Type
+
+    ```nix
+    ninepWorkspace :: AttrSet
+    ```
+  */
+  ninepWorkspace = {
+    workspaceBackend = "9p";
+  };
+
   # Editor capabilities:
 
   /**

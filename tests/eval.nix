@@ -455,29 +455,31 @@ let
     };
     commonPackagesLeanHostCore = {
       expr = {
-        lua     = builtins.elem "lua"       commonPkgNames;
-        luajit  = builtins.elem "luajit"    commonPkgNames;
-        fennel  = builtins.elem "fennel"    commonPkgNames;
-        noJanet = !(builtins.elem "janet"   commonPkgNames);
-        noJpm   = !(builtins.elem "jpm"     commonPkgNames);
-        noPerl  = !(builtins.elem "perl"    commonPkgNames);
-        noRaku  = !(builtins.elem "rakudo"  commonPkgNames);
-        noNu    = !(builtins.elem "nushell" commonPkgNames);
-        noElv   = !(builtins.elem "elvish"  commonPkgNames);
+        noLua    = !(builtins.elem "lua"       commonPkgNames);
+        noLua5_5 = !(builtins.elem "lua5_5"    commonPkgNames);
+        noLuajit = !(builtins.elem "luajit"    commonPkgNames);
+        noFennel = !(builtins.elem "fennel"    commonPkgNames);
+        noJanet  = !(builtins.elem "janet"     commonPkgNames);
+        noJpm    = !(builtins.elem "jpm"       commonPkgNames);
+        noPerl   = !(builtins.elem "perl"      commonPkgNames);
+        noRaku   = !(builtins.elem "rakudo"    commonPkgNames);
+        noNu     = !(builtins.elem "nushell"   commonPkgNames);
+        noElv    = !(builtins.elem "elvish"    commonPkgNames);
       };
       expected = {
-        lua = true; luajit = true; fennel = true; noJanet = true; noJpm = true; noPerl = true; noRaku = true; noNu = true; noElv = true;
+        noLua = true; noLua5_5 = true; noLuajit = true; noFennel = true;
+        noJanet = true; noJpm = true; noPerl = true; noRaku = true; noNu = true; noElv = true;
       };
     };
     commonFhsCleanWithoutDeprecatedJpm = {
       expr = {
-        lua       = builtins.elem "lua" commonPkgNames;
+        noLua     = !(builtins.elem "lua" commonPkgNames);
         noJpm     = !(builtins.elem "jpm" commonPkgNames);
         fhsScript = !(hostMod.system.activationScripts ? kikkoHostFhsBin);
         noDeadFhs = !(kikkoHost ? commonFhsCompatTools);
       };
       expected = {
-        lua       = true;
+        noLua     = true;
         noJpm     = true;
         fhsScript = true;
         noDeadFhs = true;
@@ -754,7 +756,8 @@ let
         noVirtiofsd     = !(builtins.elem "virtiofsd" hostSystemPkgNames);
         noSwtpm         = !(builtins.elem "swtpm" hostSystemPkgNames);
         noOvmf          = !(builtins.elem "OVMF" hostSystemPkgNames);
-        hasLua5_5       = builtins.elem "lua5_5" commonPkgNames;
+        noImageMagick   = !(builtins.elem "imagemagick" hostSystemPkgNames);
+        noLua5_5        = !(builtins.elem "lua5_5" commonPkgNames);
         noLua55Fallback = !(builtins.elem "lua5.5-compat" commonPkgNames);
         noAnteBootstrap = !(builtins.elem "ante-bootstrap" commonPkgNames);
       };
@@ -763,7 +766,8 @@ let
         noVirtiofsd     = true;
         noSwtpm         = true;
         noOvmf          = true;
-        hasLua5_5       = true;
+        noImageMagick   = true;
+        noLua5_5        = true;
         noLua55Fallback = true;
         noAnteBootstrap = true;
       };
@@ -4478,8 +4482,10 @@ let
             && mergedHost.host.gpu.driver == "amd";
           hostQuartetUnconditionalWithoutPrimaryVm =
             !(kikkoVars ? primaryVm)
-            && builtins.elem "luajit" commonPkgNames
-            && builtins.elem "fennel" commonPkgNames
+            && !(builtins.elem "lua" commonPkgNames)
+            && !(builtins.elem "lua5_5" commonPkgNames)
+            && !(builtins.elem "luajit" commonPkgNames)
+            && !(builtins.elem "fennel" commonPkgNames)
             && !(builtins.elem "janet" commonPkgNames)
             && !(builtins.elem "rakudo" commonPkgNames)
             && !(builtins.elem "gomplate" commonPkgNames);
@@ -5034,14 +5040,22 @@ let
             && hasSubstr "integrity lockdown" kernelsLib.hostTierCatalog.balanced.summary;
 
           guestVirtiofsDevFastSplitAndZstd3 =
+            let
+              vfsSpec = builtins.head (vmLib.normalizeFleet {
+                vmsInput = { vfs = guests.sandbox [ vmLib.mixins.virtiofsWorkspace ]; };
+              });
+              vfsGuestCfg = (kikkoGuest.mkGuestVmProfile vfsSpec).guestConfig;
+            in
             devFastCfg.INIT_ON_FREE_DEFAULT_ON == lib.mkForce lib.kernel.no
             && strictCfg.INIT_ON_FREE_DEFAULT_ON == lib.kernel.yes
             && !(builtins.elem "init_on_free=1" sbGuestCfg.boot.kernelParams)
             && builtins.elem "init_on_free=1" strictGuestCfg.boot.kernelParams
             && builtins.elem "init_on_free=1" appGuestCfg.boot.kernelParams
-            && sbGuestCfg.fileSystems."/home/${kikkoVars.devUser}/workspace".fsType == "virtiofs"
+            && sbGuestCfg.fileSystems."/home/${kikkoVars.devUser}/workspace".fsType == "9p"
+            && vfsGuestCfg.fileSystems."/home/${kikkoVars.devUser}/workspace".fsType == "virtiofs"
             && hasSubstr "zstd -Xcompression-level 3" guestNix
-            && !(hasSubstr "virtio-9p-pci" launchRust);
+            && hasSubstr "virtio-9p-pci" launchRust
+            && hasSubstr "vhost-user-fs-pci" launchRust;
 
           bcachefsCliAbiAssertUdevAndRustPerf =
             !(hasSubstr "BCH_IOCTL_SUBVOLUME_CREATE" opsRust)
@@ -5410,6 +5424,167 @@ let
         ephemeralDispVmZeroDiskAndSwap              = true;
         guestMachineIdParity                        = true;
         reHardwareKernelPentestToolsAndScopedDropin = true;
+      };
+    };
+
+    # 33. Wave 5F: Opt-In virtiofsd (`9p` Default), Host Lua/ImageMagick Prune & Full Closure of Linus/Greg-KH/DHH/DefCon Critiques
+    wave5FAllCritiquesClosure = {
+      expr =
+        let
+          hasSubstr = needle: hay: builtins.length (lib.splitString needle hay) > 1;
+          vmRuntimeJson = builtins.fromJSON hostMod.environment.etc."kikko/vm-runtime.json".text;
+          vfsHostMod = import ../modules/host {
+            config = evalConfig;
+            pkgs   = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // {
+              vms           = { sandbox = guests.sandbox [ vmLib.mixins.virtiofsWorkspace ]; };
+              normalizedVms = vmLib.normalizeFleet {
+                vmsInput = { sandbox = guests.sandbox [ vmLib.mixins.virtiofsWorkspace ]; };
+              };
+            };
+          };
+          vfsRuntimeJson = builtins.fromJSON vfsHostMod.environment.etc."kikko/vm-runtime.json".text;
+          airgapHostMod = import ../modules/host {
+            config = evalConfig;
+            pkgs   = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // {
+              vms           = { sandbox = guests.sandbox [ vmLib.mixins.offline ]; };
+              normalizedVms = vmLib.normalizeFleet {
+                vmsInput = { sandbox = guests.sandbox [ vmLib.mixins.offline ]; };
+              };
+            };
+          };
+
+          smtOffKernel = import ../modules/kernel {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // {
+              host = vmLib.defineHost (kikkoVars.host // { disableSmt = false; });
+            };
+          };
+          smtOnKernel = import ../modules/kernel {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // {
+              host = vmLib.defineHost (kikkoVars.host // { disableSmt = true; });
+            };
+          };
+          meiOnKernel = import ../modules/kernel {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // {
+              host = vmLib.defineHost (kikkoVars.host // { enableIntelMei = true; });
+            };
+          };
+          meiKcfg = kconfig.mkHostHardenedKconfig { enableIntelMei = true; };
+          defKcfg = kconfig.hostHardenedKconfig;
+
+          ugSlirpHostMod = import ../modules/host {
+            config = evalConfig;
+            pkgs   = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // {
+              host = vmLib.defineHost (kikkoVars.host // {
+                usbGuard = {
+                  enable               = true;
+                  presentDevicePolicy  = "allow";
+                  implicitPolicyTarget = "block";
+                  rules                = "allow id 1d6b:0002";
+                };
+              });
+              vms = { legacy = guests.sandbox [ { network.mode = "slirp"; } ]; };
+              normalizedVms = vmLib.normalizeFleet {
+                vmsInput = { legacy = guests.sandbox [ { network.mode = "slirp"; } ]; };
+              };
+            };
+          };
+
+          nftTmpl     = builtins.readFile ../resources/etc/nftables.conf.tmpl;
+          gomplateNix = builtins.readFile ../modules/host/gomplate.nix;
+          desktopNix  = builtins.readFile ../modules/host/desktop.nix;
+          cliDeskNix  = builtins.readFile ../modules/cli/desktop.nix;
+          themeJanet  = builtins.readFile ../resources/bin/kikko-theme.janet;
+          menuJanet   = builtins.readFile ../resources/bin/kikko-menu.janet;
+          launchRs    = builtins.readFile ../rust/bins/kikko-vm-cli/src/launch.rs;
+          procUtilRs  = builtins.readFile ../rust/bins/kikko-vm-cli/src/proc_util.rs;
+          vgateRs     = builtins.readFile ../rust/bins/kikko-vsock-gate/src/main.rs;
+          guestIpcRs  = builtins.readFile ../rust/bins/kikko-guest-ipc/src/main.rs;
+          storageRs   = builtins.readFile ../rust/bins/kikko-sys-cli/src/storage_ops.rs;
+          ctlRs       = builtins.readFile ../rust/bins/kikko-sys-cli/src/ctl.rs;
+          doctorRs    = builtins.readFile ../rust/bins/kikko-sys-cli/src/doctor.rs;
+          kernelNix   = builtins.readFile ../modules/kernel/default.nix;
+          kconfigNix  = builtins.readFile ../modules/kernel/kconfig.nix;
+          hostDocsNix = builtins.readFile ../modules/host/docs.nix;
+        in
+        {
+          virtiofsOptInAnd9pDefault =
+            vmRuntimeJson.bins.virtiofsd == ""
+            && vfsRuntimeJson.bins.virtiofsd != ""
+            && primaryVm.network.mode == "passt"
+            && hostMod.warnings == []
+            && !(builtins.elem "~@mount" hostMod.systemd.services."ai-vm@".serviceConfig.SystemCallFilter)
+            && !(builtins.elem "~@mount" microvmMod.systemd.services."kikko-app-vm@".content.serviceConfig.SystemCallFilter)
+            && builtins.elem "~@mount" airgapHostMod.systemd.services."ai-vm@".serviceConfig.SystemCallFilter
+            && !(builtins.elem "~@mount" vfsHostMod.systemd.services."ai-vm@".serviceConfig.SystemCallFilter)
+            && primaryVm.workspaceBackend == "9p";
+
+          hostPrunedLuaAndImageMagick =
+            !(builtins.elem "lua" commonPkgNames)
+            && !(builtins.elem "lua5_5" commonPkgNames)
+            && !(builtins.elem "luajit" commonPkgNames)
+            && !(builtins.elem "fennel" commonPkgNames)
+            && !(builtins.elem "imagemagick" hostSystemPkgNames)
+            && !(hasSubstr "pkgs.imagemagick" desktopNix)
+            && !(hasSubstr "pkgs.imagemagick" cliDeskNix)
+            && hasSubstr "render-theme-wallpaper-png" themeJanet
+            && !(hasSubstr "KIKKO_MAGICK_BIN" themeJanet);
+
+          linusItemsClosed =
+            builtins.elem "l1tf=flush" smtOffKernel.boot.kernelParams
+            && !(builtins.elem "l1tf=full" smtOffKernel.boot.kernelParams)
+            && !(builtins.elem "l1tf=full,force" smtOffKernel.boot.kernelParams)
+            && builtins.elem "l1tf=full,force" smtOnKernel.boot.kernelParams
+            && hasSubstr "FicloneFirst" launchRs
+            && hasSubstr "else if cmd == \"SYNC\"" guestIpcRs
+            && hasSubstr "pub fn guest_vsock_sync" storageRs
+            && hasSubstr "open_verified_ctrl_sock_dir(&sock.to_string_lossy())" storageRs
+            && hasSubstr "guest_vsock_sync(" ctlRs
+            && hasSubstr "CHLD_PENDING" vgateRs
+            && hasSubstr "wait_path_inotify" ctlRs
+            && hasSubstr "SUPERVISE_WAKE_FD" procUtilRs
+            && !(hasSubstr "Duration::from_millis(200)" procUtilRs)
+            && !(hasSubstr "\"6.6\": Stock Linux 6.6" kernelNix)
+            && !(hasSubstr "systemd-udev-settle.service" kconfigNix)
+            && hasSubstr "enabledLanguagesCsv = \"(none on Host)\"" hostDocsNix;
+
+          gregKhDhhAndDefconClosed =
+            defKcfg.IOSCHED_BFQ == lib.kernel.option lib.kernel.yes
+            && defKcfg.INTEL_MEI == lib.mkForce lib.kernel.no
+            && meiKcfg.INTEL_MEI == lib.kernel.yes
+            && meiKcfg.INTEL_MEI_ME == lib.kernel.module
+            && hasSubstr "blacklist mei_me" smtOffKernel.boot.extraModprobeConfig
+            && !(hasSubstr "blacklist mei_me" meiOnKernel.boot.extraModprobeConfig)
+            && ugSlirpHostMod.services.usbguard.content.enable == true
+            && ugSlirpHostMod.services.usbguard.content.dbus.enable == false
+            && builtins.any (w: hasSubstr "network.mode = \"slirp\"" w) ugSlirpHostMod.warnings
+            && hasSubstr "meta skuid 10000-20699 ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } counter drop" nftTmpl
+            && hasSubstr "meta skuid 10000-20699 ip6 daddr { fc00::/7, fe80::/10 } counter drop" nftTmpl
+            && hasSubstr "renderGomplateTree" gomplateNix
+            && kikkoHost.etcGomplateContext.blockVmLanEgress == true
+            && kikkoHost.etcGomplateContext.isolateVmUids == true
+            && hasSubstr "hyprlock-active?" menuJanet
+            && hasSubstr "RLIMIT_MEMLOCK" doctorRs;
+        };
+      expected = {
+        virtiofsOptInAnd9pDefault   = true;
+        hostPrunedLuaAndImageMagick = true;
+        linusItemsClosed            = true;
+        gregKhDhhAndDefconClosed    = true;
       };
     };
   };
