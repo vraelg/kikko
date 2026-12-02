@@ -38,7 +38,7 @@ let
   storagePlan          = storageLib.resolveStoragePlan kikkoVars;
   rawAppVms            = kikkoVars.appVms or {};
   enableWorkspaceQuota = storagePlan.enableWorkspaceQuota;
-  isolateVmUids        = kikkoVars.isolateVmUids or false;
+  isolateVmUids        = kikkoVars.isolateVmUids or true;
   vmUserPrefix         = kikkoVars.vmUserPrefix or "kikko-vm-";
   vmWsGroup            = if builtins.isString vmUserPrefix then "${vmUserPrefix}ws" else "kikko-vm-ws";
 
@@ -118,6 +118,14 @@ let
           audioPort         = vm.audioVsockPort;
           fido2Port         = vm.fido2VsockPort;
           clipPort          = vm.clipboardVsockPort;
+          devPreviewPort    = vm.devPreviewVsockPort or 9200;
+          devPreviewPorts   = vm.network.devPreviewPorts or [];
+          ephemeral         = vm.ephemeral or false;
+          tapIface          = vm.network.tapIface or "";
+          tapBridge         = vm.network.tapBridge or "";
+          hwUsb             = (vm.hardware or {}).usb or [];
+          hwSerial          = (vm.hardware or {}).serial or [];
+          hwVfioPci         = (vm.hardware or {}).vfioPci or [];
           hypervisor        = hv;
           inherit storeBackend guiAccel;
           clipboardMode     = clipMode;
@@ -388,7 +396,6 @@ in
             "/dev/kvm rw"
             "/dev/vhost-vsock rw"
             "/dev/vhost-net rw"
-            "/dev/net/tun rw"
           ];
           ProtectKernelTunables = true;
           ProtectKernelModules = true;
@@ -400,6 +407,17 @@ in
           RestrictSUIDSGID = true;
           LockPersonality = true;
           SystemCallArchitectures = "native";
+          # Deny high-risk kernel syscall classes while retaining user/mount namespaces for `virtiofsd --sandbox=namespace`
+          SystemCallFilter = [
+            "~@clock"
+            "~@cpu-emulation"
+            "~@debug"
+            "~@module"
+            "~@obsolete"
+            "~@raw-io"
+            "~@reboot"
+            "~@swap"
+          ];
           BindPaths = [
             "/run/kikko-app-%i"
             "-/run/kikko-host-app-%i"
@@ -419,8 +437,25 @@ in
           isGpu    = (vm.gui.accel or "waypipe") == "crosvm-gpu";
           rwShares = map (s: "-${s.hostPath}") (builtins.filter (s: !(s.readOnly or true)) (vm.extraShares or []));
           roShares = map (s: "-${s.hostPath}") (builtins.filter (s: s.readOnly or true) (vm.extraShares or []));
+          hw       = vm.hardware or { usb = []; serial = []; vfioPci = []; };
+          hwUsb    = hw.usb or [];
+          hwSerial = hw.serial or [];
+          hwVfio   = hw.vfioPci or [];
+          isTap    = (vm.network.mode or "passt") == "tap";
+          allDeviceAllow =
+            lib.optionals isGpu [ "/dev/udmabuf rw" "char-drm rw" ]
+            ++ lib.optional isTap "/dev/net/tun rw"
+            ++ lib.optional (hwUsb != []) "char-usb_device rw"
+            ++ map (p: "${p} rw") hwSerial
+            ++ lib.optionals (hwVfio != []) [ "/dev/vfio/vfio rw" "char-vfio rw" ];
+          allRwBindPaths =
+            lib.optional isGpu "-/dev/dri"
+            ++ rwShares
+            ++ lib.optional (hwUsb != []) "-/dev/bus/usb"
+            ++ map (p: "-${p}") hwSerial
+            ++ lib.optional (hwVfio != []) "-/dev/vfio";
         in
-        lib.optional (isolateVmUids || isGpu || rwShares != [] || roShares != []) {
+        lib.optional (isolateVmUids || isGpu || allRwBindPaths != [] || roShares != [] || allDeviceAllow != []) {
           name  = "kikko-app-vm@${vm.appKey}";
           value = {
             overrideStrategy = "asDropin";
@@ -431,18 +466,20 @@ in
               })
               // (lib.optionalAttrs isGpu {
                 SupplementaryGroups = [ "video" "render" ];
-                DeviceAllow = [
-                  "/dev/udmabuf rw"
-                  "char-drm rw"
-                ];
               })
-              // (lib.optionalAttrs (isGpu || rwShares != []) {
-                BindPaths = (lib.optional isGpu "-/dev/dri") ++ rwShares;
+              // (lib.optionalAttrs (allDeviceAllow != []) {
+                DeviceAllow = allDeviceAllow;
+              })
+              // (lib.optionalAttrs (allRwBindPaths != []) {
+                BindPaths = allRwBindPaths;
               })
               // (lib.optionalAttrs (isGpu || roShares != []) {
                 BindReadOnlyPaths =
                   (lib.optionals isGpu [ "-/run/opengl-driver" "-/run/opengl-driver-32" ])
                   ++ roShares;
+              })
+              // (lib.optionalAttrs (hwVfio != []) {
+                LimitMEMLOCK = "infinity";
               });
           };
         }

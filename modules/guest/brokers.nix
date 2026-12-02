@@ -210,10 +210,13 @@ let
             schemaVersion    = 1;
             inherit devUser isAppVm isCrosvmGpu appCommand;
             vmName           = vmSpec.name or "sandbox";
-            brokerVsockPort  = vmLib.brokerVsockPort;
-            defaultClipPort  = vmSpec.clipboardVsockPort or 8200;
-            defaultVsockPort = vmSpec.vsockPort or 6000;
-            enableClipboard  = enableGuestClipboard;
+            brokerVsockPort       = vmLib.brokerVsockPort;
+            defaultClipPort       = vmSpec.clipboardVsockPort or 8200;
+            defaultVsockPort      = vmSpec.vsockPort or 6000;
+            defaultAudioPort      = vmSpec.audioVsockPort or 6200;
+            defaultDevPreviewPort = vmSpec.devPreviewVsockPort or 9200;
+            devPreviewPorts       = vmSpec.network.devPreviewPorts or [];
+            enableClipboard       = enableGuestClipboard;
             bins = {
               wlCopy  = "${pkgs.wl-clipboard}/bin/wl-copy";
               wlPaste = "${pkgs.wl-clipboard}/bin/wl-paste";
@@ -403,23 +406,19 @@ EOF
         )
         ++ lib.optionals enableGuestAudio [
           pkgs.pulseaudio
-          pkgs.socat
         ]
         ++ lib.optionals enableGuestFido2 [
           pkgs.libfido2
-          pkgs.socat
         ]
         ++ lib.optionals enableGuestOpenUrls (
           [
             kikkoOpenCli
-            pkgs.socat
           ]
           ++ lib.optional (!hasLocalBrowser) xdgOpenShimCli
         )
         ++ lib.optionals enableGuestClipboard [
           kikkoGuestClipCli
           pkgs.wl-clipboard
-          pkgs.socat
         ]
         ++ lib.optionals enableGuestCage [
           pkgs.cage
@@ -467,7 +466,7 @@ EOF
         };
 
         kikko-guest-audio = lib.mkIf enableGuestAudio {
-          description = "Kikko Guest Mediated PipeWire-Pulse over AF_VSOCK Bridge";
+          description = "Kikko Guest Mediated PipeWire-Pulse over AF_VSOCK Bridge (static-PIE Rust, zero socat)";
           wantedBy = [ "multi-user.target" ];
           after = [ "local-fs.target" ];
           serviceConfig = {
@@ -476,18 +475,26 @@ EOF
             Group = "users";
             RuntimeDirectory = "kikko-audio";
             RuntimeDirectoryMode = "0700";
+            NoNewPrivileges = true;
+            ExecStart = "${pkgs.kikko-ipc-helpers}/bin/kikko-guest-ipc --mode=audio-proxy";
             Restart = "always";
             RestartSec = 1;
           };
-          script = ''
-            set -euo pipefail
-            AUDIO_PORT="$(${pkgs.gnused}/bin/sed -n 's/.*kikko\.audio_port=\([0-9][0-9]*\).*/\1/p' /proc/cmdline 2>/dev/null || true)"
-            AUDIO_PORT="''${AUDIO_PORT:-${toString (vmSpec.audioVsockPort or 6200)}}"
-            rm -f /run/kikko-audio/pulse.sock
-            exec ${pkgs.socat}/bin/socat \
-              "UNIX-LISTEN:/run/kikko-audio/pulse.sock,fork,unlink-early,mode=0600" \
-              "VSOCK-CONNECT:2:''${AUDIO_PORT}"
-          '';
+        };
+
+        kikko-guest-dev-preview = lib.mkIf ((vmSpec.network.devPreviewPorts or []) != []) {
+          description = "Kikko Guest Opt-In Localhost Dev-Preview TCP->AF_VSOCK Forwarder";
+          wantedBy = [ "multi-user.target" ];
+          after = [ "local-fs.target" "network.target" ];
+          serviceConfig = {
+            Type = "simple";
+            User = devUser;
+            Group = "users";
+            NoNewPrivileges = true;
+            ExecStart = "${pkgs.kikko-ipc-helpers}/bin/kikko-guest-ipc --mode=dev-preview";
+            Restart = "always";
+            RestartSec = 1;
+          };
         };
 
         kikko-guest-fido2 = lib.mkIf enableGuestFido2 {

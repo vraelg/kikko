@@ -315,6 +315,8 @@ let
     rootPartitionSize    = "100%";
     tmpNoexec            = true;
     enableWorkspaceQuota = true;
+    allowDiscards        = false;         # Opt-in NVMe TRIM on LUKS (`--allow-discards`; default `false`)
+    suspendLock          = false;         # Opt-in anti-cold-boot sleep hardening (masks S3/s2idle sleep targets; forces S5 poweroff)
 
     filesystem = "bcachefs";              # "bcachefs" | "zfs" | "xfs" | "ext4"
     lvm = {
@@ -348,7 +350,7 @@ let
       policy      = "two-prompts";        # "none" | "two-prompts" | "single-prompt" | "cryptenroll"
       cryptenroll = {
         method   = "tpm2+pin";            # "tpm2" | "tpm2+pin" | "fido2"
-        tpm2Pcrs = "0+7";                 # Firmware + Secure Boot policy (avoids LiveUSB vs NVMe PCR 4 mismatch)
+        tpm2Pcrs = "0+4+7+11";            # Firmware + EFI boot + Secure Boot + UKI/kernel measurements (use custom-only Secure Boot keys!)
       };
     };
 
@@ -400,6 +402,8 @@ let
       rootPartitionSize    = raw.rootPartitionSize    or defaultStorageSpec.rootPartitionSize;
       tmpNoexec            = raw.tmpNoexec            or defaultStorageSpec.tmpNoexec;
       enableWorkspaceQuota = raw.enableWorkspaceQuota or defaultStorageSpec.enableWorkspaceQuota;
+      allowDiscards        = raw.allowDiscards        or defaultStorageSpec.allowDiscards;
+      suspendLock          = raw.suspendLock          or defaultStorageSpec.suspendLock;
       filesystem           = raw.filesystem           or defaultStorageSpec.filesystem;
       detachedHeader       = raw.detachedHeader       or defaultStorageSpec.detachedHeader;
 
@@ -869,6 +873,10 @@ let
           "storage.bootDisk ('${toString bootDisk}') conflicts with storage.boot.layout = \"unified\": unified /boot lives inside the root LUKS container on targetDisk (set bootDisk = null or boot.layout = \"split\")."
         ++ lib.optional (!(builtins.isBool detachedHeader))
           "storage.detachedHeader must be a boolean."
+        ++ lib.optional (!(builtins.isBool allowDiscards))
+          "storage.allowDiscards must be a boolean."
+        ++ lib.optional (!(builtins.isBool suspendLock))
+          "storage.suspendLock must be a boolean."
         ++ lib.optional (!(builtins.isBool portable))
           "storage.portable must be a boolean."
         ++ lib.optional (portable == true && usesCryptenroll && (cryptenrollMethod == "tpm2" || cryptenrollMethod == "tpm2+pin"))
@@ -958,7 +966,7 @@ let
         ++ lib.optional (isLimine && limineEditor)
           "Limine interactive editor enabled (`storage.boot.limine.enableEditor = true`): unlike GRUB2 (`system.grubPasswordHash`), upstream Limine intentionally implements zero user/superuser password-hash authentication, so anyone at the physical console can edit kernel command-line parameters (and `enrollConfig` is disabled so edits can boot). Keep `enableEditor = false` outside trusted debugging."
         ++ lib.optional (isLimine && limineSecBoot)
-          "Limine UEFI Secure Boot signing enabled (`storage.boot.limine.secureBoot = true`): ensure `sbctl` keys exist in `/var/lib/sbctl` (`sudo sbctl create-keys && sudo sbctl enroll-keys --microsoft` in UEFI Setup Mode) prior to enforcing Secure Boot in firmware."
+          "Limine UEFI Secure Boot signing enabled (`storage.boot.limine.secureBoot = true`): enroll custom-only keys in `/var/lib/sbctl` (`sudo sbctl create-keys && sudo sbctl enroll-keys` in UEFI Setup Mode; avoid `--microsoft` when sealing TPM2 keys so third-party Microsoft-signed shims cannot unseal LUKS)."
         ++ lib.optional (isLimine && effectiveEspMiB < 1024)
           "Limine mounts the FAT32 ESP directly at `/boot` (`${effectiveEspSize}`); < 1 GiB may fill up across multiple kernel/initrd generations — >= 2G (`bootPartitionSize`) is recommended."
         ++ lib.optional (filesystem == "ext4" && rawLvm.enable && rawLvm.thinPool)
@@ -966,11 +974,9 @@ let
         ++ lib.optional (usesCryptenroll && cryptenrollMethod == "tpm2" && !hasGrubLuks && !(isLimine && limineSecBoot))
           "PIN-less TPM2 unlock (`cryptenroll.method = \"tpm2\"`) with unencrypted `/boot` leaves Stage-1 initrd unencrypted on disk; prefer `\"tpm2+pin\"` or `\"fido2\"` unless UEFI Secure Boot is enforced."
         ++ lib.optional (usesCryptenroll && (cryptenrollMethod == "tpm2" || cryptenrollMethod == "tpm2+pin") && builtins.elem "4" (lib.splitString "+" cryptenrollPcrs))
-          "PCR 4 is included in `storage.unlock.cryptenroll.tpm2Pcrs` ('${cryptenrollPcrs}'): enrolling from a LiveUSB seals against the LiveUSB EFI bootloader rather than installed NVMe ${if isLimine then "Limine" else "GRUB2"}. Use `\"0+7\"` during bootstrap, then re-enroll `\"0+2+4+7\"` after first NVMe boot."
+          "PCR 4 is included in `storage.unlock.cryptenroll.tpm2Pcrs` ('${cryptenrollPcrs}'): seal TPM2 after first NVMe boot (not from LiveUSB) so PCR 4 binds the installed NVMe ${if isLimine then "Limine" else "GRUB2"} binary rather than the LiveUSB bootloader."
         ++ lib.optional effectiveNativeNoop
           "Filesystem '${filesystem}' has no whole-filesystem native encryption; `encryption.mode = \"native\"` is acting as an explicit no-op (`allowUnencryptedNative = true`) and deploying an unencrypted root volume."
-        ++ lib.optional (detachedHeader && builtins.isString targetDisk && builtins.match "^/dev/(sd[a-z]+|nvme[0-9]+n[0-9]+|vd[a-z]+)$" targetDisk != null)
-          "Detached LUKS header (`storage.detachedHeader = true`) targets a volatile kernel device path (`${targetDisk}`): on dual-disk setups, kernel probe order can shift across reboots. Use a persistent `/dev/disk/by-id/...` path for `storage.targetDisk`."
         ++ lib.optional (portable == true && isLimine && limineSecBoot)
           "Portable removable-media mode (`storage.portable = true`) with Limine UEFI Secure Boot (`secureBoot = true`) requires enrolling `sbctl` keys (or disabling Secure Boot) on every host machine that boots this drive.";
     in
@@ -984,6 +990,8 @@ let
         rootPartitionSize
         tmpNoexec
         enableWorkspaceQuota
+        allowDiscards
+        suspendLock
         filesystem
         detachedHeader
         headerPathOnBoot

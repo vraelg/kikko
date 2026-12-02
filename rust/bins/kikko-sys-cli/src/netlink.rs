@@ -449,9 +449,12 @@ pub fn netlink_netfilter_txrx(tx: &[u8]) -> Result<(u32, Vec<Vec<u8>>), String> 
     Err("Netlink reply exceeded maximum 256 frames (refusing incomplete batch/dump)".into())
 }
 
+const NLM_F_DUMP_INTR: u16 = 0x10;
+
 #[derive(Debug)]
 struct ParsedNlMsg<'a> {
     mtype: u16,
+    flags: u16,
     seq: u32,
     body: &'a [u8],
 }
@@ -466,6 +469,7 @@ fn parse_nlmsg_frames<'a>(frames: &'a [Vec<u8>], portid: u32) -> Result<Vec<Pars
             }
             let len = u32::from_ne_bytes(frame[off..off + 4].try_into().unwrap()) as usize;
             let mtype = u16::from_ne_bytes(frame[off + 4..off + 6].try_into().unwrap());
+            let flags = u16::from_ne_bytes(frame[off + 6..off + 8].try_into().unwrap());
             let seq = u32::from_ne_bytes(frame[off + 8..off + 12].try_into().unwrap());
             let pid = u32::from_ne_bytes(frame[off + 12..off + 16].try_into().unwrap());
             if len < 16 || off + len > frame.len() {
@@ -476,6 +480,7 @@ fn parse_nlmsg_frames<'a>(frames: &'a [Vec<u8>], portid: u32) -> Result<Vec<Pars
             }
             out.push(ParsedNlMsg {
                 mtype,
+                flags,
                 seq,
                 body: &frame[off + 16..off + len],
             });
@@ -554,6 +559,9 @@ pub fn nft_decode_set_dump_all(
     let mut elems = Vec::new();
     let mut saw_done = false;
     for m in msgs {
+        if (m.flags & NLM_F_DUMP_INTR) != 0 {
+            return Err("Netlink dump interrupted (NLM_F_DUMP_INTR)".into());
+        }
         if m.mtype == NLMSG_NOOP {
             continue;
         }
@@ -645,10 +653,21 @@ pub fn nft_decode_set_dump_all(
 }
 
 pub fn nft_netlink_dump_set(set: &str, family: u8) -> Result<Vec<NftSetElem>, String> {
-    let seq = 42u32;
-    let tx = nft_encode_getsetelem("filter", set, seq, family)?;
-    let (portid, frames) = netlink_netfilter_txrx(&tx)?;
-    nft_decode_set_dump_all(&frames, portid, seq)
+    let mut last_err = String::new();
+    for attempt in 0u32..5 {
+        let seq = 42u32.wrapping_add(attempt);
+        let tx = nft_encode_getsetelem("filter", set, seq, family)?;
+        let (portid, frames) = netlink_netfilter_txrx(&tx)?;
+        match nft_decode_set_dump_all(&frames, portid, seq) {
+            Ok(elems) => return Ok(elems),
+            Err(e) if e.contains("NLM_F_DUMP_INTR") => {
+                last_err = e;
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err)
 }
 
 pub fn nft_netlink_open_ssh(port: u16, ttl_ms: Option<u64>, replace_flush: bool, family: u8) -> Result<(), String> {

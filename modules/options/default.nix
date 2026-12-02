@@ -68,6 +68,8 @@ let
             rootPartitionSize    = mkOption { type = types.str; default = "100%"; };
             tmpNoexec            = mkOption { type = types.bool; default = true; };
             enableWorkspaceQuota = mkOption { type = types.bool; default = true; };
+            allowDiscards        = mkOption { type = types.bool; default = false; };
+            suspendLock          = mkOption { type = types.bool; default = false; };
             filesystem           = mkOption { type = types.enum [ "bcachefs" "zfs" "xfs" "ext4" ]; default = "bcachefs"; };
             detachedHeader       = mkOption { type = types.bool; default = false; };
             lvm = mkOption {
@@ -124,7 +126,7 @@ let
                     type = types.submodule {
                       options = {
                         method   = mkOption { type = types.enum [ "tpm2" "tpm2+pin" "fido2" ]; default = "tpm2+pin"; };
-                        tpm2Pcrs = mkOption { type = types.str; default = "0+7"; };
+                        tpm2Pcrs = mkOption { type = types.str; default = "0+4+7+11"; };
                       };
                     };
                   };
@@ -135,6 +137,7 @@ let
               default = {};
               type = types.submodule {
                 options = {
+                  type          = mkOption { type = types.enum [ "luks1" "luks2" ]; default = "luks1"; };
                   mapperName    = mkOption { type = types.str; default = "crypted-boot"; };
                   cipher        = mkOption { type = types.str; default = "aes-xts-plain64"; };
                   keySize       = mkOption { type = types.int; default = 512; };
@@ -239,7 +242,8 @@ let
             inetInterface         = mkOption { type = types.str; default = "wlan0"; };
             enableWifi            = mkOption { type = types.bool; default = true; };
             airgap                = mkOption { type = types.bool; default = false; };
-            allowPrebuiltBinaries = mkOption { type = types.bool; default = true; };
+            allowPrebuiltBinaries = mkOption { type = types.bool; default = false; };
+            allowUnfree           = mkOption { type = types.bool; default = false; };
             sshPort               = mkOption { type = types.int; default = 22; };
             sshAutoStart          = mkOption { type = types.bool; default = false; };
             sshPasswordAuth       = mkOption { type = types.bool; default = false; };
@@ -248,10 +252,11 @@ let
             disableIpv6           = mkOption { type = types.bool; default = true; };
             disableThunderbolt    = mkOption { type = types.bool; default = true; };
             disableBluetooth      = mkOption { type = types.bool; default = true; };
+            randomizeMac          = mkOption { type = types.bool; default = true; };
             enableClassicIfnames  = mkOption { type = types.bool; default = true; };
             enableNftIncludes     = mkOption { type = types.bool; default = false; };
             strictOvercommit      = mkOption { type = types.bool; default = false; };
-            isolateVmUids         = mkOption { type = types.bool; default = false; };
+            isolateVmUids         = mkOption { type = types.bool; default = true; };
             fileMax               = mkOption { type = types.int; default = 2097152; };
             sysrqMask             = mkOption { type = types.int; default = 0; };
             swappiness            = mkOption { type = types.int; default = 100; };
@@ -322,11 +327,17 @@ let
         type = types.submodule {
           options = {
             kernel            = mkOption { type = types.nullOr (types.either types.str (types.either (types.functionTo types.raw) (types.attrsOf types.raw))); default = "hardened-lts"; };
+            kernelToolchain   = mkOption { type = types.enum [ "gcc" "clang-cfi" ]; default = "gcc"; };
+            memoryAllocator   = mkOption { type = types.enum [ "graphene-hardened-light" "graphene-hardened" "scudo" "libc" ]; default = "graphene-hardened-light"; };
             theme             = mkOption { type = types.str; default = "preto"; };
             minimal           = mkOption { type = types.bool; default = false; };
             enableXwayland    = mkOption { type = types.bool; default = true; };
             windowsKvm        = mkOption { type = types.bool; default = false; };
             disableSmt        = mkOption { type = types.bool; default = false; };
+            enableWebcam      = mkOption { type = types.bool; default = false; };
+            dnscryptCache     = mkOption { type = types.bool; default = false; };
+            dnscryptForceTcp  = mkOption { type = types.bool; default = true; };
+            extraShells       = mkOption { type = types.listOf (types.enum [ "nushell" "elvish" ]); default = []; };
             gpu = mkOption {
               default = {};
               type = types.submodule {
@@ -410,9 +421,11 @@ let
       disableIpv6           = mkReadOnlyOpt types.bool "Whether IPv6 is disabled at runtime via `ipv6.disable=1` and sysctls.";
       disableThunderbolt    = mkReadOnlyOpt types.bool "Whether Thunderbolt / USB4 DMA modules are disabled.";
       disableBluetooth      = mkReadOnlyOpt types.bool "Whether Bluetooth HCI/profile drivers are disabled.";
+      randomizeMac          = mkReadOnlyOpt types.bool "Whether Wi-Fi and Ethernet MAC address randomization is enabled.";
       enableWifi            = mkReadOnlyOpt types.bool "Whether Host Wi-Fi (`wpa_supplicant`, `iw`, wireless Kconfig/modules) is enabled.";
       airgap                = mkReadOnlyOpt types.bool "Whether the Host operates in permanently air-gapped mode (loopback-only nftables output, no dhcpcd/chrony/dnscrypt/Wi-Fi, `nix.settings.substitute = false`).";
-      allowPrebuiltBinaries = mkReadOnlyOpt types.bool "Whether prebuilt release overlay binaries (`ante`, `kwt`, `comview`, `clj-pulse`, `zigdoc`, `let-go`) are allowed (`false` builds all open-source tools from source and omits closed-source `ante`).";
+      allowPrebuiltBinaries = mkReadOnlyOpt types.bool "Whether prebuilt release overlay binaries (`ante`, `kwt`, `comview`, `clj-pulse`, `zigdoc`, `let-go`) are allowed (`false` default builds all open-source tools from source and omits closed-source `ante`).";
+      allowUnfree           = mkReadOnlyOpt types.bool "Whether unfree Nixpkgs packages (such as `antigravity`, Nvidia proprietary drivers, or non-redistributable firmware) are allowed (`false` by default; explicit opt-in).";
       enableClassicIfnames  = mkReadOnlyOpt types.bool "Whether classic `eth0`/`wlan0` interface names are used.";
       enableNftIncludes     = mkReadOnlyOpt types.bool "Whether dynamic `/etc/nftables/includes/*` globs are enabled.";
       strictOvercommit      = mkReadOnlyOpt types.bool "Whether `vm.overcommit_memory = 2` is enforced.";

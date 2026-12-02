@@ -5,13 +5,13 @@
 /**
   Constructs Kikko's modular `nixpkgs` overlay combining static-PIE `musl` IPC
   binaries (`./ipc-helpers.nix`), Guest Janet LSP/nREPL tools (`./janet-tools.nix`),
-  Steel Helix + AI harnesses (`./editors-and-ai.nix`), the five native/cross-host
+  Steel Helix + AI harnesses (`./editors-and-ai.nix`), the three native/cross-host
   Clojure dialects (`./clojure-dialects.nix`), and pinned upstream CLI/LSP tools
   (`./dev-tools.nix`: `clj-pulse`, `comview`, `zigdoc`).
 
-  When `allowPrebuiltBinaries = false`, all open-source overlay tools (`kwt`,
-  `comview`, `clj-pulse`, `zigdoc`, `let-go`) compile directly from audited
-  upstream source, while closed-source binary-preview `ante` fails closed.
+  By default (`allowPrebuiltBinaries = false`), all open-source overlay tools
+  (`kwt`, `comview`, `clj-pulse`, `zigdoc`, `let-go`) compile directly from
+  audited upstream source, while closed-source binary-preview `ante` fails closed.
 
   # Type
 
@@ -22,9 +22,9 @@
   # Inputs
 
   `ctx`
-  : Flake inputs, repository root, and binary-policy flag (`{ inputs, repoRoot, allowPrebuiltBinaries ? true }`).
+  : Flake inputs, repository root, and binary-policy flag (`{ inputs, repoRoot, allowPrebuiltBinaries ? false }`).
 */
-{ inputs, repoRoot, allowPrebuiltBinaries ? true }:
+{ inputs, repoRoot, allowPrebuiltBinaries ? false }:
 final: prev:
   (import ./ipc-helpers.nix        { inherit repoRoot; }                       final prev)
   // (import ./janet-tools.nix     { inherit inputs; }                         final prev)

@@ -21,7 +21,7 @@ use kikko_sys::{
 const CTAPHID_PACKET_LEN: usize = 64;
 const CTAPHID_ERROR_CMD: u8 = 0x3F;
 const CTAPHID_ERR_OTHER: u8 = 0x7F;
-const IDLE_DISCONNECT: Duration = Duration::from_millis(120_000);
+const IDLE_DISCONNECT: Duration = Duration::from_millis(900_000);
 const RECONNECT_BACKOFF: Duration = Duration::from_millis(250);
 
 // Exact <linux/uhid.h> packed wire constants (verified sizeof(struct uhid_event) == 4380)
@@ -463,8 +463,9 @@ fn main() {
                     let rep = build_uhid_set_report_reply(id, EIO as u16);
                     let _ = write_full(uhid_fd.as_raw_fd(), &*rep);
                 } else if ev_type == UHID_CLOSE {
-                    vsock_fd = None;
-                    pfds[1].revents = 0;
+                    // Keep the AF_VSOCK session alive across brief hidraw close/reopen
+                    // sequences (browsers & libfido2 routinely reopen during ceremonies)
+                    // so Host CidState remains intact; IDLE_DISCONNECT handles idle cleanup.
                 }
             }
         }

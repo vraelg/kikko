@@ -2,8 +2,8 @@
 
 **Kikko** (亀甲) enforces a strict architectural separation between the **Host hypervisor** and its **named QEMU/KVM Guest VMs (`ai-vm@<name>.service`)**:
 
-* **Host Hypervisor (`workstation`)**: Omits Neovim, Helix, Steel, compilers, C headers, `nix-ld`, language servers, cross-compilers, and AI coding agents (`ante`, `herdr`, `kwt`). The Host provides standalone **Vim** (`EDITOR=vim`, styled with the orthodox 24-step grayscale `preto` palette with Wayland clipboard integration via `wl-copy`/`wl-paste`), **Lua (`lua`, `lua5.5`, `luajit`), Fennel (`fennel`), Janet (`janet`), and Perl + Raku (`perl`, `cpanm`, `perlcritic`, `perltidy`, `rakudo`, `zef`)**, repository utilities (`just`, `peru`, `git`, `git-prole`, `prek`, `prose`), and the Hyprland Wayland desktop (`quickshell` + Qt6).
-* **Guest Sandbox VMs (`ai-vm@<name>.service`)**: Provide the full polyglot compiler/interpreter matrix, language servers, `/bin` & `/usr/bin` FHS compatibility (`services.envfs` + `nix-ld`), AI coding agents, an AOT-compiled `nfnl` Fennel **Neovim** (`nvim`, default `EDITOR`), and **Helix (`hx`)** built from the experimental **Steel (Scheme in Rust)** plugin branch (`mattwparas/helix` `steel-event-system`) with 15 pre-bundled Steel plugins and first-class Clojure + Janet structural S-expression & nREPL integration.
+* **Host Hypervisor (`workstation`)**: Omits Neovim, Helix, Steel, compilers, C headers, `nix-ld`, language servers, cross-compilers, and AI coding agents from the default closure for Qubes-style compartmentalization (discouraged on Host, not forbidden — opt into any extra Host package via `host.extraPackages` or extra shells via `host.extraShells = [ "nushell" "elvish" ]`). The default Host ships standalone **Vim** (`EDITOR=vim`, styled with the orthodox 24-step grayscale `preto` palette), **Lua (`lua`, `lua5.5`, `luajit`) & Fennel (`fennel`)**, `bash` + `fish`, repository utilities (`just`, `peru`, `git`, `git-prole`, `prek`, `prose`), and the lean Hyprland Wayland desktop.
+* **Guest Sandbox VMs (`ai-vm@<name>.service`)**: Provide the lean default workbench (`lua`, `fennel`, `git`, modern CLI, AOT-compiled `nfnl` Fennel **Neovim** with `fzf-lua` + `oil.nvim`, `tmux`, and open-source Apache-2.0 **Google Gemini CLI (`gemini-cli`)**), plus 48 gated language toolchains, 41 bundled LSPs, `/bin` & `/usr/bin` FHS compatibility (`services.envfs` + `nix-ld`), opt-in `ante`/`herdr`/`kwt` harnesses, and opt-in **Helix (`hx`, `helix.enable = true` / `vmLib.mixins.helix`)** built from the experimental **Steel (Scheme in Rust)** plugin branch (`mattwparas/helix` `steel-event-system`) with 15 pre-bundled Steel plugins.
 
 For cross-compilation toolchains, Windows GUI SDK support, and Guest-to-Host `waypipe` display forwarding, see [Cross-Compilation, Windows GUI SDK & Guest-to-Host Display Architecture](./cross-compilation.md).
 
@@ -18,34 +18,28 @@ All Guest VM language toolchains are controlled per-VM via `languages` (and `lsp
 3. Its Language Server Protocol (LSP) package; and
 4. Its Neovim LSP/Conjure wiring ([`resources/dotfiles/nvim/fnl/plugins/lsp.fnl.tmpl`](../resources/dotfiles/nvim/fnl/plugins/lsp.fnl.tmpl), [`resources/dotfiles/nvim/fnl/plugins/conjure.fnl.tmpl`](../resources/dotfiles/nvim/fnl/plugins/conjure.fnl.tmpl)) and Helix LSP/formatter wiring ([`resources/dotfiles/helix/languages.toml.tmpl`](../resources/dotfiles/helix/languages.toml.tmpl)).
 
-### Default-Enabled Pragmatic Systems & AI Languages (`guests.sandbox` / `defaultVm`)
+### Default-Enabled Lean Core Languages (`guests.sandbox` / `defaultVm`)
 
 | Key | Default | Compilers, Runtimes & Tooling | LSP Server(s) |
 | :--- | :---: | :--- | :--- |
-| `asm` | `true` | `nasm`, `yasm`, `fasm` (+ `as` / `llvm-mc` via `c`) | `asm_lsp` (`asm-lsp`) |
-| `c` | `true` | `gcc`, `clang`, `clang-tools`, `llvm`, `lld`, `mold`, `gdb`, `lldb`, `cmake`, `ninja`, `meson`, `gnumake`, `autoconf`, `automake`, `libtool`, `bison`, `flex`, `pkg-config`, `bear`, `ccache`, `sccache` | `clangd` *(default)* or `ccls` |
-| `cpp` | `true` | Modern C++23/26 tooling: `cppcheck`, `include-what-you-use`, `valgrind`, `catch2_3`, `gtest`, `fmt`, `spdlog`, `nlohmann_json`, `boost`, `conan` (pairs with `c`) | `clangd` *(default)* or `ccls` |
-| `hyprland` | `true` | Aquamarine + `hyprwayland-scanner` + `hyprutils` + `hyprlang` + `hyprcursor` + `hyprgraphics` + `wayland-protocols` + `libdrm` + `mesa` + `vulkan-loader` + `quickshell` + `qt6.{qtbase,qtdeclarative,qtwayland,qt5compat,qtshadertools,qtsvg,qtmultimedia,qttools}` | `hyprls`, `qmlls` (`qmlls -E`), `clangd` |
-| `rust` | `true` | `rustc`, `cargo`, `clippy`, `rustfmt` (+ `sccache` via `c`) | `rust_analyzer` (`clippy` check + CodeLens + inlay hints) |
-| `go` | `true` | `go` (`go`, `gofmt`) | `gopls` (`gofumpt` + `staticcheck` + CodeLens + inlay hints) |
-| `python` | `true` | `python3` (+ `pip`, `virtualenv`), `uv` | `pyright` *(default)*, `basedpyright`, `ty`, `pyrefly`, `zuban`, `pylsp`, or `jedi` (+ `ruff`) + Conjure stdio REPL |
-| `javascript` | `true` | `nodejs_22`, `corepack_22`, `pnpm`, `yarn`, `typescript`, `biome` | `tsserver` *(default)*, `vtsls`, or `tsgo` (+ `biome`, `cssls`) |
-| `zig` | `true` | `zig`, `zigdoc` (`baskingspot/zigdoc`), `ziglint` (`baskingspot/ziglint`) | `zls` |
 | `lua` | `true` | `lua5_4` (`lua`), `lua5_5` (`lua5.5`), `luajit` (also on Host) | `lua-ls` *(default)* or `emmylua-ls` + Conjure REPL |
 | `fennel` | `true` | `fennel` (`luaPackages.fennel`, also on Host), `fnlfmt` | `fennel_ls` (`fennel-ls`) + Conjure stdio REPL + Helix `paredit.hx` |
-| `janet` | `true` | `janet` (also on Host), `janet-spork` (`janet-format`, `janet-netrepl`), `nrepl-janet` (`janet-nrepl`) | `janet_lsp` (`janet-lsp`) + Conjure `janet` netrepl + Helix `nrepl.hx` & `paredit.hx` |
-| `perl` | `true` | `perl`, `cpanminus` (`cpanm`), `PerlCritic`, `PerlTidy`, `rakudo` (Raku), `zef` (also on Host) | `pls` *(default)*, `perlnavigator`, or `perl-languageserver` (`perlls`) |
+
+*(Need a full polyglot dev kit immediately? Compose `guests.sandbox vmLib.mixins.pragmatic` or pick a specialized blueprint such as `guests.rust`, `guests.web`, `guests.cpp`, or `guests.systems`.)*
 
 ### Optional Gated Languages & Ecosystem Toolchains (`default = false`)
 
 | Key | Compilers, Runtimes & Tooling | LSP Server(s) & REPL Support |
 | :--- | :--- | :--- |
-| `ada` | `gnat` (GCC Ada: `gnatmake`, `gnatbind`, `gnatlink`), `gprbuild`, `alire` | `als` (`ada-language-server`) |
+| `ada` | `gnat` (GCC Ada: `gnatmake`, `gnatbind`, `gnatlink`), `gprbuild`, `alire` | *(no bundled Nixpkgs 26.05 LSP; wire custom via `~/.config/nvim-local/init.lua`)* |
+| `asm` | `nasm`, `yasm`, `fasm` (+ `as` / `llvm-mc` via `c`) | `asm_lsp` (`asm-lsp`) |
+| `c` | `gcc`, `clang`, `clang-tools`, `llvm`, `lld`, `mold`, `gdb`, `lldb`, `cmake`, `ninja`, `meson`, `gnumake`, `autoconf`, `automake`, `libtool`, `bison`, `flex`, `pkg-config`, `bear`, `ccache`, `sccache` | `clangd` *(default)* or `ccls` |
 | `carp` | `carp` (`carp`, `carp-header-parse` — statically typed borrow-checked Clojure-inspired Lisp compiling to C; pairs with `c`/`clang`) | `clangd` / `ccls`, `clj-pulse` / `clojure-lsp` + Helix `paredit.hx` & `extend-sibling.hx` |
-| `chicken` | `chicken` (`csc`, `csi`, `chicken-install`) | `chicken-lsp-server` / `scheme-langserver` + Conjure `csi` stdio REPL |
+| `chicken` | `chicken` (`csc`, `csi`, `chicken-install`) | Conjure `csi` stdio REPL *(no bundled Nixpkgs 26.05 LSP)* |
 | `clojure` | `clojure`, `leiningen`, `babashka`, `clj-kondo`, `cljfmt`, `neil` | `clj-pulse` *(default; `abogoyavlensky/clj-pulse` + `jar:` handler)* or `clojure-lsp` + Conjure nREPL + Helix `nrepl.hx` & `paredit.hx` |
 | `clojuredart` | `clojuredart` (`cljd` — Clojure dialect targeting Dart & Flutter; pairs with `clojure`, `dart`, `flutter`) | `clj-pulse` / `clojure-lsp`, `dartls` + Helix `paredit.hx` |
 | `clojurescript` | `shadow-cljs`, `nbb`, `cljfmt` (+ `clojure` & `nodejs_22`) | `clj-pulse` / `clojure-lsp` + Conjure Shadow-CLJS nREPL + Helix `nrepl.hx` & `paredit.hx` |
+| `cpp` | Modern C++23/26 tooling: `cppcheck`, `include-what-you-use`, `valgrind`, `catch2_3`, `gtest`, `fmt`, `spdlog`, `nlohmann_json`, `boost`, `conan` (pairs with `c`) | `clangd` *(default)* or `ccls` |
 | `csharp` | `dotnet-sdk_9` (fallback `dotnet-sdk_8`) | `csharp-ls` *(default)*, `omnisharp`, or `roslyn` (`roslyn-ls`) |
 | `d` | `ldc` (`ldc2`, `ldmd2`), `dmd`, `dub`, `dtools` (`rdmd`, `ddemangle`, `dustmite`), `dfmt` | `serve_d` (`serve-d` + `dcd`) |
 | `dart` | `dart`, `flutter` (Linux desktop + cross toolchains) | `dartls` (`dart language-server --protocol=lsp`) |
@@ -55,28 +49,34 @@ All Guest VM language toolchains are controlled per-VM via `languages` (and `lsp
 | `fsharp` | `dotnet-sdk_9` (`dotnet fsi`), `fable`, `fantomas` (+ `nodejs_22`) | `fsautocomplete` (`--adaptive-lsp-server-enabled`) |
 | `gambit` | `gambit` (`gsc`, `gsi` — Gambit-C Scheme-to-C compiler & interpreter) | Conjure `gsi -:d-` stdio REPL |
 | `gleam` | `gleam`, `erlang`, `rebar3` | `gleam` (`gleam lsp`) |
+| `go` | `go` (`go`, `gofmt`) | `gopls` (`gofumpt` + `staticcheck` + CodeLens + inlay hints) |
 | `guile` | `guile_3_0` (`guile`, `guild`), `guile-hall` | `guile_ls` (`guile-lsp-server`) + Conjure `guile -q` stdio REPL |
 | `hare` | `hare` (`hare`, `harec`, `haredoc`), `qbe` | Tree-sitter + `.ha` filetype integration |
 | `haskell` | `ghc`, `cabal-install`, `stack` | `hls` (`haskell-language-server`) |
-| `haxe` | `haxe`, `neko`, `hashlink` (`hl`), `nodejs_22` | `haxe_language_server` (`haxe-language-server`) |
+| `haxe` | `haxe`, `neko`, `hashlink` (`hl`), `nodejs_22` | *(no bundled Nixpkgs 26.05 LSP; wire custom via `~/.config/nvim-local/init.lua`)* |
 | `html` | `superhtml`, `prettier`, `vscode-langservers-extracted`, `tailwindcss-language-server`, `emmet-language-server` | `vscode-html` *(default)* or `superhtml` (+ `cssls`, `tailwindcss`, `emmet_language_server`) |
-| `jank` | `jank` (native C++20/LLVM 23 JIT & AOT Clojure dialect with seamless C++ interop; pairs with `clang`/`llvm`) | `clj-pulse` / `clojure-lsp` + Helix `paredit.hx` & `nrepl.hx` |
+| `hyprland` | Aquamarine + `hyprwayland-scanner` + `hyprutils` + `hyprlang` + `hyprcursor` + `hyprgraphics` + `wayland-protocols` + `libdrm` + `mesa` + `vulkan-loader` + `quickshell` + `qt6.{qtbase,qtdeclarative,qtwayland,qt5compat,qtshadertools,qtsvg,qtmultimedia,qttools}` | `hyprls`, `qmlls` (`qmlls -E`), `clangd` |
+| `janet` | `janet`, `janet-spork` (`janet-format`, `janet-netrepl`), `nrepl-janet` (`janet-nrepl`) | `janet_lsp` (`janet-lsp`) + Conjure `janet` netrepl + Helix `nrepl.hx` & `paredit.hx` |
 | `java` | `jdk25` (JDK 25) | `jdtls` (`jdt-language-server`) |
-| `jolt` | `jolt` (self-hosted Clojure dialect targeting Chez & Gambit Scheme with native C FFI; pairs with `chez`, `gambit`, `clang`) | `clj-pulse` / `clojure-lsp` + Helix `paredit.hx` |
-| `julia` | `julia-bin` (`julia`) | `julials` (`LanguageServer.jl`, auto-bootstrapped in `~/.julia/environments/nvim-lspconfig`) + Conjure stdio REPL |
+| `javascript` | `nodejs_22`, `corepack_22`, `pnpm`, `yarn`, `typescript`, `biome` | `tsserver` *(default)*, `vtsls`, or `tsgo` (+ `biome`, `cssls`) |
+| `julia` | `julia-bin` (`julia`) | Conjure stdio REPL *(no bundled Nixpkgs 26.05 LSP)* |
 | `letgo` | `let-go` (`lg` — Go-hosted Clojure dialect & bytecode VM with CSP goroutines/channels & built-in nREPL; pairs with `go`) | `clj-pulse` *(native `.lg` + `lgx.edn` support)* / `clojure-lsp` + Conjure / Helix `nrepl.hx` (`lg -n`) & `paredit.hx` |
 | `mandrel` | `graalvmPackages.graalvm-ce` (`native-image`, `gu`) + `glibc.static` + `zlib.static` for static native Java/Clojure/Scala binaries | `jdtls` (pairs with `clj-pulse` / `clojure-lsp` / `metals`) |
 | `nim` | `nim`, `nimble` | `nimlangserver` *(default)* or `nimlsp` |
 | `objc` | `clang`, `gnustep-base`, `gnustep-make`, `rcodesign`, `libimobiledevice`, `ideviceinstaller`, `ifuse`, `usbmuxd` | `clangd` / `ccls` + `sourcekit` (`.m` / `.mm` Objective-C/C++) |
 | `ocaml` | `ocaml`, `dune_3`, `opam`, `findlib`, `utop` | `ocamllsp` (`ocaml-lsp`) |
+| `perl` | `perl`, `cpanminus` (`cpanm`), `PerlCritic`, `PerlTidy`, `rakudo` (Raku), `zef` | `pls` *(default)*, `perlnavigator`, or `perl-languageserver` (`perlls`) |
 | `php` | `php84` (`php`), `composer`, `phpstan`, `php-cs-fixer`, `psalm` | `phpactor` *(default)* or `intelephense` |
+| `python` | `python3` (+ `pip`, `virtualenv`), `uv` | `pyright` *(default)*, `basedpyright`, `ty`, `pyrefly`, `zuban`, `pylsp`, or `jedi` (+ `ruff`) + Conjure stdio REPL |
 | `reason` | `reason` (`refmt`, `rtop`, pairs with `ocaml` / `dune_3`) | `ocamllsp` (`ocaml-lsp`) |
 | `ruby` | `ruby`, `bundler`, `rubocop` | `ruby-lsp` *(default)* or `solargraph` |
-| `sbcl` | `sbcl`, `roswell`, `swank` (`sbclPackages.swank`) | `cl_lsp` (`cl-lsp`) + Conjure Swank Common Lisp REPL |
+| `rust` | `rustc`, `cargo`, `clippy`, `rustfmt` (+ `sccache` via `c`) | `rust_analyzer` (`clippy` check + CodeLens + inlay hints) |
+| `sbcl` | `sbcl`, `roswell`, `swank` (`sbclPackages.swank`) | Conjure Swank Common Lisp REPL *(no bundled Nixpkgs 26.05 LSP)* |
 | `scala` | `scala`, `sbt`, `mill`, `scala-cli`, `coursier`, `scalafmt` | `metals` (`showImplicitArguments`, `superMethodLensesEnabled`) |
 | `sml` | `mlton`, `smlnj`, `polyml`, `lunarml` | `millet` (`millet-ls`) |
 | `swift` | `swift`, `swiftpm`, `swiftformat`, `swiftlint`, `rcodesign`, `libimobiledevice`, `ideviceinstaller`, `ifuse`, `usbmuxd` | `sourcekit` (`sourcekit-lsp`) |
-| `v` | `vlang` (`v`) | `v_analyzer` (`v-analyzer`) |
+| `v` | `vlang` (`v`) | *(no bundled Nixpkgs 26.05 LSP; wire custom via `~/.config/nvim-local/init.lua`)* |
+| `zig` | `zig`, `zigdoc` (`baskingspot/zigdoc`), `ziglint` (`baskingspot/ziglint`) | `zls` |
 
 ### Configurable Competing LSP Providers (`lsp.providers` & `lsp.servers` Shorthand)
 
@@ -112,7 +112,7 @@ Both `delta` (orthodox `vim-preto` monochrome default) and `comview` (`rockorage
 
 ### Multilingual Desktop & Guest VM Language Support (`i18n`)
 
-Top-level `i18n` in [`kikko.nix`](../kikko.nix) (enabled by default; implemented in [`modules/host/i18n.nix`](../modules/host/i18n.nix)) provides zero-tofu rendering, verified glibc UTF-8 locales (`i18n.extraLocales`), Latin-first `fontconfig` fallback chains (`JetBrainsMono Nerd Font` / `IBM Plex` -> `Sarasa Mono` -> `Noto` -> script fonts), Host Wayland `fcitx5` (`waylandFrontend = true`, `Ctrl+Space` toggle, monochrome `Black-Simplicity` UI, supervised under Hjem `kikko-hyprland-session.target` with zero Polkit, proxied seamlessly into `waypipe`-forwarded Guest App VMs, configurable via `fcitx5-configtool` or `Super+Space` -> Setup), and LibreOffice Hunspell spellcheck dictionaries across all 7 modular packs:
+Top-level `i18n` in [`kikko.nix`](../kikko.nix) (**disabled by default** to keep base closures lean; opt in via `i18n = true;` or per-pack flags; implemented in [`modules/host/i18n.nix`](../modules/host/i18n.nix)) provides zero-tofu rendering, verified glibc UTF-8 locales (`i18n.extraLocales`), Latin-first `fontconfig` fallback chains (`JetBrainsMono Nerd Font` / `IBM Plex` -> `Sarasa Mono` -> `Noto` -> script fonts), Host Wayland `fcitx5` (`waylandFrontend = true`, `Ctrl+Space` toggle, monochrome `Black-Simplicity` UI, supervised under Hjem `kikko-hyprland-session.target` with zero Polkit, proxied seamlessly into `waypipe`-forwarded Guest App VMs), and LibreOffice Hunspell spellcheck dictionaries across all 7 modular packs:
 
 * `packs.cjk`: Chinese (Simplified & Traditional), Japanese, Korean (`noto-fonts-cjk-sans`, `noto-fonts-cjk-serif`, `sarasa-gothic`, `fcitx5-chinese-addons`, `fcitx5-rime`, `fcitx5-chewing`, `fcitx5-mozc`, `fcitx5-hangul`, `hunspellDicts.ko_KR`).
 * `packs.southeastAsian`: Thai, Burmese (Myanmar), Lao, Vietnamese, Bahasa Indonesia (`noto-fonts`, `sil-padauk`, `fcitx5-unikey`, `fcitx5-bamboo`, `fcitx5-m17n`, `fcitx5-table-other`, `hunspellDicts.{th_TH,id_ID}`).
@@ -137,22 +137,20 @@ While Apple's proprietary UIKit/AppKit SDK frameworks require an Xcode SDK tarba
 * **Pure-Rust Apple Code Signing & Notarization**: `apple-codesign` (`rcodesign`) for signing `.app` bundles and `.ipa` archives, generating provisioning profiles, and notarizing with Apple's API without a macOS machine.
 * **USB iOS Device Provisioning & Debugging**: `libimobiledevice` (`idevice_id`, `ideviceinfo`, `idevicesyslog`, `idevicepair`, `idevicedebug`), `ideviceinstaller`, `ifuse`, and `usbmuxd`.
 
-### Clojure Dialects Beyond JVM & JS (`carp`, `clojuredart`, `jank`, `jolt`, `letgo`)
-Alongside JVM `clojure`, `clojurescript`, and `babashka` (`bb`), Kikko packages five native/cross-host Clojure dialects as pinned flake inputs in [`flake.nix`](../flake.nix) (`kikkoPackagesOverlay`), gated individually or together via `vmLib.mixins.clojureDialects` / `guests.clojure`:
+### Clojure Dialects Beyond JVM & JS (`carp`, `clojuredart`, `letgo`)
+Alongside JVM `clojure`, `clojurescript`, and `babashka` (`bb`), Kikko packages three native/cross-host Clojure dialects as pinned flake inputs in [`flake.nix`](../flake.nix) (`overlays.sourceOnly` / `overlays.prebuilt`), gated individually or together via `vmLib.mixins.clojureDialects` / `guests.clojure`:
 * **`carp` (`languages.carp = true`)**: Statically typed, GC-free, borrow-checked Clojure-inspired Lisp (`carp`, `carp-header-parse`, `CARP_DIR`) compiling directly to C99 for systems, audio, and game programming.
 * **`clojuredart` (`languages.clojuredart = true`)**: `Tensegritics/ClojureDart` (`cljd` CLI wrapper) paired with `clojure`, `dart`, and `flutter` for compiling idiomatic Clojure namespaces to native Dart & Flutter desktop/mobile/web apps.
-* **`jank` (`languages.jank = true`)**: Native C++20/LLVM 23 JIT & AOT Clojure dialect (`jank`) with direct inline C/C++ header and template interop.
-* **`jolt` (`languages.jolt = true`)**: Self-hosted Clojure dialect (`jolt`) targeting Chez Scheme and Gambit-C Scheme with zero-ceremony C FFI (`chez` + `gambit` + `clang`).
 * **`letgo` (`languages.letgo = true`)**: Go-hosted Clojure dialect and bytecode VM (`lg`, `LETGO_SRC`) featuring Go-style lightweight goroutines (`go`), typed/untyped channels (`chan`, `<!`, `>!`), and a built-in nREPL server (`lg -n`) compatible with Neovim Conjure and Helix `nrepl.hx`.
-* **Editor Integration**: Both Neovim ([`options.fnl`](../resources/dotfiles/nvim/fnl/core/options.fnl), [`lsp.fnl.tmpl`](../resources/dotfiles/nvim/fnl/plugins/lsp.fnl.tmpl), [`conjure.fnl.tmpl`](../resources/dotfiles/nvim/fnl/plugins/conjure.fnl.tmpl)) and Helix ([`languages.toml.tmpl`](../resources/dotfiles/helix/languages.toml.tmpl)) automatically map `.carp`, `.cljd`, `.jank`, `.jolt`, and `.lg` buffers to Clojure/Lisp Tree-sitter structural editing (`paredit.hx`, `extend-sibling.hx`, quote-safe `auto-pairs`), `clj-pulse` / `clojure-lsp`, and interactive REPL evaluation.
+* **Editor Integration**: Both Neovim ([`options.fnl`](../resources/dotfiles/nvim/fnl/core/options.fnl), [`lsp.fnl.tmpl`](../resources/dotfiles/nvim/fnl/plugins/lsp.fnl.tmpl), [`conjure.fnl.tmpl`](../resources/dotfiles/nvim/fnl/plugins/conjure.fnl.tmpl)) and Helix ([`languages.toml.tmpl`](../resources/dotfiles/helix/languages.toml.tmpl)) automatically map `.carp`, `.cljd`, and `.lg` buffers to Clojure/Lisp Tree-sitter structural editing (`paredit.hx`, `extend-sibling.hx`, quote-safe `auto-pairs`), `clj-pulse` / `clojure-lsp`, and interactive REPL evaluation.
 
 ---
 
 ## 3. Guest VM Neovim Architecture (AOT `nfnl` Fennel + `vim-preto`)
 
-Neovim is configured exclusively in **Fennel** under [`resources/dotfiles/nvim/fnl/`](../resources/dotfiles/nvim/fnl/) and compiled ahead-of-time (AOT) during `nixos-rebuild` by [`mkCompiledNvimConfig`](../modules/guest/default.nix) in [`modules/guest/default.nix`](../modules/guest/default.nix) (which pre-trusts `.nfnl.fnl` via `nvim --headless -u NONE -i NONE +'lua vim.secure.trust({action = "allow", bufnr = 0})' +qa .nfnl.fnl`, invokes `require('nfnl.api')['compile-all-files']('$out')`, verifies every non-macro `.fnl` source emitted a `.lua` artifact, and runs a headless Neovim bytecode + runtime + Neovim 0.11 `vim.lsp.config` check against `nvim-lspconfig`). Flake builds expose this check directly as `checks.x86_64-linux.nvim-config` (testing both `guests.sandbox` and 50-language/49-LSP `guests.omni`), while [`scripts/check-nvim.janet`](../scripts/check-nvim.janet) verifies balanced Fennel forms, 1:1 `.languages.<k>` / `.lsp.servers.<k>` parity, and headless `nvim` startup in `< 30 ms`.
+Neovim is configured exclusively in **Fennel** under [`resources/dotfiles/nvim/fnl/`](../resources/dotfiles/nvim/fnl/) and compiled ahead-of-time (AOT) during `nixos-rebuild` by [`mkCompiledNvimConfig`](../modules/guest/editors.nix) in [`modules/guest/editors.nix`](../modules/guest/editors.nix) (which pre-trusts `.nfnl.fnl` via `nvim --headless -u NONE -i NONE +'lua vim.secure.trust({action = "allow", bufnr = 0})' +qa .nfnl.fnl`, invokes `require('nfnl.api')['compile-all-files']('$out')`, verifies every non-macro `.fnl` source emitted a `.lua` artifact, and runs a headless Neovim bytecode + runtime + Neovim 0.11 `vim.lsp.config` check against `nvim-lspconfig`). Flake builds expose this check directly as `checks.x86_64-linux.nvim-config` (testing both `guests.sandbox` and 48-language/41-LSP `guests.omni`), while [`scripts/check-nvim.janet`](../scripts/check-nvim.janet) verifies balanced Fennel forms, 1:1 `.languages.<k>` / `.lsp.servers.<k>` parity, and headless `nvim` startup in `< 30 ms`.
 
-All Neovim plugins (including upstream `smart-splits.nvim` v3's `backend-tmux` and `backend-zellij-lua` plugins) are built directly into the Nix store ([`mkNvimPluginPack`](../modules/guest/default.nix) / [`nvimPluginPack`](../modules/guest/default.nix) in [`modules/guest/default.nix`](../modules/guest/default.nix)) with `lazy.nvim` locked down (`install.missing = false`, `checker.enabled = false`), and Guest AI coding harnesses (`ante`, `herdr`, `kwt`) are packaged declaratively as Nix flake derivations alongside their Hjem-managed configs (`~/.config/ante/settings.json` via `ANTE_HOME`, `~/.config/herdr/{config.toml,agent-detection/ante.toml}`, `~/.config/kwt/config.toml`). Every LSP server in [`resources/dotfiles/nvim/fnl/plugins/lsp.fnl.tmpl`](../resources/dotfiles/nvim/fnl/plugins/lsp.fnl.tmpl) uses Neovim 0.11's native `vim.lsp.config` + `vim.lsp.enable` API (without top-level `require('lspconfig')` deprecation warnings) guarded by `server-cmd-available?` (`vim.fn.executable`).
+All Neovim plugins (including `fzf-lua`, `oil.nvim`, and upstream `smart-splits.nvim` v3's `backend-tmux` and `backend-zellij-lua` plugins) are built directly into the Nix store ([`mkNvimPluginPack`](../modules/guest/editors.nix) / [`nvimPluginPack`](../modules/guest/editors.nix) in [`modules/guest/editors.nix`](../modules/guest/editors.nix)) with `lazy.nvim` locked down (`install.missing = false`, `checker.enabled = false`). Guest AI coding harnesses default to Apache-2.0 **`gemini-cli`** (`ai.gemini = true`, stateful single-pane `:GeminiToggle` / `<leader>ai` in [`ante.fnl`](../resources/dotfiles/nvim/fnl/plugins/ante.fnl)) alongside `herdr` and `kwt`, while binary-only `ante` (`ai.ante = false` by default, opt-in via `vmLib.mixins.ante` with `system.allowPrebuiltBinaries = true`) and GUI `guests.app-antigravity` (`system.allowUnfree = true`) remain cleanly opt-in. Every LSP server in [`resources/dotfiles/nvim/fnl/plugins/lsp.fnl.tmpl`](../resources/dotfiles/nvim/fnl/plugins/lsp.fnl.tmpl) uses Neovim 0.11's native `vim.lsp.config` + `vim.lsp.enable` API (without top-level `require('lspconfig')` deprecation warnings) guarded by `server-cmd-available?` (`vim.fn.executable`).
 
 Every UI component is styled via [`resources/dotfiles/nvim/fnl/core/preto.fnl.tmpl`](../resources/dotfiles/nvim/fnl/core/preto.fnl.tmpl) to adhere strictly to the orthodox 24-step grayscale `vim-preto` palette (`#000000` background, `#121212` / `#1c1c1c` floats, `#d0d0d0` / `#ffffff` crisp monochrome typography).
 
@@ -172,11 +170,11 @@ Every UI component is styled via [`resources/dotfiles/nvim/fnl/core/preto.fnl.tm
 
 ---
 
-## 4. Guest VM Helix Architecture (Steel Scheme Branch + 15 Plugins + Structural Lisp)
+## 4. Guest VM Helix Architecture (Opt-In Steel Scheme Branch + 15 Plugins + Structural Lisp)
 
-Alongside Neovim, every Guest VM (`helix.enable = true` by default in [`lib/engine.nix`](../lib/engine.nix) and [`guests/sandbox/default.nix`](../guests/sandbox/default.nix)) ships **Helix (`hx`)** compiled from `mattwparas/helix` (`steel-event-system` branch, `--features steel,git`) paired with an ABI-aligned **Steel** Scheme runtime (`steel`, `forge`, `steel-language-server`, `cargo-steel-lib`, `repl-connect`).
+Alongside Neovim, any Guest VM can opt into **Helix (`hx`)** via `helix.enable = true` (default `false` in [`lib/engine.nix`](../lib/engine.nix) and [`guests/sandbox/default.nix`](../guests/sandbox/default.nix) to avoid slow Rust/Steel source builds on first bootstrap; opt in with `vmLib.mixins.helix` or `helix = { enable = true; }`), compiled from `mattwparas/helix` (`steel-event-system` branch, `--features steel,git`) paired with an ABI-aligned **Steel** Scheme runtime (`steel`, `forge`, `steel-language-server`, `cargo-steel-lib`, `repl-connect`).
 
-* **Per-VM Configuration & Mixins**: Controlled per-VM via `helix = { enable = true; vimMode = false; };` or [`lib/mixins.nix`](../lib/mixins.nix) (`vmLib.mixins.helixVimMode` to activate `vim.hx` modal keybindings at startup; `vmLib.mixins.noHelix` to omit Helix/Steel from ultra-minimal VMs). `helix` is part of `profileKey` so VMs sharing the same Helix/language config share a single SquashFS image.
+* **Per-VM Configuration & Mixins**: Controlled per-VM via `helix = { enable = true; vimMode = false; };` or [`lib/mixins.nix`](../lib/mixins.nix) (`vmLib.mixins.helix` to enable Helix/Steel; `vmLib.mixins.helixVimMode` to enable Helix/Steel and activate `vim.hx` modal keybindings at startup; `vmLib.mixins.noHelix` to explicitly disable Helix/Steel). `helix` is part of `profileKey` so VMs sharing the same Helix/language config share a single SquashFS image.
 * **Offline-First Nix Store + Writable `$STEEL_HOME`**: All 20 Steel cogs (15 top-level plugins + 5 shared UI/Tree-sitter libraries) and all 3 ABI-matched Rust `cdylib` native extensions (`libsteel_nrepl.so`, `libhelix_file_watcher.so`, `libscooter_hx.so`) are compiled into `pkgs.helixSteelPlugins` and symlinked individually into writable `/home/dev/.local/share/steel/{cogs,native}` (`STEEL_HOME`), while Hjem provisions `.config/helix/{config.toml,languages.toml,helix.scm,init.scm,themes/preto.toml}` as individual files so `~/.config/helix/steel/plugins/` remains writable for runtime `smith.hx` and `forge` experimentation.
 * **Isolated `steel` vs. `scheme` Language Routing**: [`resources/dotfiles/helix/languages.toml.tmpl`](../resources/dotfiles/helix/languages.toml.tmpl) defines a dedicated `[[language]] name = "steel"` stanza (`grammar = "scheme"`, matching `*.steel`, `cog.scm`, `helix.scm`, `init.scm`, and `*/{helix,steel}/**/*.scm`) bound exclusively to `steel-language-server`, keeping standard `[[language]] name = "scheme"` (`*.scm`/`*.ss`/`*.sld`/`*.sls`) clean for Guile/Chicken Scheme LSPs without spurious Steel diagnostics.
 * **Monochrome `vim-preto` Theme & Verification**: Styled via [`resources/dotfiles/helix/themes/preto.toml.tmpl`](../resources/dotfiles/helix/themes/preto.toml.tmpl) using strictly 24-step grayscale `.palette.*` tokens (`#000000` background, zero chromatic colors), validated in `< 20 ms` by [`scripts/check-helix.janet`](../scripts/check-helix.janet) and at Nix build time by `checks.x86_64-linux.helix-config`.
@@ -232,6 +230,6 @@ See **[docs/nix-and-hjem.md](./nix-and-hjem.md)** for the complete architectural
   * **Neovim (Guest Only — [`fnl/plugins/zellij.fnl`](../resources/dotfiles/nvim/fnl/plugins/zellij.fnl))**: `<leader>zl` (`:ZellijSendLine`), Visual `<leader>zs` (characterwise/linewise/blockwise `getregion`), `<leader>zb` (`:ZellijSendBuffer`), `<leader>zp` (`:ZellijSendPrompt`), `<leader>zt` (`:ZellijSelectPane` interactive `vim.ui.select` picker), `<leader>zL` (`:ZellijListPanes`), `<leader>zf` (`:ZellijPickPane`).
   * **Helix (Guest Only — [`helix.scm`](../resources/dotfiles/helix/helix.scm) & [`config.toml.tmpl`](../resources/dotfiles/helix/config.toml.tmpl))**: `<Space>t` menu (`l` `:zellij-send-line`, `s` `:zellij-send-selection`, `b` `:zellij-send-buffer`, `p` `:zellij-send-prompt`, `t` `:zellij-target-pane`, `L` `:zellij-list-panes`, `f` `:zellij-pick-pane`).
 
-### Four-Shell Suite (`Fish` #1, `Bash`, `Nushell`, `Elvish`) & Modern XDG CLI Rewrites
-* **Multi-Shell Support**: `bash` (`~/.config/bash/{bashrc,aliases.sh}`, `$XDG_STATE_HOME/bash/history`) remains `users.defaultUserShell` for POSIX login predictability, while **Fish** (`~/.config/fish/config.fish`, `$XDG_DATA_HOME/fish/fish_history` — ranked #1 with `vim-preto` 24-step grayscale syntax/pager colors, inline abbreviations, `--wraps` aliases, `fzf --fish`, and per-VM Fish vendor completions), **Nushell** (`~/.config/nushell/{env.nu,config.nu}`), and **Elvish** (`~/.config/elvish/rc.elv`) are configured with full parity on both Host (`Super + Ctrl + Return` opens `foot -e fish`) and Guest VMs.
+### Multi-Shell Suite (`Fish` #1, `Bash`, Optional Host `Nushell` / `Elvish`) & Modern XDG CLI Rewrites
+* **Multi-Shell Support**: `bash` (`~/.config/bash/{bashrc,aliases.sh}`, `$XDG_STATE_HOME/bash/history`) remains `users.defaultUserShell` for POSIX login predictability, while **Fish** (`~/.config/fish/config.fish`, `$XDG_DATA_HOME/fish/fish_history` — ranked #1 with `vim-preto` 24-step grayscale syntax/pager colors, inline abbreviations, `--wraps` aliases, `fzf --fish`, and per-VM Fish vendor completions) is enabled by default on both Host (`Super + Ctrl + Return` opens `foot -e fish`) and Guest VMs. **Nushell** (`~/.config/nushell/{env.nu,config.nu}`) and **Elvish** (`~/.config/elvish/rc.elv`) ship in Sandbox Guest VMs and are cleanly opt-in on Host via `host.extraShells = [ "nushell" "elvish" ]`.
 * **Modern CLI Tools**: `bat` (`~/.config/bat/config`), `dust` (`~/.config/dust/config.toml`), `eza` (`~/.config/eza/theme.yml`), `fd` (`~/.config/fd/ignore`), `fzf` (`~/.config/fzf/fzfrc`), `glow` (`~/.config/glow/{glow.yml,preto.json}`), `ripgrep` (`~/.config/ripgrep/ripgreprc`), `bottom` (`~/.config/bottom/bottom.toml`), `procs` (`~/.config/procs/config.toml`), `git` + `delta` (`~/.config/git/config`), `readline` (`~/.config/readline/inputrc`), and `wget` (`~/.config/wget/wgetrc`, HSTS in `$XDG_CACHE_HOME/wget/hsts`) share consistent ignore rules, XDG paths, and `vim-preto` grayscale aesthetics across Host and Guest VMs.

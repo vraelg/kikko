@@ -30,6 +30,10 @@ let
   sshPasswordAuth     = kikkoVars.sshPasswordAuth or false;
   disableIpv6         = kikkoVars.disableIpv6 or true;
   airgapHost          = kikkoVars.airgap or false;
+  randomizeMac        = kikkoVars.randomizeMac or true;
+  hostCfg             = kikkoVars.host or {};
+  dnscryptCache       = hostCfg.dnscryptCache or false;
+  dnscryptForceTcp    = hostCfg.dnscryptForceTcp or true;
   effectiveEnableWifi = (kikkoVars.enableWifi or true) && !airgapHost;
   adminUser           = kikkoVars.adminUser or "admin";
   sftpUser            = kikkoVars.sftpUser or "sftp";
@@ -54,7 +58,7 @@ let
   '';
 
   /**
-    Netlink `kikko-sys-cli` (raw `AF_NETLINK` `NETLINK_NETFILTER` + Janet TLV codec)
+    Netlink `kikko-sys-cli` (raw `AF_NETLINK` `NETLINK_NETFILTER` Rust TLV codec)
     command synchronizing declarative `sshd.service` / `sshd-sftp.service` lifecycle
     events and `nftables.service` reloads with the dynamic `inet filter` airlock sets
     (zero external C libs and zero `nft` shell wrappers).
@@ -160,14 +164,14 @@ let
     require_dnssec = true;
     require_nolog = true;
     require_nofilter = true;
-    force_tcp = true;
+    force_tcp = dnscryptForceTcp;
     dnscrypt_ephemeral_keys = true;
     tls_disable_session_tickets = true;
     ignore_system_dns = true;
     bootstrap_resolvers = [ "9.9.9.9:53" "1.1.1.1:53" ];
     netprobe_address = "9.9.9.9:53";
     netprobe_timeout = 420;
-    cache = false;
+    cache = dnscryptCache;
     block_ipv6 = disableIpv6;
     skip_incompatible = true;
     sources.public-resolvers = {
@@ -214,7 +218,13 @@ let
     } // lib.optionalAttrs effectiveEnableWifi {
       userControlled = true;
       allowAuxiliaryImperativeNetworks = true;
-      extraConfig = "update_config=1";
+      extraConfig =
+        "update_config=1\n"
+        + lib.optionalString randomizeMac ''
+          mac_addr=1
+          preassoc_mac_addr=1
+          gas_rand_mac_address=1
+        '';
     };
 
     dhcpcd = {
@@ -223,6 +233,8 @@ let
       extraConfig = ''
         noarp
         nohook resolv.conf
+        nooption host_name
+        anonymous
       '' + lib.optionalString disableIpv6 ''
         ipv4only
         noipv6
@@ -243,15 +255,25 @@ let
     "nftables/wireguard".source             = "${renderedEtcDir}/nftables/wireguard";
     "dnscrypt-proxy/kikko-base.toml".source = dnscryptBaseToml;
     "ssh/sshd_config_sftp".source           = sshdConfigSftpFile;
+  } // lib.optionalAttrs randomizeMac {
+    # `systemd-udevd` (`net_setup_link` builtin) applies `.link` files without requiring `systemd-networkd`.
+    "systemd/network/10-kikko-ether-mac.link".text = ''
+      [Match]
+      Type=ether
+
+      [Link]
+      MACAddressPolicy=random
+    '';
   };
 
   chronyConfig = {
     enable = !airgapHost;
+    enableNTS = true;
     servers = [
-      "162.159.200.1"
-      "162.159.200.123"
-      "0.nixos.pool.ntp.org"
-      "1.nixos.pool.ntp.org"
+      "time.cloudflare.com"
+      "nts.netnod.se"
+      "ptbtime1.ptb.de"
+      "virginia.time.system76.com"
     ];
     initstepslew.enabled = false;
     extraConfig = "makestep 1.0 3";
@@ -385,6 +407,14 @@ let
       serviceConfig = {
         ExecStart  = lib.mkAfter [ "-+${kikkoNftSyncCmd} sync" ];
         ExecReload = lib.mkAfter [ "-+${kikkoNftSyncCmd} sync" ];
+      };
+    };
+  } // lib.optionalAttrs (!airgapHost) {
+    dnscrypt-proxy = {
+      serviceConfig = {
+        DynamicUser = lib.mkForce false;
+        User        = "dnscrypt-proxy";
+        Group       = "dnscrypt-proxy";
       };
     };
   };

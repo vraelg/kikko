@@ -86,6 +86,57 @@ pub fn run_capture_stdout_tty(argv: &[String], stdin_bytes: Option<&[u8]>) -> Op
     ))
 }
 
+pub fn run_capture_timeout(
+    argv: &[String],
+    stdin_bytes: Option<&[u8]>,
+    timeout_ms: u64,
+) -> Option<ProcOutput> {
+    if argv.is_empty() {
+        return None;
+    }
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd.spawn().ok()?;
+    if let Some(input) = stdin_bytes {
+        if let Some(mut sin) = child.stdin.take() {
+            let _ = sin.write_all(input);
+        }
+    }
+    let dl = Instant::now() + Duration::from_millis(timeout_ms.max(100));
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let out = child.wait_with_output().ok()?;
+                return Some(ProcOutput {
+                    exit_code: out.status.code().unwrap_or(1),
+                    stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+                    stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+                });
+            }
+            Ok(None) => {
+                if Instant::now() >= dl {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
 pub fn run_interactive(argv: &[String]) -> i32 {
     if argv.is_empty() {
         return 1;
@@ -176,10 +227,31 @@ pub struct SpawnOpts {
     pub wait_old_dev_ino: Option<(u64, u64)>,
 }
 
+fn build_merged_envp(env: &[(String, Option<String>)]) -> Option<Vec<CString>> {
+    let mut merged: Vec<(String, String)> = std::env::vars().collect();
+    for (k, v_opt) in env {
+        if k.is_empty() || k.contains('=') || k.contains('\0') {
+            return None;
+        }
+        merged.retain(|(ek, _)| ek != k);
+        if let Some(val) = v_opt {
+            if val.contains('\0') {
+                return None;
+            }
+            merged.push((k.clone(), val.clone()));
+        }
+    }
+    let mut out = Vec::with_capacity(merged.len());
+    for (k, v) in merged {
+        out.push(CString::new(format!("{}={}", k, v)).ok()?);
+    }
+    Some(out)
+}
+
 fn child_apply_and_exec(
     c_prog: &CString,
-    c_argv: &[CString],
-    c_env: &[(CString, Option<CString>)],
+    argv_ptrs: &[*const c_char],
+    env_ptrs: &[*const c_char],
     c_cwd: Option<&CString>,
     opts: &SpawnOpts,
 ) -> ! {
@@ -202,12 +274,6 @@ fn child_apply_and_exec(
                 }
             }
         }
-        for (k, v) in c_env {
-            match v {
-                Some(val) => { sys::setenv(k.as_ptr(), val.as_ptr(), 1); }
-                None => { sys::unsetenv(k.as_ptr()); }
-            }
-        }
     }
     if let Some(ref wd) = opts.wait_dir {
         let tmo = if opts.wait_timeout_ms > 0 { opts.wait_timeout_ms.min(300_000) } else { 60_000 };
@@ -215,13 +281,8 @@ fn child_apply_and_exec(
             unsafe { sys::_exit(1) };
         }
     }
-    let mut ptrs: Vec<*const c_char> = Vec::with_capacity(c_argv.len() + 1);
-    for a in c_argv {
-        ptrs.push(a.as_ptr());
-    }
-    ptrs.push(ptr::null());
     unsafe {
-        sys::execv(c_prog.as_ptr(), ptrs.as_ptr());
+        sys::execve(c_prog.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
         sys::_exit(127);
     }
 }
@@ -232,18 +293,11 @@ pub fn spawn_detached(prog: &str, argv: &[String], opts: &SpawnOpts) -> Option<i
     }
     let c_prog = CString::new(prog).ok()?;
     let c_argv: Vec<CString> = argv.iter().map(|s| CString::new(s.as_str()).ok()).collect::<Option<_>>()?;
-    let c_env: Vec<(CString, Option<CString>)> = opts
-        .env
-        .iter()
-        .map(|(k, v)| {
-            let ck = CString::new(k.as_str()).ok()?;
-            let cv = match v {
-                Some(s) => Some(CString::new(s.as_str()).ok()?),
-                None => None,
-            };
-            Some((ck, cv))
-        })
-        .collect::<Option<_>>()?;
+    let c_envp = build_merged_envp(&opts.env)?;
+    let mut argv_ptrs: Vec<*const c_char> = c_argv.iter().map(|a| a.as_ptr()).collect();
+    argv_ptrs.push(ptr::null());
+    let mut env_ptrs: Vec<*const c_char> = c_envp.iter().map(|e| e.as_ptr()).collect();
+    env_ptrs.push(ptr::null());
     let c_cwd = match opts.cwd {
         Some(ref c) => Some(CString::new(c.as_str()).ok()?),
         None => None,
@@ -255,7 +309,7 @@ pub fn spawn_detached(prog: &str, argv: &[String], opts: &SpawnOpts) -> Option<i
             return None;
         }
         if pid == 0 {
-            child_apply_and_exec(&c_prog, &c_argv, &c_env, c_cwd.as_ref(), opts);
+            child_apply_and_exec(&c_prog, &argv_ptrs, &env_ptrs, c_cwd.as_ref(), opts);
         }
         return Some(pid);
     }
@@ -284,7 +338,7 @@ pub fn spawn_detached(prog: &str, argv: &[String], opts: &SpawnOpts) -> Option<i
             }
             sys::close(raw_wr);
         }
-        child_apply_and_exec(&c_prog, &c_argv, &c_env, c_cwd.as_ref(), opts);
+        child_apply_and_exec(&c_prog, &argv_ptrs, &env_ptrs, c_cwd.as_ref(), opts);
     }
     drop(pid_wr);
     let mut pid_bytes = [0u8; 4];
@@ -365,24 +419,13 @@ pub fn supervise(
     let Ok(c_argv): Result<Vec<CString>, _> = argv.iter().map(|s| CString::new(s.as_str())).collect() else {
         return 1;
     };
-    let c_env: Vec<(CString, Option<CString>)> = match env_changes {
-        Some(ch) => {
-            let mut v = Vec::with_capacity(ch.len());
-            for (k, val) in ch {
-                let Ok(ck) = CString::new(k.as_str()) else { return 1; };
-                let cv = match val {
-                    Some(s) => match CString::new(s.as_str()) {
-                        Ok(cs) => Some(cs),
-                        Err(_) => return 1,
-                    },
-                    None => None,
-                };
-                v.push((ck, cv));
-            }
-            v
-        }
-        None => Vec::new(),
+    let Some(c_envp) = build_merged_envp(env_changes.unwrap_or(&[])) else {
+        return 1;
     };
+    let mut argv_ptrs: Vec<*const c_char> = c_argv.iter().map(|a| a.as_ptr()).collect();
+    argv_ptrs.push(ptr::null());
+    let mut env_ptrs: Vec<*const c_char> = c_envp.iter().map(|e| e.as_ptr()).collect();
+    env_ptrs.push(ptr::null());
 
     SUPERVISE_CHILD.store(0, Ordering::SeqCst);
     SUPERVISE_SIG.store(0, Ordering::SeqCst);
@@ -403,7 +446,7 @@ pub fn supervise(
         if let Some(o) = old_int { sys::restore_signal_handler(SIGINT, &o); }
         if let Some(o) = old_hup { sys::restore_signal_handler(SIGHUP, &o); }
         let opts = SpawnOpts::default();
-        child_apply_and_exec(&c_prog, &c_argv, &c_env, None, &opts);
+        child_apply_and_exec(&c_prog, &argv_ptrs, &env_ptrs, None, &opts);
     }
 
     SUPERVISE_CHILD.store(child, Ordering::SeqCst);
@@ -424,6 +467,103 @@ pub fn supervise(
     if let Some(o) = old_hup { sys::restore_signal_handler(SIGHUP, &o); }
 
     if sys::w_if_exited(status) {
+        sys::w_exit_status(status)
+    } else if sys::w_if_signaled(status) {
+        128 + sys::w_term_sig(status)
+    } else {
+        1
+    }
+}
+
+/// Supervise `prog` and all direct `helper_pids` as a coupled group: if EITHER `prog`
+/// OR any direct helper child exits unexpectedly (e.g., `waypipe client` exiting while
+/// `kikko-vsock-gate` is primary), immediately tear down the remaining peers so systemd
+/// can cleanly restart the sidecar rather than leaving a zombie bridge behind.
+pub fn supervise_group(
+    prog: &str,
+    argv: &[String],
+    helper_pids: &[i32],
+    env_changes: Option<&[(String, Option<String>)]>,
+) -> i32 {
+    if helper_pids.is_empty() {
+        let _ = sys::execv_with_env(prog, argv, env_changes, None);
+        return 127;
+    }
+
+    let Ok(c_prog) = CString::new(prog) else { return 1; };
+    let Ok(c_argv): Result<Vec<CString>, _> = argv.iter().map(|s| CString::new(s.as_str())).collect() else {
+        return 1;
+    };
+    let Some(c_envp) = build_merged_envp(env_changes.unwrap_or(&[])) else {
+        return 1;
+    };
+    let mut argv_ptrs: Vec<*const c_char> = c_argv.iter().map(|a| a.as_ptr()).collect();
+    argv_ptrs.push(ptr::null());
+    let mut env_ptrs: Vec<*const c_char> = c_envp.iter().map(|e| e.as_ptr()).collect();
+    env_ptrs.push(ptr::null());
+
+    SUPERVISE_CHILD.store(0, Ordering::SeqCst);
+    SUPERVISE_SIG.store(0, Ordering::SeqCst);
+    let old_term = sys::install_signal_handler_save(SIGTERM, supervise_sig_handler, 0).ok();
+    let old_int = sys::install_signal_handler_save(SIGINT, supervise_sig_handler, 0).ok();
+    let old_hup = sys::install_signal_handler_save(SIGHUP, supervise_sig_handler, 0).ok();
+
+    let child = unsafe { sys::fork() };
+    if child < 0 {
+        supervise_helpers_teardown(helper_pids);
+        if let Some(o) = old_term { sys::restore_signal_handler(SIGTERM, &o); }
+        if let Some(o) = old_int { sys::restore_signal_handler(SIGINT, &o); }
+        if let Some(o) = old_hup { sys::restore_signal_handler(SIGHUP, &o); }
+        return 1;
+    }
+    if child == 0 {
+        if let Some(o) = old_term { sys::restore_signal_handler(SIGTERM, &o); }
+        if let Some(o) = old_int { sys::restore_signal_handler(SIGINT, &o); }
+        if let Some(o) = old_hup { sys::restore_signal_handler(SIGHUP, &o); }
+        let opts = SpawnOpts::default();
+        child_apply_and_exec(&c_prog, &argv_ptrs, &env_ptrs, None, &opts);
+    }
+
+    SUPERVISE_CHILD.store(child, Ordering::SeqCst);
+    let early_sig = SUPERVISE_SIG.load(Ordering::SeqCst);
+    if early_sig != 0 {
+        unsafe { sys::kill(child, early_sig) };
+    }
+
+    let mut status: c_int = 0;
+    let mut exited_pid: i32 = -1;
+    loop {
+        let w = unsafe { sys::waitpid(-1, &mut status, 0) };
+        if w < 0 {
+            if sys::last_errno() == EINTR {
+                continue;
+            }
+            break;
+        }
+        if w == child || helper_pids.contains(&w) {
+            exited_pid = w;
+            break;
+        }
+    }
+
+    SUPERVISE_CHILD.store(0, Ordering::SeqCst);
+    let mut to_kill: Vec<i32> = helper_pids
+        .iter()
+        .copied()
+        .filter(|&p| p > 0 && p != exited_pid)
+        .collect();
+    if exited_pid != child {
+        to_kill.push(child);
+    }
+    supervise_helpers_teardown(&to_kill);
+
+    if let Some(o) = old_term { sys::restore_signal_handler(SIGTERM, &o); }
+    if let Some(o) = old_int { sys::restore_signal_handler(SIGINT, &o); }
+    if let Some(o) = old_hup { sys::restore_signal_handler(SIGHUP, &o); }
+
+    if exited_pid != child {
+        1
+    } else if sys::w_if_exited(status) {
         sys::w_exit_status(status)
     } else if sys::w_if_signaled(status) {
         128 + sys::w_term_sig(status)
@@ -663,6 +803,8 @@ pub fn unix_tty_attach(sock_path: &str, init_bytes: Option<&[u8]>, esc_byte: u8)
     let mut rc = 0i32;
     let mut stdin_eof = false;
     let mut buf = [0u8; 4096];
+    let mut osc_filter = sys::Osc52Filter::new();
+    let mut filtered_out: Vec<u8> = Vec::with_capacity(4096);
 
     while TTY_STOP.load(Ordering::SeqCst) == 0 {
         let mut pfds = [
@@ -694,7 +836,9 @@ pub fn unix_tty_attach(sock_path: &str, init_bytes: Option<&[u8]>, esc_byte: u8)
                 }
                 break;
             }
-            if !fd_write_all(STDOUT_FILENO, &buf[..n as usize], false) {
+            // Strip OSC 52 clipboard escape sequences from untrusted Guest output
+            osc_filter.filter(&buf[..n as usize], &mut filtered_out);
+            if !filtered_out.is_empty() && !fd_write_all(STDOUT_FILENO, &filtered_out, false) {
                 rc = 1;
                 break;
             }

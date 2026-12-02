@@ -38,7 +38,7 @@ Adapted from Wes McKinney's *Agentic Engineering* and *Clanker Constitution*, Ki
   ┌─────────────────────────────────────────────────────────────────────┐
   │ 2. 5-Stage Verification Suite (janet ./scripts/verify.janet)        │
   │    • [1/5] janet -k compile + --self-test across scripts/ & bin/    │
-  │    • [2/5] bash -n (+ shellcheck) & static C/Janet IPC --self-test  │
+  │    • [2/5] bash -n (+ shellcheck) & 9 static-PIE Rust musl binaries │
   │    • [3/5] nix-instantiate --parse across all *.nix files           │
   │    • [4/5] check-nixdoc.janet (RFC 145) + offline gen-api-docs      │
   │    • [5/5] tests/eval.nix (strict pure-Nix + mock-module suite)     │
@@ -46,7 +46,7 @@ Adapted from Wes McKinney's *Agentic Engineering* and *Clanker Constitution*, Ki
   │            + check-helix.janet (15 Steel plugins + monochrome TOML) │
   │            + check-hypr.janet (Hyprland 0.55 Lua harness + themes)  │
   │            + check-gomplate.janet (live etc/dotfiles/docs renders)  │
-  │            + check-docs.janet (links, #anchors, 51-lang/guest sync) │
+  │            + check-docs.janet (links, #anchors, 48-lang/guest sync) │
   │    • Writes SHA-256 worktree digest -> /tmp/kikko-verify-stamp-*.json│
   └──────────────────────────────┬──────────────────────────────────────┘
                                  │
@@ -76,9 +76,9 @@ Adapted from Wes McKinney's *Agentic Engineering* and *Clanker Constitution*, Ki
 | [`scripts/check-helix.janet`](../scripts/check-helix.janet) | Verifies balanced Steel Scheme forms, 15 required Steel plugins, quote-safe Lisp `auto-pairs`, monochrome `vim-preto` theme tokens, and 1:1 `.languages.<k>` / `.lsp.servers.<k>` / `.helix.<k>` parity across `resources/dotfiles/helix/`. |
 | [`scripts/check-hypr.janet`](../scripts/check-hypr.janet) | Executes `resources/dotfiles/hypr/hyprland.lua.tmpl` inside a mock Hyprland 0.55 Lua compositor harness (checking key chords, same-desktop swap guard, and terminal clipboard translation) and validates all 16 bundled `resources/themes/*/colors.toml` palettes. |
 | [`scripts/check-gomplate.janet`](../scripts/check-gomplate.janet) | Validates `<% ... %>` syntax and dot-path parity across `resources/{etc,dotfiles,docs}/**/*.tmpl` and live-renders Host, Guest, and LVM contexts via zero-dep [`scripts/render-tmpl.janet`](../scripts/render-tmpl.janet). |
-| [`scripts/check-docs.janet`](../scripts/check-docs.janet) | Verifies relative Markdown links, GFM `#heading` anchors, 51-language parity (`lib/engine.nix` ↔ `guests/sandbox/default.nix` ↔ `docs/languages-and-editor.md`), and Guest blueprint docs. |
+| [`scripts/check-docs.janet`](../scripts/check-docs.janet) | Verifies relative Markdown links, GFM `#heading` anchors, 48-language parity (`lib/engine.nix` ↔ `guests/sandbox/default.nix` ↔ `docs/languages-and-editor.md`), and Guest blueprint docs. |
 | [`scripts/lib/json.janet`](../scripts/lib/json.janet) & [`scripts/lib/common.janet`](../scripts/lib/common.janet) | Self-contained RFC 8259 PEG JSON codec, fiber-safe subprocess runner, sandbox `--store` fallback, and SHA-256 worktree digest helpers. |
-| [`tests/eval.nix`](../tests/eval.nix), [`tests/mini-lib.nix`](../tests/mini-lib.nix), [`tests/mock-pkgs.nix`](../tests/mock-pkgs.nix) | Offline pure-Nix & mock-module evaluation suite covering `lib/`, all 47 `guests/` blueprints, all 11 `guests.presets.*`, `kikko.nix`, `kconfig.nix`, and all NixOS modules. |
+| [`tests/eval.nix`](../tests/eval.nix), [`tests/mini-lib.nix`](../tests/mini-lib.nix), [`tests/mock-pkgs.nix`](../tests/mock-pkgs.nix) | Offline pure-Nix & mock-module evaluation suite covering `lib/`, all 49 `guests/` blueprints, all `guests.presets.*`, `kikko.nix`, `kconfig.nix`, and all NixOS modules. |
 
 ---
 

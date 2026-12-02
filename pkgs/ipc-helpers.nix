@@ -118,6 +118,59 @@ final: prev:
       '';
       checkPhase = ''
         runHook preCheck
+        # Compile-time C11 `_Static_assert` ABI verification against actual Linux & musl headers,
+        # ensuring hand-mirrored constants and struct layouts in `kikko-sys` & `kikko-fido2-guest`
+        # never drift silently across kernel/libc upgrades.
+        cat > build/abi-check.c <<'ABIEOF'
+        #define _GNU_SOURCE
+        #include <fcntl.h>
+        #include <stddef.h>
+        #include <sys/file.h>
+        #include <sys/ioctl.h>
+        #include <sys/socket.h>
+        #include <sys/un.h>
+        #include <termios.h>
+        #include <time.h>
+        #include <linux/fs.h>
+        #include <linux/stat.h>
+        #include <linux/uhid.h>
+        #include <linux/vm_sockets.h>
+
+        _Static_assert(O_CREAT == 0x40, "O_CREAT mismatch");
+        _Static_assert(O_EXCL == 0x80, "O_EXCL mismatch");
+        _Static_assert(O_NONBLOCK == 0x800, "O_NONBLOCK mismatch");
+        _Static_assert(O_CLOEXEC == 0x80000, "O_CLOEXEC mismatch");
+        _Static_assert(O_PATH == 0x200000, "O_PATH mismatch");
+        #ifdef __x86_64__
+        _Static_assert(O_NOFOLLOW == 0x20000, "x86_64 O_NOFOLLOW mismatch");
+        _Static_assert(O_DIRECTORY == 0x10000, "x86_64 O_DIRECTORY mismatch");
+        #elif defined(__aarch64__)
+        _Static_assert(O_NOFOLLOW == 0x8000, "aarch64 O_NOFOLLOW mismatch");
+        _Static_assert(O_DIRECTORY == 0x4000, "aarch64 O_DIRECTORY mismatch");
+        #endif
+        _Static_assert(AF_UNIX == 1, "AF_UNIX mismatch");
+        _Static_assert(AF_INET == 2, "AF_INET mismatch");
+        _Static_assert(AF_VSOCK == 40, "AF_VSOCK mismatch");
+        _Static_assert(SO_PEERCRED == 17, "SO_PEERCRED mismatch");
+        _Static_assert(SCM_RIGHTS == 1, "SCM_RIGHTS mismatch");
+        _Static_assert(LOCK_EX == 2 && LOCK_NB == 4 && LOCK_UN == 8, "flock constants mismatch");
+        _Static_assert(CLOCK_MONOTONIC == 1 && CLOCK_BOOTTIME == 7, "CLOCK_* mismatch");
+        _Static_assert(sizeof(struct sockaddr_vm) == 16, "sockaddr_vm size mismatch");
+        _Static_assert(sizeof(struct sockaddr_un) == 110, "sockaddr_un size mismatch");
+        _Static_assert(sizeof(struct msghdr) == 56, "msghdr size mismatch");
+        _Static_assert(sizeof(struct cmsghdr) == 16, "cmsghdr size mismatch");
+        _Static_assert(sizeof(struct ucred) == 12, "ucred size mismatch");
+        _Static_assert(sizeof(struct statx) == 256, "statx size mismatch");
+        _Static_assert(sizeof(struct uhid_event) == 4380, "uhid_event size mismatch");
+        _Static_assert(UHID_CLOSE == 5 && UHID_OUTPUT == 6 && UHID_CREATE2 == 11 && UHID_INPUT2 == 12, "UHID_* mismatch");
+        _Static_assert((unsigned int)BLKSSZGET == 0x1268U, "BLKSSZGET mismatch");
+        _Static_assert((unsigned int)BLKPBSZGET == 0x127bU, "BLKPBSZGET mismatch");
+        _Static_assert((unsigned int)FICLONE == 0x40049409U, "FICLONE mismatch");
+        _Static_assert((unsigned int)TIOCGWINSZ == 0x5413U, "TIOCGWINSZ mismatch");
+        int kikko_abi_check_ok(void) { return 0; }
+        ABIEOF
+        "${staticCc}/bin/${staticCc.targetPrefix}cc" -std=c11 -Wall -Wextra -Werror -c build/abi-check.c -o build/abi-check.o
+
         for name in kikko-wayland-relay kikko-serial-hub kikko-vsock-gate kikko-fido2-guest kikko-mcast-join kikko-fido2-broker kikko-sys-cli kikko-vm-cli kikko-guest-ipc; do
           bin="build/''${name}"
           if readelf -l "$bin" | grep -q 'INTERP'; then

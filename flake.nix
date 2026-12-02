@@ -1,5 +1,5 @@
 {
-  description = "Kikko NixOS Workstation: bcachefs on LUKS2, Hjem + Janet Templates + nfnl Fennel Neovim + Steel Helix, Ante/Herdr/kwt AI Workflows, and vim-preto Grayscale Hyprland Desktop";
+  description = "Kikko NixOS Workstation: bcachefs on LUKS2, Hjem + nfnl Fennel Neovim + Gemini/Antigravity AI Workflows + Opt-In Steel Helix, and vim-preto Grayscale Hyprland Desktop";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
@@ -138,21 +138,13 @@
       url = "github:ivoronin/devicons.hx/6e847c1e00850d98d69aca07e63cc81417a6959c";
       flake = false;
     };
-    # Clojure dialects: Carp, ClojureDart, Jank, Jolt & let-go
+    # Clojure dialects: Carp, ClojureDart & let-go
     carp-src = {
       url = "github:carp-lang/Carp";
       flake = false;
     };
     clojuredart-src = {
       url = "github:Tensegritics/ClojureDart";
-      flake = false;
-    };
-    jank-src = {
-      url = "github:jank-lang/jank";
-      flake = false;
-    };
-    jolt-src = {
-      url = "github:jolt-lang/jolt";
       flake = false;
     };
     let-go-src = {
@@ -178,45 +170,46 @@
           inherit inputs allowPrebuiltBinaries;
           repoRoot = ./.;
         };
-      kikkoPackagesOverlay   = mkKikkoOverlay true;
       kikkoSourceOnlyOverlay = mkKikkoOverlay false;
+      kikkoPrebuiltOverlay   = mkKikkoOverlay true;
+      kikkoPackagesOverlay   = kikkoSourceOnlyOverlay;
 
       lib = nixpkgs.lib;
-      pkgs = import nixpkgs {
-        system = "x86_64-linux";
-        config.allowUnfree = true;
-        overlays = [ kikkoPackagesOverlay ];
-      };
-      pkgsSourceOnly = import nixpkgs {
-        system = "x86_64-linux";
-        config.allowUnfree = true;
-        overlays = [ kikkoSourceOnlyOverlay ];
-      };
-      vmLib  = import ./lib { inherit lib pkgs; };
-      guests = vmLib.guests;
+      mkPkgs = { allowPrebuiltBinaries ? false, allowUnfree ? false }:
+        import nixpkgs {
+          system = "x86_64-linux";
+          config.allowUnfree = allowUnfree;
+          overlays = [ (mkKikkoOverlay allowPrebuiltBinaries) ];
+        };
+
+      # Permissive probe pkgs only used to inspect top-level `system.{allowPrebuiltBinaries,allowUnfree}`
+      # flags before re-importing `./kikko.nix` with the exact enforced policy (`pkgs`).
+      pkgsProbe      = mkPkgs { allowPrebuiltBinaries = false; allowUnfree = true; };
+      pkgsSourceOnly = mkPkgs { allowPrebuiltBinaries = false; allowUnfree = false; };
+      vmLibProbe     = import ./lib { inherit lib; pkgs = pkgsProbe; };
 
       hasPkg = set: attr:
         builtins.isAttrs set && (set ? ${attr}) && (builtins.tryEval set.${attr}).success;
 
-      # Probe `system.allowPrebuiltBinaries` so `./kikko.nix` receives `pkgsSourceOnly`
-      # whenever `allowPrebuiltBinaries = false` (never leaking prebuilt overlay binaries
-      # into `host.extraPackages` or VM `extraPackages`).
+      # Probe `system.{allowPrebuiltBinaries,allowUnfree}` so `./kikko.nix` receives
+      # the exact `pkgs` instance matching the user's policy (defaulting both to `false`).
       userConfigProbe = import ./kikko.nix {
+        inherit lib;
+        pkgs   = pkgsProbe;
+        vmLib  = vmLibProbe;
+        guests = vmLibProbe.guests;
+      };
+      wantsPrebuilt = (userConfigProbe.system.allowPrebuiltBinaries or userConfigProbe.allowPrebuiltBinaries or false);
+      wantsUnfree   = (userConfigProbe.system.allowUnfree or userConfigProbe.allowUnfree or false);
+      pkgs = mkPkgs {
+        allowPrebuiltBinaries = wantsPrebuilt;
+        allowUnfree           = wantsUnfree;
+      };
+      vmLib  = import ./lib { inherit lib pkgs; };
+      guests = vmLib.guests;
+      userConfig = import ./kikko.nix {
         inherit lib pkgs vmLib guests;
       };
-      wantsPrebuilt = (userConfigProbe.system.allowPrebuiltBinaries or userConfigProbe.allowPrebuiltBinaries or true);
-      vmLibForUser =
-        if wantsPrebuilt then vmLib else (import ./lib { inherit lib; pkgs = pkgsSourceOnly; });
-      userConfig =
-        if wantsPrebuilt then
-          userConfigProbe
-        else
-          import ./kikko.nix {
-            inherit lib;
-            pkgs   = pkgsSourceOnly;
-            vmLib  = vmLibForUser;
-            guests = vmLibForUser.guests;
-          };
 
       tuiBootstrapOverrides =
         if builtins.pathExists ./kikko-bootstrap.json then
@@ -336,7 +329,8 @@
             inetInterface         = "wlan0";
             enableWifi            = true;
             airgap                = false;
-            allowPrebuiltBinaries = true;
+            allowPrebuiltBinaries = false;
+            allowUnfree           = false;
             sshPort               = 22;
             sshAutoStart          = false;
             sshPasswordAuth       = false;
@@ -345,10 +339,11 @@
             disableIpv6           = true;
             disableThunderbolt    = true;
             disableBluetooth      = true;
+            randomizeMac          = true;
             enableClassicIfnames  = true;
             enableNftIncludes     = false;
             strictOvercommit      = false;
-            isolateVmUids         = false;
+            isolateVmUids         = true;
             fileMax               = 2097152;
             sysrqMask             = 0;
             swappiness            = 100;
@@ -366,10 +361,16 @@
 
             host = vmLib.defineHost {
               kernel            = "hardened-lts";
+              kernelToolchain   = "gcc";
+              memoryAllocator   = "graphene-hardened-light";
               minimal           = false;
+              extraShells       = [];
               enableXwayland    = true;
               windowsKvm        = false;
               disableSmt        = false;
+              enableWebcam      = false;
+              dnscryptCache     = false;
+              dnscryptForceTcp  = true;
               kernelPatches     = [];
               extraKernelParams = [];
               extraSysctl       = {};
@@ -399,7 +400,9 @@
               firefox     = guests.app-firefox;
               libreoffice = guests.app-libreoffice;
             };
-            vms = guests.presets.classic;
+            vms = {
+              sandbox = guests.sandbox;
+            };
 
             palette = {
               black  = "#000000"; gray01 = "#080808"; gray02 = "#121212"; gray03 = "#1c1c1c";
@@ -451,6 +454,7 @@
             host                  = effectiveHostSpec;
             bootstrap             = effectiveBootstrap;
             allowPrebuiltBinaries = if fbBinaryFriendly then true else (mergedUserConfig.allowPrebuiltBinaries or baseDefaults.allowPrebuiltBinaries);
+            allowUnfree           = mergedUserConfig.allowUnfree or baseDefaults.allowUnfree;
             targetDisk            = compiledStoragePlan.targetDisk;
             bootDisk              = compiledStoragePlan.bootDisk;
             espPartitionSize      = compiledStoragePlan.espPartitionSize;
@@ -512,12 +516,13 @@
       mkWorkstationFromRaw = rawCfg:
         let
           wsKikkoVars = mkKikkoVars rawCfg;
-          wsOverlay   = mkKikkoOverlay (wsKikkoVars.allowPrebuiltBinaries or true);
+          wsOverlay   = mkKikkoOverlay (wsKikkoVars.allowPrebuiltBinaries or false);
           wsTypedSettings = {
             storage = {
               inherit (wsKikkoVars.storagePlan)
                 targetDisk bootDisk portable espPartitionSize bootPartitionSize
-                rootPartitionSize tmpNoexec enableWorkspaceQuota filesystem detachedHeader;
+                rootPartitionSize tmpNoexec allowDiscards suspendLock
+                enableWorkspaceQuota filesystem detachedHeader;
               lvm        = lib.filterAttrs (k: _: builtins.elem k [ "enable" "vgName" "thinPool" "thinPoolName" "volumes" ]) wsKikkoVars.storagePlan.lvm;
               encryption = lib.filterAttrs (k: _: builtins.elem k [ "mode" "luksVersion" "allowUnencryptedNative" ]) wsKikkoVars.storagePlan.encryption;
               boot = {
@@ -528,7 +533,7 @@
                 inherit (wsKikkoVars.storagePlan.unlock) policy;
                 cryptenroll = lib.filterAttrs (k: _: builtins.elem k [ "method" "tpm2Pcrs" ]) (wsKikkoVars.storagePlan.unlock.cryptenroll or {});
               };
-              luksBoot = lib.filterAttrs (k: _: builtins.elem k [ "mapperName" "cipher" "keySize" "hash" "iterTimeMs" "payloadOffset" "sectorSize" ]) wsKikkoVars.storagePlan.luksBoot;
+              luksBoot = lib.filterAttrs (k: _: builtins.elem k [ "type" "mapperName" "cipher" "keySize" "hash" "iterTimeMs" "payloadOffset" "sectorSize" ]) wsKikkoVars.storagePlan.luksBoot;
               luksRoot = lib.filterAttrs (k: _: builtins.elem k [ "mapperName" "cipher" "keySize" "pbkdf" "hash" "iterTimeMs" "pbkdfMemoryKiB" "pbkdfParallel" "payloadOffset" "sectorSize" ]) wsKikkoVars.storagePlan.luksRoot;
               zfs      = lib.filterAttrs (k: _: builtins.elem k [ "poolName" "hostId" "ashift" ]) wsKikkoVars.storagePlan.zfs;
             };
@@ -540,9 +545,9 @@
                 sftpUser sftpPasswordHash winVmUser winVmUid vmUserPrefix rootPasswordHash sshAuthorizedKeys
                 timeZone locale gitPager consoleKeyMap
                 xkbLayout xkbVariant xkbOptions inetInterface enableWifi
-                airgap allowPrebuiltBinaries sshPort sshAutoStart sshPasswordAuth
+                airgap allowPrebuiltBinaries allowUnfree sshPort sshAutoStart sshPasswordAuth
                 useDoas enableDoasSudoShim disableIpv6 disableThunderbolt
-                disableBluetooth enableClassicIfnames enableNftIncludes
+                disableBluetooth randomizeMac enableClassicIfnames enableNftIncludes
                 strictOvercommit isolateVmUids fileMax sysrqMask swappiness;
             };
             pam           = wsKikkoVars.pam;
@@ -594,7 +599,7 @@
       diskoPkg = disko.packages.x86_64-linux.disko;
 
       effectiveOverlayPkgs =
-        if (kikkoVars.allowPrebuiltBinaries or true) then pkgs else pkgsSourceOnly;
+        if (kikkoVars.allowPrebuiltBinaries or false) then pkgs else pkgsSourceOnly;
 
       collectOverlayFods = pkg:
         ((pkg.passthru or {}).extraFodSrcs or [])
@@ -602,7 +607,7 @@
         ++ lib.optional (pkg ? cargoDeps) pkg.cargoDeps;
 
       # Compact flake inputs strictly needed for `install-iso` and `install-iso-phase1`
-      # (avoids baking 39 Guest editor/Clojure/AI inputs and heavy LLVM/Rust/Go FODs
+      # (avoids baking Guest editor/Clojure/AI inputs and heavy Rust/Go FODs
       # into the slim Phase-1 installer ISO).
       phase1FlakeInputStorePaths = [
         nixpkgs.outPath
@@ -610,19 +615,15 @@
         hjem.outPath
       ];
 
-      # Complete flake inputs + overlay FODs reserved strictly for `install-iso-offline`
-      # (excludes `jank-src` because `effectiveOverlayPkgs.jank.passthru.extraFodSrcs`
-      # already carries the full submodule-fetched `jankFullSrc`).
+      # Complete flake inputs + overlay FODs reserved strictly for `install-iso-offline`.
       flakeInputStorePaths =
         (map (inp: inp.outPath) (
           builtins.filter (inp: builtins.isAttrs inp && (inp ? outPath))
             (builtins.attrValues (removeAttrs inputs (
-              [ "self" "jank-src" ]
-              ++ lib.optionals (!(kikkoVars.allowPrebuiltBinaries or true)) [ "ante-dist" "kwt-dist" "let-go-dist" ]
+              [ "self" ]
+              ++ lib.optionals (!(kikkoVars.allowPrebuiltBinaries or false)) [ "ante-dist" "kwt-dist" "let-go-dist" ]
             )))
         ))
-        ++ collectOverlayFods effectiveOverlayPkgs.jank
-        ++ collectOverlayFods effectiveOverlayPkgs.jolt
         ++ collectOverlayFods effectiveOverlayPkgs.kwt
         ++ collectOverlayFods effectiveOverlayPkgs.clj-pulse
         ++ collectOverlayFods effectiveOverlayPkgs.comview
@@ -702,8 +703,6 @@
         zigdoc-source    = pkgsSourceOnly.zigdoc;
         let-go-source    = pkgsSourceOnly.let-go;
         carp-source      = pkgs.carp;
-        jank-source      = pkgs.jank;
-        jolt-source      = pkgs.jolt;
         source-overlay-bundle = pkgsSourceOnly.linkFarm "kikko-source-overlay-bundle" [
           { name = "kwt";       path = pkgsSourceOnly.kwt; }
           { name = "comview";   path = pkgsSourceOnly.comview; }
@@ -989,6 +988,7 @@
       overlays = {
         default    = kikkoPackagesOverlay;
         sourceOnly = kikkoSourceOnlyOverlay;
+        prebuilt   = kikkoPrebuiltOverlay;
       };
 
       packages = {

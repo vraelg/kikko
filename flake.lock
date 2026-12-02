@@ -487,38 +487,6 @@
         "type": "github"
       }
     },
-    "jank-src": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1794862392,
-        "narHash": "sha256-rinmf49c7hqTfIz27Z/dFG/F8sYLil3Hm9Hpu93Efcg=",
-        "owner": "jank-lang",
-        "repo": "jank",
-        "rev": "a013d8dfe6b6ab18618ac20d73a5e99f50af2433",
-        "type": "github"
-      },
-      "original": {
-        "owner": "jank-lang",
-        "repo": "jank",
-        "type": "github"
-      }
-    },
-    "jolt-src": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1794880156,
-        "narHash": "sha256-NhRj608qJrXMQ8LmdrSIgG5mPmkpbbLda1Oil/fE5Hk=",
-        "owner": "jolt-lang",
-        "repo": "jolt",
-        "rev": "54ded1dfd98a30a4c7677891e209eac14ab7d4bd",
-        "type": "github"
-      },
-      "original": {
-        "owner": "jolt-lang",
-        "repo": "jolt",
-        "type": "github"
-      }
-    },
     "kwt-dist": {
       "flake": false,
       "locked": {
@@ -625,8 +593,6 @@
         "janet-cmd-src": "janet-cmd-src",
         "janet-lsp-src": "janet-lsp-src",
         "janet-spork-src": "janet-spork-src",
-        "jank-src": "jank-src",
-        "jolt-src": "jolt-src",
         "kwt-dist": "kwt-dist",
         "let-go-dist": "let-go-dist",
         "let-go-src": "let-go-src",

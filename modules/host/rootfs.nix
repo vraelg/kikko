@@ -980,10 +980,12 @@ let
     ++ lib.optional ((kikkoVars.gitPager or "delta") == "difftastic" && (pkgsSet ? difftastic) && (builtins.tryEval pkgsSet.difftastic).success) pkgsSet.difftastic
     ++ lib.optional ((kikkoVars.gitPager or "delta") == "diff-so-fancy" && (pkgsSet ? diff-so-fancy) && (builtins.tryEval pkgsSet.diff-so-fancy).success) pkgsSet.diff-so-fancy;
 
+  hostExtraShells = hostConfig.extraShells or [];
+
   /**
-    Construct the Desktop Host core CLI and unconditional Host scripting quartet
-    (`lua`, `lua5_5`, `luajit`, `fennel`, `janet`, `perl`, `cpanm`, `perlcritic`,
-    `perltidy`, `rakudo`, `zef`) — strictly decoupled from any Guest VM's `languages`.
+    Construct the Desktop Host core CLI and lean Host scripting pair
+    (`lua`, `lua5_5`, `luajit`, `fennel`) plus opt-in `host.extraShells`
+    (`nushell`, `elvish`) — strictly decoupled from any Guest VM's `languages`.
 
     Note: eBPF kprobe tracers (`pwru`) are intentionally omitted here because the
     Host kernel enforces `KPROBES = no`; `pwru` lives in Guest `domains.netadmin`/`pentest`.
@@ -1021,7 +1023,6 @@ let
       duf
       dust
       ed
-      elvish
       exfatprogs
       eza
       fd
@@ -1063,7 +1064,6 @@ let
       multipath-tools
       ncurses
       nftables
-      nushell
       nvme-cli
       openresolv
       openssh
@@ -1112,27 +1112,21 @@ let
       zellij-send-keys
       zip
       zstd
-      # Unconditional Host scripting quartet: Lua, Fennel, Janet, Perl + Raku
+      # Lean Host scripting pair: Lua + Fennel (opt into extra tools via `host.extraPackages`)
       lua
       lua5_5
       luajit
       luaPackages.fennel
-      janet
-      perl
-      perlPackages.Appcpanminus
-      perlPackages.PerlCritic
-      perlPackages.PerlTidy
-      rakudo
-      zef
     ])
+    ++ lib.optional (builtins.elem "nushell" hostExtraShells) pkgsSet.nushell
+    ++ lib.optional (builtins.elem "elvish" hostExtraShells) pkgsSet.elvish
     ++ lib.optionals (useDoas && enableDoasSudoShim) [ pkgsSet.doas-sudo-shim ]
     ++ lib.optional ((pkgsSet ? comview) && (builtins.tryEval pkgsSet.comview).success) pkgsSet.comview
     ++ lib.optional ((kikkoVars.gitPager or "delta") == "difftastic" && (pkgsSet ? difftastic) && (builtins.tryEval pkgsSet.difftastic).success) pkgsSet.difftastic
     ++ lib.optional ((kikkoVars.gitPager or "delta") == "diff-so-fancy" && (pkgsSet ? diff-so-fancy) && (builtins.tryEval pkgsSet.diff-so-fancy).success) pkgsSet.diff-so-fancy;
 
   /**
-    Core CLI and scripting package set shared between the neutered Host hypervisor
-    and unpatched Sandbox Guest VMs (including Lua, Fennel, Janet, and Perl/Raku when enabled).
+    Core CLI and lean Lua/Fennel scripting package set for the Host hypervisor.
 
     # Type
 
@@ -1145,7 +1139,7 @@ let
   /**
     Stripped-down minimal Host CLI package set active when `host.minimal = true`
     (omits extra shells, modern CLI UX wrappers, and desktop utilities while preserving
-    standalone Vim, core POSIX/crypto/storage/network/airlock tooling, and Janet).
+    standalone Vim and core POSIX/crypto/storage/network/airlock tooling).
 
     # Type
 
@@ -1176,7 +1170,6 @@ let
       gzip
       iproute2
       iputils
-      janet
       jq
       kbd
       (mkKikkoDocsCli { pkgsSet = pkgs; minimal = true; })

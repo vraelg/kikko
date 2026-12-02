@@ -234,10 +234,8 @@ n = ":extend_next_sibling"
 N = ":extend_prev_sibling"
 
 [keys.insert]
-C-h = ":tmux-move-left"
-C-j = ":tmux-move-down"
-C-k = ":tmux-move-up"
-C-l = ":tmux-move-right"
+# Preserve native Unix `Ctrl+H` (backspace) and `Ctrl+K` (kill-line) in insert mode;
+# keep structural Lisp slurp/barf and nREPL eval accessible.
 C-right = ":slurp-forward"
 C-left = ":barf-forward"
 A-ret = ":nrepl-eval-selection"

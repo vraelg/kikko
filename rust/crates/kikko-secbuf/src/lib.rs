@@ -9,9 +9,10 @@
 //!   4. Direct `SecBuf <-> fd/pipe` streaming with `O_CLOEXEC`, `setsid()`, non-blocking
 //!      `poll(2)` timeouts, `-pid` process-group reaping, and fail-closed oversize detection.
 
-use std::ffi::{CString, c_int, c_void};
+use std::ffi::{CString, c_char, c_int, c_void};
 use std::fs::{self, File};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering, compiler_fence};
@@ -184,6 +185,9 @@ impl SecBuf {
                 match wait_fd(fd, POLLIN, rem) {
                     Ok(true) => {}
                     Ok(false) => {
+                        if timeout_ms == 0 && self.len > 0 {
+                            return Ok(());
+                        }
                         self.clear();
                         return Err(ReadError::Timeout);
                     }
@@ -317,7 +321,12 @@ impl SecBuf {
             return Err(ReadError::Io(EINVAL));
         }
         let c_argv = build_c_argv(argv).ok_or(ReadError::Io(EINVAL))?;
-        let c_env = build_c_env(env).ok_or(ReadError::Io(EINVAL))?;
+        let c_prog = resolve_exec_path(&argv[0], env).ok_or(ReadError::Io(sys::EIO))?;
+        let c_envp = build_merged_envp(env).ok_or(ReadError::Io(EINVAL))?;
+        let mut argv_ptrs: Vec<*const c_char> = c_argv.iter().map(|s| s.as_ptr()).collect();
+        argv_ptrs.push(ptr::null());
+        let mut env_ptrs: Vec<*const c_char> = c_envp.iter().map(|s| s.as_ptr()).collect();
+        env_ptrs.push(ptr::null());
         let limit = max_bytes.min(self.data_cap);
         self.clear();
 
@@ -340,8 +349,8 @@ impl SecBuf {
                 child_redirect_fd(raw_wr, STDOUT_FILENO);
                 child_null_fd(STDIN_FILENO);
                 child_null_fd(STDERR_FILENO);
-                apply_c_env(&c_env);
-                exec_c_argv(&c_argv);
+                sys::execve(c_prog.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+                sys::_exit(127);
             }
         }
         drop(out_wr);
@@ -445,7 +454,12 @@ impl SecBuf {
         }
 
         let c_argv = build_c_argv(argv).ok_or(EINVAL)?;
-        let c_env = build_c_env(env).ok_or(EINVAL)?;
+        let c_prog = resolve_exec_path(&argv[0], env).ok_or(sys::EIO)?;
+        let c_envp = build_merged_envp(env).ok_or(EINVAL)?;
+        let mut argv_ptrs: Vec<*const c_char> = c_argv.iter().map(|s| s.as_ptr()).collect();
+        argv_ptrs.push(ptr::null());
+        let mut env_ptrs: Vec<*const c_char> = c_envp.iter().map(|s| s.as_ptr()).collect();
+        env_ptrs.push(ptr::null());
         let want_out = out_buf.is_some() && out_cap > 0;
         let (in_rd, in_wr) = sys::pipe2_cloexec()?;
         let out_pipe = if want_out { Some(sys::pipe2_cloexec()?) } else { None };
@@ -487,8 +501,8 @@ impl SecBuf {
                     child_null_fd(STDOUT_FILENO);
                 }
                 child_null_fd(STDERR_FILENO);
-                apply_c_env(&c_env);
-                exec_c_argv(&c_argv);
+                sys::execve(c_prog.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+                sys::_exit(127);
             }
         }
         drop(in_rd);
@@ -896,6 +910,8 @@ pub fn wipe_and_unlink(path: &Path) {
                     }
                     rem -= w as usize;
                 }
+                // Flush zeroed pages to storage before unlinking (always pair with tmpfs for CoW filesystems)
+                let _ = unsafe { sys::fsync(raw) };
             }
         }
     }
@@ -984,42 +1000,58 @@ fn build_c_argv(argv: &[String]) -> Option<Vec<CString>> {
     Some(out)
 }
 
-fn build_c_env(env: &[(String, Option<String>)]) -> Option<Vec<(CString, Option<CString>)>> {
-    let mut out = Vec::with_capacity(env.len());
-    for (k, v) in env {
-        let ck = CString::new(k.as_str()).ok()?;
-        let cv = match v {
-            Some(s) => Some(CString::new(s.as_str()).ok()?),
-            None => None,
-        };
-        out.push((ck, cv));
+fn resolve_exec_path(prog: &str, env: &[(String, Option<String>)]) -> Option<CString> {
+    if prog.is_empty() {
+        return None;
     }
-    Some(out)
-}
-
-unsafe fn apply_c_env(env: &[(CString, Option<CString>)]) {
+    if prog.contains('/') {
+        return CString::new(prog).ok();
+    }
+    let mut path_val: Option<String> = std::env::var("PATH").ok();
     for (k, v) in env {
-        match v {
-            Some(val) => {
-                sys::setenv(k.as_ptr(), val.as_ptr(), 1);
-            }
-            None => {
-                sys::unsetenv(k.as_ptr());
+        if k == "PATH" {
+            path_val = v.clone();
+        }
+    }
+    let search = path_val.unwrap_or_else(|| "/run/current-system/sw/bin:/usr/bin:/bin".to_string());
+    for dir in search.split(':') {
+        let base = if dir.is_empty() { "." } else { dir };
+        let cand = Path::new(base).join(prog);
+        if let Ok(meta) = fs::metadata(&cand) {
+            if meta.is_file() && (meta.mode() & 0o111) != 0 {
+                if let Some(s) = cand.to_str() {
+                    if let Ok(cs) = CString::new(s) {
+                        return Some(cs);
+                    }
+                }
             }
         }
     }
+    CString::new(prog).ok()
 }
 
-unsafe fn exec_c_argv(c_argv: &[CString]) -> ! {
-    // Stack pointer array up to 64 args (avoiding heap allocation post-fork)
-    let mut ptrs = [ptr::null(); 65];
-    let n = c_argv.len().min(64);
-    for i in 0..n {
-        ptrs[i] = c_argv[i].as_ptr();
+fn build_merged_envp(env: &[(String, Option<String>)]) -> Option<Vec<CString>> {
+    let mut merged: Vec<(String, String)> = Vec::new();
+    for (k, v) in std::env::vars() {
+        merged.push((k, v));
     }
-    ptrs[n] = ptr::null();
-    sys::execvp(ptrs[0], ptrs.as_ptr());
-    sys::_exit(127);
+    for (k, v_opt) in env {
+        if k.is_empty() || k.contains('=') || k.contains('\0') {
+            return None;
+        }
+        merged.retain(|(ek, _)| ek != k);
+        if let Some(val) = v_opt {
+            if val.contains('\0') {
+                return None;
+            }
+            merged.push((k.clone(), val.clone()));
+        }
+    }
+    let mut out = Vec::with_capacity(merged.len());
+    for (k, v) in merged {
+        out.push(CString::new(format!("{}={}", k, v)).ok()?);
+    }
+    Some(out)
 }
 
 /// Hermetic self-test validating guard pages, `MADV_WIPEONFORK`, volatile zeroing,

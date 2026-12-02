@@ -10,31 +10,20 @@
 [language-server.steel-language-server]
 command = "steel-language-server"
 <%- end %>
-<%- if and .languages.ada .lsp.servers.ada %>
-[language-server.ada-language-server]
-command = "ada_language_server"
-<%- end %>
 <%- if and .languages.asm .lsp.servers.asm %>
 [language-server.asm-lsp]
 command = "asm-lsp"
 <%- end %>
-<%- if or (and .languages.c .lsp.servers.c (eq .lsp.providers.c "clangd")) (and .languages.cpp .lsp.servers.cpp (eq .lsp.providers.cpp "clangd")) (and .languages.objc .lsp.servers.objc (eq .lsp.providers.c "clangd")) (and .languages.carp .lsp.servers.carp (eq .lsp.providers.c "clangd")) (and .languages.jank .lsp.servers.jank (eq .lsp.providers.cpp "clangd")) %>
+<%- if or (and .languages.c .lsp.servers.c (eq .lsp.providers.c "clangd")) (and .languages.cpp .lsp.servers.cpp (eq .lsp.providers.cpp "clangd")) (and .languages.objc .lsp.servers.objc (eq .lsp.providers.c "clangd")) (and .languages.carp .lsp.servers.carp (eq .lsp.providers.c "clangd")) %>
 [language-server.clangd]
 command = "clangd"
 args = ["--background-index", "--clang-tidy", "--header-insertion=iwyu"]
 <%- end %>
-<%- if or (and .languages.c .lsp.servers.c (eq .lsp.providers.c "ccls")) (and .languages.cpp .lsp.servers.cpp (eq .lsp.providers.cpp "ccls")) (and .languages.objc .lsp.servers.objc (eq .lsp.providers.c "ccls")) (and .languages.carp .lsp.servers.carp (eq .lsp.providers.c "ccls")) (and .languages.jank .lsp.servers.jank (eq .lsp.providers.cpp "ccls")) %>
+<%- if or (and .languages.c .lsp.servers.c (eq .lsp.providers.c "ccls")) (and .languages.cpp .lsp.servers.cpp (eq .lsp.providers.cpp "ccls")) (and .languages.objc .lsp.servers.objc (eq .lsp.providers.c "ccls")) (and .languages.carp .lsp.servers.carp (eq .lsp.providers.c "ccls")) %>
 [language-server.ccls]
 command = "ccls"
 <%- end %>
-<%- if and .languages.chicken .lsp.servers.chicken %>
-[language-server.chicken-lsp-server]
-command = "chicken-lsp-server"
-
-[language-server.scheme-langserver]
-command = "scheme-langserver"
-<%- end %>
-<%- if or (and .languages.clojure .lsp.servers.clojure) (and .languages.clojurescript .lsp.servers.clojurescript) (and .languages.carp .lsp.servers.carp) (and .languages.clojuredart .lsp.servers.clojuredart) (and .languages.jank .lsp.servers.jank) (and .languages.jolt .lsp.servers.jolt) (and .languages.letgo .lsp.servers.letgo) %>
+<%- if or (and .languages.clojure .lsp.servers.clojure) (and .languages.clojurescript .lsp.servers.clojurescript) (and .languages.carp .lsp.servers.carp) (and .languages.clojuredart .lsp.servers.clojuredart) (and .languages.letgo .lsp.servers.letgo) %>
 <%- if eq .lsp.providers.clojure "clojure-lsp" %>
 [language-server.clojure-lsp]
 command = "clojure-lsp"
@@ -121,10 +110,6 @@ command = "guile-lsp-server"
 [language-server.haskell-language-server]
 command = "haskell-language-server-wrapper"
 args = ["--lsp"]
-<%- end %>
-<%- if and .languages.haxe .lsp.servers.haxe %>
-[language-server.haxe-language-server]
-command = "haxe-language-server"
 <%- end %>
 <%- if and .languages.html .lsp.servers.html %>
 <%- if eq .lsp.providers.html "superhtml" %>
@@ -285,10 +270,6 @@ command = "rust-analyzer"
 check = { command = "clippy" }
 inlayHints = { bindingModeHints = { enable = true }, closureReturnTypeHints = { enable = "with_block" }, lifetimeElisionHints = { enable = "skip_trivial" } }
 <%- end %>
-<%- if and .languages.sbcl .lsp.servers.sbcl %>
-[language-server.cl-lsp]
-command = "cl-lsp"
-<%- end %>
 <%- if and .languages.scala .lsp.servers.scala %>
 [language-server.metals]
 command = "metals"
@@ -300,10 +281,6 @@ command = "millet-ls"
 <%- if or (and .languages.swift .lsp.servers.swift) (and .languages.objc .lsp.servers.objc) %>
 [language-server.sourcekit-lsp]
 command = "sourcekit-lsp"
-<%- end %>
-<%- if and .languages.v .lsp.servers.v %>
-[language-server.v-analyzer]
-command = "v-analyzer"
 <%- end %>
 <%- if and .languages.zig .lsp.servers.zig %>
 [language-server.zls]
@@ -321,11 +298,11 @@ command = "tinymist"
 [[language]]
 name = "clojure"
 roots = ["deps.edn", "project.clj", "shadow-cljs.edn", "bb.edn", "build.boot", "lgx.edn", ".git"]
-file-types = ["clj", "cljs", "cljc", "cljd", "clje", "cljr", "cljx", "carp", "jank", "jolt", "lg", "edn", "boot"]
+file-types = ["clj", "cljs", "cljc", "cljd", "clje", "cljr", "cljx", "carp", "lg", "edn", "boot"]
 comment-token = ";"
 indent = { tab-width = 2, unit = "  " }
 auto-pairs = { '(' = ')', '[' = ']', '{' = '}', '"' = '"' }
-language-servers = [<%- if and .lsp.enable (or (and .languages.clojure .lsp.servers.clojure) (and .languages.clojurescript .lsp.servers.clojurescript) (and .languages.carp .lsp.servers.carp) (and .languages.clojuredart .lsp.servers.clojuredart) (and .languages.jank .lsp.servers.jank) (and .languages.jolt .lsp.servers.jolt) (and .languages.letgo .lsp.servers.letgo)) %><%- if eq .lsp.providers.clojure "clojure-lsp" %>"clojure-lsp"<%- else %>"clj-pulse"<%- end %><%- end %>]
+language-servers = [<%- if and .lsp.enable (or (and .languages.clojure .lsp.servers.clojure) (and .languages.clojurescript .lsp.servers.clojurescript) (and .languages.carp .lsp.servers.carp) (and .languages.clojuredart .lsp.servers.clojuredart) (and .languages.letgo .lsp.servers.letgo)) %><%- if eq .lsp.providers.clojure "clojure-lsp" %>"clojure-lsp"<%- else %>"clj-pulse"<%- end %><%- end %>]
 
 [[language]]
 name = "janet"
@@ -382,10 +359,6 @@ language-servers = [
 <%- if and .lsp.enable .languages.guile .lsp.servers.guile %>
   "guile-lsp-server",
 <%- end %>
-<%- if and .lsp.enable .languages.chicken .lsp.servers.chicken %>
-  "chicken-lsp-server",
-  "scheme-langserver",
-<%- end %>
 ]
 
 [[language]]
@@ -394,17 +367,12 @@ file-types = ["lisp", "asd", "cl", "l", "lsp", "ros"]
 comment-token = ";"
 indent = { tab-width = 2, unit = "  " }
 auto-pairs = { '(' = ')', '[' = ']', '{' = '}', '"' = '"' }
-language-servers = [<%- if and .lsp.enable .languages.sbcl .lsp.servers.sbcl %>"cl-lsp"<%- end %>]
+language-servers = []
 
 # =============================================================================
 # POLYGLOT GUEST LANGUAGE MATRIX
 # =============================================================================
 <%- if .lsp.enable %>
-<%- if and .languages.ada .lsp.servers.ada %>
-[[language]]
-name = "ada"
-language-servers = ["ada-language-server"]
-<%- end %>
 <%- if and .languages.asm .lsp.servers.asm %>
 [[language]]
 name = "gas"
@@ -419,7 +387,7 @@ language-servers = ["asm-lsp"]
 name = "c"
 language-servers = [<%- if eq .lsp.providers.c "ccls" %>"ccls"<%- else %>"clangd"<%- end %>]
 <%- end %>
-<%- if or (and .languages.cpp .lsp.servers.cpp) (and .languages.jank .lsp.servers.jank) %>
+<%- if and .languages.cpp .lsp.servers.cpp %>
 [[language]]
 name = "cpp"
 language-servers = [<%- if eq .lsp.providers.cpp "ccls" %>"ccls"<%- else %>"clangd"<%- end %>]
@@ -483,11 +451,6 @@ language-servers = []
 [[language]]
 name = "haskell"
 language-servers = ["haskell-language-server"]
-<%- end %>
-<%- if and .languages.haxe .lsp.servers.haxe %>
-[[language]]
-name = "haxe"
-language-servers = ["haxe-language-server"]
 <%- end %>
 <%- if and .languages.html .lsp.servers.html %>
 [[language]]
@@ -597,11 +560,6 @@ language-servers = ["millet"]
 [[language]]
 name = "swift"
 language-servers = ["sourcekit-lsp"]
-<%- end %>
-<%- if and .languages.v .lsp.servers.v %>
-[[language]]
-name = "v"
-language-servers = ["v-analyzer"]
 <%- end %>
 <%- if and .languages.zig .lsp.servers.zig %>
 [[language]]

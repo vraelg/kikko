@@ -60,6 +60,14 @@ pub struct VmManifest {
     pub audio_port: Option<u32>,
     pub fido2_port: Option<u32>,
     pub clip_port: u32,
+    pub dev_preview_port: Option<u32>,
+    pub dev_preview_ports: Vec<u16>,
+    pub ephemeral: bool,
+    pub tap_iface: String,
+    pub tap_bridge: String,
+    pub hw_usb: Vec<String>,
+    pub hw_serial: Vec<String>,
+    pub hw_vfio_pci: Vec<String>,
     pub hypervisor: String,
     pub store_backend: String,
     pub gui_accel: String,
@@ -191,7 +199,7 @@ pub fn parse_runtime_json(val: &JsonValue) -> Result<RuntimeConfig, String> {
         dev_user: val.get_str("devUser").unwrap_or("dev").to_string(),
         priv_cmd: val.get_str("privCmd").unwrap_or("sudo").to_string(),
         disable_ipv6: val.get_bool("disableIpv6").unwrap_or(true),
-        isolate_vm_uids: val.get_bool("isolateVmUids").unwrap_or(false),
+        isolate_vm_uids: val.get_bool("isolateVmUids").unwrap_or(true),
         vm_base_state_dir: val.get_str("vmBaseStateDir").unwrap_or("/var/lib/ai-vms").to_string(),
         dev_workspaces_dir: val.get_str("devWorkspacesDir").unwrap_or("/home/dev/workspaces").to_string(),
         default_vm_id: val.get_str("defaultVmId").unwrap_or("").to_string(),
@@ -266,6 +274,22 @@ pub fn parse_vm_manifest(val: &JsonValue, raw_bytes: Vec<u8>, expect_app: bool) 
         audio_port: val.get_u64("audioPort").and_then(|v| u32::try_from(v).ok()),
         fido2_port: val.get_u64("fido2Port").and_then(|v| u32::try_from(v).ok()),
         clip_port: val.get_u64("clipPort").and_then(|v| u32::try_from(v).ok()).unwrap_or(default_clip),
+        dev_preview_port: val.get_u64("devPreviewPort").and_then(|v| u32::try_from(v).ok()),
+        dev_preview_ports: val
+            .get_array("devPreviewPorts")
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_u64().and_then(|p| u16::try_from(p).ok()))
+                    .filter(|&p| p >= 1024)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        ephemeral: val.get_bool("ephemeral").unwrap_or(false),
+        tap_iface: val.get_str("tapIface").unwrap_or("").to_string(),
+        tap_bridge: val.get_str("tapBridge").unwrap_or("").to_string(),
+        hw_usb: val.get_str_vec("hwUsb").unwrap_or_default(),
+        hw_serial: val.get_str_vec("hwSerial").unwrap_or_default(),
+        hw_vfio_pci: val.get_str_vec("hwVfioPci").unwrap_or_default(),
         hypervisor: val.get_str("hypervisor").unwrap_or("qemu-kvm").to_string(),
         store_backend: val.get_str("storeBackend").unwrap_or("squashfs").to_string(),
         gui_accel: val.get_str("guiAccel").unwrap_or("waypipe").to_string(),

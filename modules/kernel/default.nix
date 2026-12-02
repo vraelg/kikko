@@ -47,6 +47,10 @@ let
 
   hostConfig          = kikkoVars.host or {};
   hostKernelSpecEarly = hostConfig.kernel or "hardened-lts";
+  hostKernelToolchain = hostConfig.kernelToolchain or "gcc";
+  hostMemoryAllocator = hostConfig.memoryAllocator or "graphene-hardened-light";
+  hostEnableWebcam    = hostConfig.enableWebcam or false;
+  hostSysrqMask       = kikkoVars.sysrqMask or 0;
   isBalancedHostKernel =
     hostKernelSpecEarly == "balanced"
     || hostKernelSpecEarly == "hardened-balanced";
@@ -67,8 +71,10 @@ let
     mkHostBalancedKconfig
     mkGuestVirtioHardenedKconfig
     guestVirtioHardenedKconfig
+    guestVirtioDevFastKconfig
     guestVirtioCanHardenedKconfig
-    guestVirtioGpuHardenedKconfig;
+    guestVirtioGpuHardenedKconfig
+    guestReHardwareKconfig;
   hostHasOutOfTreeKmods =
     storagePlan.filesystem == "bcachefs"
     || storagePlan.filesystem == "zfs"
@@ -77,6 +83,8 @@ let
     disableBluetooth   = kikkoVars.disableBluetooth or true;
     disableThunderbolt = kikkoVars.disableThunderbolt or true;
     enableWifi         = effectiveEnableWifi;
+    enableWebcam       = hostEnableWebcam;
+    sysrqMask          = hostSysrqMask;
     hasOutOfTreeKmods  = hostHasOutOfTreeKmods;
   };
   hostHardenedKconfig = mkHostHardenedKconfig hostKconfigInput;
@@ -93,9 +101,9 @@ let
     [
       "# disable automatic conntrack ALG helpers & FireWire physical DMA\noptions nf_conntrack nf_conntrack_helper=0\noptions ohci1394 phys_dma=0"
       ("# disable x86 MSR device exposure"
-        + lib.optionalString (!isBalancedHostKernel) " & USB webcam driver by default"
+        + lib.optionalString (!(isBalancedHostKernel || hostEnableWebcam)) " & USB webcam driver by default"
         + "\n"
-        + mkBlacklistBlock ([ "msr" ] ++ lib.optional (!isBalancedHostKernel) "uvcvideo"))
+        + mkBlacklistBlock ([ "msr" ] ++ lib.optional (!(isBalancedHostKernel || hostEnableWebcam)) "uvcvideo"))
       ("# disable floppy drives\n" + mkBlacklistBlock [ "floppy" ])
       ("# disable beeping speakers\n" + mkBlacklistBlock [ "pcspkr" "snd_pcsp" ])
       ("# disable Intel MEI (CSME management engine interface) & iTCO hardware watchdog\n" + mkBlacklistBlock [
@@ -172,6 +180,7 @@ let
     : Structured `lib.kernel` Kconfig attribute set (e.g. `hostHardenedKconfig` or `guestVirtioHardenedKconfig`).
   */
   mkWhittledHardenedLtsPackages = kernelsLib.mkWhittledHardenedLtsPackages pkgs;
+  mkHostWhittledPackages        = kernelsLib.mkWhittledHardenedLtsPackagesWithToolchain pkgs hostKernelToolchain;
 
   # 1. Whittled Host Hypervisor Kernel (`hardened-lts` on Host)
   /**
@@ -183,7 +192,7 @@ let
     AttrSet
     ```
   */
-  linuxPackages_hardened_lts_host = mkWhittledHardenedLtsPackages hostHardenedKconfig;
+  linuxPackages_hardened_lts_host = mkHostWhittledPackages hostHardenedKconfig;
 
   # 1b. Balanced KSPP Host Hypervisor Kernel (`balanced` / `hardened-balanced`)
   /**
@@ -196,9 +205,9 @@ let
     AttrSet
     ```
   */
-  linuxPackages_balanced_lts_host = mkWhittledHardenedLtsPackages hostBalancedKconfig;
+  linuxPackages_balanced_lts_host = mkHostWhittledPackages hostBalancedKconfig;
 
-  # 2. Whittled `virtio`-Only Guest VM Kernel (`hardened-lts` in Guest VMs; `DRM = no`)
+  # 2. Whittled `virtio`-Only Guest VM Kernel (`hardened-lts` strict App VM / `strictGuestKernel = true`)
   /**
     Whittled `virtio`-only Linux LTS (`linux-hardened` / `6.18` LTS) kernel package set built with `guestVirtioHardenedKconfig`.
 
@@ -209,6 +218,19 @@ let
     ```
   */
   linuxPackages_hardened_lts_guest = mkWhittledHardenedLtsPackages guestVirtioHardenedKconfig;
+
+  # 2a. Whittled `virtio`-Only Lean Dev-Fast Sandbox Kernel (`strictGuestKernel = false` on dev Sandboxes)
+  /**
+    Lean `dev-fast` `virtio`-only Linux 6.18 LTS kernel package set built with
+    `guestVirtioDevFastKconfig` for passwordless-root developer Sandboxes.
+
+    # Type
+
+    ```nix
+    AttrSet
+    ```
+  */
+  linuxPackages_hardened_lts_guest_dev_fast = mkWhittledHardenedLtsPackages guestVirtioDevFastKconfig;
 
   # 2b. Whittled `virtio` + SocketCAN Guest VM Kernel (`domains.robotics = true` Guest VMs)
   /**
@@ -235,6 +257,20 @@ let
     ```
   */
   linuxPackages_hardened_lts_guest_gpu = mkWhittledHardenedLtsPackages guestVirtioGpuHardenedKconfig;
+
+  # 4. Opt-In Hardware Hacking & Exploit-Dev Guest VM Kernel (`kernel = "re-hardware"`)
+  /**
+    Opt-in `re-hardware` Linux 6.18 LTS Guest kernel package set built with
+    `guestReHardwareKconfig` (USB xHCI, USB serial, mac80211, CAN, kprobes,
+    ftrace, debugfs, userfaultfd, and integrity lockdown).
+
+    # Type
+
+    ```nix
+    AttrSet
+    ```
+  */
+  linuxPackages_re_hardware_guest = mkWhittledHardenedLtsPackages guestReHardwareKconfig;
 
   # Kernel selector helper (`void-mklive -v` equivalent for Host & Guest VMs):
   # Accepts:
@@ -283,12 +319,12 @@ let
       linuxPackages_hardened_lts_guest_can
     else if kernelSpec == "hardened-lts-guest-gpu" then
       linuxPackages_hardened_lts_guest_gpu
+    else if kernelSpec == "re-hardware" || kernelSpec == "hardened-lts-guest-re-hardware" then
+      linuxPackages_re_hardware_guest
     else if kernelSpec == "6.18" || kernelSpec == "lts" then
       pkgs.linuxPackages_6_18 or pkgs.linuxPackages_6_12
     else if kernelSpec == "6.12" then
       pkgs.linuxPackages_6_12
-    else if kernelSpec == "6.6" then
-      pkgs.linuxPackages_6_6
     else if kernelSpec == "latest" || kernelSpec == "mainline" then
       pkgs.linuxPackages_latest
     else if kernelSpec == "hardened" || kernelSpec == "linux-hardened" then
@@ -375,22 +411,27 @@ let
       enableCan     = (vmSpec.domains or {}).robotics or false;
       enableGpu     = ((vmSpec.gui or {}).accel or "waypipe") == "crosvm-gpu";
       enableWineLdt = ((vmSpec.gui or {}).windows or {}).enable or false;
+      strictGuest   = (vmSpec.isAppVm or false) || (vmSpec.strictGuestKernel or false);
       usesWhittledDefault =
         kernelSpec == null
         || kernelSpec == "hardened-lts"
         || kernelSpec == "default"
         || ((kernelSpec == "hardened" || kernelSpec == "linux-hardened") && (tryAttr pkgs "linuxPackages_hardened" == null));
     in
-    if usesWhittledDefault then
-      if !enableCan && !enableGpu && !enableWineLdt then
+    if kernelSpec == "re-hardware" || kernelSpec == "hardened-lts-guest-re-hardware" then
+      linuxPackages_re_hardware_guest
+    else if usesWhittledDefault then
+      if !strictGuest && !enableCan && !enableGpu && !enableWineLdt then
+        linuxPackages_hardened_lts_guest_dev_fast
+      else if strictGuest && !enableCan && !enableGpu && !enableWineLdt then
         linuxPackages_hardened_lts_guest
-      else if enableCan && !enableGpu && !enableWineLdt then
+      else if strictGuest && enableCan && !enableGpu && !enableWineLdt then
         linuxPackages_hardened_lts_guest_can
-      else if !enableCan && enableGpu && !enableWineLdt then
+      else if strictGuest && !enableCan && enableGpu && !enableWineLdt then
         linuxPackages_hardened_lts_guest_gpu
       else
         mkWhittledHardenedLtsPackages (mkGuestVirtioHardenedKconfig {
-          inherit enableCan enableGpu enableWineLdt;
+          inherit enableCan enableGpu enableWineLdt strictGuest;
         })
     else
       resolveKernelPackagesFor
@@ -487,13 +528,14 @@ let
         "fs.protected_fifos"                       = 2;
         "fs.protected_regular"                     = 2;
         "fs.file-max"                              = fileMax;
-        "kernel.kptr_restrict"                    = 2;
+        "kernel.kptr_restrict"                    = if isBalancedHostKernel then 1 else 2;
         "kernel.dmesg_restrict"                    = 1;
         "kernel.printk"                            = "3 3 3 3";
         "kernel.unprivileged_bpf_disabled"         = 1;
-        "kernel.perf_cpu_time_max_percent"         = 1;
-        "kernel.perf_event_max_sample_rate"        = 1;
-        "kernel.perf_event_paranoid"               = 3;
+        "kernel.perf_cpu_time_max_percent"         = if isBalancedHostKernel then 25 else 1;
+        "kernel.perf_event_max_sample_rate"        = if isBalancedHostKernel then 100000 else 1;
+        # Prefix with `-` so `systemd-sysctl` succeeds cleanly when PROFILING=n or stock mainline max=2
+        "-kernel.perf_event_paranoid"              = if isBalancedHostKernel then 1 else 2;
         "kernel.yama.ptrace_scope"                 = 1;
         "-kernel.kexec_load_disabled"              = 1;
         "-kernel.sysrq"                            = sysrqMask;
@@ -503,15 +545,15 @@ let
         "kernel.msgmnb"                            = 65535;
         "kernel.msgmax"                            = 65535;
         "net.core.bpf_jit_harden"                  = 2;
-        "-net.core.default_qdisc"                  = "fq_codel";
+        "-net.core.default_qdisc"                  = "fq";
         "net.core.somaxconn"                       = 8192;
         "net.core.netdev_max_backlog"              = 16384;
         "-net.ipv4.tcp_congestion_control"         = "bbr";
         "net.ipv4.tcp_ecn"                         = 0;
         "net.ipv4.tcp_fastopen"                    = 3;
         "net.ipv4.tcp_syncookies"                  = 1;
-        "net.ipv4.tcp_syn_retries"                 = 2;
-        "net.ipv4.tcp_synack_retries"              = 2;
+        "net.ipv4.tcp_syn_retries"                 = 5;
+        "net.ipv4.tcp_synack_retries"              = 3;
         "net.ipv4.tcp_max_syn_backlog"             = 8192;
         "net.ipv4.tcp_rfc1337"                     = 1;
         "net.ipv4.conf.all.rp_filter"              = 1;
@@ -532,11 +574,13 @@ let
         "net.ipv4.tcp_slow_start_after_idle"       = 0;
         "net.ipv4.tcp_no_metrics_save"             = 1;
         "net.ipv4.tcp_moderate_rcvbuf"             = 1;
-        "net.ipv4.tcp_timestamps"                  = 0;
+        # RFC 7323 timestamps are required for `tcp_tw_reuse = 1`, BBR RTT estimation, and PAWS
+        "net.ipv4.tcp_timestamps"                  = 1;
         "net.ipv4.tcp_mtu_probing"                 = 1;
         "net.ipv4.tcp_base_mss"                    = 1024;
         "net.ipv4.tcp_window_scaling"              = 1;
-        "vm.mmap_min_addr"                         = 4096;
+        "vm.mmap_min_addr"                         = 65536;
+        "vm.max_map_count"                         = 1048576;
         "vm.mmap_rnd_bits"                         = 32;
         "vm.mmap_rnd_compat_bits"                  = 16;
         "vm.min_free_kbytes"                       = 131072;
@@ -651,6 +695,10 @@ in
       message = "Kikko pre-bootstrap validation failed in `kikko.nix`:\n  - "
         + lib.concatStringsSep "\n  - " storageAuthErrors;
     }
+    {
+      assertion = !((kikkoVars.strictOvercommit or false) && lib.hasPrefix "graphene-hardened" hostMemoryAllocator);
+      message = "system.strictOvercommit = true (vm.overcommit_memory = 2) is incompatible with host.memoryAllocator = \"${hostMemoryAllocator}\" (GrapheneOS hardened_malloc reserves large PROT_NONE guard arenas). Set host.memoryAllocator = \"scudo\" or \"libc\", or set system.strictOvercommit = false.";
+    }
   ];
 
   #############################################################################
@@ -730,9 +778,9 @@ in
   boot.loader.efi.efiSysMountPoint = storagePlan.boot.efiMountPoint;
   boot.loader.efi.canTouchEfiVariables = false;
 
-  # High-ratio Stage-1 zstd compression shrinks each initrd by ~35-45% on `/boot`
+  # Fast, space-efficient Stage-1 zstd compression (`-3 -T0` builds in seconds vs `-19` minutes/GB RAM)
   boot.initrd.compressor     = "zstd";
-  boot.initrd.compressorArgs = [ "-19" "-T0" ];
+  boot.initrd.compressorArgs = [ "-3" "-T0" ];
 
   # Systemd Stage-1 initrd enables declarative `systemd-cryptsetup` (`systemd-cryptenroll`
   # TPM2 / TPM2+PIN / FIDO2 tokens), cycle-free Stage-1 `/boot` mounting for detached LUKS
@@ -870,7 +918,7 @@ in
     [
       "kvm.nx_huge_pages=force"
       "slab_nomerge"
-      "init_on_alloc=1"
+      # Zero freed pages once at free time (omits redundant `init_on_alloc=1` double-zeroing)
       "init_on_free=1"
       "page_alloc.shuffle=1"
       "pti=on"
@@ -889,16 +937,13 @@ in
       "l1tf=full,force"
       "random.trust_cpu=off"
       "random.trust_bootloader=off"
-      "mce=0"
       "zswap.enabled=0"
     ]
     ++ (if effectiveCpuVendor == "auto" then [
       "intel_iommu=on"
       "kvm-intel.vmentry_l1d_flush=always"
-      "amd_iommu=on"
       "amd_iommu=force_isolation"
     ] else if effectiveCpuVendor == "amd" then [
-      "amd_iommu=on"
       "amd_iommu=force_isolation"
     ] else [
       "intel_iommu=on"
@@ -920,7 +965,7 @@ in
     ++ (if isWhittledHardenedKernel && !hostHasOutOfTreeKmods then [
       (if isBalancedHostKernel then "lockdown=integrity" else "lockdown=confidentiality")
     ] else [
-      "lsm=landlock,lockdown,yama,integrity,apparmor,bpf"
+      "lsm=landlock,lockdown,yama,integrity,bpf"
     ])
     ++ lib.optionals kikkoVars.enableClassicIfnames [ "net.ifnames=0" "biosdevname=0" ]
     ++ lib.optional kikkoVars.disableIpv6 "ipv6.disable=1"
@@ -930,30 +975,36 @@ in
     ]
     ++ (hostConfig.extraKernelParams or []);
 
-  # Latch `/sys/kernel/security/lockdown` after boot modules & udev probing complete
-  # (`integrity` for `"balanced"`, `confidentiality` otherwise).
+  # Latch `/sys/kernel/security/lockdown` after boot modules & udev trigger complete
+  # (`integrity` for `"balanced"`, `confidentiality` otherwise). Fails loudly (no `|| true`)
+  # if lockdown cannot be latched, without relying on deprecated `systemd-udev-settle.service`.
   systemd.services = {
     kikko-kernel-lockdown =
       let
         targetLockdown = if isBalancedHostKernel then "integrity" else "confidentiality";
-        deferUntilUdev = (!isWhittledHardenedKernel) || hostHasOutOfTreeKmods;
       in {
         description = "Enforce Kernel ${targetLockdown} Lockdown Post-Module Load";
         wantedBy = [ "multi-user.target" ];
-        wants = lib.optional deferUntilUdev "systemd-udev-settle.service";
-        after =
-          [ "systemd-modules-load.service" "local-fs.target" "kikko-kvm-autoload.service" ]
-          ++ lib.optional deferUntilUdev "systemd-udev-settle.service";
+        after = [
+          "systemd-modules-load.service"
+          "systemd-udev-trigger.service"
+          "local-fs.target"
+          "kikko-kvm-autoload.service"
+        ];
         serviceConfig = {
           Type = "oneshot";
           RemainAfterExit = true;
         };
         script = ''
-          if [ -w /sys/kernel/security/lockdown ]; then
-            if ! grep -q '\[${targetLockdown}\]' /sys/kernel/security/lockdown 2>/dev/null; then
-              echo ${targetLockdown} > /sys/kernel/security/lockdown || true
-            fi
+          if [ ! -e /sys/kernel/security/lockdown ]; then
+            echo "kikko-kernel-lockdown: /sys/kernel/security/lockdown absent (CONFIG_SECURITY_LOCKDOWN_LSM disabled)" >&2
+            exit 1
           fi
+          if grep -q '\[${targetLockdown}\]' /sys/kernel/security/lockdown; then
+            exit 0
+          fi
+          printf '%s\n' "${targetLockdown}" > /sys/kernel/security/lockdown
+          grep -q '\[${targetLockdown}\]' /sys/kernel/security/lockdown
         '';
       };
   } // lib.optionalAttrs storagePlan.boot.isLimine {

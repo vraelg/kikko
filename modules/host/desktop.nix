@@ -17,6 +17,7 @@
 { pkgs
 , lib
 , kikkoCli
+, hostExtraShells ? []
 , mkRenderedDotfilesDir
 , tealdeerOfflineCache
 , languages
@@ -97,6 +98,10 @@ let
   */
   commonUserXdgTmpfilesRules = [
     "d %h/.config 0700 - - -"
+    "d %h/.config/git 0700 - - -"
+    "d %h/.config/nvim-local 0700 - - -"
+    "d %h/.config/nvim-local/lua 0700 - - -"
+    "f %h/.gitconfig 0600 - - -"
     "d %h/.local 0755 - - -"
     "d %h/.local/bin 0755 - - -"
     "d %h/.local/share 0700 - - -"
@@ -235,12 +240,13 @@ let
 
       cliphist-text = {
         unitConfig = {
-          Description = "Kikko Wayland Text Clipboard History Watcher (cliphist)";
+          Description = "Kikko Wayland Text Clipboard History Watcher (RAM tmpfs cliphist)";
           PartOf      = [ "kikko-hyprland-session.target" ];
           After       = [ "kikko-hyprland-session.target" ];
         };
         serviceConfig = {
-          ExecStart  = "${pkgs.wl-clipboard}/bin/wl-paste --type text --watch ${pkgs.cliphist}/bin/cliphist store";
+          UMask      = "0077";
+          ExecStart  = "${pkgs.wl-clipboard}/bin/wl-paste --type text --watch ${pkgs.cliphist}/bin/cliphist -db-path %t/cliphist/db store";
           Restart    = "on-failure";
           RestartSec = 2;
         };
@@ -249,12 +255,13 @@ let
 
       cliphist-image = {
         unitConfig = {
-          Description = "Kikko Wayland Image Clipboard History Watcher (cliphist)";
+          Description = "Kikko Wayland Image Clipboard History Watcher (RAM tmpfs cliphist)";
           PartOf      = [ "kikko-hyprland-session.target" ];
           After       = [ "kikko-hyprland-session.target" ];
         };
         serviceConfig = {
-          ExecStart  = "${pkgs.wl-clipboard}/bin/wl-paste --type image --watch ${pkgs.cliphist}/bin/cliphist store";
+          UMask      = "0077";
+          ExecStart  = "${pkgs.wl-clipboard}/bin/wl-paste --type image --watch ${pkgs.cliphist}/bin/cliphist -db-path %t/cliphist/db store";
           Restart    = "on-failure";
           RestartSec = 2;
         };
@@ -378,26 +385,32 @@ let
             "readline/inputrc".source         = "${renderedDotfiles}/readline/inputrc";
             "git/config".source               = "${renderedDotfiles}/git/config";
           }
-          // (lib.optionalAttrs (!isSlimUser) {
-            "zellij/config.kdl".source        = "${renderedDotfiles}/zellij/config.kdl";
-            "fish/config.fish".source         = "${renderedDotfiles}/fish/config.fish";
-            "nushell/env.nu".source           = "${renderedDotfiles}/nushell/env.nu";
-            "nushell/config.nu".source        = "${renderedDotfiles}/nushell/config.nu";
-            "elvish/rc.elv".source            = "${renderedDotfiles}/elvish/rc.elv";
+          // (lib.optionalAttrs (!isSlimUser) (
+            {
+              "zellij/config.kdl".source        = "${renderedDotfiles}/zellij/config.kdl";
+              "fish/config.fish".source         = "${renderedDotfiles}/fish/config.fish";
 
-            "bat/config".source               = "${renderedDotfiles}/bat/config";
-            "bottom/bottom.toml".source       = "${renderedDotfiles}/bottom/bottom.toml";
-            "dust/config.toml".source         = "${renderedDotfiles}/dust/config.toml";
-            "eza/theme.yml".source            = "${renderedDotfiles}/eza/theme.yml";
-            "fd/ignore".source                = "${renderedDotfiles}/fd/ignore";
-            "fzf/fzfrc".source                = "${renderedDotfiles}/fzf/fzfrc";
-            "glow/glow.yml".source            = "${renderedDotfiles}/glow/glow.yml";
-            "glow/preto.json".source          = "${renderedDotfiles}/glow/preto.json";
-            "procs/config.toml".source        = "${renderedDotfiles}/procs/config.toml";
-            "ripgrep/ripgreprc".source        = "${renderedDotfiles}/ripgrep/ripgreprc";
-            "tealdeer/config.toml".source     = "${renderedDotfiles}/tealdeer/config.toml";
-            "wget/wgetrc".source              = "${renderedDotfiles}/wget/wgetrc";
-          })
+              "bat/config".source               = "${renderedDotfiles}/bat/config";
+              "bottom/bottom.toml".source       = "${renderedDotfiles}/bottom/bottom.toml";
+              "dust/config.toml".source         = "${renderedDotfiles}/dust/config.toml";
+              "eza/theme.yml".source            = "${renderedDotfiles}/eza/theme.yml";
+              "fd/ignore".source                = "${renderedDotfiles}/fd/ignore";
+              "fzf/fzfrc".source                = "${renderedDotfiles}/fzf/fzfrc";
+              "glow/glow.yml".source            = "${renderedDotfiles}/glow/glow.yml";
+              "glow/preto.json".source          = "${renderedDotfiles}/glow/preto.json";
+              "procs/config.toml".source        = "${renderedDotfiles}/procs/config.toml";
+              "ripgrep/ripgreprc".source        = "${renderedDotfiles}/ripgrep/ripgreprc";
+              "tealdeer/config.toml".source     = "${renderedDotfiles}/tealdeer/config.toml";
+              "wget/wgetrc".source              = "${renderedDotfiles}/wget/wgetrc";
+            }
+            // lib.optionalAttrs (!isHost || builtins.elem "nushell" hostExtraShells) {
+              "nushell/env.nu".source           = "${renderedDotfiles}/nushell/env.nu";
+              "nushell/config.nu".source        = "${renderedDotfiles}/nushell/config.nu";
+            }
+            // lib.optionalAttrs (!isHost || builtins.elem "elvish" hostExtraShells) {
+              "elvish/rc.elv".source            = "${renderedDotfiles}/elvish/rc.elv";
+            }
+          ))
           // (lib.optionalAttrs (!isHost && !isAppVm) (
             {
               "zellij/layouts/ante-kwt.kdl".source      = "${renderedDotfiles}/zellij/layouts/ante-kwt.kdl";
@@ -410,7 +423,7 @@ let
               "nvim".source = compiledNvimConfig;
             }
           ))
-          // (lib.optionalAttrs (!isHost && !isAppVm && (vmHelix.enable or true)) {
+          // (lib.optionalAttrs (!isHost && !isAppVm && (vmHelix.enable or false)) {
             "helix/config.toml".source       = "${renderedDotfiles}/helix/config.toml";
             "helix/languages.toml".source    = "${renderedDotfiles}/helix/languages.toml";
             "helix/helix.scm".source         = "${renderedDotfiles}/helix/helix.scm";

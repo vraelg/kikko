@@ -7,10 +7,12 @@
 //!   4. `kikko-vsock-gate --ch-connect <ch_vsock_uds> <port>`
 //!   5. `kikko-vsock-gate <expected_cid> <unix_sock>`
 
-use std::ffi::{CString, c_int, c_void};
+use std::ffi::{CString, c_char, c_int, c_void};
 use std::fs;
 use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::process;
 use std::ptr;
 use std::thread;
@@ -23,6 +25,43 @@ use kikko_sys::{
 };
 
 const MAX_CONCURRENT_CHILDREN: usize = 64;
+const HALF_CLOSE_DRAIN_TIMEOUT_MS: u64 = 30_000;
+
+fn resolve_exec_path(prog: &str) -> Option<CString> {
+    if prog.contains('/') {
+        return CString::new(prog).ok();
+    }
+    let path_var = std::env::var("PATH").unwrap_or_else(|_| "/run/current-system/sw/bin:/usr/bin:/bin".into());
+    for dir in path_var.split(':') {
+        if dir.is_empty() {
+            continue;
+        }
+        let cand = format!("{}/{}", dir.trim_end_matches('/'), prog);
+        if let Ok(meta) = fs::metadata(&cand) {
+            if meta.is_file() && (meta.mode() & 0o111) != 0 {
+                return CString::new(cand).ok();
+            }
+        }
+    }
+    if Path::new(prog).exists() {
+        return CString::new(prog).ok();
+    }
+    None
+}
+
+fn build_envp_with_cid(peer_cid: u32) -> Option<Vec<CString>> {
+    let mut entries = Vec::new();
+    for (k, v) in std::env::vars() {
+        if k == "KIKKO_VERIFIED_PEER_CID" {
+            continue;
+        }
+        if let Ok(cs) = CString::new(format!("{}={}", k, v)) {
+            entries.push(cs);
+        }
+    }
+    entries.push(CString::new(format!("KIKKO_VERIFIED_PEER_CID={}", peer_cid)).ok()?);
+    Some(entries)
+}
 
 fn parse_u32_strict(s: &str) -> Option<u32> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
@@ -118,7 +157,7 @@ fn pump_bidirectional(in_a: RawFd, out_a: RawFd, sock_b: RawFd) {
 
         let timeout_ms: c_int = if a_eof || b_eof {
             let now = Instant::now();
-            let dl = *drain_deadline.get_or_insert_with(|| now + Duration::from_millis(3000));
+            let dl = *drain_deadline.get_or_insert_with(|| now + Duration::from_millis(HALF_CLOSE_DRAIN_TIMEOUT_MS));
             if now >= dl {
                 break;
             }
@@ -286,7 +325,7 @@ fn pump_bidirectional(in_a: RawFd, out_a: RawFd, sock_b: RawFd) {
         }
 
         if made_progress && drain_deadline.is_some() {
-            drain_deadline = Some(Instant::now() + Duration::from_millis(3000));
+            drain_deadline = Some(Instant::now() + Duration::from_millis(HALF_CLOSE_DRAIN_TIMEOUT_MS));
         }
     }
 }
@@ -423,25 +462,62 @@ fn run_listen_loop(port_str: &str, want_cid: &str, mode: &str, target: &[String]
             continue;
         }
 
-        let cid_env = CString::new(peer_cid.to_string()).unwrap();
+        // Pre-resolve executable path & merged envp BEFORE fork() so child only calls
+        // async-signal-safe syscalls (no post-fork setenv/PATH allocation).
+        let exec_pre = if mode == "--exec" {
+            let Some(prog_c) = resolve_exec_path(&target[0]) else {
+                continue;
+            };
+            let Some(envp_c) = build_envp_with_cid(peer_cid) else {
+                continue;
+            };
+            let mut argv_ptrs: Vec<*const c_char> = c_target.iter().map(|s| s.as_ptr()).collect();
+            argv_ptrs.push(ptr::null());
+            let mut envp_ptrs: Vec<*const c_char> = envp_c.iter().map(|s| s.as_ptr()).collect();
+            envp_ptrs.push(ptr::null());
+            Some((prog_c, envp_c, argv_ptrs, envp_ptrs))
+        } else {
+            None
+        };
+
+        // Mask SIGCHLD across fork() + active_children accounting to prevent child-exit race.
+        let old_mask = sys::block_signals(&[SIGCHLD]).ok();
         let pid = unsafe { sys::fork() };
         if pid < 0 {
+            if let Some(m) = old_mask {
+                sys::restore_signals(&m);
+            }
             continue;
         }
         if pid == 0 {
+            if let Some(m) = old_mask {
+                sys::restore_signals(&m);
+            }
             let cli_fd = cli.as_raw_fd();
             drop(srv);
             sys::reset_signal_default(SIGCHLD);
             if mode == "--unix" {
-                let Ok(up) = sys::connect_unix_stream(&target[0], false) else {
+                // Retry briefly on ENOENT/ECONNREFUSED so concurrent peer startup (e.g. waypipe
+                // binding its UDS during App VM boot) never drops an early guest connection.
+                let mut up_opt = None;
+                for _ in 0..40 {
+                    if let Ok(fd) = sys::connect_unix_stream(&target[0], false) {
+                        up_opt = Some(fd);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                let Some(up) = up_opt else {
                     unsafe { sys::_exit(1) };
                 };
                 pump_bidirectional(cli_fd, cli_fd, up.as_raw_fd());
                 unsafe { sys::_exit(0) };
             } else if mode == "--exec" {
                 sys::reset_signal_default(SIGPIPE);
+                let Some((prog_c, _envp_c, argv_ptrs, envp_ptrs)) = exec_pre else {
+                    unsafe { sys::_exit(127) };
+                };
                 unsafe {
-                    sys::setenv(b"KIKKO_VERIFIED_PEER_CID\0".as_ptr() as *const _, cid_env.as_ptr(), 1);
                     if cli_fd != STDIN_FILENO {
                         if sys::dup2(cli_fd, STDIN_FILENO) < 0 {
                             sys::_exit(1);
@@ -459,19 +535,16 @@ fn run_listen_loop(port_str: &str, want_cid: &str, mode: &str, target: &[String]
                     if cli_fd > STDOUT_FILENO {
                         sys::close(cli_fd);
                     }
-                    let mut ptrs = [ptr::null(); 65];
-                    let n = c_target.len().min(64);
-                    for i in 0..n {
-                        ptrs[i] = c_target[i].as_ptr();
-                    }
-                    ptrs[n] = ptr::null();
-                    sys::execvp(ptrs[0], ptrs.as_ptr());
+                    sys::execve(prog_c.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
                     sys::_exit(127);
                 }
             }
             unsafe { sys::_exit(2) };
         }
         active_children += 1;
+        if let Some(m) = old_mask {
+            sys::restore_signals(&m);
+        }
         drop(cli);
     }
 }

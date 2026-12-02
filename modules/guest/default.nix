@@ -145,8 +145,10 @@ let
         tailscale = false;
       };
       lsp                  = if isAppVm then vmSpec.lsp // { enable = false; treesitter = false; } else vmSpec.lsp;
-      helix                = vmSpec.helix or { enable = true; vimMode = false; };
-      enableHelix          = !isAppVm && (helix.enable or true);
+      helix                = vmSpec.helix or { enable = false; vimMode = false; };
+      enableHelix          = !isAppVm && (helix.enable or false);
+      aiCfg                = vmSpec.ai or { gemini = true; ante = false; };
+      allowPrebuiltBinaries = kikkoVars.allowPrebuiltBinaries or false;
       gui                  = vmSpec.gui;
       guiAccel             = gui.accel or "waypipe";
       audioCfg             = vmSpec.audio or { enable = false; mic = false; };
@@ -177,6 +179,13 @@ let
         else
           resolveGuestKernelForSpec vmSpec;
       guestKernelPatches = vmLib.normalizeKernelPatches (vmSpec.kernelPatches or []);
+      isEphemeral        = vmSpec.ephemeral or false;
+      isStrictGuest      = isAppVm || (vmSpec.strictGuestKernel or false);
+      isReHardwareGuest  = guestKernelSpec == "re-hardware" || guestKernelSpec == "hardened-lts-guest-re-hardware";
+      resolvedGuestMachineId =
+        let m = kikkoVars.machineId or null; in
+        if m == "whonix" then "b08dfa6083e7567a1921a715000001fb"
+        else m;
       isHardenedGuestKernel =
         guestKernelSpec == "hardened-lts"
         || guestKernelSpec == "hardened-lts-guest"
@@ -316,6 +325,7 @@ EOF
           cross
           gui
           enableHelix
+          aiCfg
           isAppVm
           mkI18nHunspellDicts;
         vmGitPager = vmSpec.gitPager or null;
@@ -379,8 +389,11 @@ EOF
 
       isCloudHypervisor   = (vmSpec.hypervisor or "qemu-kvm") == "cloud-hypervisor";
       isCrosvm            = (vmSpec.hypervisor or "qemu-kvm") == "crosvm";
-      isVirtioFsGuest     = isCloudHypervisor || isCrosvm;
-      needsVirtioFsInitrd = isVirtioFsGuest || storeBackend == "hardlink-virtiofs";
+      # All Kikko Guest VMs (QEMU, microvm, Cloud-Hypervisor, crosvm) mount `/home/dev/workspace`
+      # and `extraShares` over sandboxed `virtiofs` (`virtiofsd --sandbox=namespace --seccomp=kill`)
+      # rather than legacy `9p`, boosting compiler/git/fs-heavy workloads 5-10x.
+      isVirtioFsGuest     = true;
+      needsVirtioFsInitrd = true;
 
       guestNixos = pkgs.nixos ({ config, lib, pkgs, ... }: {
         imports = [
@@ -397,6 +410,10 @@ EOF
           {
             assertion = !config.virtualisation.mountHostNixStore;
             message = "Sharing the Host /nix/store into Guest VMs is strictly forbidden in Kikko.";
+          }
+          {
+            assertion = !((!isAppVm) && (aiCfg.ante or false) && !allowPrebuiltBinaries);
+            message = "VM '${vmSpec.id}' enabled `ai.ante = true`, which requires `system.allowPrebuiltBinaries = true` in kikko.nix (Ante is closed-source binary-only).";
           }
         ];
 
@@ -438,9 +455,8 @@ EOF
         boot.kernelPackages = guestKernelPackages;
         boot.kernelPatches  = guestKernelPatches;
         boot.kernelParams =
-          (lib.optionals isHardenedGuestKernel [
+          (lib.optionals (isHardenedGuestKernel && isStrictGuest) [
             "slab_nomerge"
-            "init_on_alloc=1"
             "init_on_free=1"
             "page_alloc.shuffle=1"
             "pti=on"
@@ -448,13 +464,43 @@ EOF
             "vsyscall=none"
             "lockdown=confidentiality"
           ])
+          ++ (lib.optionals ((isHardenedGuestKernel && !isStrictGuest) || isReHardwareGuest) [
+            "vsyscall=none"
+            "lockdown=integrity"
+          ])
           ++ lib.optional (kikkoVars.disableIpv6 or true) "ipv6.disable=1"
           ++ (vmSpec.extraKernelParams or []);
-        boot.kernel.sysctl = vmSpec.extraSysctl or {};
-        boot.initrd.systemd = {
-          enable = true;
-          emergencyAccess = false;
-        };
+        boot.kernel.sysctl =
+          (lib.mapAttrs (_: lib.mkOverride 950) (lib.optionalAttrs isReHardwareGuest {
+            "kernel.kptr_restrict"         = 0;
+            "kernel.perf_event_paranoid"   = 1;
+            "kernel.yama.ptrace_scope"     = 0;
+            "vm.unprivileged_userfaultfd"  = 1;
+          }))
+          // (vmSpec.extraSysctl or {});
+        boot.initrd.systemd =
+          {
+            enable = true;
+            emergencyAccess = false;
+          }
+          // lib.optionalAttrs (resolvedGuestMachineId != null) {
+            contents."/etc/machine-id".text = "${resolvedGuestMachineId}\n";
+          }
+          // lib.optionalAttrs isEphemeral {
+            services.kikko-ephemeral-rw-store = {
+              description = "Create overlayfs upper/work directories in RAM tmpfs for DispVM";
+              wantedBy = [ "sysroot-nix-store.mount" ];
+              before = [ "sysroot-nix-store.mount" ];
+              requires = [ "sysroot-nix-.rw\\x2dstore.mount" ];
+              after = [ "sysroot-nix-.rw\\x2dstore.mount" ];
+              unitConfig.DefaultDependencies = false;
+              serviceConfig = {
+                Type = "oneshot";
+                RemainAfterExit = true;
+              };
+              script = "mkdir -p /sysroot/nix/.rw-store/upper /sysroot/nix/.rw-store/work";
+            };
+          };
         boot.initrd.availableKernelModules =
           [
             "virtio_blk" "virtio_pci" "virtio_mmio" "virtio_balloon" "vmw_vsock_virtio_transport"
@@ -555,7 +601,7 @@ EOF
           memoryPercent = 50;
           priority = 100;
         };
-        swapDevices = lib.optionals (vmSwapFileGiB > 0) [
+        swapDevices = lib.optionals (!isEphemeral && vmSwapFileGiB > 0) [
           {
             device = "/var/swapfile";
             size = vmSwapFileGiB * 1024;
@@ -571,7 +617,7 @@ EOF
           enableNotifications = false;
           extraArgs = [
             "-g"
-            "--avoid" "(^|/)(systemd|agetty|bash|tmux|zellij|nvim|hx|vim|ante|herdr|kwt|sshd)$"
+            "--avoid" "(^|/)(systemd|agetty|bash|tmux|zellij|nvim|hx|vim|gemini|ante|herdr|kwt|sshd)$"
             "--prefer" "(^|/)(cc1plus|cc1|clang\\+\\+|lld|ld\\.lld|ld|rustc|rust-analyzer|java|node|python3)$"
           ];
         };
@@ -580,11 +626,17 @@ EOF
         # `fileSystems = lib.mkVMOverride mounts` whenever `config.virtualisation ? qemu`,
         # which would otherwise discard priority-100 `fileSystems` definitions.
         fileSystems = lib.mkVMOverride ({
-          "/" = {
-            device = "/dev/disk/by-label/nixos";
-            fsType = "ext4";
-            neededForBoot = true;
-          };
+          "/" =
+            if isEphemeral then {
+              device = "tmpfs";
+              fsType = "tmpfs";
+              options = [ "mode=0755" "size=50%" ];
+              neededForBoot = true;
+            } else {
+              device = "/dev/disk/by-label/nixos";
+              fsType = "ext4";
+              neededForBoot = true;
+            };
           "/nix/store" = {
             overlay = {
               lowerdir = [ "/nix/.ro-store" ];
@@ -628,6 +680,13 @@ EOF
                 "nofail"
               ];
             };
+        } // lib.optionalAttrs isEphemeral {
+          "/nix/.rw-store" = {
+            device = "tmpfs";
+            fsType = "tmpfs";
+            options = [ "mode=0755" "size=25%" ];
+            neededForBoot = true;
+          };
         } // builtins.listToAttrs (lib.imap0 (idx: share: {
           name = share.guestMountPoint;
           value =
@@ -650,6 +709,9 @@ EOF
         environment.etc =
           guestRootfsBundle.etcEntries
           // brokersAndGui.guestBrokerEtcEntries
+          // lib.optionalAttrs (resolvedGuestMachineId != null) {
+            "machine-id".text = "${resolvedGuestMachineId}\n";
+          }
           // {
             # Keep `/etc/hosts` a writable regular file (0644) rather than a `/nix/store`
             # symlink so `kikko-guest-hostname` updates it cleanly without touching overlayfs store.
@@ -686,7 +748,10 @@ EOF
           NPM_CONFIG_CACHE = "$HOME/.cache/npm";
           EDITOR = if isAppVm then "vim" else "nvim";
           VISUAL = if isAppVm then "vim" else "nvim";
-          AI_AGENT = if (kikkoVars.allowPrebuiltBinaries or true) then "ante" else "herdr";
+          AI_AGENT =
+            if (aiCfg.gemini or true) then "gemini"
+            else if ((aiCfg.ante or false) && allowPrebuiltBinaries) then "ante"
+            else "herdr";
           ANTE_HOME = "$HOME/.config/ante";
           XKB_DEFAULT_LAYOUT = kikkoVars.xkbLayout or "us";
           XKB_DEFAULT_VARIANT = kikkoVars.xkbVariant or "";
@@ -931,6 +996,11 @@ EOF
           shell = pkgs.bashInteractive;
         };
 
+        security.pam.loginLimits = [
+          { domain = "*"; type = "soft"; item = "memlock"; value = "65536"; }
+          { domain = "*"; type = "hard"; item = "memlock"; value = "65536"; }
+        ];
+
         security.sudo = {
           enable = !useDoas;
           wheelNeedsPassword = false;
@@ -1017,7 +1087,7 @@ EOF
         else
           pkgs.callPackage "${modulesPath}/../lib/make-squashfs.nix" {
             storeContents = [ guestToplevel ];
-            comp = "gzip -noI -noId -noD -noF -noX";
+            comp = "zstd -Xcompression-level 3";
           };
     in
     {

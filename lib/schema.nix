@@ -129,7 +129,7 @@ let
     [String]
     ```
   */
-  allowedLuksBootKeys = [ "mapperName" "cipher" "keySize" "hash" "iterTimeMs" "payloadOffset" "sectorSize" ];
+  allowedLuksBootKeys = [ "type" "mapperName" "cipher" "keySize" "hash" "iterTimeMs" "payloadOffset" "sectorSize" ];
 
   /**
     Allowed keys inside `storage.luksRoot`.
@@ -167,7 +167,7 @@ let
   */
   allowedStorageKeys = [
     "targetDisk" "bootDisk" "portable" "espPartitionSize" "bootPartitionSize"
-    "rootPartitionSize" "tmpNoexec" "enableWorkspaceQuota" "filesystem"
+    "rootPartitionSize" "tmpNoexec" "enableWorkspaceQuota" "allowDiscards" "suspendLock" "filesystem"
     "lvm" "encryption" "boot" "unlock" "detachedHeader"
     "luksBoot" "luksRoot" "zfs"
     "luksBootType" "luksRootSectorSize" "luksRootPayloadOffset" "avoidDoublePassword"
@@ -207,10 +207,10 @@ let
     "sftpUser" "sftpPasswordHash" "rootPasswordHash" "winVmUser" "winVmUid" "vmUserPrefix" "sshAuthorizedKeys"
     "timeZone" "locale" "gitPager" "consoleKeyMap"
     "xkbLayout" "xkbVariant" "xkbOptions"
-    "inetInterface" "enableWifi" "airgap" "allowPrebuiltBinaries"
+    "inetInterface" "enableWifi" "airgap" "allowPrebuiltBinaries" "allowUnfree"
     "sshPort" "sshAutoStart" "sshPasswordAuth"
     "useDoas" "enableDoasSudoShim"
-    "disableIpv6" "disableThunderbolt" "disableBluetooth"
+    "disableIpv6" "disableThunderbolt" "disableBluetooth" "randomizeMac"
     "enableClassicIfnames" "enableNftIncludes" "strictOvercommit"
     "isolateVmUids" "fileMax" "sysrqMask" "swappiness"
     "vmBaseStateDir" "devWorkspacesDir" "sftpChrootDir"
@@ -308,7 +308,8 @@ let
     ```
   */
   allowedHostKeys = [
-    "kernel" "theme" "minimal" "enableXwayland" "windowsKvm" "disableSmt" "gpu"
+    "kernel" "kernelToolchain" "memoryAllocator" "theme" "minimal" "extraShells" "enableXwayland"
+    "windowsKvm" "disableSmt" "enableWebcam" "dnscryptCache" "dnscryptForceTcp" "gpu"
     "kernelPatches" "extraKernelParams" "extraSysctl" "extraPackages"
     "packagePatches" "provision" "env" "shellAliases" "bootScript" "userInitScript"
   ];
@@ -481,7 +482,7 @@ let
           su = (cfg.system.sftpUser or cfg.sftpUser or "sftp");
           baseReserved = [
             "root" au du su
-            "proc" "kvm" "wheel" "users" "vmconsole" "fido"
+            "proc" "kvm" "wheel" "users" "vmconsole" "fido" "dnscrypt-proxy"
             "seat" "video" "audio" "input" "render" "nobody"
           ];
           matchesPrefixUid = pref: s:

@@ -302,10 +302,18 @@ local function universal_select_all()
   end
 end
 
+local function universal_cut()
+  return function()
+    if not active_window_is_terminal() then
+      send_shortcut_once("CTRL", "X")()
+    end
+  end
+end
+
 bind("SUPER + A",        "Universal select all (GUI apps)",   universal_select_all())
 bind("SUPER + C",        "Universal copy",                    universal_clipboard_shortcut("CTRL", "C", "CTRL", "Insert"))
 bind("SUPER + V",        "Universal paste",                   universal_clipboard_shortcut("CTRL", "V", "SHIFT", "Insert"))
-bind("SUPER + X",        "Universal cut",                     send_shortcut_once("CTRL", "X"))
+bind("SUPER + X",        "Universal cut (GUI apps)",          universal_cut())
 bind("SUPER + CTRL + V", "Clipboard history manager",         "kikko-menu toggle clipboard")
 bind("SUPER + ALT + V",  "Push Host clipboard to VM",         "kikko-clip push --gui")
 bind("SUPER + ALT + SHIFT + V", "Pull VM clipboard to Host",  "kikko-clip pull --gui")
@@ -512,8 +520,8 @@ bind("SUPER + CTRL + RETURN",       "Terminal + Fish",                    "foot 
 bind("SUPER + SHIFT + RETURN",      "Summon primary Sandbox VM",          "foot -T 'vmshell' -e vmshell --nth 1 --auto-start -r")
 
 bind("SUPER + SHIFT + B",           "Browser App VM (Firefox)",           "kikko-app firefox")
-bind("SUPER + SHIFT + G",           "Signal App VM",                      "kikko-app signal")
-bind("SUPER + SHIFT + O",           "Obsidian App VM",                    "kikko-app obsidian")
+bind("SUPER + SHIFT + O",           "Office App VM (LibreOffice)",        "kikko-app libreoffice")
+bind("SUPER + SHIFT + G",           "Isolated App VMs Menu",              "kikko-menu toggle apps")
 bind("SUPER + SHIFT + N",           "Vim Editor",                         "foot -T 'vim' -e vim")
 bind("SUPER + SHIFT + C",           "Kikko Control Center TUI",           "foot -a TUI.float -T 'kikko-ctl' -e kikko-ctl")
 bind("SUPER + SHIFT + V",           "Fuzzy Find & Manage VMs (GUI)",      "vmfind --gui")
@@ -525,7 +533,7 @@ bind("SUPER + SHIFT + SPACE",       "Toggle Top Bar (Waybar)",            "kikko
 bind("SUPER + CTRL + SPACE",        "Cycle Theme Background",             "kikko-theme bg next")
 bind("SUPER + SHIFT + CTRL + SPACE","Color Theme Switcher",               "kikko-theme switcher")
 bind("SUPER + ESCAPE",              "System / Power Menu",                "kikko-menu toggle system")
-bind("XF86PowerOff",                "System / Power Menu",                "kikko-menu toggle system", { locked = true })
+bind("XF86PowerOff",                "System / Power Menu",                "kikko-menu toggle system")
 
 bind("SUPER + CTRL + C",            "Capture Menu",                       "kikko-menu toggle capture")
 bind("SUPER + CTRL + O",            "Toggle Menu",                        "kikko-menu toggle toggles")

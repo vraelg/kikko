@@ -23,9 +23,9 @@
 { lib, pkgs ? null }:
 
 let
-  # All 50 supported language keys in Kikko
+  # All 48 supported language keys in Kikko
   /**
-    Canonical list of all 50 language toggle keys supported inside a Guest VM's `languages` attribute set.
+    Canonical list of all 48 language toggle keys supported inside a Guest VM's `languages` attribute set.
 
     # Type
 
@@ -37,13 +37,14 @@ let
     "c" "cpp" "rust" "go" "python" "javascript" "zig" "lua" "fennel" "janet" "perl"
     "ada" "asm" "carp" "chicken" "clojure" "clojuredart" "clojurescript" "csharp" "d" "dart"
     "elixir" "elm" "erlang" "fsharp" "gambit" "gleam" "guile" "hare"
-    "haskell" "haxe" "html" "hyprland" "jank" "java" "jolt" "julia" "letgo" "mandrel" "nim"
+    "haskell" "haxe" "html" "hyprland" "java" "julia" "letgo" "mandrel" "nim"
     "objc" "ocaml" "php" "reason" "ruby" "sbcl" "scala" "sml" "swift" "v"
   ];
 
-  # All 49 supported LSP server keys in Kikko
+  # All 41 Nix-packaged LSP server keys in Kikko
   /**
-    Canonical list of all 49 language server toggle keys supported inside `lsp.servers`.
+    Canonical list of all 41 Nix-packaged language server toggle keys supported inside `lsp.servers`
+    (every key corresponds to a real bundled LSP binary in Nixpkgs 26.05).
 
     # Type
 
@@ -52,11 +53,11 @@ let
     ```
   */
   allLspServerKeys = [
-    "ada" "asm" "c" "carp" "chicken" "clojure" "clojuredart" "clojurescript" "cpp" "csharp" "css"
+    "asm" "c" "carp" "clojure" "clojuredart" "clojurescript" "cpp" "csharp" "css"
     "d" "dart" "elixir" "elm" "erlang" "fennel" "fsharp" "gleam" "go" "guile"
-    "haskell" "haxe" "html" "hyprland" "janet" "jank" "java" "javascript" "jolt" "julia" "letgo" "lua" "mandrel"
-    "nim" "objc" "ocaml" "perl" "php" "python" "reason" "ruby" "rust" "sbcl" "scala"
-    "sml" "swift" "v" "zig"
+    "haskell" "html" "hyprland" "janet" "java" "javascript" "letgo" "lua" "mandrel"
+    "nim" "objc" "ocaml" "perl" "php" "python" "reason" "ruby" "rust" "scala"
+    "sml" "swift" "zig"
   ];
 
   /**
@@ -115,8 +116,8 @@ let
 
   /**
     Maps dialect LSP server keys that share a provider family (`clojurescript`,
-    `carp`, `clojuredart`, `jank`, `jolt`, `letgo` -> `"clojure"`; `objc` -> `"c"`)
-    to their canonical `allLspProviderChoices` key.
+    `carp`, `clojuredart`, `letgo` -> `"clojure"`; `objc` -> `"c"`) to their
+    canonical `allLspProviderChoices` key.
 
     # Type
 
@@ -128,8 +129,6 @@ let
     carp          = "clojure";
     clojuredart   = "clojure";
     clojurescript = "clojure";
-    jank          = "clojure";
-    jolt          = "clojure";
     letgo         = "clojure";
     objc          = "c";
   };
@@ -220,6 +219,8 @@ let
     Canonical defaults for Kikko multilingual desktop and Guest VM language
     support (`i18n` in `kikko.nix`: fonts, glibc UTF-8 locales, fontconfig
     fallback chains, Host Wayland `fcitx5` IME, and LibreOffice Hunspell dicts).
+    Disabled by default to keep base closures lean; set `i18n = true;` or
+    enable individual `i18n.packs.*` flags as needed.
 
     # Type
 
@@ -228,36 +229,43 @@ let
     ```
   */
   defaultI18nDict = {
-    enable            = true;
-    inputMethod       = true;
-    packs             = lib.genAttrs allI18nPackKeys (_: true);
+    enable            = false;
+    inputMethod       = false;
+    packs             = lib.genAttrs allI18nPackKeys (_: false);
     extraInputMethods = [];
   };
 
   /**
     Normalizes a user-supplied `i18n` configuration attribute set against
-    `defaultI18nDict`, preserving partial `packs` overrides cleanly.
+    `defaultI18nDict`, preserving partial `packs` overrides cleanly. Passing
+    `true` opts into all language packs and Wayland `fcitx5` IME at once.
 
     # Type
 
     ```nix
-    normalizeI18nConfig :: AttrSet | null -> AttrSet
+    normalizeI18nConfig :: AttrSet | Bool | null -> AttrSet
     ```
 
     # Inputs
 
     `raw`
-    : Optional partial `i18n` configuration dictionary from `kikko.nix`.
+    : Optional partial `i18n` configuration dictionary or boolean shorthand from `kikko.nix`.
   */
   normalizeI18nConfig = raw:
-    if raw == false then
-      defaultI18nDict // { enable = false; inputMethod = false; }
-    else if raw == true || raw == null then
+    if raw == false || raw == null then
       defaultI18nDict
+    else if raw == true then
+      defaultI18nDict // {
+        enable      = true;
+        inputMethod = true;
+        packs       = lib.genAttrs allI18nPackKeys (_: true);
+      }
     else if builtins.isAttrs raw then
       defaultI18nDict // raw // {
         packs =
           if !(raw ? packs) || raw.packs == null then defaultI18nDict.packs
+          else if raw.packs == true then lib.genAttrs allI18nPackKeys (_: true)
+          else if raw.packs == false then lib.genAttrs allI18nPackKeys (_: false)
           else if builtins.isAttrs raw.packs then defaultI18nDict.packs // raw.packs
           else raw.packs;
       }
@@ -556,7 +564,7 @@ let
     ```
   */
   mkLangAttrset = enabledList:
-    mkAllFalseLangs // (enableLangs (enabledList ++ [ "lua" "fennel" "janet" "perl" ]));
+    mkAllFalseLangs // (enableLangs (enabledList ++ [ "lua" "fennel" ]));
 
   /**
     Host-wide `AF_VSOCK` port (`CID 2`, port `9900`) on which `kikko-url-broker`
@@ -622,16 +630,21 @@ let
       clipboard = true; # Enable explicit Host<->Guest `kikko-clip push` / `kikko-clip pull` transfer channel over `AF_VSOCK`
     };
 
+    ai = {
+      gemini = true;  # Install Apache-2.0 `pkgs.gemini-cli` (`gemini`) as default Guest terminal AI coding agent (`AI_AGENT = "gemini"`)
+      ante   = false; # Opt-in closed-source AntigmaLabs `ante` CLI (requires `system.allowPrebuiltBinaries = true`)
+    };
+
     languages = {
       ada           = false; # Ada / SPARK (gnat, gprbuild, alire)
-      asm           = true;  # Assembly (nasm, yasm, fasm + gas/llvm-mc)
-      c             = true;  # C (GCC, Clang, LLVM, LLD, Mold, CMake, Meson, Ninja, Autotools, GDB, LLDB)
+      asm           = false; # Assembly (nasm, yasm, fasm + gas/llvm-mc)
+      c             = false; # C (GCC, Clang, LLVM, LLD, Mold, CMake, Meson, Ninja, Autotools, GDB, LLDB)
       carp          = false; # Carp (statically typed Clojure-inspired Lisp compiling to C: carp, carp-header-parse, clang)
       chicken       = false; # Chicken Scheme (chicken, csc, csi, chicken-install)
       clojure       = false; # Clojure (clojure, babashka, leiningen, clj-kondo, neil; LSP: clj-pulse | clojure-lsp)
       clojuredart   = false; # ClojureDart (Tensegritics ClojureDart cljd CLI + clojure + dart + flutter)
       clojurescript = false; # ClojureScript (shadow-cljs, nbb, clojure, nodejs_22; LSP: clj-pulse | clojure-lsp)
-      cpp           = true;  # C++ (GCC/Clang C++23/26, Boost, Catch2, GTest, fmt, spdlog, nlohmann_json, cppcheck, IWYU, Valgrind)
+      cpp           = false; # C++ (GCC/Clang C++23/26, Boost, Catch2, GTest, fmt, spdlog, nlohmann_json, cppcheck, IWYU, Valgrind)
       csharp        = false; # C# / .NET (dotnet-sdk; LSP: csharp-ls | omnisharp | roslyn)
       d             = false; # D (ldc, dmd, dub, dtools, dfmt, serve-d)
       dart          = false; # Dart + Flutter (dart, flutter)
@@ -642,18 +655,16 @@ let
       fsharp        = false; # F# + Fable (dotnet-sdk, fable, fantomas, fsautocomplete, nodejs_22)
       gambit        = false; # Gambit Scheme (gambit, gsi, gsc)
       gleam         = false; # Gleam (gleam + erlang runtime)
-      go            = true;  # Go (go)
+      go            = false; # Go (go)
       guile         = false; # GNU Guile Scheme (guile_3_0, guile-hall)
       hare          = false; # Hare (hare, harec, qbe)
       haskell       = false; # Haskell (ghc, cabal-install, stack)
       haxe          = false; # Haxe (haxe, neko, hashlink)
       html          = false; # HTML5 / CSS3 / Tailwind / Emmet (superhtml, vscode-langservers-extracted, tailwindcss-language-server, emmet-language-server, prettier)
-      hyprland      = true;  # Hyprland Core C++ + QuickShell + Qt6/QML
-      janet         = true;  # Janet (janet; shared with Host)
-      jank          = false; # Jank (native C++/LLVM JIT & AOT Clojure dialect: jank + clang/llvm; LSP: clj-pulse | clojure-lsp)
+      hyprland      = false; # Hyprland Core C++ + QuickShell + Qt6/QML
+      janet         = false; # Janet (opt-in Guest toolchain: janet, janet-spork, nrepl-janet, janet-lsp)
       java          = false; # Java (jdk25)
-      javascript    = true;  # JavaScript / TypeScript (nodejs_22, pnpm, yarn, corepack, typescript, biome; LSP: tsserver | vtsls | tsgo)
-      jolt          = false; # Jolt (self-hosted Clojure dialect compiling to Chez & Gambit Scheme with C FFI: jolt + chez + gambit + clojure)
+      javascript    = false; # JavaScript / TypeScript (nodejs_22, pnpm, yarn, corepack, typescript, biome; LSP: tsserver | vtsls | tsgo)
       julia         = false; # Julia (julia-bin)
       letgo         = false; # let-go (Go-hosted Clojure dialect & bytecode VM with goroutines/channels & nREPL: lg + go; native clj-pulse LSP)
       lua           = true;  # Lua 5.4, Lua 5.5 & LuaJIT (shared with Host; LSP: lua-ls | emmylua-ls)
@@ -661,18 +672,18 @@ let
       nim           = false; # Nim (nim, nimble; LSP: nimlangserver | nimlsp)
       objc          = false; # Objective-C / Objective-C++ (clang, gnustep-base, gnustep-make, libobjc, cctools)
       ocaml         = false; # OCaml (ocaml, opam, dune_3, findlib, utop)
-      perl          = true;  # Perl 5 + Raku (shared with Host; LSP: pls | perlnavigator | perl-languageserver)
+      perl          = false; # Perl 5 + Raku (opt-in Guest toolchain; LSP: pls | perlnavigator | perl-languageserver)
       php           = false; # PHP 8.4 (php84, composer, phpstan, psalm, php-cs-fixer; LSP: phpactor | intelephense)
-      python        = true;  # Python 3 (python3, uv, pip, virtualenv; LSP: pyright | basedpyright | ty | pyrefly | zuban | pylsp | jedi + ruff)
+      python        = false; # Python 3 (python3, uv, pip, virtualenv; LSP: pyright | basedpyright | ty | pyrefly | zuban | pylsp | jedi + ruff)
       reason        = false; # ReasonML (reason + ocaml toolchain)
       ruby          = false; # Ruby (ruby, bundler, rubocop; LSP: ruby-lsp | solargraph)
-      rust          = true;  # Rust (rustc, cargo, rustfmt, clippy)
+      rust          = false; # Rust (rustc, cargo, rustfmt, clippy)
       sbcl          = false; # Common Lisp (sbcl, roswell)
       scala         = false; # Scala (scala, sbt, mill, scala-cli, coursier, scalafmt, metals)
       sml           = false; # Standard ML (smlnj, polyml, lunarml, mlton)
       swift         = false; # Swift + Apple/iOS Tooling (swift, swiftpm, sourcekit-lsp, cctools, rcodesign)
-      v             = false; # V (vlang, v-analyzer)
-      zig           = true;  # Zig (zig, zigdoc, ziglint)
+      v             = false; # V (vlang)
+      zig           = false; # Zig (zig, zigdoc, ziglint)
     };
 
     domains = {
@@ -708,7 +719,7 @@ let
     gitPager = null; # `null` inherits `system.gitPager` ("delta" | "comview" | "difftastic" | "diffr" | "diff-so-fancy" | "less")
 
     helix = {
-      enable  = true;  # Steel-enabled Helix editor (`hx`) + 15 Steel Scheme plugins alongside Neovim (Guest VMs only)
+      enable  = false; # Opt-in experimental Steel-enabled Helix editor (`hx`, decoupled from default builds; opt in via `vmLib.mixins.helix` / `helix.enable = true`)
       vimMode = false; # When `true`, activate `vim.hx` modal keybindings (`set-vim-keybindings!`) at startup
     };
 
@@ -741,7 +752,14 @@ let
     provision         = []; # List of declarative Chimera-inspired provisioning directives: `[ (installFile ./etc/myapp.conf { mode = 644; patches = [ ./patches/local.patch ]; }) (installBin ./scripts/tool.sh) ... ]`
     rootfs            = null; # Optional per-VM boolean (`true`/`false`) or path override for `./rootfs` rootfs tree rsync
     serialConsole     = null; # `null` = inherit fleet `serialConsole.guests` default (`true`); set `true`/`false` (or `mixins.{serialConsole,noSerialConsole}`) per VM
-    kernel            = "hardened-lts"; # Kernel selector: "hardened-lts" (default: Linux 6.18 LTS + PlagueOS Kconfig), "6.18" ("lts"), "6.12", "latest", "hardened", "zen", "xanmod", "rt", or `pkgs: ...`
+    kernel            = "hardened-lts"; # Kernel selector: "hardened-lts" (default: Linux 6.18 LTS + PlagueOS Kconfig), "re-hardware" (USB/serial/CAN/mac80211/kprobes/ftrace/debugfs/userfaultfd), "6.18" ("lts"), "6.12", "latest", "hardened", "zen", "xanmod", "rt", or `pkgs: ...`
+    strictGuestKernel = false; # When `true` (or on App VMs), enforce full strict KSPP Guest kernel (confidentiality lockdown + init_on_free + ZERO_CALL_USED_REGS); `false` on dev Sandboxes uses lean `dev-fast` Guest kernel
+    ephemeral         = false; # Disposable DispVM mode (`vmLib.mixins.ephemeral`): RAM-only `tmpfs` `/` + `/nix/.rw-store`, zero `root.ext4.img`, zero `/var/swapfile`, zero CoW residue on shutdown
+    hardware = {
+      usb     = []; # Opt-in QEMU xHCI USB device passthrough (`[ "1234:5678" ]`, validated `VVVV:PPPP` hex)
+      serial  = []; # Opt-in Host USB-UART/JTAG/SWD serial passthrough (`[ "/dev/ttyUSB0" "/dev/ttyACM0" ]`)
+      vfioPci = []; # Opt-in VFIO PCI BDF passthrough (`[ "0000:03:00.0" ]`, validated `DDDD:BB:DD.F`)
+    };
     kernelPatches     = []; # Extra Linux kernel patches (`[ ./patches/0001-kvm.patch ]` or `{ name, patch, extraStructuredConfig }`) wired into `boot.kernelPatches`
     extraKernelParams = []; # Extra Guest kernel cmdline flags (void-mklive `-C` equivalent)
     extraSysctl       = {}; # Extra Guest `/proc/sys` tunables (`boot.kernel.sysctl`)
@@ -751,8 +769,11 @@ let
     userInitScript    = ""; # Optional `dev` user provisioning script executed on Guest VM boot
     extraShares       = []; # Extra Host->Guest VirtIO directories: `[ { hostPath = "/data"; guestMountPoint = "/mnt/data"; readOnly = true; } ]`
     network = {
-      mode         = "slirp"; # "slirp" (QEMU user-mode NAT IPv4), "passt" (unprivileged passt stream/vhost-user NAT IPv4), or "offline" / "airgap" / "none" (`-nic none` air-gapped VM; vsock & workspace still work!)
-      forwardPorts = [];      # Host-to-Guest TCP/UDP port forwards: `[ { host = 8080; guest = 8080; } ]`
+      mode            = "passt"; # "passt" (default: out-of-process rootless NAT with `--no-map-gw --map-host-loopback none`), "slirp" (legacy in-process QEMU user NAT), "tap" (opt-in L2 TAP device for packet injection/pcap), or "offline" / "airgap" / "none" (`-nic none` air-gapped VM)
+      forwardPorts    = [];      # Host-to-Guest TCP/UDP port forwards: `[ { host = 8080; guest = 8080; } ]`
+      devPreviewPorts = [];      # Opt-in Guest-to-Host `127.0.0.1:<port>` preview ports over AF_VSOCK (e.g. `[ 3000 8000 ]` on `app-firefox` for `http://localhost:3000`)
+      tapIface        = "";      # Optional pre-created Host TAP interface name (`^[a-zA-Z0-9_-]{1,15}$`) when `mode = "tap"` (defaults to deterministic `ktap<hash>`)
+      tapBridge       = "";      # Optional Host L2 bridge name metadata (`^[a-zA-Z0-9_-]{1,15}$`) when `mode = "tap"`
     };
   };
 
@@ -771,11 +792,17 @@ let
   */
   defaultHostDict = {
     kernel            = "hardened-lts";
+    kernelToolchain   = "gcc"; # Custom kernel compiler toolchain: "gcc" (default, max out-of-tree kmod compat) | "clang-cfi" (LLVM Clang + LLD + ThinLTO + CONFIG_CFI_CLANG KCFI)
+    memoryAllocator   = "graphene-hardened-light"; # Host glibc preload allocator: "graphene-hardened-light" (default) | "graphene-hardened" | "scudo" | "libc"
     theme             = "preto"; # Default cross-application Host desktop theme (`kikko-theme`: `preto`, `tokyo-night`, `catppuccin`, `gruvbox`, `kanagawa`, `nord`, ...)
-    minimal           = false;   # Stripped-down headless/TTY-only Host mode (omits Hyprland, XWayland, PipeWire, seatd, Qt6/QuickShell, fcitx5, extra shells, desktop UX)
+    minimal           = false;   # Stripped-down headless/TTY-only Host mode (omits Hyprland, XWayland, PipeWire, seatd, fcitx5, extra shells, desktop UX)
     enableXwayland    = true;    # Enable rootless XWayland legacy X11 bridge on Hyprland (ignored when `minimal = true`; set `false` for pure Wayland Host)
     windowsKvm        = false;   # Enable Polkit-free licensed Windows 10/11 QEMU/KVM + OVMF SecureBoot + TPM 2.0 + VirtIO + loopback FreeRDP (`kikko-win-vm`)
     disableSmt        = false;   # Opt-in SMT/Hyper-Threading disable (`nosmt=force`, `mds=full,nosmt`, `tsx_async_abort=full,nosmt` Voidvault parity)
+    enableWebcam      = false;   # Opt-in Host USB UVC webcam (`MEDIA_SUPPORT`/`uvcvideo`) on `strict-hardened` without switching to `"balanced"`
+    dnscryptCache     = false;   # Opt-in local in-memory DNS response cache in `dnscrypt-proxy` (`false` = paranoid default)
+    dnscryptForceTcp  = true;    # Force DNSCrypt/DoH upstream queries over TCP (`true` = paranoid default; set `false` for lower-latency UDP DNSCrypt)
+    extraShells       = [];      # Opt-in extra Host shells (`"nushell"`, `"elvish"` — omitted by default so Host stays lean with Bash + Fish)
     gpu = {
       driver                = "auto";   # "auto" | "modesetting" | "intel" | "amd" | "nvidia" | "nvidia-open" | "none"
       hardwareVideoAccel    = true;     # Wire VA-API / Intel media driver (`intel-media-driver`, `vpl-gpu-rt`) / AMD Mesa VA-API / Nvidia VA-API
@@ -998,7 +1025,7 @@ let
       grubU  = cfg.grubUser  or "grub";
       baseReservedNames = [
         "root" adminU devU sftpU
-        "proc" "kvm" "wheel" "users" "vmconsole" "fido"
+        "proc" "kvm" "wheel" "users" "vmconsole" "fido" "dnscrypt-proxy"
         "seat" "video" "audio" "input" "render" "nobody"
       ];
       reservedWinVmNames = baseReservedNames ++ [ vmWsGroupName ];
@@ -1040,9 +1067,9 @@ let
         "sftpUser" "sftpPasswordHash" "winVmUser" "winVmUid" "vmUserPrefix" "rootPasswordHash" "sshAuthorizedKeys"
         "pam" "serialConsole" "i18n" "gitPager" "timeZone" "locale" "consoleKeyMap"
         "xkbLayout" "xkbVariant" "xkbOptions" "inetInterface"
-        "enableWifi" "airgap" "allowPrebuiltBinaries"
+        "enableWifi" "airgap" "allowPrebuiltBinaries" "allowUnfree"
         "sshPort" "sshAutoStart" "sshPasswordAuth" "useDoas" "enableDoasSudoShim"
-        "disableIpv6" "disableThunderbolt" "disableBluetooth"
+        "disableIpv6" "disableThunderbolt" "disableBluetooth" "randomizeMac"
         "enableClassicIfnames" "enableNftIncludes" "strictOvercommit"
         "fileMax" "sysrqMask" "swappiness" "vmBaseStateDir" "devWorkspacesDir"
         "sftpChrootDir" "vmCgroupCpuWeight" "vmCgroupMemoryHigh" "vmCgroupMemoryMax"
@@ -1198,14 +1225,23 @@ let
       "bootstrap.ignoreUpstreamSubstituters = true requires at least one custom binary cache in bootstrap.extraSubstituters (cannot disable cache.nixos.org with zero replacements)."
     ++ lib.optional (ignoreUpstream && hasHttpSub && !allowUnsigned && builtins.isList extraKeys && extraKeys == [])
       "bootstrap.ignoreUpstreamSubstituters = true with HTTP(S) substituters requires bootstrap.extraTrustedPublicKeys (or set bootstrap.allowUnsignedSubstituters = true explicitly)."
-    ++ lib.optional (!(builtins.isBool (cfg.enableWifi or true)) || !(builtins.isBool (cfg.airgap or false)) || !(builtins.isBool (cfg.allowPrebuiltBinaries or true)))
-      "system.{enableWifi,airgap,allowPrebuiltBinaries} must be booleans."
+    ++ lib.optional (!(builtins.isBool (cfg.enableWifi or true)) || !(builtins.isBool (cfg.airgap or false)) || !(builtins.isBool (cfg.allowPrebuiltBinaries or false)) || !(builtins.isBool (cfg.allowUnfree or false)))
+      "system.{enableWifi,airgap,allowPrebuiltBinaries,allowUnfree} must be booleans."
+    ++ lib.optional (
+      let es = (cfg.host or {}).extraShells or []; in
+      !(builtins.isList es) || !(lib.all (s: builtins.elem s [ "nushell" "elvish" ]) es)
+    )
+      "host.extraShells must be a list containing only \"nushell\" and/or \"elvish\"."
     ++ lib.optional (!(builtins.elem cpuVendorVal [ "intel" "amd" "auto" ]))
       "system.cpuVendor ('${toString cpuVendorVal}') must be \"intel\", \"amd\", or \"auto\"."
     ++ lib.optional (!validMachineId)
       "system.machineId ('${toString machineIdVal}') must be null, \"whonix\", or a non-zero 32-character lowercase hexadecimal string."
-    ++ lib.optional (!(builtins.isBool hostDisableSmt) || !(builtins.isBool hostMinimal) || !(builtins.isBool hostEnableXway))
-      "host.{disableSmt,minimal,enableXwayland} must be booleans."
+    ++ lib.optional (!(builtins.isBool hostDisableSmt) || !(builtins.isBool hostMinimal) || !(builtins.isBool hostEnableXway) || !(builtins.isBool (hostCfg.enableWebcam or false)) || !(builtins.isBool (hostCfg.dnscryptCache or false)) || !(builtins.isBool (hostCfg.dnscryptForceTcp or true)))
+      "host.{disableSmt,minimal,enableXwayland,enableWebcam,dnscryptCache,dnscryptForceTcp} must be booleans."
+    ++ lib.optional (!(builtins.elem (hostCfg.kernelToolchain or "gcc") [ "gcc" "clang-cfi" ]))
+      "host.kernelToolchain ('${toString (hostCfg.kernelToolchain or "")}') must be \"gcc\" or \"clang-cfi\"."
+    ++ lib.optional (!(builtins.elem (hostCfg.memoryAllocator or "graphene-hardened-light") [ "graphene-hardened-light" "graphene-hardened" "scudo" "libc" ]))
+      "host.memoryAllocator ('${toString (hostCfg.memoryAllocator or "")}') must be \"graphene-hardened-light\", \"graphene-hardened\", \"scudo\", or \"libc\"."
     ++ lib.optional (badGpuKeys != [])
       "host.gpu contains unknown option(s): ${lib.concatStringsSep ", " badGpuKeys}."
     ++ lib.optional (badPrimeKeys != [])
@@ -1246,8 +1282,10 @@ let
       "serialConsole.hostBaud (${toString (scCfg.hostBaud or "")}) must be one of 9600, 19200, 38400, 57600, or 115200."
     ++ lib.optional (!(builtins.isInt (scCfg.hostUnit or null)) || scCfg.hostUnit < 0 || scCfg.hostUnit > 3)
       "serialConsole.hostUnit (${toString (scCfg.hostUnit or "")}) must be an integer COM port index between 0 and 3."
-    ++ lib.optional (!(builtins.isBool (cfg.isolateVmUids or false)))
+    ++ lib.optional (!(builtins.isBool (cfg.isolateVmUids or true)))
       "system.isolateVmUids must be a boolean."
+    ++ lib.optional (!(builtins.isBool (cfg.randomizeMac or true)))
+      "system.randomizeMac must be a boolean."
     ++ lib.optional (!(builtins.isString gitPagerVal) || !(builtins.elem gitPagerVal allGitPagers))
       "system.gitPager ('${toString gitPagerVal}') must be one of: ${lib.concatStringsSep ", " allGitPagers}."
     ++ lib.optional (!(builtins.isBool rawI18n || builtins.isAttrs rawI18n))
@@ -2331,6 +2369,22 @@ let
       mergedForwardPorts      =
         (toListOrSingle ((cleanBase.network or {}).forwardPorts or []))
         ++ (toListOrSingle ((cleanOver.network or {}).forwardPorts or []));
+      mergedDevPreviewPorts   = lib.unique (
+        (toListOrSingle ((cleanBase.network or {}).devPreviewPorts or []))
+        ++ (toListOrSingle ((cleanOver.network or {}).devPreviewPorts or []))
+      );
+      mergedHwUsb = lib.unique (
+        (toListOrSingle ((cleanBase.hardware or {}).usb or []))
+        ++ (toListOrSingle ((cleanOver.hardware or {}).usb or []))
+      );
+      mergedHwSerial = lib.unique (
+        (toListOrSingle ((cleanBase.hardware or {}).serial or []))
+        ++ (toListOrSingle ((cleanOver.hardware or {}).serial or []))
+      );
+      mergedHwVfioPci = lib.unique (
+        (toListOrSingle ((cleanBase.hardware or {}).vfioPci or []))
+        ++ (toListOrSingle ((cleanOver.hardware or {}).vfioPci or []))
+      );
       mergedBootScript =
         lib.concatStringsSep "\n" (builtins.filter (s: s != "") [ (cleanBase.bootScript or "") (cleanOver.bootScript or "") ]);
       mergedUserInitScript =
@@ -2362,7 +2416,21 @@ let
     // (lib.optionalAttrs (mergedKernelPatches != [])     { kernelPatches     = mergedKernelPatches; })
     // (lib.optionalAttrs (mergedExtraKernelParams != []) { extraKernelParams = lib.unique mergedExtraKernelParams; })
     // (lib.optionalAttrs (mergedExtraShares != [])       { extraShares       = mergedExtraShares; })
-    // (lib.optionalAttrs (mergedForwardPorts != [])      { network           = (baseMerged.network or {}) // { forwardPorts = mergedForwardPorts; }; })
+    // (lib.optionalAttrs (mergedForwardPorts != [] || mergedDevPreviewPorts != []) {
+      network =
+        (baseMerged.network or {})
+        // lib.optionalAttrs (mergedForwardPorts != []) { forwardPorts = mergedForwardPorts; }
+        // lib.optionalAttrs (mergedDevPreviewPorts != []) { devPreviewPorts = mergedDevPreviewPorts; };
+    })
+    // (lib.optionalAttrs (mergedHwUsb != [] || mergedHwSerial != [] || mergedHwVfioPci != []) {
+      hardware =
+        (baseMerged.hardware or {})
+        // {
+          usb     = mergedHwUsb;
+          serial  = mergedHwSerial;
+          vfioPci = mergedHwVfioPci;
+        };
+    })
     // (lib.optionalAttrs (mergedBootScript != "")        { bootScript        = mergedBootScript; })
     // (lib.optionalAttrs (mergedUserInitScript != "")    { userInitScript    = mergedUserInitScript; });
 
@@ -2953,8 +3021,6 @@ let
               };
               languages = (rawMerged.languages or defaultVmDict.languages) // {
                 carp = false;
-                jank = false;
-                jolt = false;
               };
               packagePatches = {};
             };
@@ -3153,18 +3219,55 @@ let
             );
 
           netMode = merged.network.mode or "slirp";
+          rawTapIface  = (merged.network or {}).tapIface or "";
+          rawTapBridge = (merged.network or {}).tapBridge or "";
+          resolvedTapIface =
+            if netMode != "tap" then ""
+            else if rawTapIface != "" then rawTapIface
+            else "ktap${builtins.substring 0 8 (builtins.hashString "sha256" id)}";
           _checkNetMode =
-            if builtins.elem netMode [ "slirp" "passt" "offline" "airgap" "none" ] then
-              null
+            if !(builtins.elem netMode [ "slirp" "passt" "tap" "offline" "airgap" "none" ]) then
+              throw "kikkoVars.${if allowAppVmBackends then "appVms" else "vms"}.${id}: Unsupported network.mode '${toString netMode}' (expected 'slirp', 'passt', 'tap', 'offline', 'airgap', or 'none')."
+            else if netMode == "tap" && hypervisorId != "qemu-kvm" then
+              throw "kikkoVars.${if allowAppVmBackends then "appVms" else "vms"}.${id}: network.mode = 'tap' requires hypervisor = 'qemu-kvm' (got '${toString hypervisorId}')."
+            else if rawTapIface != "" && (!(builtins.isString rawTapIface) || builtins.match "^[a-zA-Z0-9_-]{1,15}$" rawTapIface == null) then
+              throw "kikkoVars.${if allowAppVmBackends then "appVms" else "vms"}.${id}: network.tapIface '${toString rawTapIface}' must match ^[a-zA-Z0-9_-]{1,15}$."
+            else if rawTapBridge != "" && (!(builtins.isString rawTapBridge) || builtins.match "^[a-zA-Z0-9_-]{1,15}$" rawTapBridge == null) then
+              throw "kikkoVars.${if allowAppVmBackends then "appVms" else "vms"}.${id}: network.tapBridge '${toString rawTapBridge}' must match ^[a-zA-Z0-9_-]{1,15}$."
             else
-              throw "kikkoVars.${if allowAppVmBackends then "appVms" else "vms"}.${id}: Unsupported network.mode '${toString netMode}' (expected 'slirp', 'passt', 'offline', 'airgap', or 'none').";
+              null;
+
+          rawHw        = merged.hardware or defaultVmDict.hardware;
+          hwUsb        = lib.unique (rawHw.usb or []);
+          hwSerial     = lib.unique (rawHw.serial or []);
+          hwVfioPci    = lib.unique (rawHw.vfioPci or []);
+          hasAnyHw     = hwUsb != [] || hwSerial != [] || hwVfioPci != [];
+          _checkHardware =
+            if !(builtins.isAttrs rawHw) then
+              throw "kikkoVars.${if allowAppVmBackends then "appVms" else "vms"}.${id}: hardware must be an attribute set ({ usb, serial, vfioPci })."
+            else if hasAnyHw && hypervisorId != "qemu-kvm" then
+              throw "kikkoVars.${if allowAppVmBackends then "appVms" else "vms"}.${id}: hardware.{usb,serial,vfioPci} passthrough requires hypervisor = 'qemu-kvm' (got '${toString hypervisorId}')."
+            else if !(builtins.isList hwUsb) || !(lib.all (u: builtins.isString u && builtins.match "^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$" u != null) hwUsb) then
+              throw "kikkoVars.${if allowAppVmBackends then "appVms" else "vms"}.${id}: every entry in hardware.usb must match VVVV:PPPP hex (e.g. '1d50:6089')."
+            else if !(builtins.isList hwSerial) || !(lib.all (s: builtins.isString s && builtins.match "^/dev/(ttyUSB|ttyACM)[0-9]+$" s != null) hwSerial) then
+              throw "kikkoVars.${if allowAppVmBackends then "appVms" else "vms"}.${id}: every entry in hardware.serial must match ^/dev/(ttyUSB|ttyACM)[0-9]+$."
+            else if !(builtins.isList hwVfioPci) || !(lib.all (p: builtins.isString p && builtins.match "^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\\.[0-7]$" p != null) hwVfioPci) then
+              throw "kikkoVars.${if allowAppVmBackends then "appVms" else "vms"}.${id}: every entry in hardware.vfioPci must match PCI BDF DDDD:BB:DD.F (e.g. '0000:03:00.0')."
+            else
+              null;
+
+          isEphemeral = merged.ephemeral or false;
+          _checkEphemeral =
+            if builtins.isBool isEphemeral then null
+            else throw "kikkoVars.${if allowAppVmBackends then "appVms" else "vms"}.${id}: ephemeral must be a boolean.";
+          effectiveSwapFileGiB = if isEphemeral then 0 else merged.swapFileGiB;
 
           _checkSwapVsDisk =
-            if builtins.isInt merged.swapFileGiB && builtins.isInt merged.diskSizeGiB
-               && merged.swapFileGiB >= 0 && merged.swapFileGiB < merged.diskSizeGiB then
+            if builtins.isInt effectiveSwapFileGiB && builtins.isInt merged.diskSizeGiB
+               && effectiveSwapFileGiB >= 0 && effectiveSwapFileGiB < merged.diskSizeGiB then
               null
             else
-              throw "kikkoVars.${if allowAppVmBackends then "appVms" else "vms"}.${id}: swapFileGiB (${toString merged.swapFileGiB}) must be >= 0 and strictly less than diskSizeGiB (${toString merged.diskSizeGiB}).";
+              throw "kikkoVars.${if allowAppVmBackends then "appVms" else "vms"}.${id}: swapFileGiB (${toString effectiveSwapFileGiB}) must be >= 0 and strictly less than diskSizeGiB (${toString merged.diskSizeGiB}).";
 
           resolvedSerialConsole =
             if (merged.serialConsole or null) == null then defaultSerialConsole else merged.serialConsole;
@@ -3187,9 +3290,19 @@ let
             lsp      = merged.lsp or defaultVmDict.lsp;
           };
 
-          audioVsockPort     = 110000 + slotOffset;
-          fido2VsockPort     = 210000 + slotOffset;
-          clipboardVsockPort = 310000 + slotOffset;
+          audioVsockPort      = 110000 + slotOffset;
+          fido2VsockPort      = 210000 + slotOffset;
+          clipboardVsockPort  = 310000 + slotOffset;
+          devPreviewVsockPort = 410000 + slotOffset;
+
+          rawDevPreviewPorts  = lib.unique ((merged.network or {}).devPreviewPorts or []);
+          _checkDevPreviewPorts =
+            if !(builtins.isList rawDevPreviewPorts) || builtins.length rawDevPreviewPorts > 16 then
+              throw "kikkoVars.${if allowAppVmBackends then "appVms" else "vms"}.${id}: network.devPreviewPorts must be a list of at most 16 unprivileged TCP port integers (1024..65535)."
+            else if !(lib.all (p: builtins.isInt p && p >= 1024 && p <= 65535) rawDevPreviewPorts) then
+              throw "kikkoVars.${if allowAppVmBackends then "appVms" else "vms"}.${id}: every entry in network.devPreviewPorts must be an integer port in 1024..65535."
+            else
+              true;
 
           isAppVm            = allowAppVmBackends || ((merged.appCommand or "") != "");
 
@@ -3200,6 +3313,10 @@ let
             gitPager      = builtins.seq _checkGitPager resolvedGitPager;
             lsp           = normalizedLsp;
             inherit isAppVm;
+            devPreviewPorts = builtins.seq _checkDevPreviewPorts rawDevPreviewPorts;
+            strictGuestKernel = (merged.strictGuestKernel or false) || isAppVm;
+            ephemeral     = builtins.seq _checkEphemeral isEphemeral;
+            swapFileGiB   = effectiveSwapFileGiB;
             appCommand    = merged.appCommand or "";
             inherit (merged)
               languages
@@ -3209,8 +3326,8 @@ let
               audio
               fido2
               broker
+              ai
               cross
-              swapFileGiB
               extraKernelParams
               extraSysctl
               env
@@ -3239,6 +3356,7 @@ let
             audioVsockPort
             fido2VsockPort
             clipboardVsockPort
+            devPreviewVsockPort
             brokerVsockPort
             projId
             vmUid
@@ -3249,7 +3367,19 @@ let
           serialConsole = builtins.seq _checkSerialConsole resolvedSerialConsole;
           gitPager      = builtins.seq _checkGitPager resolvedGitPager;
           lsp           = normalizedLsp;
-          network       = builtins.seq _checkNetMode (merged.network // { mode = netMode; });
+          ephemeral     = builtins.seq _checkEphemeral isEphemeral;
+          swapFileGiB   = effectiveSwapFileGiB;
+          hardware      = builtins.seq _checkHardware {
+            usb     = hwUsb;
+            serial  = hwSerial;
+            vfioPci = hwVfioPci;
+          };
+          network       = builtins.seq _checkNetMode (builtins.seq _checkDevPreviewPorts (merged.network // {
+            mode            = netMode;
+            devPreviewPorts = rawDevPreviewPorts;
+            tapIface        = resolvedTapIface;
+            tapBridge       = rawTapBridge;
+          }));
           provision     = parsedProvision;
           kernelPatches = normalizedKernelPatches;
           description   = spec.description or "Kikko Sandbox VM '${id}' (${merged.name})";
@@ -3329,12 +3459,13 @@ let
         offset             = appHashOffsets.${appKey};
         appCid             = 200   + offset;
         appVsockPort       = 5200  + offset;
-        audioVsockPort     = 6200  + offset;
-        fido2VsockPort     = 7200  + offset;
-        clipboardVsockPort = 8200  + offset;
-        appProjId          = 60000 + offset;
-        vmUid              = 20000 + offset;
-        vmUser             = "${vmUserPrefix}${toString vmUid}";
+        audioVsockPort      = 6200  + offset;
+        fido2VsockPort      = 7200  + offset;
+        clipboardVsockPort  = 8200  + offset;
+        devPreviewVsockPort = 9200  + offset;
+        appProjId           = 60000 + offset;
+        vmUid               = 20000 + offset;
+        vmUser              = "${vmUserPrefix}${toString vmUid}";
       in
       vm // {
         inherit
@@ -3346,6 +3477,7 @@ let
           audioVsockPort
           fido2VsockPort
           clipboardVsockPort
+          devPreviewVsockPort
           appProjId
           vmUid
           vmUser;

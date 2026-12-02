@@ -10,8 +10,9 @@
 # =============================================================================
 /**
   Baseline daily-driver Kikko Sandbox Guest VM definition (`guests.sandbox` / `guests.default`),
-  combining Linux Wayland/X11 GUI forwarding and headless visual capture with
-  pragmatic systems, web, and scripting language toolchains.
+  combining Linux Wayland/X11 GUI forwarding, Neovim (`fzf-lua` + `oil.nvim`),
+  `tmux`, `gemini-cli`, and the lean Host-aligned `lua`/`fennel` scripting core
+  (opt into heavy language toolchains or domains cleanly via `vmLib.mixins.*`).
 
   # Type
 
@@ -25,7 +26,7 @@ vmLib.mkVm {
   base  = vmLib.defaultVmDict;
   delta = {
     name              = "sandbox";
-    description       = "Kikko Sandbox Guest VM (Linux Wayland GUI + Pragmatic Languages)";
+    description       = "Lean Kikko Sandbox Guest VM (Wayland GUI + Lua/Fennel + Neovim + Gemini CLI)";
     storeBackend      = "squashfs"; # Isolated `/nix/.ro-store`: "squashfs" (default virtio-blk), "erofs" (fast LZ4HC virtio-blk), or "hardlink-virtiofs" (closure-scoped dir via virtiofsd; never Host `/nix/store`)
     diskSizeGiB       = 64; # Per-VM sparse ext4 disk image size (/var/lib/ai-vms/<name>/root.ext4.img)
     swapFileGiB       = 16; # In-guest NVMe overflow swapfile (/var/swapfile, priority 10, discard=both)
@@ -62,57 +63,57 @@ vmLib.mkVm {
     };
 
     # Per-Language Toolchain Gating inside this Sandbox Guest VM
+    # Default lean workbench ships only Lua + Fennel (matching the lean Host core);
+    # opt into compiled/runtime stacks via `vmLib.mixins.{rust,web,cpp,systems,...}` or `languages.<lang> = true`.
     languages = {
       ada           = false; # Ada / SPARK (gnat, gprbuild, alire)
-      asm           = true;  # Assembly (nasm, yasm, fasm + gas/llvm-mc)
-      c             = true;  # C (GCC, Clang, LLVM, LLD, Mold, CMake, Meson, Ninja, Autotools, GDB, LLDB)
+      asm           = false; # Assembly (nasm, yasm, fasm + gas/llvm-mc)
+      c             = false; # C (GCC, Clang, LLVM, LLD, Mold, CMake, Meson, Ninja, Autotools, GDB, LLDB)
       carp          = false; # Carp (statically typed Clojure-inspired Lisp compiling to C: carp, carp-header-parse, clang)
       chicken       = false; # Chicken Scheme (chicken, csc, csi, chicken-install)
       clojure       = false; # Clojure (clojure, babashka, leiningen, clj-kondo, neil; LSP: clj-pulse | clojure-lsp)
       clojuredart   = false; # ClojureDart (Tensegritics ClojureDart cljd CLI + clojure + dart + flutter)
       clojurescript = false; # ClojureScript (shadow-cljs, nbb, clojure, nodejs_22; LSP: clj-pulse | clojure-lsp)
-      cpp           = true;  # C++23/26 (Clang++, G++, Boost, Catch2, fmt, GTest, spdlog, nlohmann_json, iwyu, cppcheck, valgrind)
+      cpp           = false; # C++23/26 (Clang++, G++, Boost, Catch2, fmt, GTest, spdlog, nlohmann_json, iwyu, cppcheck, valgrind)
       csharp        = false; # C# (.NET SDK 8/9, dotnet, nuget; LSP: csharp-ls | omnisharp | roslyn)
       d             = false; # D (ldc, dmd, dub, dfmt, dtools)
       dart          = false; # Dart + Flutter (dart, flutter)
       elixir        = false; # Elixir (elixir, mix, iex; automatically pulls in Erlang/OTP; LSP: elixir-ls | expert)
       elm           = false; # Elm (elm, elm-format, elm-json, elm-review, elm-test)
       erlang        = false; # Erlang/OTP (erl, erlc, rebar3, dialyzer)
-      fennel        = true;  # Fennel (installed on both Host & Guest VMs)
+      fennel        = true;  # Fennel (shared core on both Host & default Sandbox Guest VM)
       fsharp        = false; # F# + Fable (.NET SDK fsi/fsc, fable, fantomas, fsautocomplete, nodejs_22)
       gambit        = false; # Gambit Scheme (gsi, gsc, gambit-C compiler)
       gleam         = false; # Gleam (gleam; automatically pulls in Erlang/OTP)
-      go            = true;  # Go (go, gofmt)
+      go            = false; # Go (go, gofmt)
       guile         = false; # GNU Guile Scheme (guile 3.0, guild, guile-hall)
       hare          = false; # Hare (hare, harec, haredoc, qbe)
       haskell       = false; # Haskell (ghc, cabal-install, stack)
       haxe          = false; # Haxe (haxe, haxelib, neko, hashlink)
       html          = false; # HTML5 / CSS3 / Tailwind / Emmet (superhtml, vscode-langservers-extracted, tailwindcss-language-server, emmet-language-server, prettier)
-      hyprland      = true;  # Hyprland Core C++ SDK (aquamarine, hypr*, wayland-protocols, libdrm) + QuickShell & Qt6/QML
-      janet         = true;  # Janet (janet; installed on both Host & Guest VMs)
-      jank          = false; # Jank (native C++/LLVM JIT & AOT Clojure dialect: jank + clang/llvm; LSP: clj-pulse | clojure-lsp)
+      hyprland      = false; # Hyprland Core C++ SDK (aquamarine, hypr*, wayland-protocols, libdrm) + QuickShell & Qt6/QML
+      janet         = false; # Janet (janet, spork, nrepl-janet, janet-lsp)
       java          = false; # Java (JDK 25)
-      javascript    = true;  # Node.js 22, TypeScript, Corepack, pnpm, yarn, Biome & CSS/HTML/JSON (LSP: tsserver | vtsls | tsgo)
-      jolt          = false; # Jolt (self-hosted Clojure dialect compiling to Chez & Gambit Scheme with C FFI: jolt + chez + gambit + clojure)
+      javascript    = false; # Node.js 22, TypeScript, Corepack, pnpm, yarn, Biome & CSS/HTML/JSON (LSP: tsserver | vtsls | tsgo)
       julia         = false; # Julia (julia-bin)
       letgo         = false; # let-go (Go-hosted Clojure dialect & bytecode VM with goroutines/channels & nREPL: lg + go; native clj-pulse LSP)
-      lua           = true;  # Lua 5.x, Lua 5.5 & LuaJIT (installed on both Host & Guest VMs; LSP: lua-ls | emmylua-ls)
+      lua           = true;  # Lua 5.x, Lua 5.5 & LuaJIT (shared core on both Host & default Sandbox Guest VM; LSP: lua-ls | emmylua-ls)
       mandrel       = false; # Mandrel / GraalVM CE (native-image, graalvm-ce, static zlib/glibc AOT linking)
       nim           = false; # Nim (nim, nimble, nimsuggest, nimpretty, nimgrep; LSP: nimlangserver | nimlsp)
       objc          = false; # Objective-C / Objective-C++ (clang, gnustep-base, gnustep-make, libobjc, cctools, rcodesign, libimobiledevice)
       ocaml         = false; # OCaml (ocaml, opam, dune_3, findlib, utop)
-      perl          = true;  # Perl 5 & Raku (perl, cpanm, PerlCritic, PerlTidy, rakudo, zef; installed on both Host & Guest VMs; LSP: pls | perlnavigator | perl-languageserver)
+      perl          = false; # Perl 5 & Raku (perl, cpanm, PerlCritic, PerlTidy, rakudo, zef; LSP: pls | perlnavigator | perl-languageserver)
       php           = false; # PHP 8.4 (php84, composer, phpstan, psalm, php-cs-fixer; LSP: phpactor | intelephense)
-      python        = true;  # Python 3 (python3, pip, virtualenv, uv; LSP: pyright | basedpyright | ty | pyrefly | zuban | pylsp | jedi + ruff)
+      python        = false; # Python 3 (python3, pip, virtualenv, uv; LSP: pyright | basedpyright | ty | pyrefly | zuban | pylsp | jedi + ruff)
       reason        = false; # ReasonML (reason, refmt, rtop; automatically pulls in OCaml/Dune)
       ruby          = false; # Ruby (ruby, bundler, rubocop, rake, gem; LSP: ruby-lsp | solargraph)
-      rust          = true;  # Rust (rustc, cargo, rustfmt, clippy)
+      rust          = false; # Rust (rustc, cargo, rustfmt, clippy)
       sbcl          = false; # Common Lisp (sbcl, roswell)
       scala         = false; # Scala 3 (scala, sbt, mill, scala-cli, coursier, scalafmt, metals)
       sml           = false; # Standard ML (smlnj, polyml, lunarml, mlton)
       swift         = false; # Swift + Apple/iOS Tooling (swift, swiftpm, sourcekit-lsp, cctools, rcodesign, libimobiledevice, ideviceinstaller)
-      v             = false; # V (vlang, v-analyzer)
-      zig           = true;  # Zig (zig, zigdoc, ziglint)
+      v             = false; # V (vlang)
+      zig           = false; # Zig (zig, zigdoc, ziglint)
     };
 
     # Per-Domain Toolchain, Lab & Service Gating inside this Sandbox Guest VM (all off by default; never on Host)
@@ -144,11 +145,9 @@ vmLib.mkVm {
       enable     = true;
       treesitter = true;
       servers = {
-        ada           = true;
         asm           = true;
         c             = true;
         carp          = true;
-        chicken       = true;
         clojure       = true;
         clojuredart   = true;
         clojurescript = true;
@@ -166,15 +165,11 @@ vmLib.mkVm {
         go            = true;
         guile         = true;
         haskell       = true;
-        haxe          = true;
         html          = true;
         hyprland      = true;
         janet         = true;
-        jank          = true;
         java          = true;
         javascript    = true;
-        jolt          = true;
-        julia         = true;
         letgo         = true;
         lua           = true;
         mandrel       = true;
@@ -187,11 +182,9 @@ vmLib.mkVm {
         reason        = true;
         ruby          = true;
         rust          = true;
-        sbcl          = true;
         scala         = true;
         sml           = true;
         swift         = true;
-        v             = true;
         zig           = true;
       };
       # Configurable competing LSP providers (can also pass a provider string directly in `lsp.servers.<lang>`):
@@ -214,10 +207,16 @@ vmLib.mkVm {
 
     gitPager = null; # `null` inherits `system.gitPager` ("delta" | "comview" | "difftastic" | "diffr" | "diff-so-fancy" | "less")
 
-    # Steel-Enabled Helix Editor (`hx`) + 15 Steel Scheme Plugins alongside Neovim (never installed on Host)
+    # Opt-In Steel-Enabled Helix Editor (`hx`) + 15 Steel Scheme Plugins alongside Neovim
     helix = {
-      enable  = true;  # Pre-installs `helix-steel`, `steel`, `forge`, `steel-language-server`, and all 15 Steel plugins/dylibs
+      enable  = false; # Opt in via `helix.enable = true;` or `vmLib.mixins.helix` (decoupled from default builds)
       vimMode = false; # Set `true` (or apply `vmLib.mixins.helixVimMode`) to activate `vim.hx` modal keybindings on startup
+    };
+
+    # In-Guest AI Coding Agent Harnesses (`gemini-cli` default Apache-2.0; `ante` strictly opt-in)
+    ai = {
+      gemini = true;  # Open-source Apache-2.0 Google Gemini CLI (`gemini`, `AI_AGENT=gemini`, Neovim `:GeminiToggle`)
+      ante   = false; # Opt-in closed-source Ante terminal harness (requires `system.allowPrebuiltBinaries = true;`)
     };
 
     # Gated Cross-Compilation Toolchains, `qemu-user-static` Emulation & Windows Cross-SDK inside this VM
@@ -245,7 +244,7 @@ vmLib.mkVm {
       };
     };
 
-    kernel            = "hardened-lts";
+    kernel            = "hardened-lts"; # Sandboxes use lean `dev-fast` VirtIO kernel by default (`strictGuestKernel = false`; apply `vmLib.mixins.strictGuestKernel` for strict)
     kernelPatches     = [];
     extraKernelParams = [];
     extraSysctl       = {};

@@ -386,14 +386,19 @@ pub fn handle_ai_vm_ctl(cfg: &CtlConfig, args: &[String]) -> i32 {
         "start" | "stop" | "restart" => {
             let raw = args.get(1).map(String::as_str).unwrap_or("");
             if raw == "all" {
-                if sys::current_euid() != 0 {
-                    return reexec_as_root(cfg, "ai-vm-ctl", &[sub.into(), "all".into()]);
-                }
-                let mut argv = vec![sc, sub.into()];
+                let mut rc = 0;
                 for v in &cfg.vms {
-                    argv.push(format!("ai-vm@{}.service", v.id));
+                    let unit = format!("ai-vm@{}.service", v.id);
+                    let r = if sys::current_euid() == 0 {
+                        run_interactive(&[sc.clone(), sub.into(), unit])
+                    } else {
+                        run_interactive(&[priv_bin_of(cfg), sc.clone(), sub.into(), unit])
+                    };
+                    if r != 0 {
+                        rc = r;
+                    }
                 }
-                return run_interactive(&argv);
+                return rc;
             }
             if raw.is_empty() && cfg.vms.len() > 1 && !sys::is_tty(STDIN_FILENO) {
                 eprintln!("ai-vm-ctl {}: specify a VM ID or 'all'.", sub);
@@ -404,10 +409,11 @@ pub fn handle_ai_vm_ctl(cfg: &CtlConfig, args: &[String]) -> i32 {
                 Err(Some(m)) => { eprintln!("{}", m); return 1; }
                 Err(None) => return 1,
             };
+            let unit = format!("ai-vm@{}.service", id);
             if sys::current_euid() != 0 {
-                return reexec_as_root(cfg, "ai-vm-ctl", &[sub.into(), id]);
+                return run_interactive(&[priv_bin_of(cfg), sc, sub.into(), unit]);
             }
-            run_interactive(&[sc, sub.into(), format!("ai-vm@{}.service", id)])
+            run_interactive(&[sc, sub.into(), unit])
         }
         "checkpoint" => {
             let raw = args.get(1).map(String::as_str).unwrap_or("");

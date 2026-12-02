@@ -84,6 +84,11 @@ let
     RANDOMIZE_MEMORY                = "Randomizes kernel direct-map, vmalloc, and vmemmap virtual base addresses.";
     LIST_HARDENED                   = "Validates linked-list prev/next pointers during insertion/deletion to catch heap corruption.";
     BUG_ON_DATA_CORRUPTION          = "Immediately traps corrupted kernel data structures rather than continuing in an exploited state.";
+    X86_USER_SHADOW_STACK           = "Enables Intel CET / AMD hardware Shadow Stack ROP protection for userspace processes.";
+    LTO_CLANG_THIN                  = "Compiles custom kernels with Clang ThinLTO (enabled via host.kernelToolchain = \"clang-cfi\").";
+    CFI_CLANG                       = "Enables Clang Kernel Control-Flow Integrity (KCFI) indirect-call signature validation (host.kernelToolchain = \"clang-cfi\").";
+    EDAC                            = "Retains ECC RAM Error Detection and Correction reporting and CECC page offlining.";
+    NET_SCH_FQ                      = "Fair Queue packet scheduler paired with TCP BBR pacing.";
 
     # Confidentiality Lockdown & Syscall Surface
     MODULE_SIG                      = "Selected unconditionally by SECURITY_LOCKDOWN_LSM in Linux 6.18+; in-tree .ko modules are auto-signed (MODULE_SIG_ALL=y), while MODULE_SIG_FORCE=n allows out-of-tree Host modules before kikko-kernel-lockdown.service latches lockdown.";
@@ -275,10 +280,10 @@ let
     };
 
   /**
-    Resolve the base Linux LTS (`linux-hardened` / `6.18` LTS) kernel package set
-    from `pkgs`, falling back cleanly across `linux_6_18_hardened`,
-    `linux_6_12_hardened`, `linuxPackages_hardened`, `linuxPackages_6_18`, and
-    `linuxPackages_6_12`.
+    Resolve the base Linux 6.18 LTS (`linux_6_18_hardened` -> `linuxPackages_6_18`)
+    kernel package set from `pkgs`, ensuring custom `"hardened-lts"` builds stay on
+    the exact same 6.18 LTS series as stock `"6.18"` rather than silently downgrading
+    to 6.12 when `linux_6_18_hardened` is absent from `nixpkgs`.
 
     Shared between `modules/kernel/default.nix` and `flake.nix` so published
     `packages.x86_64-linux.kernel-*` derivations match workstation builds 1:1.
@@ -293,21 +298,60 @@ let
     let
       kPkgs = if pkgs ? linuxKernel then tryAttr pkgs.linuxKernel "packages" else null;
       c0    = if kPkgs != null then tryAttr kPkgs "linux_6_18_hardened" else null;
+      c618  = tryAttr pkgs "linuxPackages_6_18";
       c1    = if kPkgs != null then tryAttr kPkgs "linux_6_12_hardened" else null;
       c2    = tryAttr pkgs "linuxPackages_6_12_hardened";
       c3    = tryAttr pkgs "linuxPackages_hardened";
-      c618  = tryAttr pkgs "linuxPackages_6_18";
     in
     if c0 != null then c0
+    else if c618 != null then c618
     else if c1 != null then c1
     else if c2 != null then c2
     else if c3 != null then c3
-    else if c618 != null then c618
     else pkgs.linuxPackages_6_12;
 
   /**
     Construct a `linuxPackagesFor` set atop `resolveBaseHardenedLtsPackages pkgs`
-    overridden with the given `structuredExtraConfig` Kconfig attribute set.
+    overridden with the given `structuredExtraConfig` Kconfig attribute set and
+    compiler toolchain (`"gcc"` default, or `"clang-cfi"` for LLVM Clang + LLD +
+    ThinLTO + `CONFIG_CFI_CLANG` KCFI).
+
+    # Type
+
+    ```nix
+    mkWhittledHardenedLtsPackagesWithToolchain :: AttrSet -> String -> AttrSet -> AttrSet
+    ```
+  */
+  mkWhittledHardenedLtsPackagesWithToolchain = pkgs: toolchain: structuredExtraConfig:
+    let
+      basePkgs    = resolveBaseHardenedLtsPackages pkgs;
+      useClangCfi = toolchain == "clang-cfi";
+      mergedCfg   = structuredExtraConfig // lib.optionalAttrs useClangCfi kconfig.clangCfiKconfig;
+      llvmStdenv  =
+        let
+          llvmCc = pkgs.llvmPackages.clang.override { bintools = pkgs.llvmPackages.bintools; };
+        in
+        pkgs.stdenvAdapters.overrideCC pkgs.llvmPackages.stdenv llvmCc;
+      whittledKernel = basePkgs.kernel.override (
+        {
+          structuredExtraConfig = lib.mapAttrs (
+            _: v:
+              if builtins.isAttrs v && (v._type or null) == "override" then v else lib.mkForce v
+          ) mergedCfg;
+          ignoreConfigErrors = false;
+        }
+        // lib.optionalAttrs useClangCfi {
+          stdenv         = llvmStdenv;
+          extraMakeFlags = [ "LLVM=1" "LLVM_IAS=1" ];
+        }
+      );
+    in
+    pkgs.linuxPackagesFor whittledKernel;
+
+  /**
+    Construct a `linuxPackagesFor` set atop `resolveBaseHardenedLtsPackages pkgs`
+    overridden with the given `structuredExtraConfig` Kconfig attribute set
+    using the default GCC kernel toolchain (`mkWhittledHardenedLtsPackagesWithToolchain pkgs "gcc"`).
 
     # Type
 
@@ -315,18 +359,8 @@ let
     mkWhittledHardenedLtsPackages :: AttrSet -> AttrSet -> AttrSet
     ```
   */
-  mkWhittledHardenedLtsPackages = pkgs: structuredExtraConfig:
-    let
-      basePkgs = resolveBaseHardenedLtsPackages pkgs;
-      whittledKernel = basePkgs.kernel.override {
-        structuredExtraConfig = lib.mapAttrs (
-          _: v:
-            if builtins.isAttrs v && (v._type or null) == "override" then v else lib.mkForce v
-        ) structuredExtraConfig;
-        ignoreConfigErrors = false;
-      };
-    in
-    pkgs.linuxPackagesFor whittledKernel;
+  mkWhittledHardenedLtsPackages = pkgs:
+    mkWhittledHardenedLtsPackagesWithToolchain pkgs "gcc";
 
   /**
     Kikko Host Kconfig tier catalog (`strict-hardened`, `balanced`, `stock-6.18`)
@@ -350,8 +384,8 @@ let
     balanced = {
       id             = "balanced";
       hostKernelValue = "balanced";
-      title          = "Balanced Hardened (KSPP + Lockdown + Tracing/Profiling & USB Webcams)";
-      summary        = "Keeps all KSPP memory/stack/KASLR protections, confidentiality lockdown, and legacy protocol/FS/DMA stripping while retaining debugfs, ftrace, kprobes, perf profiling, Magic SysRq, and UVC webcams.";
+      title          = "Balanced Hardened (KSPP + Integrity Lockdown + Tracing/Profiling & USB Webcams)";
+      summary        = "Keeps all KSPP memory/stack/KASLR protections, integrity lockdown, and legacy protocol/FS/DMA stripping while retaining debugfs, ftrace, kprobes, perf profiling, Magic SysRq, and UVC webcams.";
       cacheNote      = "Custom compiled once (select `host.kernel = \"balanced\"` in `kikko.nix` or pre-build `packages.x86_64-linux.kernel-host-balanced-bcachefs`).";
       kconfig        = serializeKconfig kconfig.balancedHostKconfig;
     };
@@ -490,8 +524,18 @@ let
       filesystem  = "ext4";
       lvm         = false;
       enableWifi  = false;
-      description = "Guest VM whittled VirtIO-only strict-hardened LTS kernel (zero physical GPU/USB/radio/NVMe drivers)";
+      description = "Guest App VM whittled VirtIO-only strict-hardened LTS kernel (zero physical GPU/USB/radio/NVMe drivers)";
       kconfigAttr = kconfig.guestVirtioHardenedKconfig;
+      extraKmods  = [];
+    };
+    kernel-guest-dev-fast = {
+      role        = "guest-dev-fast";
+      tier        = "dev-fast";
+      filesystem  = "ext4";
+      lvm         = false;
+      enableWifi  = false;
+      description = "Guest Sandbox VM lean dev-fast VirtIO-only LTS kernel (KVM isolation + VirtIO-only + KASLR/W^X/SLAB_FREELIST_HARDENED without per-alloc/per-call tax)";
+      kconfigAttr = kconfig.guestVirtioDevFastKconfig;
       extraKmods  = [];
     };
     kernel-guest-can = {
@@ -566,6 +610,17 @@ let
       defaultPublish = false;
       description    = "Guest VM whittled VirtIO + SocketCAN + VirtIO-GPU + Wine LDT kernel (all 3 Guest capability bits enabled)";
       kconfigAttr    = kconfig.mkGuestVirtioHardenedKconfig { enableCan = true; enableGpu = true; enableWineLdt = true; };
+      extraKmods     = [];
+    };
+    kernel-guest-re-hardware = {
+      role           = "guest-re-hardware";
+      tier           = "re-hardware";
+      filesystem     = "ext4";
+      lvm            = false;
+      enableWifi     = false;
+      defaultPublish = false;
+      description    = "Opt-in Guest VM hardware hacking & RE kernel (USB xHCI/serial, mac80211, CAN, kprobes, ftrace, debugfs, userfaultfd, integrity lockdown)";
+      kconfigAttr    = kconfig.guestReHardwareKconfig;
       extraKmods     = [];
     };
   };
@@ -719,12 +774,15 @@ let
 
       isBalancedSpec = hostKernelSpec == "balanced" || hostKernelSpec == "hardened-balanced";
       isStrictSpec   = hostKernelSpec == null || hostKernelSpec == "hardened-lts" || hostKernelSpec == "hardened-lts-host" || hostKernelSpec == "default";
-      isStockSpec    = builtins.elem hostKernelSpec [ "6.18" "lts" "6.12" "6.6" "latest" "mainline" "zen" "xanmod" "rt" ];
+      isStockSpec    = builtins.elem hostKernelSpec [ "6.18" "lts" "6.12" "latest" "mainline" "zen" "xanmod" "rt" ];
 
       # Determine whether Host Kconfig matches one of the canonical matrix targets 1:1
       hasCustomHostFlags =
         (!disableBt)
         || (!disableTb)
+        || (hostCfg.enableWebcam or false)
+        || ((kikkoVars.sysrqMask or 0) != 0)
+        || ((hostCfg.kernelToolchain or "gcc") != "gcc")
         || usesCryptenroll
         || (hostPatches != [])
         || (!hasLuks)
@@ -775,12 +833,18 @@ let
           can = (vm.domains or {}).robotics or false;
           gpu = ((vm.gui or {}).accel or "waypipe") == "crosvm-gpu";
           wineLdt = ((vm.gui or {}).windows or {}).enable or false;
+          strictGuest = isApp || (vm.strictGuestKernel or false);
           isFunc = builtins.isFunction ks;
+          isReHardware = !isFunc && (ks == "re-hardware" || ks == "hardened-lts-guest-re-hardware");
           usesWhittled = !isFunc && (ks == null || ks == "hardened-lts" || ks == "default");
-          isStockGuest = !isFunc && builtins.elem ks [ "6.18" "lts" "6.12" "6.6" "latest" "mainline" "zen" "xanmod" "rt" "hardened" "linux-hardened" ];
+          isStockGuest = !isFunc && builtins.elem ks [ "6.18" "lts" "6.12" "latest" "mainline" "zen" "xanmod" "rt" "hardened" "linux-hardened" ];
           hasPatches = vmPatches != [];
           matrixTarget =
-            if !usesWhittled || hasPatches then null
+            if hasPatches then null
+            else if isReHardware then "kernel-guest-re-hardware"
+            else if !usesWhittled then null
+            else if !strictGuest && !can && !gpu && !wineLdt then "kernel-guest-dev-fast"
+            else if !strictGuest then null
             else if !can && !gpu && !wineLdt then "kernel-guest"
             else if can && !gpu && !wineLdt then "kernel-guest-can"
             else if !can && gpu && !wineLdt then "kernel-guest-gpu"
@@ -789,7 +853,7 @@ let
             else if can && gpu && !wineLdt then "kernel-guest-can-gpu"
             else if !can && gpu && wineLdt then "kernel-guest-gpu-wine"
             else "kernel-guest-can-gpu-wine";
-          needsExactBuild = hasPatches || isFunc || (!usesWhittled && !isStockGuest);
+          needsExactBuild = hasPatches || isFunc || (usesWhittled && matrixTarget == null) || (!usesWhittled && !isReHardware && !isStockGuest);
           profileKey = vm.profileKey or "";
           exactFlakeRef =
             if needsExactBuild && profileKey != "" then
@@ -821,15 +885,13 @@ let
         (lib.optional (matchedHostMatrixTarget != null) matchedHostMatrixTarget)
         ++ guestTargets;
 
-      allowPrebuiltBinaries  = kikkoVars.allowPrebuiltBinaries or true;
+      allowPrebuiltBinaries  = kikkoVars.allowPrebuiltBinaries or false;
       fallbackBinaryFriendly = ((kikkoVars.bootstrap or {}).fallbackBinaryFriendly or false) == true;
       hostMinimal            = hostCfg.minimal or false;
       allActiveVms           = sandboxVms ++ appVmsList;
       hasSandboxVms          = sandboxVms != [];
-      anyHelixEnabled        = builtins.any (v: ((v.helix or {}).enable or true)) sandboxVms;
+      anyHelixEnabled        = builtins.any (v: ((v.helix or {}).enable or false)) sandboxVms;
       anyCarpEnabled         = builtins.any (v: ((v.languages or {}).carp or false)) sandboxVms;
-      anyJankEnabled         = builtins.any (v: ((v.languages or {}).jank or false)) sandboxVms;
-      anyJoltEnabled         = builtins.any (v: ((v.languages or {}).jolt or false)) sandboxVms;
       hasPatchedPkgs =
         (!fallbackBinaryFriendly)
         && (
@@ -838,11 +900,9 @@ let
         );
 
       recommendedSourceTargets =
-        lib.optional (!fallbackBinaryFriendly && (hasSandboxVms || anyHelixEnabled)) "guest-source-bundle"
+        lib.optional (!fallbackBinaryFriendly && anyHelixEnabled) "guest-source-bundle"
         ++ lib.optional (!allowPrebuiltBinaries && !fallbackBinaryFriendly && (hasSandboxVms || !hostMinimal)) "source-overlay-bundle"
-        ++ lib.optional (!fallbackBinaryFriendly && anyCarpEnabled) "carp-source"
-        ++ lib.optional (!fallbackBinaryFriendly && anyJankEnabled) "jank-source"
-        ++ lib.optional (!fallbackBinaryFriendly && anyJoltEnabled) "jolt-source";
+        ++ lib.optional (!fallbackBinaryFriendly && anyCarpEnabled) "carp-source";
     in
     {
       schemaVersion = 1;
@@ -894,6 +954,7 @@ in
     serializeKconfig
     diffKconfigs
     resolveBaseHardenedLtsPackages
+    mkWhittledHardenedLtsPackagesWithToolchain
     mkWhittledHardenedLtsPackages
     hostTierCatalog
     kernelMatrixSpecs

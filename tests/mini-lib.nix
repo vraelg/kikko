@@ -21,6 +21,12 @@ let
       value = builtins.substring i 1 asciiLower;
     }) 26
   );
+  upperMap = builtins.listToAttrs (
+    builtins.genList (i: {
+      name  = builtins.substring i 1 asciiLower;
+      value = builtins.substring i 1 asciiUpper;
+    }) 26
+  );
 
   regexSpecials = [ "\\" "[" "{" "(" ")" "^" "$" "?" "*" "+" "|" "." ];
 in
@@ -279,6 +285,11 @@ rec {
   toLower = s:
     builtins.concatStringsSep "" (
       map (c: lowerMap.${c} or c) (stringToCharacters s)
+    );
+
+  toUpper = s:
+    builtins.concatStringsSep "" (
+      map (c: upperMap.${c} or c) (stringToCharacters s)
     );
 
   types = {

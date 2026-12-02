@@ -8,3 +8,14 @@
 (require :core.preto)
 (require :core.keymaps)
 (require :plugins.init)
+
+;; Mutable per-user local escape hatch (`~/.config/nvim-local/init.lua` & `lua/local.lua`)
+;; Allows live Neovim customization without rebuilding the immutable Nix Guest image.
+(let [xdg-cfg (or vim.env.XDG_CONFIG_HOME (.. (or vim.env.HOME "") "/.config"))
+      local-dir (.. xdg-cfg "/nvim-local")
+      local-init (.. local-dir "/init.lua")]
+  (when (= (vim.fn.isdirectory local-dir) 1)
+    (vim.opt.rtp:append local-dir))
+  (when (= (vim.fn.filereadable local-init) 1)
+    (pcall dofile local-init))
+  (pcall require :local))

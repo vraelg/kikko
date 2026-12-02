@@ -54,6 +54,7 @@ pub const SIG_SETMASK: c_int = 2;
 
 pub const _SC_NPROCESSORS_ONLN: c_int = 84;
 pub const CLOCK_MONOTONIC: c_int = 1;
+pub const CLOCK_BOOTTIME: c_int = 7;
 
 pub const AF_NETLINK: c_int = 16;
 pub const SOCK_RAW: c_int = 3;
@@ -91,8 +92,6 @@ pub const BLKPBSZGET: IoctlReq = 0x127b as IoctlReq;
 pub const BLKALIGNOFF: IoctlReq = 0x127a as IoctlReq;
 pub const BLKIOOPT: IoctlReq = 0x1279 as IoctlReq;
 pub const FICLONE: IoctlReq = 0x4004_9409u32 as IoctlReq;
-pub const BCH_IOCTL_SUBVOLUME_CREATE: IoctlReq = 0x4020_bc10u32 as IoctlReq;
-pub const BCH_IOCTL_SUBVOLUME_DESTROY: IoctlReq = 0x4020_bc11u32 as IoctlReq;
 pub const TIOCGWINSZ: IoctlReq = 0x5413 as IoctlReq;
 
 pub const IN_ATTRIB: u32 = 0x0000_0004;
@@ -130,17 +129,6 @@ pub struct SockaddrNl {
     pub nl_pad: u16,
     pub nl_pid: u32,
     pub nl_groups: u32,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct BchIoctlSubvolume {
-    pub flags: u32,
-    pub dirfd: u32,
-    pub mode: u16,
-    pub pad: [u16; 3],
-    pub dst_ptr: u64,
-    pub src_ptr: u64,
 }
 
 #[repr(C)]
@@ -439,6 +427,19 @@ pub fn monotonic_ms() -> u64 {
             .saturating_add((ts.tv_nsec.max(0) as u64) / 1_000_000)
     } else {
         0
+    }
+}
+
+/// Suspend-aware monotonic clock (`CLOCK_BOOTTIME`): keeps advancing across S3/s2idle
+/// sleep so timed security airlocks never remain open after a long laptop suspend.
+pub fn boottime_ms() -> u64 {
+    let mut ts: TimeSpec = unsafe { zeroed() };
+    if unsafe { clock_gettime(CLOCK_BOOTTIME, &mut ts) } == 0 && ts.tv_sec >= 0 {
+        (ts.tv_sec as u64)
+            .saturating_mul(1000)
+            .saturating_add((ts.tv_nsec.max(0) as u64) / 1_000_000)
+    } else {
+        monotonic_ms()
     }
 }
 
@@ -1027,14 +1028,200 @@ pub fn execv_with_env(
     sys::last_errno()
 }
 
+/// Stateful, streaming ANSI OSC 52 (`ESC ] 52 ; ... BEL/ST` and 8-bit C1 `0x9d 52 ; ...`)
+/// stripper for untrusted Guest -> Host terminal/console output streams.
+/// Prevents Guest VMs from silently injecting clipboard payloads into Host terminal emulators
+/// while passing all other CSI/OSC terminal sequences (colors, titles, cursor) intact.
+#[derive(Clone, Debug)]
+pub struct Osc52Filter {
+    state: u8,
+    pending: [u8; 12],
+    pending_len: usize,
+    dropped_len: usize,
+}
+
+impl Default for Osc52Filter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Osc52Filter {
+    const ST_NORMAL: u8 = 0;
+    const ST_ESC: u8 = 1;
+    const ST_OSC: u8 = 2;
+    const ST_OSC5: u8 = 3;
+    const ST_OSC52: u8 = 4;
+    const ST_DROP: u8 = 5;
+    const ST_DROP_ESC: u8 = 6;
+    const MAX_DROP_BYTES: usize = 16 * 1024 * 1024;
+
+    pub fn new() -> Self {
+        Self { state: Self::ST_NORMAL, pending: [0u8; 12], pending_len: 0, dropped_len: 0 }
+    }
+
+    #[inline]
+    fn flush_pending(&mut self, out: &mut Vec<u8>) {
+        if self.pending_len > 0 {
+            out.extend_from_slice(&self.pending[..self.pending_len]);
+            self.pending_len = 0;
+        }
+    }
+
+    #[inline]
+    fn push_pending(&mut self, b: u8) {
+        if self.pending_len < self.pending.len() {
+            self.pending[self.pending_len] = b;
+            self.pending_len += 1;
+        }
+    }
+
+    #[inline]
+    fn mismatch_byte(&mut self, b: u8, out: &mut Vec<u8>) {
+        self.flush_pending(out);
+        if b == 0x1b {
+            self.pending[0] = b;
+            self.pending_len = 1;
+            self.state = Self::ST_ESC;
+        } else if b == 0x9d {
+            self.pending[0] = b;
+            self.pending_len = 1;
+            self.state = Self::ST_OSC;
+        } else {
+            out.push(b);
+            self.state = Self::ST_NORMAL;
+        }
+    }
+
+    pub fn filter(&mut self, input: &[u8], out: &mut Vec<u8>) {
+        out.clear();
+        for &b in input {
+            match self.state {
+                Self::ST_NORMAL => {
+                    if b == 0x1b {
+                        self.pending[0] = b;
+                        self.pending_len = 1;
+                        self.state = Self::ST_ESC;
+                    } else if b == 0x9d {
+                        self.pending[0] = b;
+                        self.pending_len = 1;
+                        self.state = Self::ST_OSC;
+                    } else {
+                        out.push(b);
+                    }
+                }
+                Self::ST_ESC => {
+                    if b == b']' {
+                        self.push_pending(b);
+                        self.state = Self::ST_OSC;
+                    } else {
+                        self.mismatch_byte(b, out);
+                    }
+                }
+                Self::ST_OSC => {
+                    if b == b'0' {
+                        // Absorb arbitrary leading zeros (`ESC ] 000052 ; ...`) while
+                        // preserving `ESC ] 0 ; title` in `pending`.
+                        if self.pending_len < self.pending.len() - 3 {
+                            self.push_pending(b);
+                        }
+                    } else if b == b'5' {
+                        self.push_pending(b);
+                        self.state = Self::ST_OSC5;
+                    } else {
+                        self.mismatch_byte(b, out);
+                    }
+                }
+                Self::ST_OSC5 => {
+                    if b == b'2' {
+                        self.push_pending(b);
+                        self.state = Self::ST_OSC52;
+                    } else {
+                        self.mismatch_byte(b, out);
+                    }
+                }
+                Self::ST_OSC52 => {
+                    if b == b';' {
+                        self.pending_len = 0;
+                        self.dropped_len = 0;
+                        self.state = Self::ST_DROP;
+                    } else {
+                        self.mismatch_byte(b, out);
+                    }
+                }
+                Self::ST_DROP => {
+                    self.dropped_len = self.dropped_len.saturating_add(1);
+                    if b == 0x07 || b == 0x9c || self.dropped_len >= Self::MAX_DROP_BYTES {
+                        self.state = Self::ST_NORMAL;
+                        self.dropped_len = 0;
+                    } else if b == 0x1b {
+                        self.state = Self::ST_DROP_ESC;
+                    }
+                }
+                Self::ST_DROP_ESC => {
+                    if b == b'\\' {
+                        self.state = Self::ST_NORMAL;
+                        self.dropped_len = 0;
+                    } else if b == 0x07 || b == 0x9c {
+                        self.state = Self::ST_NORMAL;
+                        self.dropped_len = 0;
+                    } else if b != 0x1b {
+                        self.state = Self::ST_DROP;
+                    }
+                }
+                _ => {
+                    self.state = Self::ST_NORMAL;
+                    self.pending_len = 0;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn osc52_filter_strips_bel_st_and_split_chunks() {
+        let mut f = Osc52Filter::new();
+        let mut out = Vec::new();
+        f.filter(b"hello \x1b]52;c;cHduZWQ=\x07world", &mut out);
+        assert_eq!(out, b"hello world");
+
+        // Split across chunk boundary with ST terminator
+        let mut combined = Vec::new();
+        f.filter(b"A\x1b]5", &mut out);
+        combined.extend_from_slice(&out);
+        f.filter(b"2;c;YWJj\x1b\\", &mut out);
+        combined.extend_from_slice(&out);
+        f.filter(b"B", &mut out);
+        combined.extend_from_slice(&out);
+        assert_eq!(combined, b"AB");
+
+        // C1 8-bit OSC 52
+        f.filter(b"X\x9d52;p;ZGF0YQ==\x9cY", &mut out);
+        assert_eq!(out, b"XY");
+
+        // Nested escape bypass attempts & leading-zero OSC 52 obfuscation
+        f.filter(b"P\x1b]\x1b]52;c;cHduZWQ=\x07Q", &mut out);
+        assert_eq!(out, b"P\x1b]Q");
+        f.filter(b"R\x1b]5\x1b]52;c;cHduZWQ=\x07S", &mut out);
+        assert_eq!(out, b"R\x1b]5S");
+        f.filter(b"T\x1b]52\x1b]52;c;cHduZWQ=\x07U", &mut out);
+        assert_eq!(out, b"T\x1b]52U");
+        f.filter(b"V\x1b]00000000000052;c;cHduZWQ=\x07W", &mut out);
+        assert_eq!(out, b"VW");
+
+        // Normal CSI colors and OSC 0 window titles pass through intact
+        let benign = b"\x1b[32mgreen\x1b[0m\x1b]0;my title\x07\x1b]53;other\x07";
+        f.filter(benign, &mut out);
+        assert_eq!(out, benign);
+    }
+
+    #[test]
     fn extended_abi_sizes() {
         assert_eq!(size_of::<SockaddrNl>(), 12);
-        assert_eq!(size_of::<BchIoctlSubvolume>(), 32);
         assert_eq!(size_of::<StatFs>(), 120);
         assert_eq!(size_of::<StatVfs>(), 112);
         assert_eq!(size_of::<Termios>(), 60);

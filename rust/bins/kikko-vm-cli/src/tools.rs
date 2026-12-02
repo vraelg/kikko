@@ -20,7 +20,7 @@ use crate::config::{
 use crate::proc_util::{
     SpawnOpts, ch_vsock_connect, ensure_dir, fd_read_line, fd_write_all, kill_pid, proc_cmdline,
     run_capture, run_capture_stdout_tty, run_interactive, socket_exists, spawn_detached, supervise,
-    supervise_helpers_teardown, supervise_until_signal, unix_tty_attach,
+    supervise_group, supervise_helpers_teardown, supervise_until_signal, unix_tty_attach,
 };
 
 // =============================================================================
@@ -152,9 +152,45 @@ fn start_vm_sidecar_unit(rt: &RuntimeConfig, target: &str) -> bool {
     .unwrap_or(false)
 }
 
+fn notify_tools(rt: &RuntimeConfig, summary: &str, body: &str) {
+    if std::env::var("WAYLAND_DISPLAY").unwrap_or_default().is_empty() {
+        return;
+    }
+    let bin = bin_of(rt, "notifySend", "");
+    if !bin.is_empty() && Path::new(bin).exists() {
+        let _ = run_capture(
+            &[
+                bin.to_string(),
+                "-h".into(),
+                "string:x-canonical-private-synchronous:kikko-vm".into(),
+                "-t".into(),
+                "2500".into(),
+                summary.to_string(),
+                body.to_string(),
+            ],
+            None,
+        );
+    }
+}
+
 fn run_priv_systemctl(rt: &RuntimeConfig, sc_args: &[String]) -> i32 {
-    let priv_bin = priv_bin_of(rt);
     let sc = bin_of(rt, "systemctl", "systemctl").to_string();
+    if sys::current_euid() == 0 {
+        let mut argv = vec![sc];
+        argv.extend(sc_args.iter().cloned());
+        return run_interactive(&argv);
+    }
+    let priv_bin = priv_bin_of(rt);
+    // Fast-path: try non-interactive NOPASSWD/noPass rule first (`sudo -n` / `doas -n`)
+    // so scoped desktop `devUser` VM start/stop/restart runs silently with zero auth popup.
+    let mut nonint_argv = vec![priv_bin.clone(), "-n".into(), sc.clone()];
+    nonint_argv.extend(sc_args.iter().cloned());
+    if let Some(out) = run_capture(&nonint_argv, None) {
+        if out.exit_code == 0 {
+            return 0;
+        }
+    }
+
     let mut argv = vec![priv_bin, sc];
     argv.extend(sc_args.iter().cloned());
 
@@ -334,8 +370,9 @@ pub fn handle_vmshell(args: &[String]) -> i32 {
     };
     if !socket_exists(Path::new(&sock)) && auto_start {
         println!("Starting VM {} [{}]...", id, vm.role);
-        let sys_cli = bin_of(&rt, "kikkoSysCli", "kikko-sys-cli").to_string();
-        let rc = run_interactive(&[sys_cli, "--multicall=ai-vm-ctl".into(), "start".into(), id.clone()]);
+        notify_tools(&rt, &format!("Starting {}...", id), &format!("Booting Sandbox VM [{}]", vm.role));
+        let unit = format!("ai-vm@{}.service", id);
+        let rc = run_priv_systemctl(&rt, &["start".into(), unit]);
         if rc != 0 {
             return rc;
         }
@@ -349,7 +386,7 @@ pub fn handle_vmshell(args: &[String]) -> i32 {
         return 1;
     }
 
-    if vm.audio_enable || vm.fido2_enable {
+    if vm.audio_enable || vm.fido2_enable || !vm.dev_preview_ports.is_empty() {
         let _ = start_vm_sidecar_unit(&rt, &id);
     }
 
@@ -1003,6 +1040,7 @@ pub fn handle_kikko_app(args: &[String]) -> i32 {
             let console_sock = PathBuf::from(format!("/run/kikko-app-{}/console.sock", ak));
             let states = batch_unit_states(&rt, &[unit.clone()]);
             if states.get(&unit).map(String::as_str) != Some("active") {
+                notify_tools(&rt, &format!("Starting {}...", ak), &format!("Booting isolated App VM ({})", vm.short_alias));
                 let rc = run_priv_systemctl(&rt, &["start".into(), unit]);
                 if rc != 0 {
                     return rc;
@@ -1343,27 +1381,100 @@ fn run_vmfind_action(rt: &RuntimeConfig, id: &str, action: &str, gui_mode: bool)
             &[vm_cli, "--multicall=vmgui".into(), id.into()],
         ),
         "D" | "stop" | "ctrl-x" => {
-            let argv = vec![sys_cli.clone(), "--multicall=ai-vm-ctl".into(), "stop".into(), id.into()];
-            let _ = sys::execv_with_env(&sys_cli, &argv, None, None);
-            127
+            if gui_mode {
+                let unit = format!("ai-vm@{}.service", id);
+                let rc = run_priv_systemctl(rt, &["stop".into(), unit]);
+                if rc == 0 {
+                    notify_tools(rt, &format!("Stopped {}", id), "Sandbox VM stopped cleanly");
+                } else {
+                    notify_tools(rt, &format!("Failed to stop {}", id), &format!("systemctl stop exited {}", rc));
+                }
+                rc
+            } else {
+                let argv = vec![sys_cli.clone(), "--multicall=ai-vm-ctl".into(), "stop".into(), id.into()];
+                let _ = sys::execv_with_env(&sys_cli, &argv, None, None);
+                127
+            }
         }
         "E" | "start" => {
-            let argv = vec![sys_cli.clone(), "--multicall=ai-vm-ctl".into(), "start".into(), id.into()];
-            let _ = sys::execv_with_env(&sys_cli, &argv, None, None);
-            127
+            if gui_mode {
+                let unit = format!("ai-vm@{}.service", id);
+                notify_tools(rt, &format!("Starting {}...", id), "Booting Sandbox VM");
+                let rc = run_priv_systemctl(rt, &["start".into(), unit]);
+                if rc == 0 {
+                    notify_tools(rt, &format!("Started {}", id), "Sandbox VM is running");
+                } else {
+                    notify_tools(rt, &format!("Failed to start {}", id), &format!("systemctl start exited {}", rc));
+                }
+                rc
+            } else {
+                let argv = vec![sys_cli.clone(), "--multicall=ai-vm-ctl".into(), "start".into(), id.into()];
+                let _ = sys::execv_with_env(&sys_cli, &argv, None, None);
+                127
+            }
         }
         "F" | "restart" | "ctrl-r" => {
-            let argv = vec![sys_cli.clone(), "--multicall=ai-vm-ctl".into(), "restart".into(), id.into()];
-            let _ = sys::execv_with_env(&sys_cli, &argv, None, None);
-            127
+            if gui_mode {
+                let unit = format!("ai-vm@{}.service", id);
+                notify_tools(rt, &format!("Restarting {}...", id), "Restarting Sandbox VM");
+                let rc = run_priv_systemctl(rt, &["restart".into(), unit]);
+                if rc == 0 {
+                    notify_tools(rt, &format!("Restarted {}", id), "Sandbox VM restarted");
+                } else {
+                    notify_tools(rt, &format!("Failed to restart {}", id), &format!("systemctl restart exited {}", rc));
+                }
+                rc
+            } else {
+                let argv = vec![sys_cli.clone(), "--multicall=ai-vm-ctl".into(), "restart".into(), id.into()];
+                let _ = sys::execv_with_env(&sys_cli, &argv, None, None);
+                127
+            }
         }
         "G" | "snapshot" | "ctrl-s" => {
             let ts = sys::format_timestamp_compact(true);
-            let argv = vec![sys_cli.clone(), "--multicall=ai-vm-ctl".into(), "checkpoint".into(), id.into(), ts];
-            let _ = sys::execv_with_env(&sys_cli, &argv, None, None);
-            127
+            exec_or_foot(
+                rt,
+                gui_mode,
+                &format!("checkpoint-{}", id),
+                &[sys_cli, "--multicall=ai-vm-ctl".into(), "checkpoint".into(), id.into(), ts],
+            )
         }
         "H" | "reset" => {
+            // Explicit confirmation guardrail before wiping `root.ext4.img` (Windows-7-style destructive safety)
+            if gui_mode {
+                let fuzzel = bin_of(rt, "fuzzel", "fuzzel").to_string();
+                let confirm_yes = format!("RESET  Wipe root.ext4.img for '{}' (workspace preserved)", id);
+                let confirm_menu = format!("CANCEL  Keep root disk intact\n{}\n", confirm_yes);
+                let sel = run_capture(
+                    &[
+                        fuzzel,
+                        "--dmenu".into(),
+                        "--width=72".into(),
+                        "--lines=2".into(),
+                        format!("--prompt=CONFIRM RESET {} // ", id),
+                    ],
+                    Some(confirm_menu.as_bytes()),
+                )
+                .filter(|o| o.exit_code == 0)
+                .map(|o| o.stdout.trim().to_string())
+                .unwrap_or_default();
+                if !sel.starts_with("RESET") {
+                    return 0;
+                }
+            } else {
+                use std::io::Write;
+                let expected = format!("reset-{}", id);
+                eprint!(
+                    "WARNING: This stops '{}' and permanently wipes root.ext4.img (workspace preserved).\nType '{}' to confirm: ",
+                    id, expected
+                );
+                let _ = std::io::stderr().flush();
+                let mut answer = String::new();
+                if std::io::stdin().read_line(&mut answer).is_err() || answer.trim() != expected {
+                    eprintln!("Aborted: root disk left untouched.");
+                    return 0;
+                }
+            }
             let unit = format!("ai-vm@{}.service", id);
             let state_img = format!("{}/{}/root.ext4.img", rt.vm_base_state_dir, id);
             let sc = bin_of(rt, "systemctl", "systemctl").to_string();
@@ -1777,6 +1888,23 @@ pub fn handle_vm_sidecar(args: &[String]) -> i32 {
         }
     }
 
+    // Opt-in localhost Dev-Preview AF_VSOCK -> Host 127.0.0.1:<port> proxy child
+    if !vm.dev_preview_ports.is_empty() {
+        let dp_argv = vec![
+            vm_cli.clone(),
+            "--mode=dev-preview-proxy".into(),
+            target.to_string(),
+        ];
+        let opts = SpawnOpts { setsid: false, null_stdio: true, umask: Some(0o007), ..SpawnOpts::default() };
+        if let Some(pid) = spawn_detached(&vm_cli, &dp_argv, &opts) {
+            child_pids.push(pid);
+            if is_ch {
+                let dport = vm.dev_preview_port.unwrap_or(9200);
+                cleanup_socks.push(format!("/run/kikko-app-{}/vsock.sock_{}", target, dport));
+            }
+        }
+    }
+
     // App VM primary Wayland relay / Waypipe process
     let mut primary: Option<(String, Vec<String>, Vec<(String, Option<String>)>)> = None;
     let upstream = format!("{}/{}", xdg, wl_disp);
@@ -1868,35 +1996,51 @@ pub fn handle_vm_sidecar(args: &[String]) -> i32 {
                 let wp_uds = format!("{}/.kikko-waypipe-{}.sock", xdg, target);
                 let _ = fs::remove_file(&wp_uds);
                 cleanup_socks.push(wp_uds.clone());
+                // Start `waypipe client` FIRST and await its bound UDS before starting
+                // `kikko-vsock-gate`, eliminating the App VM boot connection race.
+                let mut wargv = vec![
+                    waypipe_bin.clone(),
+                    "-s".into(),
+                    wp_uds.clone(),
+                    "--title-prefix".into(),
+                    format!("[{}] ", target),
+                ];
+                wargv.extend(wp_extra);
+                wargv.push("client".into());
+                let wopts = SpawnOpts {
+                    setsid: false,
+                    null_stdio: true,
+                    env: vec![("WAYLAND_DISPLAY".into(), Some(wp_wl_display))],
+                    ..SpawnOpts::default()
+                };
+                let Some(wpid) = spawn_detached(&waypipe_bin, &wargv, &wopts) else {
+                    supervise_helpers_teardown(&child_pids);
+                    for s in &cleanup_socks { let _ = fs::remove_file(s); }
+                    return 1;
+                };
+                child_pids.push(wpid);
+                if !sys::wait_path_inotify(Path::new(&wp_uds), WaitPathKind::Socket, 5000, None) {
+                    eprintln!("kikko-vm-sidecar: timed out waiting for waypipe UDS {}", wp_uds);
+                    supervise_helpers_teardown(&child_pids);
+                    for s in &cleanup_socks { let _ = fs::remove_file(s); }
+                    return 1;
+                }
                 let gargv = vec![
                     gate_bin.clone(),
                     "--listen".into(),
                     vm.vsock_port.to_string(),
                     vm.guest_cid.to_string(),
                     "--unix".into(),
-                    wp_uds.clone(),
-                ];
-                let opts = SpawnOpts { setsid: false, null_stdio: true, ..SpawnOpts::default() };
-                if let Some(gpid) = spawn_detached(&gate_bin, &gargv, &opts) {
-                    child_pids.push(gpid);
-                }
-                let mut wargv = vec![
-                    waypipe_bin.clone(),
-                    "-s".into(),
                     wp_uds,
-                    "--title-prefix".into(),
-                    format!("[{}] ", target),
                 ];
-                wargv.extend(wp_extra);
-                wargv.push("client".into());
-                primary = Some((waypipe_bin, wargv, vec![("WAYLAND_DISPLAY".into(), Some(wp_wl_display))]));
+                primary = Some((gate_bin, gargv, Vec::new()));
             }
         }
     }
 
     let rc = if let Some((pbin, pargv, penv)) = primary {
         let env_opt = if penv.is_empty() { None } else { Some(penv.as_slice()) };
-        supervise(&pbin, &pargv, &child_pids, env_opt)
+        supervise_group(&pbin, &pargv, &child_pids, env_opt)
     } else if !child_pids.is_empty() {
         supervise_until_signal(&child_pids)
     } else {

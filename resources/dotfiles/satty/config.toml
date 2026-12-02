@@ -15,10 +15,11 @@ style = "Regular"
 
 [color-palette]
 palette = [
+  "#ff5555",
+  "#f1fa8c",
+  "#50fa7b",
+  "#8be9fd",
+  "#bd93f9",
   "#ffffff",
-  "#d0d0d0",
-  "#9e9e9e",
-  "#626262",
-  "#262626",
   "#000000"
 ]

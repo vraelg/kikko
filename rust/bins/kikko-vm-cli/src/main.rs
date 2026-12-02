@@ -257,6 +257,8 @@ fn main() {
         "gc-closure-stores" => launch::handle_gc_closure_stores(),
         "acpi-stop" => launch::handle_acpi_stop(clean),
         "unix-bridge" => vsock::handle_unix_bridge(clean),
+        "vnc-bridge" => vsock::handle_vnc_bridge(clean),
+        "dev-preview-proxy" => vsock::handle_dev_preview_proxy(clean),
         "broker" => vsock::handle_broker(clean),
         "clip" => vsock::handle_clip(clean),
         "kikko-app" => tools::handle_kikko_app(clean),

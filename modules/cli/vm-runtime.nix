@@ -34,7 +34,7 @@
 , vmCgroupMemorySwapMax
 , vmCgroupTasksMax
 , disableIpv6 ? true
-, isolateVmUids ? false
+, isolateVmUids ? true
 , winVmUser ? "kikko-win"
 }:
 
@@ -107,6 +107,14 @@ let
           audioPort         = vm.audioVsockPort or 110001;
           fido2Port         = vm.fido2VsockPort or 210001;
           clipPort          = vm.clipboardVsockPort or 310001;
+          devPreviewPort    = vm.devPreviewVsockPort or 410001;
+          devPreviewPorts   = vm.network.devPreviewPorts or [];
+          ephemeral         = vm.ephemeral or false;
+          tapIface          = vm.network.tapIface or "";
+          tapBridge         = vm.network.tapBridge or "";
+          hwUsb             = (vm.hardware or {}).usb or [];
+          hwSerial          = (vm.hardware or {}).serial or [];
+          hwVfioPci         = (vm.hardware or {}).vfioPci or [];
           diskSizeGiB       = vm.diskSizeGiB;
           swapFileGiB       = vm.swapFileGiB;
           workspaceQuotaGiB = vm.workspaceQuotaGiB;
@@ -131,6 +139,7 @@ let
           netArgs           = compiledNet.netArgsList;
           passtFwdArgs      = compiledNet.passtFwdArgsList;
           shareArgs         = compiledNet.extraShareArgsList;
+          chShares          = compiledNet.chSharesList;
           kernelTag         = if builtins.isString (vm.kernel or "hardened-lts") then vm.kernel else "custom";
           portsStr          = if portsList == [] then "none" else lib.concatStringsSep ", " portsList;
           portsCsv          = if portsList == [] then "none" else lib.concatStringsSep "," portsList;
@@ -297,8 +306,10 @@ let
 
         DISPLAY_ARGS=(-nographic -vga std)
         if [ "$WIN_VNC_ENABLE" = "1" ]; then
-          VNC_DISP=$(( 10#$WIN_VNC_PORT - 5900 ))
-          DISPLAY_ARGS=(-display none -device virtio-vga -vnc "127.0.0.1:''${VNC_DISP}")
+          VNC_SOCK="/run/kikko-win-''${NAME}/vnc.sock"
+          rm -f "$VNC_SOCK"
+          # Bind VNC strictly to a 0660 `<winVmUser>:<winVmUser>` Unix socket (zero TCP loopback exposure to Guests)
+          DISPLAY_ARGS=(-display none -device virtio-vga -vnc "unix:''${VNC_SOCK}")
         fi
 
         ${pkgs.qemu_kvm}/bin/qemu-system-x86_64 \
@@ -418,7 +429,7 @@ let
           local port="$1" tries="$2" sleep_s="$3" label="$4"
           local ok=0
           for _ in $(seq 1 "$tries"); do
-            if ${pkgs.socat}/bin/socat -T 1 /dev/null "TCP4:127.0.0.1:''${port}" 2>/dev/null; then
+            if ${pkgs.coreutils}/bin/timeout 1 ${pkgs.bash}/bin/bash -c "exec 3<>/dev/tcp/127.0.0.1/''${port}" 2>/dev/null; then
               ok=1
               break
             fi
@@ -611,14 +622,28 @@ EOF
               exit 0
             fi
             run_priv "$0" install "$NAME" "$ISO_ABS"
-            VNC_PORT="$(read_uint_kv "$CONF_FILE" WIN_VNC_PORT 15901 5900 65535)"
             echo "[kikko-win-vm] Booted kikko-win-vm@''${NAME}.service with Win11 ISO + signed virtio-win.iso."
             echo "  1. In Windows Setup, click 'Load driver' -> browse the virtio-win CD -> amd64\\w11 (viostor) & NetKVM\\w11\\amd64."
             echo "  2. After OOBE finishes, enable Settings -> System -> Remote Desktop."
             echo "  3. Run 'kikko-win-vm eject-iso $NAME' and connect via 'kikko-win-vm rdp $NAME'."
-            wait_tcp_port "$VNC_PORT" 60 0.25 "loopback VNC"
-            if [ -n "''${WAYLAND_DISPLAY:-}" ]; then
-              exec ${pkgs.wlvncc}/bin/wlvncc 127.0.0.1 "$VNC_PORT"
+            VNC_SOCK="/run/kikko-win-''${NAME}/vnc.sock"
+            for _ in $(seq 1 60); do
+              [ -S "$VNC_SOCK" ] && break
+              sleep 0.25
+            done
+            if [ -n "''${WAYLAND_DISPLAY:-}" ] && [ -S "$VNC_SOCK" ]; then
+              PORT_FILE="$(mktemp)"
+              ${pkgs.kikko-ipc-helpers}/bin/kikko-vm-cli --mode=vnc-bridge --unix "$VNC_SOCK" --port-file "$PORT_FILE" &
+              BRIDGE_PID=$!
+              trap 'kill "$BRIDGE_PID" 2>/dev/null || true; rm -f "$PORT_FILE"' EXIT INT TERM
+              for _ in $(seq 1 40); do
+                [ -s "$PORT_FILE" ] && break
+                sleep 0.05
+              done
+              EPH_PORT="$(cat "$PORT_FILE" 2>/dev/null || true)"
+              if [ -n "$EPH_PORT" ]; then
+                ${pkgs.wlvncc}/bin/wlvncc 127.0.0.1 "$EPH_PORT" || true
+              fi
             fi
             ;;
 
@@ -648,7 +673,6 @@ EOF
               exit 1
             fi
             CONF_FILE="${winVmEtcRoot}/''${NAME}.conf"
-            VNC_PORT="$(read_uint_kv "$CONF_FILE" WIN_VNC_PORT 15901 5900 65535)"
             VNC_EN="$(read_uint_kv "$CONF_FILE" WIN_VNC_ENABLE 1 0 1)"
             if [ "$VNC_EN" != "1" ]; then
               run_priv ${pkgs.gnused}/bin/sed -i 's/^WIN_VNC_ENABLE=.*/WIN_VNC_ENABLE=1/' "$CONF_FILE"
@@ -656,8 +680,29 @@ EOF
             elif ! systemctl is-active --quiet "kikko-win-vm@''${NAME}.service"; then
               run_priv systemctl start "kikko-win-vm@''${NAME}.service"
             fi
-            wait_tcp_port "$VNC_PORT" 60 0.25 "loopback VNC"
-            exec ${pkgs.wlvncc}/bin/wlvncc 127.0.0.1 "$VNC_PORT"
+            VNC_SOCK="/run/kikko-win-''${NAME}/vnc.sock"
+            for _ in $(seq 1 60); do
+              [ -S "$VNC_SOCK" ] && break
+              sleep 0.25
+            done
+            if [ ! -S "$VNC_SOCK" ]; then
+              echo "kikko-win-vm console: timed out waiting for $VNC_SOCK" >&2
+              exit 1
+            fi
+            PORT_FILE="$(mktemp)"
+            ${pkgs.kikko-ipc-helpers}/bin/kikko-vm-cli --mode=vnc-bridge --unix "$VNC_SOCK" --port-file "$PORT_FILE" &
+            BRIDGE_PID=$!
+            trap 'kill "$BRIDGE_PID" 2>/dev/null || true; rm -f "$PORT_FILE"' EXIT INT TERM
+            for _ in $(seq 1 40); do
+              [ -s "$PORT_FILE" ] && break
+              sleep 0.05
+            done
+            EPH_PORT="$(cat "$PORT_FILE" 2>/dev/null || true)"
+            if [ -z "$EPH_PORT" ]; then
+              echo "kikko-win-vm console: ephemeral VNC bridge failed to start" >&2
+              exit 1
+            fi
+            ${pkgs.wlvncc}/bin/wlvncc 127.0.0.1 "$EPH_PORT"
             ;;
 
           rdp)
@@ -828,6 +873,17 @@ EOF
           RestrictSUIDSGID = true;
           LockPersonality = true;
           SystemCallArchitectures = "native";
+          SystemCallFilter = [
+            "~@clock"
+            "~@cpu-emulation"
+            "~@debug"
+            "~@module"
+            "~@mount"
+            "~@obsolete"
+            "~@raw-io"
+            "~@reboot"
+            "~@swap"
+          ];
           BindPaths = [
             "/run/kikko-win-%i"
             "-${vmBaseStateDir}/win-%i"
@@ -844,8 +900,23 @@ EOF
         let
           rwShares = map (s: "-${s.hostPath}") (builtins.filter (s: !(s.readOnly or true)) (vm.extraShares or []));
           roShares = map (s: "-${s.hostPath}") (builtins.filter (s: s.readOnly or true) (vm.extraShares or []));
+          hw       = vm.hardware or { usb = []; serial = []; vfioPci = []; };
+          hwUsb    = hw.usb or [];
+          hwSerial = hw.serial or [];
+          hwVfio   = hw.vfioPci or [];
+          isTap    = (vm.network.mode or "passt") == "tap";
+          hwDeviceAllow =
+            lib.optional isTap "/dev/net/tun rw"
+            ++ lib.optional (hwUsb != []) "char-usb_device rw"
+            ++ map (p: "${p} rw") hwSerial
+            ++ lib.optionals (hwVfio != []) [ "/dev/vfio/vfio rw" "char-vfio rw" ];
+          hwBindPaths =
+            lib.optional (hwUsb != []) "-/dev/bus/usb"
+            ++ map (p: "-${p}") hwSerial
+            ++ lib.optional (hwVfio != []) "-/dev/vfio";
+          allRwBindPaths = rwShares ++ hwBindPaths;
         in
-        lib.optional (isolateVmUids || rwShares != [] || roShares != []) {
+        lib.optional (isolateVmUids || allRwBindPaths != [] || roShares != [] || hwDeviceAllow != []) {
           name  = "ai-vm@${vm.id}";
           value = {
             overrideStrategy = "asDropin";
@@ -854,8 +925,10 @@ EOF
                 User = vm.vmUser;
                 Group = vm.vmUser;
               })
-              // (lib.optionalAttrs (rwShares != []) { BindPaths = rwShares; })
-              // (lib.optionalAttrs (roShares != []) { BindReadOnlyPaths = roShares; });
+              // (lib.optionalAttrs (allRwBindPaths != []) { BindPaths = allRwBindPaths; })
+              // (lib.optionalAttrs (roShares != []) { BindReadOnlyPaths = roShares; })
+              // (lib.optionalAttrs (hwDeviceAllow != []) { DeviceAllow = hwDeviceAllow; })
+              // (lib.optionalAttrs (hwVfio != []) { LimitMEMLOCK = "infinity"; });
           };
         }
       ) normalizedVms

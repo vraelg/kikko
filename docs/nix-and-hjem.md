@@ -22,12 +22,12 @@ Rather than letting Hjem install packages or synthesize ad-hoc wrapper scriptsâ€
 
 `mkHjemUserConfig` (`{ isHost, isDesktopUser, ... }`) projects distinct XDG trees for each security principal without duplicating shared CLI/editor/shell definitions:
 
-| Target Principal | `isHost` | `isDesktopUser` | Editors & Multiplexers | Shells (`fish`, `bash`, `nu`, `elvish`) & Modern CLIs | Hyprland Configs, `mimeapps.list` & `systemd --user` Desktop Units | Neovim, Steel Helix & AI Harnesses (`ante`, `herdr`, `kwt`) |
+| Target Principal | `isHost` | `isDesktopUser` | Editors & Multiplexers | Shells (`fish`, `bash`, optional `nu`/`elvish`) & Modern CLIs | Hyprland Configs, `mimeapps.list` & `systemd --user` Desktop Units | Neovim, Steel Helix & AI Harnesses (`gemini-cli`, opt-in `ante`, `herdr`, `kwt`) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Host `admin` & `dev`** *(full desktop)* | `true` | `true` | `vim`, `tmux`, `zellij` | Yes | **Yes** (`kikko-hyprland-session.target`) | Forbidden |
-| **Host `admin` & `dev`** *(`host.minimal = true`)* | `true` | `false` | `vim`, `tmux`, `zellij` | Bash only | Omitted | Forbidden |
-| **Host `root`** | `true` | `false` | `vim`, `tmux`, `zellij` | Yes *(Bash only if `host.minimal`)* | Omitted | Forbidden |
-| **Guest VM `root`, `admin`, `dev`** | `false` | `false` | `nvim`, `hx` (`helix.enable`), `vim`, `tmux`, `zellij` | Yes | Omitted | **Yes** |
+| **Host `admin` & `dev`** *(full desktop)* | `true` | `true` | `vim`, `tmux`, `zellij` | `bash` + `fish` *(+ `host.extraShells`)* | **Yes** (`kikko-hyprland-session.target`) | Omitted by default *(discouraged)* |
+| **Host `admin` & `dev`** *(`host.minimal = true`)* | `true` | `false` | `vim`, `tmux`, `zellij` | Bash only | Omitted | Omitted by default *(discouraged)* |
+| **Host `root`** | `true` | `false` | `vim`, `tmux`, `zellij` | `bash` + `fish` *(Bash only if `host.minimal`)* | Omitted | Omitted by default *(discouraged)* |
+| **Guest VM `root`, `admin`, `dev`** | `false` | `false` | `nvim`, opt-in `hx` (`helix.enable`), `vim`, `tmux`, `zellij` | All 4 shells | Omitted | **Yes** |
 
 ---
 
@@ -64,9 +64,9 @@ All tools share Kikko's orthodox 24-step grayscale `vim-preto` palette (`#000000
 
 ---
 
-## 3. Four-Shell Suite (`Fish` #1 > `Bash`, `Nushell`, `Elvish`)
+## 3. Multi-Shell Suite (`Fish` #1 > `Bash`, Optional Host `Nushell` / `Elvish`)
 
-`users.defaultUserShell` remains `pkgs.bashInteractive` across Host and Guest VMs so POSIX login scripts, VirtIO serial consoles, and non-interactive automation stay deterministic, while `programs.fish.enable = true` (`documentation.man.cache.enable = false`) and `environment.shells = [ pkgs.fish pkgs.nushell pkgs.elvish ]` make all four interactive shells first-class citizens (`Super + Return` launches `foot`; `Super + Ctrl + Return` launches `foot -e fish`):
+`users.defaultUserShell` remains `pkgs.bashInteractive` across Host and Guest VMs so POSIX login scripts, VirtIO serial consoles, and non-interactive automation stay deterministic, while `programs.fish.enable = true` (`documentation.man.cache.enable = false`) pairs `bash` + `fish` on the default lean Host (`Super + Return` launches `foot`; `Super + Ctrl + Return` launches `foot -e fish`), with `nushell` and `elvish` built into Sandbox Guest VMs and opt-in on Host via `host.extraShells = [ "nushell" "elvish" ]`:
 
 1. **Fish â€” Ranked #1 ([`resources/dotfiles/fish/config.fish.tmpl`](../resources/dotfiles/fish/config.fish.tmpl))**:
    - Native XDG `~/.config/fish/config.fish` and `~/.local/share/fish/fish_history`.

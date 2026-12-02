@@ -139,6 +139,7 @@ let
     , cross
     , gui
     , enableHelix
+    , aiCfg ? { gemini = true; ante = false; }
     , isAppVm ? false
     , vmGitPager ? null
     , mkI18nHunspellDicts ? (_: [])
@@ -160,7 +161,7 @@ let
         ruby       = "ruby-lsp";
       } // (lsp.providers or {});
       effectiveGitPager   = if vmGitPager != null then vmGitPager else (kikkoVars.gitPager or "delta");
-      needsCBuildChain    = languages.c || languages.cpp || languages.objc || languages.carp || languages.jank || languages.jolt;
+      needsCBuildChain    = languages.c || languages.cpp || languages.objc || languages.carp;
       gmakeCompatPkg      = pkgs.runCommand "kikko-gmake-compat" {} ''
         mkdir -p "$out/bin"
         ln -s "${pkgs.gnumake}/bin/make" "$out/bin/gmake"
@@ -179,7 +180,7 @@ let
       pythonLibAttrs = lib.unique (
         lib.optionals languages.python [ "pip" "virtualenv" ]
         ++ lib.optionals (domains.qa or false) [ "hypothesis" "locust" "playwright" ]
-        ++ lib.optionals (domains.pentest or false) [ "impacket" ]
+        ++ lib.optionals (domains.pentest or false) [ "impacket" "pwntools" "ropper" "scapy" ]
         ++ lib.optionals (domains.ai or false) [
           "gymnasium" "huggingface-hub" "jupyterlab" "numpy" "onnxruntime" "opencv4"
           "pandas" "polars" "safetensors" "scikit-learn" "scipy" "tensorboard"
@@ -194,12 +195,13 @@ let
         else
           [ (pkgs.python3.withPackages (ps: map (a: ps.${a}) pythonLibAttrs)) ];
 
-      allowPrebuiltBinaries  = kikkoVars.allowPrebuiltBinaries or true;
+      allowPrebuiltBinaries  = kikkoVars.allowPrebuiltBinaries or false;
       fallbackBinaryFriendly = (kikkoVars.bootstrap or {}).fallbackBinaryFriendly or false;
 
       guestDevPackages =
         lib.optionals (!isAppVm) (
-          lib.optional allowPrebuiltBinaries pkgs.ante
+          lib.optional (aiCfg.gemini or true) pkgs.gemini-cli
+          ++ lib.optional ((aiCfg.ante or false) && allowPrebuiltBinaries) pkgs.ante
           ++ lib.optional (!fallbackBinaryFriendly) pkgs.herdr
           ++ (with pkgs; [
             blas
@@ -227,9 +229,7 @@ let
             pkg-config
             readline
             sqlite
-            tinymist
             tree-sitter
-            typst
             usage
             zlib
           ])
@@ -263,7 +263,7 @@ let
           boost catch2_3 conan cppcheck fmt gtest include-what-you-use nlohmann_json spdlog valgrind
         ])
         ++ lib.optionals languages.chicken [ pkgs.chicken ]
-        ++ lib.optionals (languages.clojure || languages.clojurescript || languages.clojuredart || languages.jolt) (with pkgs; [
+        ++ lib.optionals (languages.clojure || languages.clojurescript || languages.clojuredart) (with pkgs; [
           clojure babashka leiningen clj-kondo neil cljfmt
         ])
         ++ lib.optionals languages.clojuredart [ pkgs.clojuredart ]
@@ -286,7 +286,7 @@ let
         ++ lib.optionals languages.elixir [ pkgs.elixir ]
         ++ lib.optionals languages.fennel [ pkgs.fnlfmt ]
         ++ lib.optionals languages.fsharp [ pkgs.fable pkgs.fantomas ]
-        ++ lib.optionals (languages.gambit || languages.jolt) [ pkgs.gambit ]
+        ++ lib.optionals languages.gambit [ pkgs.gambit ]
         ++ lib.optionals languages.gleam  [ pkgs.gleam ]
         ++ lib.optionals (languages.go || languages.letgo) [ pkgs.go ]
         ++ lib.optionals languages.guile [
@@ -354,15 +354,10 @@ let
         ++ lib.optionals languages.janet [
           pkgs.janet pkgs.janet-spork pkgs.nrepl-janet
         ]
-        ++ lib.optionals languages.jank [ pkgs.jank ]
         ++ lib.optionals (languages.java || languages.clojuredart || (languages.scala && !languages.mandrel)) [ pkgs.jdk25 ]
         ++ lib.optionals (languages.javascript || languages.clojurescript || languages.fsharp) (with pkgs; [
           biome corepack_22 nodejs_22 pnpm typescript yarn
         ])
-        ++ lib.optionals languages.jolt [
-          pkgs.jolt
-          pkgs.chez
-        ]
         ++ lib.optionals languages.julia [ pkgs.julia-bin ]
         ++ lib.optionals languages.letgo [ pkgs.let-go ]
         ++ lib.optionals languages.mandrel [
@@ -424,8 +419,6 @@ let
         || (languages.clojurescript && lsp.servers.clojurescript)
         || (languages.carp          && lsp.servers.carp)
         || (languages.clojuredart   && lsp.servers.clojuredart)
-        || (languages.jank          && lsp.servers.jank)
-        || (languages.jolt          && lsp.servers.jolt)
         || (languages.letgo         && lsp.servers.letgo);
 
       jsFamilyLspEnabled =
@@ -437,8 +430,7 @@ let
         (languages.c && lsp.servers.c && lspProviders.c == "ccls")
         || (languages.cpp && lsp.servers.cpp && lspProviders.cpp == "ccls")
         || (languages.objc && lsp.servers.objc && lspProviders.c == "ccls")
-        || (languages.carp && lsp.servers.carp && lspProviders.c == "ccls")
-        || (languages.jank && lsp.servers.jank && lspProviders.cpp == "ccls");
+        || (languages.carp && lsp.servers.carp && lspProviders.c == "ccls");
 
       # Wrap `buildPythonPackage` LSP servers as standalone Python applications so
       # their `$out/bin/*` entrypoints carry full `PYTHONPATH` closure at runtime.
@@ -459,9 +451,10 @@ let
           exec ${perlWithLs}/bin/perl -MPerl::LanguageServer -e Perl::LanguageServer::run -- --nostdio 0 "$@"
         '';
 
-      # Note: `ada-language-server`, `chicken-lsp-server`/`scheme-langserver`, `dcd`,
-      # `haxe-language-server`, `cl-lsp`, and `v-analyzer` are not packaged in Nixpkgs 26.05;
-      # editor LSP configs remain wired so user-installed binaries in `~/.local/bin` auto-attach.
+      # Every key in `allLspServerKeys` corresponds to a real bundled Nixpkgs LSP binary below.
+      # Languages without an upstream Nixpkgs 26.05 LSP (`ada`, `chicken`, `haxe`, `julia`,
+      # `sbcl`, `v`) are intentionally omitted from `lsp.servers` (users may wire custom
+      # `~/.local/bin` LSPs via mutable `~/.config/nvim-local/init.lua`).
       guestLspPackages =
            lib.optional (lsp.enable && languages.asm        && lsp.servers.asm)        pkgs.asm-lsp
         ++ lib.optional (lsp.enable && cFamilyNeedsCcls)                               pkgs.ccls
@@ -615,6 +608,7 @@ let
           wireshark
         ])
         ++ lib.optionals (domains.pentest or false) (with pkgs; [
+          aflplusplus
           aircrack-ng
           bettercap
           binwalk
@@ -623,6 +617,7 @@ let
           burpsuite
           caido-cli
           caido-desktop
+          checksec
           cyberchef
           feroxbuster
           ffuf
@@ -646,16 +641,20 @@ let
           netexec
           nmap
           nuclei
+          one_gadget
           pwru
           radare2
           responder
           rizin
+          ropgadget
           rtl-sdr
           rustscan
           sqlmap
           subfinder
+          tcpdump
           thc-hydra
           urh
+          wireshark-cli
           yara
           zap
         ])
@@ -753,8 +752,10 @@ let
             pdfarranger
             poppler-utils
             qpdf
+            typst
             xournalpp
           ])
+          ++ lib.optional (!isAppVm && (lsp.enable or false)) pkgs.tinymist
           ++ [ pkgs.hunspellDicts.en_US ]
           ++ mkI18nHunspellDicts pkgs
         )

@@ -103,6 +103,7 @@ in
       ws = flake.lib.mkWorkstation {
         system = {
           isolateVmUids = true;
+          allowUnfree   = true;
           gitPager      = "comview";
         };
         storage = {
@@ -114,7 +115,7 @@ in
           unlock.policy = "single-prompt";
         };
         vms = {
-          omni     = guests.omni {
+          omni     = guests.omni [ mixins.strictGuestKernel ] {
             lsp.providers = {
               c          = "ccls";
               clojure    = "clojure-lsp";
@@ -284,7 +285,13 @@ in
           allowPrebuiltBinaries = false;
         };
       };
-      defaultAnteHome = flake.nixosConfigurations.workstation.pkgs.ante.meta.homepage or "";
+      wsPrebuilt = flake.lib.mkWorkstation {
+        system = {
+          grubPasswordHash      = testGrubHash;
+          allowPrebuiltBinaries = true;
+        };
+      };
+      prebuiltAnteHome = wsPrebuilt.pkgs.ante.meta.homepage or "";
       sourceAnteFails = !(builtins.tryEval ws.pkgs.ante.drvPath).success;
       exactSourceCacheParity =
         ws.pkgs.kwt.drvPath == flake.packages.x86_64-linux.kwt-source.drvPath
@@ -293,10 +300,10 @@ in
         && ws.pkgs.zigdoc.drvPath == flake.packages.x86_64-linux.zigdoc-source.drvPath
         && ws.pkgs.let-go.drvPath == flake.packages.x86_64-linux.let-go-source.drvPath;
     in
-    if defaultAnteHome != "https://github.com/AntigmaLabs/ante" then
-      throw "Default workstation pkgs.ante did not resolve to AntigmaLabs/ante (got ${defaultAnteHome})!"
+    if prebuiltAnteHome != "https://github.com/AntigmaLabs/ante" then
+      throw "Opt-in prebuilt workstation pkgs.ante did not resolve to AntigmaLabs/ante (got ${prebuiltAnteHome})!"
     else if !sourceAnteFails then
-      throw "Expected pkgs.ante to fail closed under system.allowPrebuiltBinaries = false!"
+      throw "Expected pkgs.ante to fail closed under default system.allowPrebuiltBinaries = false!"
     else if !exactSourceCacheParity then
       throw "Source-only overlay packages diverged from packages.x86_64-linux.*-source .drvPath!"
     else
@@ -319,10 +326,6 @@ in
       throw "guest-source-bundle missing exact pkgs.steel-helix.drvPath!"
     else if flake.packages.x86_64-linux.carp-source.drvPath != ws.pkgs.carp.drvPath then
       throw "carp-source diverged from workstation pkgs.carp.drvPath!"
-    else if flake.packages.x86_64-linux.jank-source.drvPath != ws.pkgs.jank.drvPath then
-      throw "jank-source diverged from workstation pkgs.jank.drvPath!"
-    else if flake.packages.x86_64-linux.jolt-source.drvPath != ws.pkgs.jolt.drvPath then
-      throw "jolt-source diverged from workstation pkgs.jolt.drvPath!"
     else
       bundle.drvPath;
 
@@ -332,6 +335,7 @@ in
         system = {
           grubPasswordHash      = testGrubHash;
           allowPrebuiltBinaries = false;
+          allowUnfree           = true;
         };
         bootstrap = {
           fallbackStockKernels   = true;
@@ -352,7 +356,7 @@ in
       throw "fastBootstrapFallback Host kernel diverged from stock 6.18 (${hostKernelDrv} != ${stockKernelDrv})!"
     else if omniKernelDrv != stockKernelDrv then
       throw "fastBootstrapFallback Guest omni kernel diverged from stock 6.18 (${omniKernelDrv} != ${stockKernelDrv})!"
-    else if omniVm.helix.enable || omniVm.languages.carp || omniVm.languages.jank || omniVm.languages.jolt then
+    else if omniVm.helix.enable || omniVm.languages.carp then
       throw "fastBootstrapFallback did not disable heavy source-built Guest components on omni!"
     else if builtins.elem "herdr" omniPkgNames then
       throw "fastBootstrapFallback did not omit herdr from Guest omni systemPackages!"
@@ -365,6 +369,7 @@ in
     (flake.lib.mkWorkstation {
       system = {
         cpuVendor        = "auto";
+        allowUnfree      = true;
         grubPasswordHash = testGrubHash;
       };
       storage = {
@@ -392,15 +397,23 @@ in
       };
       wsHostKernelDrv = ws.config.boot.kernelPackages.kernel.drvPath;
       matHostKernelDrv = flake.packages.x86_64-linux.kernel-host-bcachefs.drvPath;
-      firstProfile = builtins.head (builtins.attrValues ws.config.kikko.guest.uniqueVmProfiles);
-      wsGuestKernelDrv = firstProfile.guestConfig.boot.kernelPackages.kernel.drvPath;
-      matGuestKernelDrv = flake.packages.x86_64-linux.kernel-guest.drvPath;
-      guestSystemdInitrd = firstProfile.guestConfig.boot.initrd.systemd.enable;
+      sandboxVm = builtins.head ws.config.kikko.vars.normalizedVms;
+      sandboxProfile = ws.config.kikko.guest.uniqueVmProfiles.${sandboxVm.profileKey};
+      wsDevFastKernelDrv = sandboxProfile.guestConfig.boot.kernelPackages.kernel.drvPath;
+      matDevFastKernelDrv = flake.packages.x86_64-linux.kernel-guest-dev-fast.drvPath;
+      appVm = builtins.head ws.config.kikko.microvm.normalizedAppVms;
+      appProfile = ws.config.kikko.microvm.appVmProfiles.${appVm.profileKey};
+      wsStrictKernelDrv = appProfile.guestConfig.boot.kernelPackages.kernel.drvPath;
+      matStrictKernelDrv = flake.packages.x86_64-linux.kernel-guest.drvPath;
+      guestSystemdInitrd = sandboxProfile.guestConfig.boot.initrd.systemd.enable
+        && appProfile.guestConfig.boot.initrd.systemd.enable;
     in
     if wsHostKernelDrv != matHostKernelDrv then
       throw "Host kernel cache-hit drift: workstation=${wsHostKernelDrv} vs matrix=${matHostKernelDrv}"
-    else if wsGuestKernelDrv != matGuestKernelDrv then
-      throw "Guest kernel cache-hit drift: workstation=${wsGuestKernelDrv} vs matrix=${matGuestKernelDrv}"
+    else if wsDevFastKernelDrv != matDevFastKernelDrv then
+      throw "Guest dev-fast kernel cache-hit drift: workstation=${wsDevFastKernelDrv} vs matrix=${matDevFastKernelDrv}"
+    else if wsStrictKernelDrv != matStrictKernelDrv then
+      throw "Guest strict kernel cache-hit drift: workstation=${wsStrictKernelDrv} vs matrix=${matStrictKernelDrv}"
     else if !guestSystemdInitrd then
       throw "Expected Guest VM boot.initrd.systemd.enable == true!"
     else
@@ -536,6 +549,93 @@ in
 
   verifyShellAarch64 =
     flake.devShells.aarch64-linux.verify.drvPath;
+
+  phase1AndWorkstationKernelParity =
+    let
+      p1Ver = flake.nixosConfigurations.workstation-phase1.config.boot.kernelPackages.kernel.version;
+      wVer  = (flake.lib.mkWorkstation { system.grubPasswordHash = testGrubHash; }).config.boot.kernelPackages.kernel.version;
+      minorOf = v: builtins.concatStringsSep "." (builtins.filter builtins.isString (builtins.split "\\." v));
+      majorMinorOf = v:
+        let parts = builtins.filter (x: builtins.isString x && x != "") (builtins.split "\\." v); in
+        "${builtins.elemAt parts 0}.${builtins.elemAt parts 1}";
+    in
+    if majorMinorOf p1Ver == majorMinorOf wVer && minorOf p1Ver != "" then
+      "kernel-parity:${majorMinorOf wVer}"
+    else
+      throw "Phase-1 (${p1Ver}) and Workstation (${wVer}) kernel major.minor skew detected!";
+
+  clangCfiHost =
+    let
+      ws = flake.lib.mkWorkstation {
+        system.grubPasswordHash = testGrubHash;
+        host.kernelToolchain    = "clang-cfi";
+        storage = {
+          filesystem = "ext4";
+          boot = { loader = "limine"; layout = "split"; encryption = "none"; };
+          unlock.policy = "single-prompt";
+        };
+      };
+      sbVm = builtins.head ws.config.kikko.vars.normalizedVms;
+      sbKernelDrv = ws.config.kikko.guest.uniqueVmProfiles.${sbVm.profileKey}.guestConfig.boot.kernelPackages.kernel.drvPath;
+    in
+    if sbKernelDrv != flake.packages.x86_64-linux.kernel-guest-dev-fast.drvPath then
+      throw "host.kernelToolchain = clang-cfi unexpectedly altered Guest kernel .drvPath!"
+    else
+      ws.config.system.build.toplevel.drvPath;
+
+  ephemeralDispVmAndMachineId =
+    let
+      ws = flake.lib.mkWorkstation {
+        system = {
+          grubPasswordHash = testGrubHash;
+          machineId        = "whonix";
+        };
+        vms = {
+          disp = guests.sandbox [ mixins.ephemeral ];
+        };
+      };
+      dispVm  = builtins.head ws.config.kikko.vars.normalizedVms;
+      dispCfg = ws.config.kikko.guest.uniqueVmProfiles.${dispVm.profileKey}.guestConfig;
+    in
+    if dispCfg.fileSystems."/".fsType != "tmpfs" || dispCfg.swapDevices != [] then
+      throw "ephemeralDispVm did not configure RAM-only tmpfs root and zero swapDevices!"
+    else if (dispCfg.environment.etc."machine-id".text or "") != "b08dfa6083e7567a1921a715000001fb\n" then
+      throw "ephemeralDispVm did not propagate system.machineId into Guest /etc/machine-id!"
+    else
+      ws.config.system.build.toplevel.drvPath;
+
+  antigravityAppVmUnfree =
+    (flake.lib.mkWorkstation {
+      system = {
+        grubPasswordHash = testGrubHash;
+        allowUnfree      = true;
+      };
+      appVms = {
+        antigravity = guests.app-antigravity;
+      };
+    }).config.system.build.toplevel.drvPath;
+
+  pentestHwReHardware =
+    let
+      ws = flake.lib.mkWorkstation {
+        system = {
+          grubPasswordHash = testGrubHash;
+          allowUnfree      = true;
+        };
+        vms = {
+          lab = guests.pentest-hw [
+            (mixins.hardwarePassthrough { usb = [ "1d50:6089" ]; serial = [ "/dev/ttyUSB0" ]; })
+            (mixins.tapNetwork { tapIface = "tap-lab0"; })
+          ];
+        };
+      };
+      labVm        = builtins.head ws.config.kikko.vars.normalizedVms;
+      labKernelDrv = ws.config.kikko.guest.uniqueVmProfiles.${labVm.profileKey}.guestConfig.boot.kernelPackages.kernel.drvPath;
+    in
+    if labKernelDrv != flake.packages.x86_64-linux.kernel-guest-re-hardware.drvPath then
+      throw "guests.pentest-hw Guest kernel diverged from packages.x86_64-linux.kernel-guest-re-hardware!"
+    else
+      ws.config.system.build.toplevel.drvPath;
 
   defaultWorkstationGuard =
     let

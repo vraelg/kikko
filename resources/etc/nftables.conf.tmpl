@@ -5,23 +5,19 @@ flush ruleset
 # ==============================================================================
 # constants {{{
 
-# pings to accept (IPv4)
+# ICMPv4 types to accept (deliberately excludes `echo-request` & ancient IRDP router-advertisement/solicitation)
 define ICMP_TYPES = {
   destination-unreachable,
   echo-reply,
-  echo-request,
   parameter-problem,
-  router-advertisement,
-  router-solicitation,
   time-exceeded
 }
 <%- if not .disableIpv6 %>
 
-# pings to accept (IPv6)
+# ICMPv6 types to accept (deliberately excludes inbound echo-request)
 define ICMPV6_TYPES = {
   destination-unreachable,
   echo-reply,
-  echo-request,
   mld-listener-query,
   mld-listener-reduction,
   mld-listener-report,
@@ -113,23 +109,19 @@ table inet filter {
     iifname != lo ip6 daddr ::1/128 counter drop
     <%- end %>
 
-    # mitigate ping floods
-    ip protocol icmp icmp type {echo-reply, echo-request} limit rate over 7/second burst 4 packets drop
-    <%- if not .disableIpv6 %>
-    ip6 nexthdr icmpv6 icmpv6 type {echo-reply, echo-request} limit rate over 7/second burst 4 packets drop
-    <%- end %>
-
-    # allow ICMP and IGMP
+    # allow strictly required ICMP/ICMPv6 (silent drop on inbound echo-request)
     ip protocol icmp icmp type $ICMP_TYPES counter accept
     <%- if not .disableIpv6 %>
     ip6 nexthdr icmpv6 icmpv6 type $ICMPV6_TYPES counter accept
     ip6 nexthdr icmpv6 ip6 hoplimit 1 icmpv6 type $ICMPV6_TYPES_LIMIT counter accept
     ip6 nexthdr icmpv6 ip6 hoplimit 255 icmpv6 type $ICMPV6_TYPES_LIMIT counter accept
     <%- end %>
-    ip protocol igmp counter accept
 
-    # allow SSH/SFTP when port is present in @ssh_allowed_ports, mitigate brute force login attempts
-    tcp dport @ssh_allowed_ports ct state new limit rate 7/minute counter log level info prefix "nft#inet#filter#input (accept ssh): " accept
+    # allow SSH/SFTP when port is present in @ssh_allowed_ports with per-source-IP brute-force rate limiting
+    tcp dport @ssh_allowed_ports ct state new meter ssh_rate_v4 { ip saddr limit rate 7/minute burst 4 packets } counter log level info prefix "nft#inet#filter#input (accept ssh): " accept
+    <%- if not .disableIpv6 %>
+    tcp dport @ssh_allowed_ports ct state new meter ssh_rate_v6 { ip6 saddr limit rate 7/minute burst 4 packets } counter log level info prefix "nft#inet#filter#input (accept ssh6): " accept
+    <%- end %>
 
     # allow compartmentalized LAN app ports explicitly opened via `kikko-lan` (`@app_{tcp,udp}_allowed_ports`)
     tcp dport @app_tcp_allowed_ports ct state new counter accept
@@ -140,11 +132,9 @@ table inet filter {
     include "/etc/nftables/includes/table/inet/filter/input/*.nft"
     <%- end %>
 
+    # silent drop (policy drop; no active TCP RST / ICMP port-unreachable probes)
     counter comment "count dropped packets"
     limit rate 10/minute burst 5 packets log level info prefix "nft#inet#filter#input: "
-    meta l4proto tcp reject with tcp reset
-    meta l4proto udp reject
-    reject with icmpx type port-unreachable
     <%- end %>
   }
 
@@ -171,9 +161,12 @@ table inet filter {
     <%- else %>
     type filter hook output priority 0; policy accept;
 
-    # unrestricted Host <-> Guest loopback & kernel IGMP group management
+    # unrestricted Host <-> Guest loopback
     oifname "lo" accept
-    ip protocol igmp accept
+
+    # enforce Host DNS routing through local `dnscrypt-proxy` (UID <% .dnscryptUid %>):
+    # block direct outbound plaintext TCP/UDP port 53 bypasses from Host processes & VMs
+    oifname != "lo" meta l4proto { tcp, udp } th dport 53 meta skuid != <% .dnscryptUid %> counter drop
 
     # symmetric egress allow for LAN app ports explicitly opened via `kikko-lan`
     tcp dport @app_tcp_allowed_ports accept
@@ -181,9 +174,8 @@ table inet filter {
     ct direction reply tcp sport @app_tcp_allowed_ports accept
     ct direction reply udp sport @app_udp_allowed_ports accept
 
-    # bidirectional LAN radio silence when `kikko-lan` is closed (evaluated BEFORE `ct state established`
-    # so `kikko-lan down` or TTL expiry immediately severs active LAN peer flows too):
-    # suppress outbound LocalSend (224.0.0.167 / 53317) and Syncthing LAN discovery/peer beacons
+    # bidirectional LAN radio silence when `kikko-lan` is closed (evaluated BEFORE IGMP & `ct state established`
+    # so `kikko-lan down` or TTL expiry immediately severs active LAN peer flows and suppresses IGMP 224.0.0.167):
     ip daddr 224.0.0.167 counter drop
     udp dport { 21027, 53317 } counter drop
     tcp dport 53317 reject with tcp reset
@@ -194,6 +186,7 @@ table inet filter {
     ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } ct direction reply tcp sport 22000 reject with tcp reset
     ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } ct direction reply udp sport 22000 drop
 
+    ip protocol igmp accept
     ct state {established, related} accept
     <%- if .enableNftIncludes %>
     include "/etc/nftables/includes/table/inet/filter/output/*.nft"

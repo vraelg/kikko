@@ -395,13 +395,21 @@ pub fn handle_doctor_entry(mode: &str, ctl_override: Option<&str>, args: &[Strin
         checks.push(CheckRec { id: id.to_string(), status, message: msg });
     };
 
-    // 1. lockdown
+    // 1. lockdown (respects `expectedLockdown`: "integrity" for balanced tier, "confidentiality" default)
+    let want_integrity = cfg.expected_lockdown == "integrity";
     match fs::read_to_string("/sys/kernel/security/lockdown") {
         Ok(s) if s.contains("[confidentiality]") => {
             push("lockdown", "pass", "Kernel lockdown active: [confidentiality]".into());
         }
+        Ok(s) if want_integrity && s.contains("[integrity]") => {
+            push("lockdown", "pass", "Kernel lockdown active: [integrity] (balanced tier)".into());
+        }
         Ok(s) => {
-            push("lockdown", "fail", format!("Kernel lockdown not confidentiality: {}", s.trim()));
+            push(
+                "lockdown",
+                "fail",
+                format!("Kernel lockdown not {}: {}", cfg.expected_lockdown, s.trim()),
+            );
         }
         Err(_) => {
             push("lockdown", "warn", "/sys/kernel/security/lockdown unreadable".into());

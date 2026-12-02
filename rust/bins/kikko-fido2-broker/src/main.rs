@@ -22,21 +22,25 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kikko_sys::{
-    self as sys, EAGAIN, EINTR, EINVAL, EIO, EWOULDBLOCK, O_CLOEXEC, O_NONBLOCK, O_RDWR, POLLERR,
-    POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, SIGCHLD, SIGKILL, SIGPIPE, SIGTERM, SOCK_CLOEXEC,
-    SOCK_NONBLOCK, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, WNOHANG,
+    self as sys, EAGAIN, EINTR, EINVAL, EIO, EWOULDBLOCK, LOCK_EX, LOCK_NB, O_CLOEXEC, O_CREAT,
+    O_NOFOLLOW, O_NONBLOCK, O_RDWR, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, SIGCHLD,
+    SIGKILL, SIGPIPE, SIGTERM, SOCK_CLOEXEC, SOCK_NONBLOCK, STDERR_FILENO, STDIN_FILENO,
+    STDOUT_FILENO, WNOHANG,
 };
 
 const CTAPHID_PACKET_LEN: usize = 64;
 const CTAPHID_BROADCAST_CID: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF];
 const CTAPHID_PING: u8 = 0x01;
 const CTAPHID_MSG: u8 = 0x03;
-const CTAPHID_LOCK: u8 = 0x04;
 const CTAPHID_INIT: u8 = 0x06;
 const CTAPHID_WINK: u8 = 0x08;
 const CTAPHID_CBOR: u8 = 0x10;
 const CTAPHID_CANCEL: u8 = 0x11;
+const CTAPHID_KEEPALIVE: u8 = 0x3B;
 const CTAPHID_ERROR: u8 = 0x3F;
+
+const CTAPHID_KEEPALIVE_PROCESSING: u8 = 0x01;
+const CTAPHID_KEEPALIVE_UPNEEDED: u8 = 0x02;
 
 const CTAPHID_ERR_INVALID_CMD: u8 = 0x01;
 const CTAPHID_ERR_INVALID_LEN: u8 = 0x03;
@@ -47,18 +51,35 @@ const CTAP2_ERR_OP_DENIED: u8 = 0x2D;
 const MAX_PENDING_NONCES: usize = 32;
 const MAX_OWNED_CIDS: usize = 64;
 const MAX_CLIENT_PIN_CBOR_LEN: usize = 1024;
+const MAX_CEREMONY_CBOR_LEN: usize = 7609;
 const MAX_CBOR_DEPTH: usize = 16;
 
 // =============================================================================
 // USB HID 1.11 Report Descriptor Parser
 // =============================================================================
 
-/// Parse USB HID 1.11 short/long items to confirm Global Usage Page `0xF1D0`
-/// with Local Usage `0x01` (FIDO Alliance CTAPHID), ignoring raw payload bytes.
-fn has_fido_usage_bytes(buf: &[u8]) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FidoHidInfo {
+    report_id: u8,
+}
+
+/// Parse USB HID 1.11 short/long items per HID 1.11 §6.2.2:
+///   - Maintains Global state stack (`Push` 0xA4 / `Pop` 0xB4) for `Usage Page` and `Report ID`.
+///   - Clears Local `Usage` state on every Main item (`btype == 0`).
+///   - Requires an explicit `Collection (Application)` (`btype == 0, btag == 0xA, val == 0x01`)
+///     bound to FIDO Alliance Usage Page `0xF1D0` + Usage `0x01`.
+///   - Extracts the active `Report ID` (`0x00` if omitted) for the FIDO Application Collection.
+fn inspect_fido_hid_descriptor(buf: &[u8]) -> Option<FidoHidInfo> {
     let mut usage_page: u32 = 0;
-    let mut found = false;
+    let mut report_id: u8 = 0;
+    let mut global_stack: Vec<(u32, u8)> = Vec::new();
+    let mut local_has_fido_usage = false;
+    let mut in_fido_app = false;
+    let mut fido_depth: usize = 0;
+    let mut fido_report_id: u8 = 0;
+    let mut fido_report_id_set = false;
     let mut i = 0usize;
+
     while i < buf.len() {
         let b = buf[i];
         i += 1;
@@ -87,19 +108,84 @@ fn has_fido_usage_bytes(buf: &[u8]) -> bool {
             val |= (buf[i + k] as u32) << (8 * k);
         }
         i += dlen;
-        if btype == 1 && btag == 0x0 {
-            usage_page = val;
-        } else if btype == 2 && btag == 0x0 {
-            if usage_page == 0xF1D0 && val == 0x01 {
-                found = true;
+
+        match btype {
+            // Main item: consumes Local state, then clears Local state.
+            0 => {
+                if btag == 0xA {
+                    // Collection
+                    if in_fido_app {
+                        fido_depth = fido_depth.saturating_add(1);
+                    } else if val == 0x01 && local_has_fido_usage {
+                        in_fido_app = true;
+                        fido_depth = 1;
+                        if report_id != 0 {
+                            fido_report_id = report_id;
+                            fido_report_id_set = true;
+                        }
+                    }
+                } else if btag == 0xC && in_fido_app {
+                    // End Collection
+                    fido_depth = fido_depth.saturating_sub(1);
+                    if fido_depth == 0 {
+                        return Some(FidoHidInfo {
+                            report_id: fido_report_id,
+                        });
+                    }
+                }
+                local_has_fido_usage = false;
             }
-        } else if btype == 0 && btag == 0xA {
-            if found {
-                return true;
+            // Global item
+            1 => match btag {
+                0x0 => usage_page = val,
+                0x8 => {
+                    let rid = (val & 0xFF) as u8;
+                    report_id = rid;
+                    if in_fido_app && !fido_report_id_set {
+                        fido_report_id = rid;
+                        fido_report_id_set = true;
+                    }
+                }
+                0xA => {
+                    if global_stack.len() < 16 {
+                        global_stack.push((usage_page, report_id));
+                    }
+                }
+                0xB => {
+                    if let Some((up, rid)) = global_stack.pop() {
+                        usage_page = up;
+                        report_id = rid;
+                    }
+                }
+                _ => {}
+            },
+            // Local item
+            2 => {
+                if btag == 0x0 {
+                    if dlen == 4 {
+                        if (val >> 16) == 0xF1D0 && (val & 0xFFFF) == 0x01 {
+                            local_has_fido_usage = true;
+                        }
+                    } else if usage_page == 0xF1D0 && val == 0x01 {
+                        local_has_fido_usage = true;
+                    }
+                }
             }
+            _ => {}
         }
     }
-    found
+
+    if in_fido_app {
+        Some(FidoHidInfo {
+            report_id: fido_report_id,
+        })
+    } else {
+        None
+    }
+}
+
+fn has_fido_usage_bytes(buf: &[u8]) -> bool {
+    inspect_fido_hid_descriptor(buf).is_some()
 }
 
 fn match_hidraw_rd_file(path: &str) -> i32 {
@@ -118,19 +204,31 @@ fn parse_hidraw_index(name: &str) -> Option<u32> {
     rest.parse::<u32>().ok()
 }
 
-fn find_host_fido_hidraw(sys_root_opt: Option<&str>) -> Option<String> {
-    if let Ok(ov) = std::env::var("KIKKO_FIDO2_HIDRAW") {
-        if !ov.is_empty() && Path::new(&ov).exists() {
-            return Some(ov);
-        }
-    }
+fn find_all_host_fido_hidraws(sys_root_opt: Option<&str>) -> Vec<(String, u8)> {
     let sys_root = sys_root_opt
         .map(String::from)
         .or_else(|| std::env::var("KIKKO_SYS_HIDRAW_DIR").ok().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "/sys/class/hidraw".to_string());
 
+    if let Ok(ov) = std::env::var("KIKKO_FIDO2_HIDRAW") {
+        if !ov.is_empty() && Path::new(&ov).exists() {
+            let rid = Path::new(&ov)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|name| {
+                    let rd_path = format!("{}/{}/device/report_descriptor", sys_root, name);
+                    fs::read(&rd_path)
+                        .ok()
+                        .and_then(|b| inspect_fido_hid_descriptor(&b[..b.len().min(4096)]))
+                        .map(|info| info.report_id)
+                })
+                .unwrap_or(0);
+            return vec![(ov, rid)];
+        }
+    }
+
     let Ok(rd) = fs::read_dir(&sys_root) else {
-        return None;
+        return Vec::new();
     };
     let mut entries: Vec<(u32, String)> = Vec::new();
     for ent in rd.flatten() {
@@ -140,16 +238,19 @@ fn find_host_fido_hidraw(sys_root_opt: Option<&str>) -> Option<String> {
         }
     }
     entries.sort_by_key(|(idx, _)| *idx);
+    let mut matches = Vec::new();
     for (_, name) in entries {
         let rd_path = format!("{}/{}/device/report_descriptor", sys_root, name);
         let dev_path = format!("/dev/{}", name);
         if let Ok(bytes) = fs::read(&rd_path) {
-            if has_fido_usage_bytes(&bytes[..bytes.len().min(4096)]) && Path::new(&dev_path).exists() {
-                return Some(dev_path);
+            if let Some(info) = inspect_fido_hid_descriptor(&bytes[..bytes.len().min(4096)]) {
+                if Path::new(&dev_path).exists() {
+                    matches.push((dev_path, info.report_id));
+                }
             }
         }
     }
-    None
+    matches
 }
 
 // =============================================================================
@@ -243,9 +344,120 @@ fn cbor_read_uint(buf: &[u8], pos: usize) -> Option<(u64, usize)> {
     }
 }
 
+fn cbor_read_map_len(buf: &[u8], pos: usize) -> Option<(usize, usize)> {
+    if pos >= buf.len() {
+        return None;
+    }
+    let ib = buf[pos];
+    if (ib >> 5) != 5 {
+        return None;
+    }
+    let ai = ib & 0x1F;
+    let p = pos + 1;
+    if ai < 24 {
+        Some((ai as usize, p))
+    } else if ai == 24 {
+        if p + 1 > buf.len() { return None; }
+        Some((buf[p] as usize, p + 1))
+    } else if ai == 25 {
+        if p + 2 > buf.len() { return None; }
+        Some((u16::from_be_bytes([buf[p], buf[p + 1]]) as usize, p + 2))
+    } else {
+        None
+    }
+}
+
+fn cbor_read_text<'a>(buf: &'a [u8], pos: usize) -> Option<(&'a str, usize)> {
+    if pos >= buf.len() {
+        return None;
+    }
+    let ib = buf[pos];
+    if (ib >> 5) != 3 {
+        return None;
+    }
+    let ai = ib & 0x1F;
+    let mut p = pos + 1;
+    let len = if ai < 24 {
+        ai as usize
+    } else if ai == 24 {
+        if p + 1 > buf.len() { return None; }
+        let v = buf[p] as usize;
+        p += 1;
+        v
+    } else if ai == 25 {
+        if p + 2 > buf.len() { return None; }
+        let v = u16::from_be_bytes([buf[p], buf[p + 1]]) as usize;
+        p += 2;
+        v
+    } else {
+        return None;
+    };
+    if len > 256 || p.checked_add(len)? > buf.len() {
+        return None;
+    }
+    let s = std::str::from_utf8(&buf[p..p + len]).ok()?;
+    Some((s, p + len))
+}
+
+/// Sanitize a CTAP2 Relying Party ID for safe display in Fuzzel/notify-send
+/// (strips control chars, whitespace, and newlines to prevent dmenu line injection).
+fn sanitize_rp_id(raw: &str) -> Option<String> {
+    let out: String = raw
+        .bytes()
+        .filter(|&b| (0x21..=0x7E).contains(&b))
+        .take(128)
+        .map(|b| b as char)
+        .collect();
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Best-effort CTAP2 `rpId` extractor for `MakeCredential` (0x01, map key 2 -> {"id": tstr})
+/// and `GetAssertion` (0x02, map key 1 -> tstr).
+fn extract_ctap2_rp_id(ctap_cmd: u8, cbor: &[u8]) -> Option<String> {
+    let (n_pairs, mut p) = cbor_read_map_len(cbor, 0)?;
+    if n_pairs == 0 || n_pairs > 64 {
+        return None;
+    }
+    for _ in 0..n_pairs {
+        let (k, val_p) = cbor_read_uint(cbor, p)?;
+        if ctap_cmd == 0x02 && k == 0x01 {
+            let (rp, _) = cbor_read_text(cbor, val_p)?;
+            return sanitize_rp_id(rp);
+        }
+        if ctap_cmd == 0x01 && k == 0x02 {
+            let (rp_pairs, mut rp_p) = cbor_read_map_len(cbor, val_p)?;
+            if rp_pairs > 32 {
+                return None;
+            }
+            for _ in 0..rp_pairs {
+                if let Some((rk, rval_p)) = cbor_read_text(cbor, rp_p) {
+                    if rk == "id" {
+                        let (id_str, _) = cbor_read_text(cbor, rval_p)?;
+                        return sanitize_rp_id(id_str);
+                    }
+                    rp_p = cbor_skip_item(cbor, rval_p, 1)?;
+                } else {
+                    let after_k = cbor_skip_item(cbor, rp_p, 1)?;
+                    rp_p = cbor_skip_item(cbor, after_k, 1)?;
+                }
+            }
+            return None;
+        }
+        p = cbor_skip_item(cbor, val_p, 0)?;
+    }
+    None
+}
+
+fn format_ceremony_desc(base: &str, rp_id: Option<&str>) -> String {
+    match rp_id {
+        Some(rp) if !rp.is_empty() => format!("{} ({})", base, rp),
+        _ => base.to_string(),
+    }
+}
+
 /// Validate complete CTAP2 ClientPIN (0x06) CBOR map payload (excluding leading 0x06 byte).
 /// Rejects duplicate keys, trailing bytes, `0x04` (pinUvAuthParam), `0x05` (newPinEnc),
-/// and any disallowed `subCommand` (`0x02`).
+/// elevated `0x09` (`permissions` outside `0x01|0x02` mc/ga), and disallowed `subCommand` (`0x02`).
 fn inspect_client_pin_cbor(cbor: &[u8]) -> Option<u64> {
     if cbor.len() < 3 || cbor.len() > MAX_CLIENT_PIN_CBOR_LEN {
         return None;
@@ -272,6 +484,14 @@ fn inspect_client_pin_cbor(cbor: &[u8]) -> Option<u64> {
             let (v, after) = cbor_read_uint(cbor, next_p)?;
             subcmd = Some(v);
             p = after;
+        } else if k == 0x09 {
+            // CTAP 2.1 permissions bitmask: allow ONLY mc (0x01) and ga (0x02).
+            // Reject cm (0x04), be (0x08), lbw (0x10), acfg (0x20), or zero.
+            let (perms, after) = cbor_read_uint(cbor, next_p)?;
+            if perms == 0 || (perms & !0x03) != 0 {
+                return None;
+            }
+            p = after;
         } else {
             p = cbor_skip_item(cbor, next_p, 0)?;
         }
@@ -284,12 +504,19 @@ fn inspect_client_pin_cbor(cbor: &[u8]) -> Option<u64> {
     Some(sc)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingKind {
+    ClientPin,
+    MakeCredential,
+    GetAssertion,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum PacketClass {
     Cont,
     Allow,
-    Ceremony(&'static str),
-    ReassembleClientPin(usize),
+    Ceremony(String),
+    ReassembleCbor(PendingKind, usize),
     DenyCmd,
     DenyCbor,
 }
@@ -297,7 +524,7 @@ enum PacketClass {
 fn is_allowed_ctaphid_cmd(cmd: u8) -> bool {
     matches!(
         cmd,
-        CTAPHID_PING | CTAPHID_MSG | CTAPHID_LOCK | CTAPHID_INIT | CTAPHID_WINK | CTAPHID_CBOR | CTAPHID_CANCEL
+        CTAPHID_PING | CTAPHID_MSG | CTAPHID_INIT | CTAPHID_WINK | CTAPHID_CBOR | CTAPHID_CANCEL
     )
 }
 
@@ -311,7 +538,7 @@ fn classify_ctaphid_packet(pkt: &[u8; CTAPHID_PACKET_LEN]) -> PacketClass {
         return PacketClass::DenyCmd;
     }
     if cmd == CTAPHID_MSG {
-        return PacketClass::Ceremony("U2F / FIDO1 Authenticate-Register");
+        return PacketClass::Ceremony("U2F / FIDO1 Authenticate-Register".to_string());
     }
     if cmd == CTAPHID_CBOR {
         let bcnt = u16::from_be_bytes([pkt[5], pkt[6]]) as usize;
@@ -319,23 +546,41 @@ fn classify_ctaphid_packet(pkt: &[u8; CTAPHID_PACKET_LEN]) -> PacketClass {
             return PacketClass::DenyCbor;
         }
         return match pkt[7] {
-            0x01 => PacketClass::Ceremony("MakeCredential (Register Passkey)"),
-            0x02 => PacketClass::Ceremony("GetAssertion (Sign In with Passkey)"),
+            0x01 => {
+                if bcnt > 1 + MAX_CEREMONY_CBOR_LEN {
+                    PacketClass::DenyCbor
+                } else if bcnt > 57 {
+                    PacketClass::ReassembleCbor(PendingKind::MakeCredential, bcnt)
+                } else {
+                    let rp = if bcnt > 1 { extract_ctap2_rp_id(0x01, &pkt[8..7 + bcnt]) } else { None };
+                    PacketClass::Ceremony(format_ceremony_desc("MakeCredential (Register Passkey)", rp.as_deref()))
+                }
+            }
+            0x02 => {
+                if bcnt > 1 + MAX_CEREMONY_CBOR_LEN {
+                    PacketClass::DenyCbor
+                } else if bcnt > 57 {
+                    PacketClass::ReassembleCbor(PendingKind::GetAssertion, bcnt)
+                } else {
+                    let rp = if bcnt > 1 { extract_ctap2_rp_id(0x02, &pkt[8..7 + bcnt]) } else { None };
+                    PacketClass::Ceremony(format_ceremony_desc("GetAssertion (Sign In with Passkey)", rp.as_deref()))
+                }
+            }
             0x04 => PacketClass::Allow,
             0x06 => {
                 if bcnt < 4 || bcnt > 1 + MAX_CLIENT_PIN_CBOR_LEN {
                     PacketClass::DenyCbor
                 } else if bcnt > 57 {
-                    PacketClass::ReassembleClientPin(bcnt)
+                    PacketClass::ReassembleCbor(PendingKind::ClientPin, bcnt)
                 } else {
                     let cbor = &pkt[8..7 + bcnt];
                     match inspect_client_pin_cbor(cbor).and_then(allowed_client_pin_label) {
-                        Some(lbl) => PacketClass::Ceremony(lbl),
+                        Some(lbl) => PacketClass::Ceremony(lbl.to_string()),
                         None => PacketClass::DenyCbor,
                     }
                 }
             }
-            0x08 => PacketClass::Ceremony("GetNextAssertion"),
+            0x08 => PacketClass::Ceremony("GetNextAssertion".to_string()),
             0x0B => PacketClass::Allow,
             _ => PacketClass::DenyCbor,
         };
@@ -350,6 +595,16 @@ fn build_ctaphid_error(cid4: [u8; 4], err_code: u8) -> [u8; CTAPHID_PACKET_LEN] 
     out[5] = 0x00;
     out[6] = 0x01;
     out[7] = err_code;
+    out
+}
+
+fn build_ctaphid_keepalive(cid4: [u8; 4], status: u8) -> [u8; CTAPHID_PACKET_LEN] {
+    let mut out = [0u8; CTAPHID_PACKET_LEN];
+    out[..4].copy_from_slice(&cid4);
+    out[4] = 0x80 | CTAPHID_KEEPALIVE;
+    out[5] = 0x00;
+    out[6] = 0x01;
+    out[7] = status;
     out
 }
 
@@ -582,11 +837,12 @@ fn write_stdout_all(bytes: &[u8]) -> bool {
 
 enum HidRead {
     Packet([u8; CTAPHID_PACKET_LEN]),
+    Ignore,
     Again,
     Err,
 }
 
-fn read_hid_pkt(fd: RawFd) -> HidRead {
+fn read_hid_pkt(fd: RawFd, report_id: u8) -> HidRead {
     let mut raw = [0u8; 65];
     let n = loop {
         let r = unsafe { sys::read(fd, raw.as_mut_ptr() as *mut c_void, raw.len()) };
@@ -608,7 +864,19 @@ fn read_hid_pkt(fd: RawFd) -> HidRead {
     }
     let n = n as usize;
     let mut out = [0u8; CTAPHID_PACKET_LEN];
-    if n == 65 && raw[0] == 0x00 {
+    if report_id != 0 {
+        if n == 65 {
+            if raw[0] != report_id {
+                return HidRead::Ignore;
+            }
+            out.copy_from_slice(&raw[1..65]);
+        } else if n > 1 && raw[0] == report_id {
+            let take = (n - 1).min(CTAPHID_PACKET_LEN);
+            out[..take].copy_from_slice(&raw[1..1 + take]);
+        } else {
+            return HidRead::Ignore;
+        }
+    } else if n == 65 && raw[0] == 0x00 {
         out.copy_from_slice(&raw[1..65]);
     } else if n >= CTAPHID_PACKET_LEN {
         out.copy_from_slice(&raw[..CTAPHID_PACKET_LEN]);
@@ -618,9 +886,9 @@ fn read_hid_pkt(fd: RawFd) -> HidRead {
     HidRead::Packet(out)
 }
 
-fn write_hid_pkt(fd: RawFd, pkt: &[u8; CTAPHID_PACKET_LEN]) -> bool {
+fn write_hid_pkt(fd: RawFd, pkt: &[u8; CTAPHID_PACKET_LEN], report_id: u8) -> bool {
     let mut framed = [0u8; 65];
-    framed[0] = 0x00;
+    framed[0] = report_id;
     framed[1..65].copy_from_slice(pkt);
 
     for _ in 0..20 {
@@ -635,7 +903,7 @@ fn write_hid_pkt(fd: RawFd, pkt: &[u8; CTAPHID_PACKET_LEN]) -> bool {
             return true;
         }
         let mut saved_errno = if w < 0 { sys::last_errno() } else { EIO };
-        if w < 0 && saved_errno == EINVAL {
+        if report_id == 0 && w < 0 && saved_errno == EINVAL {
             let w2 = loop {
                 let r = unsafe { sys::write(fd, pkt.as_ptr() as *const c_void, pkt.len()) };
                 if r < 0 && sys::last_errno() == EINTR {
@@ -658,9 +926,139 @@ fn write_hid_pkt(fd: RawFd, pkt: &[u8; CTAPHID_PACKET_LEN]) -> bool {
     false
 }
 
-/// Synchronous FD-isolated UI subprocess runner (`fuzzel --dmenu`, `notify-send`).
-/// Redirects child STDIN/STDOUT/STDERR away from the Guest AF_VSOCK FD 0/1.
-fn run_ui_cmd(argv: &[String], stdin_bytes: Option<&[u8]>) -> Option<String> {
+/// Acquire an exclusive cross-broker `flock(LOCK_EX)` lock file so concurrent VMs
+/// serialize access to physical `/dev/hidrawN` transactions and Fuzzel prompts.
+fn open_hid_lock_file() -> Option<OwnedFd> {
+    let mut candidates = Vec::new();
+    if let Ok(p) = std::env::var("KIKKO_FIDO2_LOCK_PATH") {
+        if !p.is_empty() {
+            candidates.push(p);
+        }
+    }
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+        if !dir.is_empty() {
+            candidates.push(format!("{}/kikko-fido2-hid.lock", dir));
+        }
+    }
+    let uid = unsafe { sys::getuid() };
+    candidates.push(format!("/tmp/kikko-fido2-hid-{}.lock", uid));
+
+    for path in candidates {
+        if let Ok(fd) = sys::open_fd(
+            Path::new(&path),
+            O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW,
+            0o600,
+        ) {
+            return Some(fd);
+        }
+    }
+    None
+}
+
+enum LockResult {
+    Acquired(OwnedFd),
+    Unavailable,
+    Busy,
+}
+
+fn acquire_hid_lock(keepalive_cid: Option<[u8; 4]>, timeout: Duration) -> LockResult {
+    let Some(fd) = open_hid_lock_file() else {
+        return LockResult::Unavailable;
+    };
+    let deadline = Instant::now() + timeout;
+    let mut next_keepalive = Instant::now() + Duration::from_millis(500);
+    loop {
+        let r = unsafe { sys::flock(fd.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if r == 0 {
+            return LockResult::Acquired(fd);
+        }
+        let err = sys::last_errno();
+        if err == EINTR {
+            continue;
+        }
+        if err != EWOULDBLOCK && err != EAGAIN {
+            return LockResult::Unavailable;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return LockResult::Busy;
+        }
+        if let Some(cid4) = keepalive_cid {
+            if cid4 != CTAPHID_BROADCAST_CID && now >= next_keepalive {
+                let _ = write_stdout_all(&build_ctaphid_keepalive(cid4, CTAPHID_KEEPALIVE_PROCESSING));
+                next_keepalive = now + Duration::from_millis(500);
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Fire-and-forget detached subprocess launcher (`notify-send`) via double-fork so
+/// desktop notification latency never stalls CTAPHID packet forwarding or leaves zombies.
+fn spawn_ui_cmd_detached(argv: &[String]) {
+    if argv.is_empty() || argv.len() > 16 {
+        return;
+    }
+    let Ok(c_argv) = argv
+        .iter()
+        .map(|s| CString::new(s.as_str()))
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return;
+    };
+    let pid = unsafe { sys::fork() };
+    if pid < 0 {
+        return;
+    }
+    if pid == 0 {
+        unsafe {
+            let pid2 = sys::fork();
+            if pid2 != 0 {
+                sys::_exit(0);
+            }
+            sys::reset_signal_default(SIGPIPE);
+            sys::reset_signal_default(SIGCHLD);
+            let devnull = sys::open(b"/dev/null\0".as_ptr() as *const _, O_RDWR | O_CLOEXEC, 0);
+            if devnull >= 0 {
+                let _ = sys::dup2(devnull, STDIN_FILENO);
+                let _ = sys::dup2(devnull, STDOUT_FILENO);
+                let _ = sys::dup2(devnull, STDERR_FILENO);
+                if devnull > STDERR_FILENO {
+                    sys::close(devnull);
+                }
+            } else {
+                sys::close(STDIN_FILENO);
+                sys::close(STDOUT_FILENO);
+                sys::close(STDERR_FILENO);
+            }
+            let mut ptrs = [ptr::null(); 17];
+            for (i, a) in c_argv.iter().enumerate() {
+                ptrs[i] = a.as_ptr();
+            }
+            ptrs[c_argv.len()] = ptr::null();
+            sys::execvp(ptrs[0], ptrs.as_ptr());
+            sys::_exit(127);
+        }
+    }
+    let mut st: c_int = 0;
+    loop {
+        let r = unsafe { sys::waitpid(pid, &mut st, 0) };
+        if r < 0 && sys::last_errno() == EINTR {
+            continue;
+        }
+        break;
+    }
+}
+
+/// Synchronous FD-isolated UI subprocess runner (`fuzzel --dmenu`).
+/// Redirects child STDIN/STDOUT/STDERR away from the Guest AF_VSOCK FD 0/1,
+/// and optionally emits CTAPHID_KEEPALIVE(UPNEEDED) frames every 500 ms so
+/// Guest browsers / libfido2 do not time out while waiting for user confirmation.
+fn run_ui_cmd_with_keepalive(
+    argv: &[String],
+    stdin_bytes: Option<&[u8]>,
+    keepalive_cid: Option<[u8; 4]>,
+) -> Option<String> {
     if argv.is_empty() || argv.len() > 16 {
         return None;
     }
@@ -758,6 +1156,7 @@ fn run_ui_cmd(argv: &[String], stdin_bytes: Option<&[u8]>) -> Option<String> {
     let mut out_open = true;
     let mut timed_out = false;
     let deadline = Instant::now() + Duration::from_secs(60);
+    let mut next_keepalive = Instant::now() + Duration::from_millis(500);
 
     while in_wr.is_some() || out_open {
         let now = Instant::now();
@@ -765,6 +1164,16 @@ fn run_ui_cmd(argv: &[String], stdin_bytes: Option<&[u8]>) -> Option<String> {
             timed_out = true;
             break;
         }
+        if let Some(cid4) = keepalive_cid {
+            if cid4 != CTAPHID_BROADCAST_CID && now >= next_keepalive {
+                if !write_stdout_all(&build_ctaphid_keepalive(cid4, CTAPHID_KEEPALIVE_UPNEEDED)) {
+                    timed_out = true;
+                    break;
+                }
+                next_keepalive = Instant::now() + Duration::from_millis(500);
+            }
+        }
+
         let mut pfds = [PollFd { fd: -1, events: 0, revents: 0 }; 2];
         let mut nfds = 0usize;
         let mut in_idx = None;
@@ -787,7 +1196,13 @@ fn run_ui_cmd(argv: &[String], stdin_bytes: Option<&[u8]>) -> Option<String> {
         if nfds == 0 {
             break;
         }
-        let rem = deadline.duration_since(now).as_millis().min(i32::MAX as u128) as c_int;
+        let rem_deadline = deadline.saturating_duration_since(now);
+        let wait_dur = if keepalive_cid.is_some() {
+            rem_deadline.min(next_keepalive.saturating_duration_since(now).max(Duration::from_millis(1)))
+        } else {
+            rem_deadline
+        };
+        let rem = wait_dur.as_millis().min(i32::MAX as u128) as c_int;
         let pr = unsafe { sys::poll(pfds.as_mut_ptr(), nfds as _, rem) };
         if pr < 0 {
             if sys::last_errno() == EINTR {
@@ -796,8 +1211,11 @@ fn run_ui_cmd(argv: &[String], stdin_bytes: Option<&[u8]>) -> Option<String> {
             break;
         }
         if pr == 0 {
-            timed_out = true;
-            break;
+            if Instant::now() >= deadline {
+                timed_out = true;
+                break;
+            }
+            continue;
         }
         if let Some(i) = in_idx {
             if (pfds[i].revents & (POLLOUT | POLLERR | POLLHUP | POLLNVAL)) != 0 {
@@ -874,7 +1292,11 @@ fn run_ui_cmd(argv: &[String], stdin_bytes: Option<&[u8]>) -> Option<String> {
     String::from_utf8(out_buf).ok()
 }
 
-fn prompt_ceremony_approval(vm_label: &str, ceremony_desc: &str) -> bool {
+fn run_ui_cmd(argv: &[String], stdin_bytes: Option<&[u8]>) -> Option<String> {
+    run_ui_cmd_with_keepalive(argv, stdin_bytes, None)
+}
+
+fn prompt_ceremony_approval(vm_label: &str, ceremony_desc: &str, cid4: Option<[u8; 4]>) -> bool {
     if std::env::var("KIKKO_FIDO2_CONFIRM").ok().as_deref() == Some("0") {
         return true;
     }
@@ -900,14 +1322,14 @@ fn prompt_ceremony_approval(vm_label: &str, ceremony_desc: &str) -> bool {
         "--lines=2".into(),
         format!("--prompt=FIDO2 [{}] // ", vm_label),
     ];
-    let out = run_ui_cmd(&argv, Some(menu.as_bytes())).unwrap_or_default();
+    let out = run_ui_cmd_with_keepalive(&argv, Some(menu.as_bytes()), cid4).unwrap_or_default();
     if out.trim().starts_with("Allow FIDO2 Touch") {
         let n_argv = vec![
             notify_bin,
             format!("FIDO2 Ceremony Approved [{}]", vm_label),
             format!("{} — touch your hardware security key if blinking", ceremony_desc),
         ];
-        let _ = run_ui_cmd(&n_argv, None);
+        spawn_ui_cmd_detached(&n_argv);
         true
     } else {
         false
@@ -918,12 +1340,18 @@ fn prompt_ceremony_approval(vm_label: &str, ceremony_desc: &str) -> bool {
 // Broker Main Loop
 // =============================================================================
 
-struct PendingPin {
+struct PendingCbor {
+    kind: PendingKind,
     cid4: [u8; 4],
     need: usize,
     seq: u8,
     buf: Vec<u8>,
     pkts: Vec<[u8; CTAPHID_PACKET_LEN]>,
+}
+
+struct OpenHid {
+    fd: OwnedFd,
+    report_id: u8,
 }
 
 fn run_broker() -> i32 {
@@ -944,28 +1372,58 @@ fn run_broker() -> i32 {
 
     let vm_label = sanitize_label(std::env::var("KIKKO_VM_LABEL").ok().as_deref());
     let mut cid_state = CidState::new();
-    let mut hid_fd: Option<OwnedFd> = None;
+    let mut hid: Option<OpenHid> = None;
+    let mut hid_lock: Option<OwnedFd> = None;
+    let mut tx_deadline: Option<Instant> = None;
+    let mut rx_remaining: usize = 0;
     let mut active_tx_cid: Option<[u8; 4]> = None;
-    let mut pending_pin: Option<PendingPin> = None;
+    let mut pending_cbor: Option<PendingCbor> = None;
 
-    let ensure_hid = |hid_fd: &mut Option<OwnedFd>| -> bool {
-        if hid_fd.is_some() {
+    let ensure_hid = |hid: &mut Option<OpenHid>| -> bool {
+        if hid.is_some() {
             return true;
         }
-        if let Some(dev) = find_host_fido_hidraw(None) {
+        for (dev, report_id) in find_all_host_fido_hidraws(None) {
             if let Ok(fd) = sys::open_fd(Path::new(&dev), O_RDWR | O_NONBLOCK | O_CLOEXEC, 0) {
-                *hid_fd = Some(fd);
+                *hid = Some(OpenHid { fd, report_id });
                 return true;
             }
         }
         false
     };
 
+    let ensure_lock = |hid_lock: &mut Option<OwnedFd>,
+                       tx_deadline: &mut Option<Instant>,
+                       cid4: [u8; 4]|
+     -> bool {
+        if hid_lock.is_some() {
+            *tx_deadline = Some(Instant::now() + Duration::from_secs(35));
+            return true;
+        }
+        match acquire_hid_lock(Some(cid4), Duration::from_secs(15)) {
+            LockResult::Acquired(fd) => {
+                *hid_lock = Some(fd);
+                *tx_deadline = Some(Instant::now() + Duration::from_secs(35));
+                true
+            }
+            LockResult::Unavailable => true,
+            LockResult::Busy => false,
+        }
+    };
+
     loop {
+        if let Some(dl) = tx_deadline {
+            if Instant::now() >= dl {
+                hid_lock = None;
+                tx_deadline = None;
+                rx_remaining = 0;
+            }
+        }
+
         let mut pfds = [PollFd { fd: -1, events: 0, revents: 0 }; 2];
         pfds[0] = PollFd { fd: STDIN_FILENO, events: POLLIN, revents: 0 };
-        let nfds = if let Some(ref hfd) = hid_fd {
-            pfds[1] = PollFd { fd: hfd.as_raw_fd(), events: POLLIN, revents: 0 };
+        let nfds = if let Some(ref h) = hid {
+            pfds[1] = PollFd { fd: h.fd.as_raw_fd(), events: POLLIN, revents: 0 };
             2
         } else {
             1
@@ -991,8 +1449,8 @@ fn run_broker() -> i32 {
             let cid4: [u8; 4] = [pkt[0], pkt[1], pkt[2], pkt[3]];
             let kind = classify_ctaphid_packet(&pkt);
 
-            if pending_pin.is_some() && kind != PacketClass::Cont {
-                pending_pin = None;
+            if pending_cbor.is_some() && kind != PacketClass::Cont {
+                pending_cbor = None;
             }
 
             if !cid_state.guest_tx_allowed(active_tx_cid, &pkt) {
@@ -1016,12 +1474,13 @@ fn run_broker() -> i32 {
                             break;
                         }
                     }
-                    PacketClass::ReassembleClientPin(bcnt) => {
+                    PacketClass::ReassembleCbor(pkind, bcnt) => {
                         let need = bcnt - 1;
                         let mut cbor_buf = Vec::with_capacity(need);
                         cbor_buf.extend_from_slice(&pkt[8..64]);
                         active_tx_cid = Some(cid4);
-                        pending_pin = Some(PendingPin {
+                        pending_cbor = Some(PendingCbor {
+                            kind: pkind,
                             cid4,
                             need,
                             seq: 0,
@@ -1030,8 +1489,15 @@ fn run_broker() -> i32 {
                         });
                     }
                     PacketClass::Ceremony(desc) => {
-                        if !prompt_ceremony_approval(&vm_label, desc) {
+                        if !ensure_lock(&mut hid_lock, &mut tx_deadline, cid4) {
                             active_tx_cid = None;
+                            if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_OTHER)) {
+                                break;
+                            }
+                        } else if !prompt_ceremony_approval(&vm_label, &desc, Some(cid4)) {
+                            active_tx_cid = None;
+                            hid_lock = None;
+                            tx_deadline = None;
                             let deny = if (pkt[4] & 0x7F) == CTAPHID_CBOR {
                                 build_ctaphid_cbor_status(cid4, CTAP2_ERR_OP_DENIED)
                             } else {
@@ -1042,11 +1508,17 @@ fn run_broker() -> i32 {
                             }
                         } else {
                             active_tx_cid = Some(cid4);
-                            let ok = ensure_hid(&mut hid_fd)
-                                && write_hid_pkt(hid_fd.as_ref().unwrap().as_raw_fd(), &pkt);
+                            tx_deadline = Some(Instant::now() + Duration::from_secs(35));
+                            let ok = ensure_hid(&mut hid)
+                                && hid
+                                    .as_ref()
+                                    .map(|h| write_hid_pkt(h.fd.as_raw_fd(), &pkt, h.report_id))
+                                    .unwrap_or(false);
                             if !ok {
                                 active_tx_cid = None;
-                                hid_fd = None;
+                                hid = None;
+                                hid_lock = None;
+                                tx_deadline = None;
                                 if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_OTHER)) {
                                     break;
                                 }
@@ -1060,13 +1532,23 @@ fn run_broker() -> i32 {
                             if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_INVALID_LEN)) {
                                 break;
                             }
+                        } else if !ensure_lock(&mut hid_lock, &mut tx_deadline, cid4) {
+                            active_tx_cid = None;
+                            if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_OTHER)) {
+                                break;
+                            }
                         } else {
                             active_tx_cid = if cid4 == CTAPHID_BROADCAST_CID { None } else { Some(cid4) };
-                            let ok = ensure_hid(&mut hid_fd)
-                                && write_hid_pkt(hid_fd.as_ref().unwrap().as_raw_fd(), &pkt);
+                            let ok = ensure_hid(&mut hid)
+                                && hid
+                                    .as_ref()
+                                    .map(|h| write_hid_pkt(h.fd.as_raw_fd(), &pkt, h.report_id))
+                                    .unwrap_or(false);
                             if !ok {
                                 active_tx_cid = None;
-                                hid_fd = None;
+                                hid = None;
+                                hid_lock = None;
+                                tx_deadline = None;
                                 if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_OTHER)) {
                                     break;
                                 }
@@ -1074,63 +1556,124 @@ fn run_broker() -> i32 {
                         }
                     }
                     PacketClass::Cont => {
-                        if let Some(mut pin) = pending_pin.take() {
+                        if let Some(mut pend) = pending_cbor.take() {
                             let seq_got = pkt[4] & 0x7F;
-                            if cid4 != pin.cid4 || seq_got != pin.seq {
+                            if cid4 != pend.cid4 || seq_got != pend.seq {
                                 active_tx_cid = None;
                                 if !write_stdout_all(&build_ctaphid_cbor_status(cid4, CTAP2_ERR_OP_DENIED)) {
                                     break;
                                 }
                             } else {
-                                let rem = pin.need.saturating_sub(pin.buf.len());
+                                let rem = pend.need.saturating_sub(pend.buf.len());
                                 let take = rem.min(59);
-                                pin.buf.extend_from_slice(&pkt[5..5 + take]);
-                                pin.pkts.push(pkt);
-                                pin.seq = pin.seq.wrapping_add(1);
-                                if pin.buf.len() >= pin.need {
-                                    let cbor = &pin.buf[..pin.need];
-                                    let lbl = inspect_client_pin_cbor(cbor).and_then(allowed_client_pin_label);
-                                    if lbl.map(|l| prompt_ceremony_approval(&vm_label, l)).unwrap_or(false) {
-                                        if !ensure_hid(&mut hid_fd) {
+                                pend.buf.extend_from_slice(&pkt[5..5 + take]);
+                                pend.pkts.push(pkt);
+                                pend.seq = pend.seq.wrapping_add(1);
+                                if pend.buf.len() >= pend.need {
+                                    let cbor = &pend.buf[..pend.need];
+                                    let ceremony_desc: Option<String> = match pend.kind {
+                                        PendingKind::ClientPin => inspect_client_pin_cbor(cbor)
+                                            .and_then(allowed_client_pin_label)
+                                            .map(String::from),
+                                        PendingKind::MakeCredential => {
+                                            let rp = extract_ctap2_rp_id(0x01, cbor);
+                                            Some(format_ceremony_desc(
+                                                "MakeCredential (Register Passkey)",
+                                                rp.as_deref(),
+                                            ))
+                                        }
+                                        PendingKind::GetAssertion => {
+                                            let rp = extract_ctap2_rp_id(0x02, cbor);
+                                            Some(format_ceremony_desc(
+                                                "GetAssertion (Sign In with Passkey)",
+                                                rp.as_deref(),
+                                            ))
+                                        }
+                                    };
+                                    match ceremony_desc {
+                                        None => {
                                             active_tx_cid = None;
-                                            if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_OTHER)) {
+                                            if !write_stdout_all(&build_ctaphid_cbor_status(
+                                                cid4,
+                                                CTAP2_ERR_OP_DENIED,
+                                            )) {
                                                 break;
                                             }
-                                        } else {
-                                            let hfd = hid_fd.as_ref().unwrap().as_raw_fd();
-                                            let mut ok_tx = true;
-                                            for fpkt in &pin.pkts {
-                                                if !write_hid_pkt(hfd, fpkt) {
-                                                    ok_tx = false;
-                                                    break;
-                                                }
-                                            }
-                                            if !ok_tx {
-                                                active_tx_cid = None;
-                                                hid_fd = None;
-                                                if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_OTHER)) {
-                                                    break;
-                                                }
-                                            }
                                         }
-                                    } else {
-                                        active_tx_cid = None;
-                                        if !write_stdout_all(&build_ctaphid_cbor_status(cid4, CTAP2_ERR_OP_DENIED)) {
-                                            break;
+                                        Some(desc) => {
+                                            if !ensure_lock(&mut hid_lock, &mut tx_deadline, cid4) {
+                                                active_tx_cid = None;
+                                                if !write_stdout_all(&build_ctaphid_error(
+                                                    cid4,
+                                                    CTAPHID_ERR_OTHER,
+                                                )) {
+                                                    break;
+                                                }
+                                            } else if !prompt_ceremony_approval(&vm_label, &desc, Some(cid4)) {
+                                                active_tx_cid = None;
+                                                hid_lock = None;
+                                                tx_deadline = None;
+                                                if !write_stdout_all(&build_ctaphid_cbor_status(
+                                                    cid4,
+                                                    CTAP2_ERR_OP_DENIED,
+                                                )) {
+                                                    break;
+                                                }
+                                            } else if !ensure_hid(&mut hid) {
+                                                active_tx_cid = None;
+                                                hid_lock = None;
+                                                tx_deadline = None;
+                                                if !write_stdout_all(&build_ctaphid_error(
+                                                    cid4,
+                                                    CTAPHID_ERR_OTHER,
+                                                )) {
+                                                    break;
+                                                }
+                                            } else {
+                                                tx_deadline = Some(Instant::now() + Duration::from_secs(35));
+                                                let (hfd, rid) = {
+                                                    let h = hid.as_ref().unwrap();
+                                                    (h.fd.as_raw_fd(), h.report_id)
+                                                };
+                                                let mut ok_tx = true;
+                                                for fpkt in &pend.pkts {
+                                                    if !write_hid_pkt(hfd, fpkt, rid) {
+                                                        ok_tx = false;
+                                                        break;
+                                                    }
+                                                }
+                                                if !ok_tx {
+                                                    active_tx_cid = None;
+                                                    hid = None;
+                                                    hid_lock = None;
+                                                    tx_deadline = None;
+                                                    if !write_stdout_all(&build_ctaphid_error(
+                                                        cid4,
+                                                        CTAPHID_ERR_OTHER,
+                                                    )) {
+                                                        break;
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 } else {
-                                    pending_pin = Some(pin);
+                                    pending_cbor = Some(pend);
                                 }
                             }
                         } else {
-                            let ok = hid_fd
+                            let ok = hid
                                 .as_ref()
-                                .map(|f| write_hid_pkt(f.as_raw_fd(), &pkt))
+                                .map(|h| write_hid_pkt(h.fd.as_raw_fd(), &pkt, h.report_id))
                                 .unwrap_or(false);
                             if !ok {
                                 active_tx_cid = None;
-                                hid_fd = None;
+                                hid = None;
+                                hid_lock = None;
+                                tx_deadline = None;
+                                if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_OTHER)) {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1138,25 +1681,60 @@ fn run_broker() -> i32 {
             }
         }
 
-        if hid_fd.is_some() && (ev_hid || ev_hid_err) {
+        if hid.is_some() && (ev_hid || ev_hid_err) {
             let mut stdout_closed = false;
-            while let Some(ref f) = hid_fd {
-                match read_hid_pkt(f.as_raw_fd()) {
+            while let Some(ref h) = hid {
+                match read_hid_pkt(h.fd.as_raw_fd(), h.report_id) {
                     HidRead::Again => break,
+                    HidRead::Ignore => continue,
                     HidRead::Err => {
-                        hid_fd = None;
+                        hid = None;
+                        hid_lock = None;
+                        tx_deadline = None;
+                        rx_remaining = 0;
                         break;
                     }
                     HidRead::Packet(hpkt) => {
-                        if cid_state.filter_hid_rx(&hpkt) && !write_stdout_all(&hpkt) {
-                            stdout_closed = true;
-                            break;
+                        if cid_state.filter_hid_rx(&hpkt) {
+                            if !write_stdout_all(&hpkt) {
+                                stdout_closed = true;
+                                break;
+                            }
+                            if (hpkt[4] & 0x80) != 0 {
+                                let rcmd = hpkt[4] & 0x7F;
+                                if rcmd == CTAPHID_KEEPALIVE {
+                                    if hid_lock.is_some() {
+                                        tx_deadline = Some(Instant::now() + Duration::from_secs(35));
+                                    }
+                                } else {
+                                    let bcnt = u16::from_be_bytes([hpkt[5], hpkt[6]]) as usize;
+                                    if bcnt <= 57 {
+                                        rx_remaining = 0;
+                                        hid_lock = None;
+                                        tx_deadline = None;
+                                    } else {
+                                        rx_remaining = bcnt - 57;
+                                        if hid_lock.is_some() {
+                                            tx_deadline = Some(Instant::now() + Duration::from_secs(35));
+                                        }
+                                    }
+                                }
+                            } else if rx_remaining > 0 {
+                                rx_remaining = rx_remaining.saturating_sub(59);
+                                if rx_remaining == 0 {
+                                    hid_lock = None;
+                                    tx_deadline = None;
+                                }
+                            }
                         }
                     }
                 }
             }
             if ev_hid_err {
-                hid_fd = None;
+                hid = None;
+                hid_lock = None;
+                tx_deadline = None;
+                rx_remaining = 0;
             }
             if stdout_closed {
                 break;
@@ -1185,9 +1763,23 @@ fn run_self_test() -> Result<(), String> {
     let fido_rd = b"\x06\xd0\xf1\x09\x01\xa1\x01";
     let kbd_rd = b"\x05\x01\x09\x06\xa1\x01";
     let fake_long_rd = b"\xfe\x05\x00\x06\xd0\xf1\x09\x01\x05\x01\x09\x06\xa1\x01";
-    if !has_fido_usage_bytes(fido_rd) { return Err("failed FIDO usage detection".into()); }
+    // Stale Local Usage cleared by Main Input (0x81 0x02) must NOT match subsequent Application Collection
+    let stale_local_rd = b"\x06\xd0\xf1\x09\x01\x81\x02\xa1\x01\xc0";
+    // Physical Collection (0xA1 0x00) instead of Application Collection (0xA1 0x01) must NOT match
+    let phys_coll_rd = b"\x06\xd0\xf1\x09\x01\xa1\x00\xc0";
+    // Push (0xA4) saves FIDO Usage Page 0xF1D0 across keyboard collection, Pop (0xB4) restores it + Report ID 0x02
+    let push_pop_rid_rd = b"\x06\xd0\xf1\xa4\x05\x01\x09\x06\xa1\x01\xc0\xb4\x09\x01\xa1\x01\x85\x02\x81\x02\xc0";
+
+    if inspect_fido_hid_descriptor(fido_rd) != Some(FidoHidInfo { report_id: 0 }) {
+        return Err("failed FIDO usage detection".into());
+    }
     if has_fido_usage_bytes(kbd_rd) { return Err("falsely matched keyboard HID".into()); }
     if has_fido_usage_bytes(fake_long_rd) { return Err("falsely matched HID long-item payload".into()); }
+    if has_fido_usage_bytes(stale_local_rd) { return Err("falsely matched stale Local Usage after Main item".into()); }
+    if has_fido_usage_bytes(phys_coll_rd) { return Err("falsely matched non-Application Collection".into()); }
+    if inspect_fido_hid_descriptor(push_pop_rid_rd) != Some(FidoHidInfo { report_id: 2 }) {
+        return Err("HID Push/Pop/Report-ID descriptor parsing failed".into());
+    }
 
     if parse_hidraw_index("hidraw0") != Some(0) || parse_hidraw_index("hidraw12") != Some(12) {
         return Err("hidraw index parse failed".into());
@@ -1212,7 +1804,13 @@ fn run_self_test() -> Result<(), String> {
 
     let init_pkt = pad_pkt64(b"\xff\xff\xff\xff\x86\x00\x08\xaa\xbb\xcc\xdd\x11\x22\x33\x44");
     let info_pkt = pad_pkt64(b"\x12\x34\x56\x78\x90\x00\x01\x04");
+    let lock_pkt = pad_pkt64(b"\x12\x34\x56\x78\x84\x00\x01\x0a");
     let assert_pkt = pad_pkt64(b"\x12\x34\x56\x78\x90\x00\x01\x02");
+    // GetAssertion single-packet CBOR: {1: "github.com"} => A1 01 6A "github.com"
+    let assert_rp_pkt = pad_pkt64(b"\x12\x34\x56\x78\x90\x00\x0e\x02\xa1\x01\x6agithub.com");
+    // MakeCredential CBOR: {2: {"id": "example.org"}} => A1 02 A1 62 "id" 6B "example.org"
+    let mc_cbor = b"\xa1\x02\xa1\x62id\x6bexample.org";
+    let mc_multi_pkt = pad_pkt64(b"\x12\x34\x56\x78\x90\x00\x60\x01\xa1\x01");
     let pin_ok_pkt = pad_pkt64(b"\x12\x34\x56\x78\x90\x00\x06\x06\xa2\x01\x01\x02\x05");
     let pin_set_pkt = pad_pkt64(b"\x12\x34\x56\x78\x90\x00\x06\x06\xa2\x01\x01\x02\x03");
     let pin_chg_pkt = pad_pkt64(b"\x12\x34\x56\x78\x90\x00\x06\x06\xa2\x01\x01\x02\x04");
@@ -1226,9 +1824,24 @@ fn run_self_test() -> Result<(), String> {
 
     if classify_ctaphid_packet(&init_pkt) != PacketClass::Allow { return Err("INIT must allow".into()); }
     if classify_ctaphid_packet(&info_pkt) != PacketClass::Allow { return Err("GetInfo must allow".into()); }
+    if classify_ctaphid_packet(&lock_pkt) != PacketClass::DenyCmd { return Err("CTAPHID_LOCK must deny".into()); }
     match classify_ctaphid_packet(&assert_pkt) {
         PacketClass::Ceremony(s) if s.contains("GetAssertion") => {}
         _ => return Err("GetAssertion ceremony mismatch".into()),
+    }
+    match classify_ctaphid_packet(&assert_rp_pkt) {
+        PacketClass::Ceremony(s) if s.contains("github.com") => {}
+        _ => return Err("GetAssertion rpId extraction failed".into()),
+    }
+    if extract_ctap2_rp_id(0x01, mc_cbor).as_deref() != Some("example.org") {
+        return Err("MakeCredential rpId extraction failed".into());
+    }
+    // Control-char / newline injection in rpId must be stripped
+    if sanitize_rp_id("evil.com\nAllow FIDO2 Touch").as_deref() != Some("evil.comAllowFIDO2Touch") {
+        return Err("rpId sanitization failed".into());
+    }
+    if classify_ctaphid_packet(&mc_multi_pkt) != PacketClass::ReassembleCbor(PendingKind::MakeCredential, 0x60) {
+        return Err("multi-packet MakeCredential must reassemble".into());
     }
     match classify_ctaphid_packet(&pin_ok_pkt) {
         PacketClass::Ceremony(s) if s.contains("getPinToken") => {}
@@ -1238,9 +1851,13 @@ fn run_self_test() -> Result<(), String> {
     if inspect_client_pin_cbor(b"\xa2\x01\x01\x02\x05\x00").is_some() { return Err("trailing byte ClientPIN must deny".into()); }
     if inspect_client_pin_cbor(b"\xa3\x01\x01\x02\x05\x05\x41\x00").is_some() { return Err("newPinEnc (0x05) must deny".into()); }
     if inspect_client_pin_cbor(b"\xa3\x01\x01\x02\x05\x04\x41\x00").is_some() { return Err("pinUvAuthParam (0x04) must deny".into()); }
+    if inspect_client_pin_cbor(b"\xa3\x01\x01\x02\x09\x09\x04").is_some() { return Err("ClientPIN permissions cm (0x04) must deny".into()); }
+    if inspect_client_pin_cbor(b"\xa3\x01\x01\x02\x09\x09\x08").is_some() { return Err("ClientPIN permissions be (0x08) must deny".into()); }
+    if inspect_client_pin_cbor(b"\xa3\x01\x01\x02\x09\x09\x00").is_some() { return Err("ClientPIN zero permissions must deny".into()); }
+    if inspect_client_pin_cbor(b"\xa3\x01\x01\x02\x09\x09\x03") != Some(9) { return Err("ClientPIN mc|ga permissions (0x03) must pass".into()); }
     if inspect_client_pin_cbor(b"\xa2\x01\x01\x02\x05") != Some(5) { return Err("clean getPinToken must pass".into()); }
     if classify_ctaphid_packet(&pin_dup_pkt) != PacketClass::DenyCbor { return Err("duplicate-key ClientPIN must deny".into()); }
-    if classify_ctaphid_packet(&pin_multi_init) != PacketClass::ReassembleClientPin(0x40) { return Err("multi-packet ClientPIN must reassemble".into()); }
+    if classify_ctaphid_packet(&pin_multi_init) != PacketClass::ReassembleCbor(PendingKind::ClientPin, 0x40) { return Err("multi-packet ClientPIN must reassemble".into()); }
     if classify_ctaphid_packet(&pin_set_pkt) != PacketClass::DenyCbor { return Err("setPIN must deny".into()); }
     if classify_ctaphid_packet(&pin_chg_pkt) != PacketClass::DenyCbor { return Err("changePIN must deny".into()); }
     if classify_ctaphid_packet(&reset_pkt) != PacketClass::DenyCbor { return Err("authenticatorReset must deny".into()); }
@@ -1270,19 +1887,37 @@ fn run_self_test() -> Result<(), String> {
     if err_frame[4] != 0xBF || err_frame[7] != CTAPHID_ERR_INVALID_CMD {
         return Err("error frame encoding mismatch".into());
     }
+    let ka_frame = build_ctaphid_keepalive([0xDE, 0xAD, 0xBE, 0xEF], CTAPHID_KEEPALIVE_UPNEEDED);
+    if ka_frame[4] != (0x80 | CTAPHID_KEEPALIVE) || ka_frame[7] != CTAPHID_KEEPALIVE_UPNEEDED {
+        return Err("keepalive frame encoding mismatch".into());
+    }
 
-    // HID framing I/O round-trip
+    // HID framing I/O round-trip (report_id = 0 and non-zero report_id = 2)
     let (s0, s1) = sys::socketpair_unix(SOCK_NONBLOCK | SOCK_CLOEXEC).map_err(|e| format!("socketpair {}", e))?;
     let mut tx = [0u8; CTAPHID_PACKET_LEN];
     for (i, b) in tx.iter_mut().enumerate() {
         *b = 0xA0 + (i as u8 & 0x0F);
     }
-    if !write_hid_pkt(s0.as_raw_fd(), &tx) {
-        return Err("write_hid_pkt failed".into());
+    if !write_hid_pkt(s0.as_raw_fd(), &tx, 0) {
+        return Err("write_hid_pkt(rid=0) failed".into());
     }
-    match read_hid_pkt(s1.as_raw_fd()) {
+    match read_hid_pkt(s1.as_raw_fd(), 0) {
         HidRead::Packet(rx) if rx == tx => {}
-        _ => return Err("HID packet round-trip mismatch".into()),
+        _ => return Err("HID packet round-trip(rid=0) mismatch".into()),
+    }
+    if !write_hid_pkt(s0.as_raw_fd(), &tx, 2) {
+        return Err("write_hid_pkt(rid=2) failed".into());
+    }
+    match read_hid_pkt(s1.as_raw_fd(), 2) {
+        HidRead::Packet(rx) if rx == tx => {}
+        _ => return Err("HID packet round-trip(rid=2) mismatch".into()),
+    }
+    if !write_hid_pkt(s0.as_raw_fd(), &tx, 3) {
+        return Err("write_hid_pkt(rid=3) failed".into());
+    }
+    match read_hid_pkt(s1.as_raw_fd(), 2) {
+        HidRead::Ignore => {}
+        _ => return Err("mismatched report_id must be ignored".into()),
     }
 
     if Path::new("/bin/sh").exists() {

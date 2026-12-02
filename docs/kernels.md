@@ -1,6 +1,6 @@
 # Custom Linux Kernels, Source-Built Software & Binary-Cache Pipeline
 
-Kikko treats custom Linux kernel compilation and heavy source-built software (`helix-steel`, `herdr`, native Clojure dialects, `system.allowPrebuiltBinaries = false` overlays, and patched packages) as a **pre-build & signed Nix binary-cache workflow** decoupled from LiveUSB bare-metal installation.
+Kikko treats custom Linux kernel compilation and heavy source-built software (`helix-steel`, `herdr`, native Clojure dialects, `system.allowPrebuiltBinaries = false` overlays, and patched packages) as a **pre-build & signed Nix binary-cache workflow** decoupled from LiveUSB bare-metal installation. By default, [`kikko.nix`](../kikko.nix) builds open-source overlays from source (`system.allowPrebuiltBinaries = false`), compiles custom Host kernels with `"gcc"` (for out-of-tree `bcachefs`/`zfs`/`nvidia` kmod compatibility, with opt-in `host.kernelToolchain = "clang-cfi"` for Clang ThinLTO + KCFI), and leaves `helix.enable = false` (opt-in via `vmLib.mixins.helix`) so first-time builds stay fast.
 
 In the normal workflow, you pre-compile once on a workstation or CI builder using [`kikko-kernel`](../resources/bin/kikko-kernel.janet), publish the signed derivations to a USB drive (`file:///...`), LAN/cloud Attic (`attic://...`), Cachix (`cachix://...`), or S3 (`s3://...`) binary cache, and let [`kikko-install`](../resources/bin/kikko-install.sh) substitute them in seconds during bootstrap. If any custom kernel or heavy source-compiled package is **not** cached when you run `nix run .#install`, Step `[0b/9]` catches it **before touching any disks** and asks how to proceed.
 
@@ -14,30 +14,35 @@ Kikko's kernel catalog is defined purely in [`lib/kernels.nix`](../lib/kernels.n
 
 | Selector | Tier | Kconfig Posture | Cache Behavior |
 | :--- | :--- | :--- | :--- |
-| `"hardened-lts"` *(default)* | `strict-hardened` | Linux 6.18 LTS + PlagueOS/KSPP hardening; compiles out `debugfs`, `kprobes`, `ftrace`, `kexec`, hibernation, `/dev/mem`, FireWire/Thunderbolt, Intel MEI, UVC webcams, and optional Wi-Fi (`system.enableWifi = false` / `system.airgap = true`). | Matches lazy `packages.x86_64-linux.kernel-host-*` (+ `-bundle` for out-of-tree `bcachefs`/`zfs` kmods) with byte-identical `.drvPath` hashes. |
+| `"hardened-lts"` *(default; `host.kernelToolchain = "gcc"` default, opt-in `"clang-cfi"`)* | `strict-hardened` | Linux 6.18 LTS + PlagueOS/KSPP hardening (plus optional Clang ThinLTO + `CONFIG_CFI` KCFI via `"clang-cfi"`); compiles out `debugfs`, `kprobes`, `ftrace`, `kexec`, hibernation, `/dev/mem`, FireWire/Thunderbolt, Intel MEI, UVC webcams, and optional Wi-Fi (`system.enableWifi = false` / `system.airgap = true`). | Matches lazy `packages.x86_64-linux.kernel-host-*` (+ `-bundle` for out-of-tree `bcachefs`/`zfs` kmods) with byte-identical `.drvPath` hashes. |
 | `"balanced"` | `balanced` | Retains KSPP memory/DMA/lockdown hardening while re-enabling `debugfs`, `ftrace`, `kprobes`, `perf`, and UVC webcams (`MEDIA_SUPPORT` / `USB_VIDEO_CLASS`). | Matches `packages.x86_64-linux.kernel-host-balanced-bcachefs` (or exact `workstation` build on other filesystems). |
 | `"6.18"` / `"lts"` | `stock-6.18` | Unmodified upstream NixOS 6.18 LTS kernel (with NixOS out-of-tree `linuxPackages_6_18.bcachefs` and `linuxPackages_6_18.zfs_2_4` kmods attached automatically). | Substitutes directly from `https://cache.nixos.org` (**zero compilation**; also used automatically by Phase-1 bootstrap `workstation-phase1`—see [docs/bootstrap.md](./bootstrap.md)). |
 
-### Guest VM Kernels (`kernel` on Sandbox & App VMs)
+### Guest VM Kernels (`kernel` & `strictGuestKernel` on Sandbox & App VMs)
 
-Guest VMs default to a whittled **VirtIO-only** `"hardened-lts"` kernel (`modules/kernel/kconfig.nix`: zero physical GPU, USB, NVMe, SATA, Wi-Fi, Ethernet, or sound drivers, paired with `boot.initrd.systemd.enable = true`). Three orthogonal compile-time capability flags extend it cleanly:
+Guest VMs split into three specialized VirtIO-only kernel tiers (`modules/kernel/kconfig.nix`, all paired with `boot.initrd.systemd.enable = true`):
 
-- `enableCan`: `domains.robotics = true` (virtual SocketCAN `vcan`/`can_raw`)
-- `enableGpu`: `gui.accel = "crosvm-gpu"` (`DRM_VIRTIO_GPU`, `UDMABUF`, `SYNC_FILE`)
-- `enableWineLdt`: `gui.windows.enable = true` (`MODIFY_LDT_SYSCALL` for legacy 16/32-bit Wine bottles)
+- **`dev-fast` (`kernel = "hardened-lts"`, `strictGuestKernel = false` — default for Dev Sandboxes like `guests.sandbox`)**: Lean VirtIO-only kernel skipping redundant per-page slab/alloc zeroing and heavy guest-internal mitigations where the KVM hardware boundary already isolates the VM, delivering fast compilation, fast I/O, and sub-second boots (`packages.x86_64-linux.kernel-guest-dev-fast`).
+- **`strict` (`kernel = "hardened-lts"`, `strictGuestKernel = true` — default for App VMs and `vmLib.mixins.strictGuestKernel`)**: Full KSPP/PlagueOS whittled VirtIO-only hardening with zero physical GPU, USB, NVMe, SATA, Wi-Fi, Ethernet, or sound drivers, extended by three orthogonal compile-time capability flags:
+  - `enableCan`: `domains.robotics = true` (virtual SocketCAN `vcan`/`can_raw`)
+  - `enableGpu`: `gui.accel = "crosvm-gpu"` (`DRM_VIRTIO_GPU`, `UDMABUF`, `SYNC_FILE`)
+  - `enableWineLdt`: `gui.windows.enable = true` (`MODIFY_LDT_SYSCALL` for legacy 16/32-bit Wine bottles)
+- **`re-hardware` (`kernel = "re-hardware"` / `vmLib.mixins.reHardwareKernel` / `guests.pentest-hw`)**: Opt-in hardware-hacking & reverse-engineering Guest kernel re-enabling VirtIO + USB xHCI/CDC-ACM/FTDI/CP210x/CH341/PL2303/HIDRAW, `AF_PACKET`/`BPF`/`DEBUGFS`/`FTRACE`/`KPROBES`/`PERF_EVENTS`, and relaxed debugging sysctls (`kptr_restrict=0`, `yama.ptrace_scope=0`, `perf_event_paranoid=1`, `unprivileged_userfaultfd=1`) strictly inside isolated hardware-lab Guests (`packages.x86_64-linux.kernel-guest-re-hardware`).
 
-All $2^3 = 8$ combinations are exported lazily from [`flake.nix`](../flake.nix) so **every** VM capability combination (including `guests.omni` -> `kernel-guest-can-wine`) hits an exact top-level matrix target without evaluating the full workstation closure:
+All 10 Guest targets (`dev-fast` + $2^3 = 8$ strict combinations + `re-hardware`, out of 18 total Host+Guest matrix outputs) are exported lazily from [`flake.nix`](../flake.nix) so **every** VM capability combination hits an exact top-level matrix target without evaluating the full workstation closure:
 
-| Lazy Flake Output (`packages.x86_64-linux.*`) | Capability Bits (`can` / `gpu` / `wine`) | `publish-matrix` Default |
+| Lazy Flake Output (`packages.x86_64-linux.*`) | Tier / Capability Bits (`can` / `gpu` / `wine`) | `publish-matrix` Default |
 | :--- | :---: | :---: |
-| `kernel-guest` | `0 / 0 / 0` (standard sandbox & Waypipe App VMs) | Yes (`default`) |
-| `kernel-guest-can` | `1 / 0 / 0` (`guests.robotics`) | Yes (`default`) |
-| `kernel-guest-gpu` | `0 / 1 / 0` (`crosvm-gpu` App VMs) | Yes (`default`) |
-| `kernel-guest-wine` | `0 / 0 / 1` (`guests.windows-gui`) | Yes (`default`) |
-| `kernel-guest-can-wine` | `1 / 0 / 1` (`guests.omni`) | `--targets all` / `auto` |
-| `kernel-guest-can-gpu` | `1 / 1 / 0` | `--targets all` / `auto` |
-| `kernel-guest-gpu-wine` | `0 / 1 / 1` | `--targets all` / `auto` |
-| `kernel-guest-can-gpu-wine` | `1 / 1 / 1` | `--targets all` / `auto` |
+| `kernel-guest-dev-fast` | `dev-fast` (`guests.sandbox` & default dev Sandboxes) | Yes (`default`) |
+| `kernel-guest` | `strict` `0 / 0 / 0` (standard Waypipe App VMs & `strictGuestKernel`) | Yes (`default`) |
+| `kernel-guest-can` | `strict` `1 / 0 / 0` (`guests.robotics`) | Yes (`default`) |
+| `kernel-guest-gpu` | `strict` `0 / 1 / 0` (`crosvm-gpu` App VMs) | Yes (`default`) |
+| `kernel-guest-wine` | `strict` `0 / 0 / 1` (`guests.windows-gui`) | Yes (`default`) |
+| `kernel-guest-re-hardware` | `re-hardware` (`guests.pentest-hw` hardware/RE lab) | `--targets all` / `auto` |
+| `kernel-guest-can-wine` | `strict` `1 / 0 / 1` (`guests.omni`) | `--targets all` / `auto` |
+| `kernel-guest-can-gpu` | `strict` `1 / 1 / 0` | `--targets all` / `auto` |
+| `kernel-guest-gpu-wine` | `strict` `0 / 1 / 1` | `--targets all` / `auto` |
+| `kernel-guest-can-gpu-wine` | `strict` `1 / 1 / 1` | `--targets all` / `auto` |
 
 Any Sandbox VM or App VM with custom `kernelPatches` or a custom `kernel = pkgs: ...` function is also discovered automatically via `guests.exactFlakeRefs` (`uniqueVmProfiles.<key>` / `appVmProfiles.<key>`).
 
@@ -45,13 +50,13 @@ Any Sandbox VM or App VM with custom `kernelPatches` or a custom `kernel = pkgs:
 
 ## 2. Source-Built Software & `system.allowPrebuiltBinaries`
 
-Alongside custom kernels, several Guest/Host packages compile from upstream source rather than substituting from `cache.nixos.org`:
+Alongside custom kernels, several Guest/Host packages compile from upstream source rather than substituting from `cache.nixos.org` (`system.allowPrebuiltBinaries = false` is now the default in [`kikko.nix`](../kikko.nix)):
 
 | Lazy Bundle / Target (`packages.x86_64-linux.*`) | Included Source-Compiled Packages | When Required |
 | :--- | :--- | :--- |
-| **`guest-source-bundle`** | `herdr` (Zig), `steel-helix` (Rust), `helix-steel` (Rust), `hx-nrepl-dylib`, `hx-file-watcher-dylib`, `hx-scooter-dylib` | Any workstation with Sandbox Guest VMs (`herdr` is included even when `helix.enable = false`). |
-| **`source-overlay-bundle`** *(and `*-source`)* | `kwt` (Go 1.27), `comview` (Go), `clj-pulse` (Rust), `zigdoc` (Zig 0.16), `let-go` (Go 1.27) | Only when `system.allowPrebuiltBinaries = false` in [`kikko.nix`](../kikko.nix). |
-| **`carp-source`**, **`jank-source`**, **`jolt-source`** | `carp` (Haskell), `jank` (C++/LLVM), `jolt` (Chez/Gambit Scheme) | Only when a VM enables `languages.{carp,jank,jolt}`. |
+| **`guest-source-bundle`** | `herdr` (Zig), plus `steel-helix`, `helix-steel`, `hx-nrepl-dylib`, `hx-file-watcher-dylib`, `hx-scooter-dylib` when any VM sets `helix.enable = true` | Any workstation with Sandbox Guest VMs (`helix-steel` is omitted unless `helix.enable = true`). |
+| **`source-overlay-bundle`** *(and `*-source`)* | `kwt` (Go 1.27), `comview` (Go), `clj-pulse` (Rust), `zigdoc` (Zig 0.16), `let-go` (Go 1.27) | Default (`system.allowPrebuiltBinaries = false` in [`kikko.nix`](../kikko.nix)). |
+| **`carp-source`** | `carp` (Haskell) | Only when a VM enables `languages.carp`. |
 | **Patched packages** (`packagePatches`) | Any derivation patched via `host.packagePatches` or VM `packagePatches` | Only when custom `./patches/` overrides are configured. |
 
 Every bundle above is built against the exact same `flake.lock` inputs and overlay as `nixosConfigurations.workstation`, guaranteeing byte-identical `.drvPath` cache hits.
@@ -71,7 +76,7 @@ nix --experimental-features "nix-command flakes" run .#kikko-kernel -- recommend
 nix --experimental-features "nix-command flakes" run .#kikko-kernel -- diff strict-hardened balanced
 nix --experimental-features "nix-command flakes" run .#kikko-kernel -- diff host-bcachefs guest
 
-# 3. List all 16 lazy `packages.x86_64-linux.kernel-*` matrix outputs:
+# 3. List all 18 lazy `packages.x86_64-linux.kernel-*` matrix outputs:
 nix --experimental-features "nix-command flakes" run .#kikko-kernel -- list
 
 # 4. Pre-build & push ONLY the kernels + heavy source bundles required by your kikko.nix:
@@ -89,7 +94,7 @@ nix --experimental-features "nix-command flakes" run .#kikko-kernel -- \
   --cache attic://cache.corp.internal/kikko \
   --public-key "kikko-1:..."
 
-# 5. CI / project-hosted matrix publisher (default: 12 core targets; `--targets all`: all 16):
+# 5. CI / project-hosted matrix publisher (default: 13 core targets; `--targets all`: all 18):
 nix --experimental-features "nix-command flakes" run .#kikko-kernel -- \
   publish-matrix --cache attic://cache.corp.internal/kikko --targets default
 ```
@@ -111,7 +116,7 @@ When running in **single-phase mode** (`--single-phase` / `bootstrap.mode = "sin
   1. **`[1] Abort now (recommended)`** (`--require-cached-builds` / `--on-uncached-build abort`): exits before touching disks and prints the exact `kikko-kernel build [--include-sources]` command to populate a cache first.
   2. **`[2] Fast cache-backed bootstrap fallback`** (`--bootstrap-fast` / `--on-uncached-build fallback`): writes temporary overrides into `kikko-bootstrap.json` (leaving `kikko.nix` untouched) and re-evaluates the closure:
      - `bootstrap.fallbackStockKernels = true` — temporarily substitutes stock `"6.18"` LTS kernels (+ stock `bcachefs`/`zfs` kmods) from `cache.nixos.org`.
-     - `bootstrap.fallbackBinaryFriendly = true` — temporarily disables `helix.enable`, omits `herdr` and heavy source Clojure dialects (`carp`/`jank`/`jolt`), relaxes `allowPrebuiltBinaries = true`, and skips `packagePatches` during initial LiveUSB provisioning.
+     - `bootstrap.fallbackBinaryFriendly = true` — temporarily disables `helix.enable`, omits `herdr` and heavy source Clojure dialects (`carp`), relaxes `allowPrebuiltBinaries = true`, and skips `packagePatches` during initial LiveUSB provisioning.
   3. **`[3] Proceed with local compilation on this LiveUSB`** (`--allow-local-builds` / `--on-uncached-build compile`): explicitly authorizes compiling on the LiveUSB (warning if `< 8192 MiB` RAM or `/tmp` free).
 
 In non-interactive mode (no TTY attached, or `--non-interactive` / `--no-pause`), Step `[0b/9]` fails closed unless `--on-uncached-build fallback` or `--on-uncached-build compile` is passed explicitly.

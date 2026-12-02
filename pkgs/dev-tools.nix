@@ -22,8 +22,8 @@
   # Inputs
 
   `ctx`
-  : Context attribute set (`{ allowPrebuiltBinaries ? true }`). When
-    `allowPrebuiltBinaries = false`, `clj-pulse`, `comview`, and `zigdoc`
+  : Context attribute set (`{ allowPrebuiltBinaries ? false }`). By default
+    (`allowPrebuiltBinaries = false`), `clj-pulse`, `comview`, and `zigdoc`
     compile directly from audited upstream source (`buildRustPackage`,
     `buildGoModule`, and `zig_0_16.hook`).
 
@@ -33,7 +33,7 @@
   `prev`
   : Previous `pkgs` layer.
 */
-{ allowPrebuiltBinaries ? true, ... }:
+{ allowPrebuiltBinaries ? false, ... }:
 final: prev:
 let
   hasPkg = set: attr:

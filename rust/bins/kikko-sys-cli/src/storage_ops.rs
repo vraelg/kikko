@@ -8,14 +8,15 @@ use std::mem::zeroed;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::ptr;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use kikko_sys::{
-    self as sys, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, BCH_IOCTL_SUBVOLUME_CREATE,
-    BCH_IOCTL_SUBVOLUME_DESTROY, BLKALIGNOFF, BLKIOOPT, BLKPBSZGET, BLKSSZGET, BchIoctlSubvolume,
+    self as sys, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, BLKALIGNOFF, BLKIOOPT, BLKPBSZGET, BLKSSZGET,
     EAGAIN, ECHO, EEXIST, EINTR, EINVAL, EIO, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, EOPNOTSUPP,
     EPROTO, EXDEV, EWOULDBLOCK, F_GETFL, F_SETFL, FICLONE, LOCK_EX, LOCK_UN, MS_BIND, MS_NOATIME,
     MS_NODEV, MS_NODIRATIME, MS_NOEXEC, MS_NOSUID, MS_RDONLY, MS_RELATIME, MS_REMOUNT,
@@ -23,6 +24,106 @@ use kikko_sys::{
     O_PATH, O_RDONLY, O_RDWR, O_WRONLY, POLLIN, POLLOUT, PollFd, SEEK_DATA, SEEK_HOLE, SIGHUP,
     SIGINT, SIGQUIT, SIGTERM, STDERR_FILENO, STDIN_FILENO, TCSANOW, Termios,
 };
+
+static BCACHEFS_BIN: OnceLock<String> = OnceLock::new();
+
+pub fn set_bcachefs_bin(path: &str) {
+    if !path.is_empty() {
+        let _ = BCACHEFS_BIN.set(path.to_string());
+    }
+}
+
+fn bcachefs_bin() -> String {
+    if let Some(p) = BCACHEFS_BIN.get() {
+        return p.clone();
+    }
+    if let Ok(p) = std::env::var("KIKKO_BCACHEFS_BIN") {
+        if !p.is_empty() {
+            return p;
+        }
+    }
+    "bcachefs".to_string()
+}
+
+fn build_bcachefs_subvol_create_args(
+    src_path: Option<&str>,
+    dst_path: &str,
+    read_only: bool,
+) -> Vec<String> {
+    match src_path {
+        Some(sp) => {
+            let mut argv = vec!["subvolume".to_string(), "snapshot".to_string()];
+            if read_only {
+                argv.push("-r".to_string());
+            }
+            argv.push(sp.to_string());
+            argv.push(dst_path.to_string());
+            argv
+        }
+        None => vec![
+            "subvolume".to_string(),
+            "create".to_string(),
+            dst_path.to_string(),
+        ],
+    }
+}
+
+fn build_bcachefs_subvol_delete_args(dst_path: &str) -> Vec<String> {
+    vec![
+        "subvolume".to_string(),
+        "delete".to_string(),
+        dst_path.to_string(),
+    ]
+}
+
+fn run_bcachefs_cli(args: &[String]) -> Result<(), OpErr> {
+    let bin = bcachefs_bin();
+    let out = Command::new(&bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| OpErr::new(e.raw_os_error().unwrap_or(EIO), format!("exec {}: {}", bin, e)))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("exit status {}", out.status.code().unwrap_or(1))
+        } else {
+            stderr
+        };
+        return Err(OpErr::new(EIO, format!("bcachefs {}: {}", args.join(" "), detail)));
+    }
+    Ok(())
+}
+
+/// Flush dirty Host page-cache pages for all regular files directly inside `src_fd`
+/// (e.g. `root.ext4.img` written via QEMU `cache=writeback`) right after VM pause
+/// and before taking a CoW snapshot.
+fn fsync_dir_regular_files(dirfd: RawFd, root_dev: (u32, u32)) {
+    if let Ok(entries) = sys::read_dir_fd_names(dirfd) {
+        for cent in entries {
+            let Ok(st) = sys::statx_at(dirfd, &cent, AT_SYMLINK_NOFOLLOW) else {
+                continue;
+            };
+            if !st.is_reg() || st.dev_id() != root_dev {
+                continue;
+            }
+            let raw = unsafe {
+                sys::openat(dirfd, cent.as_ptr(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0)
+            };
+            if raw >= 0 {
+                let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+                if let Ok(fst) = sys::statx_fd(fd.as_raw_fd()) {
+                    if fst.is_reg() && fst.dev_id() == root_dev {
+                        let _ = unsafe { sys::fsync(fd.as_raw_fd()) };
+                    }
+                }
+            }
+        }
+    }
+    let _ = unsafe { sys::fsync(dirfd) };
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SnapshotBackend {
@@ -362,8 +463,10 @@ fn clone_dir_tree_at(
 }
 
 fn execute_snapshot_backend_at(
+    parent_dir: &str,
     dirfd: RawFd,
     dst_name: &CStr,
+    src_path: Option<&str>,
     src_fd: Option<RawFd>,
     root_dev: (u32, u32),
     mode: u16,
@@ -372,26 +475,21 @@ fn execute_snapshot_backend_at(
 ) -> Result<(), OpErr> {
     match backend {
         SnapshotBackend::BcachefsSubvol => {
-            let mut arg: BchIoctlSubvolume = unsafe { zeroed() };
-            arg.dirfd = dirfd as u32;
-            arg.mode = mode;
-            arg.dst_ptr = dst_name.as_ptr() as u64;
-            let src_proc_cstr: Option<CString>;
-            if let Some(sfd) = src_fd {
-                arg.flags |= 1; // BCH_SUBVOL_SNAPSHOT_CREATE
-                let p = format!("/proc/self/fd/{}/.", sfd);
-                src_proc_cstr = Some(CString::new(p).map_err(|_| OpErr::new(EINVAL, "src path"))?);
-                arg.src_ptr = src_proc_cstr.as_ref().unwrap().as_ptr() as u64;
-            } else {
-                src_proc_cstr = None;
+            // Delegate to version-matched `bcachefs-tools` CLI instead of hand-rolled
+            // out-of-tree `BCH_IOCTL_SUBVOLUME_*` UAPI structs.
+            let leaf = dst_name.to_str().map_err(|_| OpErr::new(EINVAL, "non-utf8 subvol leaf"))?;
+            let dst_full = format!("{}/{}", parent_dir.trim_end_matches('/'), leaf);
+            let argv = build_bcachefs_subvol_create_args(src_path, &dst_full, read_only);
+            run_bcachefs_cli(&argv)?;
+            if !read_only {
+                let raw = unsafe {
+                    sys::openat(dirfd, dst_name.as_ptr(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0)
+                };
+                if raw >= 0 {
+                    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+                    let _ = unsafe { sys::fchmod(fd.as_raw_fd(), mode as u32 & 0o7777) };
+                }
             }
-            if read_only {
-                arg.flags |= 2; // BCH_SUBVOL_SNAPSHOT_RO
-            }
-            if unsafe { sys::ioctl(dirfd, BCH_IOCTL_SUBVOLUME_CREATE, &arg as *const BchIoctlSubvolume) } != 0 {
-                return Err(OpErr::from_errno("BCH_IOCTL_SUBVOLUME_CREATE", sys::last_errno()));
-            }
-            let _ = src_proc_cstr;
             Ok(())
         }
         SnapshotBackend::FicloneReflink | SnapshotBackend::CopyFallback => {
@@ -442,8 +540,10 @@ pub fn bch_subvol_create(
     };
 
     execute_snapshot_backend_at(
+        parent_dir,
         dirfd.as_raw_fd(),
         &cdst,
+        src_path,
         src_fd.as_ref().map(|f| f.as_raw_fd()),
         dir_st.dev_id(),
         mode,
@@ -453,6 +553,7 @@ pub fn bch_subvol_create(
 }
 
 fn destroy_subvol_at(
+    parent_dir: &str,
     dirfd: RawFd,
     cdst: &CStr,
     root_dev: (u32, u32),
@@ -465,13 +566,10 @@ fn destroy_subvol_at(
     }
     match backend {
         SnapshotBackend::BcachefsSubvol => {
-            let mut arg: BchIoctlSubvolume = unsafe { zeroed() };
-            arg.dirfd = dirfd as u32;
-            arg.dst_ptr = cdst.as_ptr() as u64;
-            if unsafe { sys::ioctl(dirfd, BCH_IOCTL_SUBVOLUME_DESTROY, &arg as *const BchIoctlSubvolume) } != 0 {
-                return Err(OpErr::from_errno("BCH_IOCTL_SUBVOLUME_DESTROY", sys::last_errno()));
-            }
-            Ok(())
+            let leaf = cdst.to_str().map_err(|_| OpErr::new(EINVAL, "non-utf8 subvol leaf"))?;
+            let dst_full = format!("{}/{}", parent_dir.trim_end_matches('/'), leaf);
+            let argv = build_bcachefs_subvol_delete_args(&dst_full);
+            run_bcachefs_cli(&argv)
         }
         SnapshotBackend::FicloneReflink | SnapshotBackend::CopyFallback => {
             remove_dir_tree_at(dirfd, cdst, root_dev, 0)
@@ -490,7 +588,7 @@ pub fn bch_subvol_destroy(
     }
     let cdst = CString::new(dst_name).map_err(|_| OpErr::new(EINVAL, "nul in leaf"))?;
     let (dirfd, dir_st) = open_verified_parent_dir(parent_dir, require_root_parent)?;
-    destroy_subvol_at(dirfd.as_raw_fd(), &cdst, dir_st.dev_id(), backend)
+    destroy_subvol_at(parent_dir, dirfd.as_raw_fd(), &cdst, dir_st.dev_id(), backend)
 }
 
 pub fn bch_subvol_rollback(
@@ -564,9 +662,12 @@ pub fn bch_subvol_rollback(
     }
 
     // Create writable clone from checkpoint
+    let ckpt_full = format!("{}/{}", ckpt_dir.trim_end_matches('/'), ckpt_leaf);
     execute_snapshot_backend_at(
+        base_dir,
         base_fd.as_raw_fd(),
         &c_new,
+        Some(&ckpt_full),
         Some(ckpt_fd.as_raw_fd()),
         base_st.dev_id(),
         orig_mode as u16,
@@ -585,7 +686,7 @@ pub fn bch_subvol_rollback(
     };
     if stage_raw < 0 {
         let e = sys::last_errno();
-        let _ = destroy_subvol_at(base_fd.as_raw_fd(), &c_new, base_st.dev_id(), backend);
+        let _ = destroy_subvol_at(base_dir, base_fd.as_raw_fd(), &c_new, base_st.dev_id(), backend);
         return Err(OpErr::from_errno("openat staged rollback dir", e));
     }
     let stage_fd = unsafe { OwnedFd::from_raw_fd(stage_raw) };
@@ -593,14 +694,14 @@ pub fn bch_subvol_rollback(
         if unsafe { sys::fchown(stage_fd.as_raw_fd(), orig_uid, orig_gid) } != 0 {
             let e = sys::last_errno();
             drop(stage_fd);
-            let _ = destroy_subvol_at(base_fd.as_raw_fd(), &c_new, base_st.dev_id(), backend);
+            let _ = destroy_subvol_at(base_dir, base_fd.as_raw_fd(), &c_new, base_st.dev_id(), backend);
             return Err(OpErr::from_errno("fchown staged rollback dir", e));
         }
     }
     if unsafe { sys::fchmod(stage_fd.as_raw_fd(), (orig_mode & 0o777) | 0o700) } != 0 {
         let e = sys::last_errno();
         drop(stage_fd);
-        let _ = destroy_subvol_at(base_fd.as_raw_fd(), &c_new, base_st.dev_id(), backend);
+        let _ = destroy_subvol_at(base_dir, base_fd.as_raw_fd(), &c_new, base_st.dev_id(), backend);
         return Err(OpErr::from_errno("fchmod staged rollback dir", e));
     }
 
@@ -651,7 +752,7 @@ pub fn bch_subvol_rollback(
     }
 
     if let Err(e) = swap_res {
-        let _ = destroy_subvol_at(base_fd.as_raw_fd(), &c_new, base_st.dev_id(), backend);
+        let _ = destroy_subvol_at(base_dir, base_fd.as_raw_fd(), &c_new, base_st.dev_id(), backend);
         return Err(e);
     }
 
@@ -659,7 +760,7 @@ pub fn bch_subvol_rollback(
 
     let mut warning = None;
     if had_target {
-        if let Err(e) = destroy_subvol_at(base_fd.as_raw_fd(), &c_old, base_st.dev_id(), backend) {
+        if let Err(e) = destroy_subvol_at(base_dir, base_fd.as_raw_fd(), &c_old, base_st.dev_id(), backend) {
             warning = Some(format!(
                 "restored checkpoint, but failed to remove previous state {}/{} ({})",
                 base_dir, stage_old, e.message
@@ -914,9 +1015,14 @@ pub fn qmp_live_bch_snapshot(
         }
     }
 
+    // Flush Host page-cache writes (QEMU `cache=writeback`) while vCPUs are paused
+    fsync_dir_regular_files(src_fd.as_raw_fd(), src_st.dev_id());
+
     let snap_res = execute_snapshot_backend_at(
+        parent_dir,
         dirfd.as_raw_fd(),
         &cdst,
+        Some(src_path),
         Some(src_fd.as_raw_fd()),
         dir_st.dev_id(),
         mode,
@@ -1112,9 +1218,14 @@ pub fn ch_live_bch_snapshot(
         }
     }
 
+    // Flush Host page-cache writes (QEMU `cache=writeback`) while vCPUs are paused
+    fsync_dir_regular_files(src_fd.as_raw_fd(), src_st.dev_id());
+
     let snap_res = execute_snapshot_backend_at(
+        parent_dir,
         dirfd.as_raw_fd(),
         &cdst,
+        Some(src_path),
         Some(src_fd.as_raw_fd()),
         dir_st.dev_id(),
         mode,
@@ -1524,6 +1635,21 @@ pub fn run_storage_ops_self_test() -> Result<(), String> {
     let _ = fs::remove_dir_all(&tmp);
     if !cres.was_running || !cres.resumed {
         return Err("mock CH did not pause/resume".into());
+    }
+    if build_bcachefs_subvol_create_args(None, "/var/lib/ai-vms/vm1", false)
+        != vec!["subvolume", "create", "/var/lib/ai-vms/vm1"]
+    {
+        return Err("bcachefs create argv mismatch".into());
+    }
+    if build_bcachefs_subvol_create_args(Some("/"), "/.snapshots/s1", true)
+        != vec!["subvolume", "snapshot", "-r", "/", "/.snapshots/s1"]
+    {
+        return Err("bcachefs ro snapshot argv mismatch".into());
+    }
+    if build_bcachefs_subvol_delete_args("/.snapshots/s1")
+        != vec!["subvolume", "delete", "/.snapshots/s1"]
+    {
+        return Err("bcachefs delete argv mismatch".into());
     }
     Ok(())
 }

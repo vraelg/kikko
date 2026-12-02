@@ -188,9 +188,17 @@
     (when-let [sel (fuzzel-dmenu prompt-str (map |(string "󰀻  " $) apps) 38)]
       (string/trim (last (string/split "  " sel))))))
 
+(defn- cliphist-base-args
+  []
+  (def rt (os/getenv "XDG_RUNTIME_DIR"))
+  (if (and rt (not= rt ""))
+    ["cliphist" "-db-path" (string rt "/cliphist/db")]
+    ["cliphist"]))
+
 (defn- open-clipboard-menu!
   []
-  (def r (run-capture ["cliphist" "list"]))
+  (def ch (cliphist-base-args))
+  (def r (run-capture [;ch "list"]))
   (def lines
     (filter |(not= $ "") (string/split "\n" (string/trimr (get r :stdout)))))
   (if (= (length lines) 0)
@@ -203,12 +211,12 @@
       (when-let [sel (fuzzel-dmenu "  Clipboard ❯ " items 64)]
         (if (= sel "󰆴  Wipe Clipboard History")
           (do
-            (run-capture ["cliphist" "wipe"])
+            (run-capture [;ch "wipe"])
             (run-capture ["wl-copy" "--clear"])
             (run-capture [(getenv-nonempty "KIKKO_NOTIFY_BIN" "notify-send")
                           "-t" "1600" "Clipboard Cleared" "All cliphist entries wiped"]))
           (try
-            (let [dec (os/spawn ["cliphist" "decode"] :p {:in :pipe :out :pipe})]
+            (let [dec (os/spawn [;ch "decode"] :p {:in :pipe :out :pipe})]
               (try (:write (get dec :in) (string sel "\n")) ([_] nil))
               (try (:close (get dec :in)) ([_] nil))
               (def bytes (or (try (:read (get dec :out) :all) ([_] "")) ""))

@@ -35,7 +35,7 @@
 (each [k v (pairs opts)]
   (tset vim.opt k v))
 
-;; Filetype detection for Clojure dialects (Carp/ClojureDart/Jank/Jolt/let-go), F#, Gambit/Scheme, Hare, Hyprland, Janet, Nim, QuickShell QML, Scala, Swift, V & Windows GUI
+;; Filetype detection for Clojure dialects (Carp/ClojureDart/let-go), F#, Gambit/Scheme, Hare, Hyprland, Janet, Nim, QuickShell QML, Scala, Swift, V & Windows GUI
 (vim.filetype.add
   {:extension {:carp     "clojure"
                :cljc     "clojure"
@@ -48,9 +48,7 @@
                :hlsl     "hlsl"
                :hlsli    "hlsl"
                :janet    "janet"
-               :jank     "clojure"
                :jdn      "janet"
-               :jolt     "clojure"
                :lg       "clojure"
                :manifest "xml"
                :nim      "nim"
@@ -74,18 +72,27 @@
              ".*%.nimble"       "nim"
              "v%.mod"           "v"}})
 
-;; Headless Guest VM OSC 52 Clipboard Bridge (copies yanks & cutlass `m` cuts across
-;; Guest tmux/zellij -> QEMU virtconsole /dev/hvc0 -> Host foot Wayland clipboard)
+;; Headless Guest VM Clipboard Bridge:
+;; Prefers explicit `kikko-clip` (AF_VSOCK SecBuf bridge matching Host `osc52=disabled` policy),
+;; falling back to native Neovim OSC 52 copy+paste when `kikko-clip` is unavailable.
 (when (and (= (or vim.env.WAYLAND_DISPLAY "") "")
            (= (or vim.env.DISPLAY "") ""))
-  (local (ok-osc52 osc52) (pcall require :vim.ui.clipboard.osc52))
-  (when ok-osc52
-    (set vim.g.clipboard
-      {:name "OSC 52"
-       :copy {:+ (osc52.copy "+")
-              :* (osc52.copy "*")}
-       :paste {:+ (fn [] [ (vim.fn.split (vim.fn.getreg "") "\n") (vim.fn.getregtype "") ])
-               :* (fn [] [ (vim.fn.split (vim.fn.getreg "") "\n") (vim.fn.getregtype "") ])}})))
+  (if (= (vim.fn.executable "kikko-clip") 1)
+      (set vim.g.clipboard
+        {:name "kikko-clip"
+         :copy {:+ ["kikko-clip" "copy"]
+                :* ["kikko-clip" "copy"]}
+         :paste {:+ ["kikko-clip" "paste"]
+                 :* ["kikko-clip" "paste"]}
+         :cache_enabled 0})
+      (let [(ok-osc52 osc52) (pcall require :vim.ui.clipboard.osc52)]
+        (when ok-osc52
+          (set vim.g.clipboard
+            {:name "OSC 52"
+             :copy {:+ (osc52.copy "+")
+                    :* (osc52.copy "*")}
+             :paste {:+ (osc52.paste "+")
+                     :* (osc52.paste "*")}})))))
 
 ;; Native last-cursor-position restoration on BufReadPost (replaces ethanholz/nvim-lastplace)
 (vim.api.nvim_create_autocmd "BufReadPost"

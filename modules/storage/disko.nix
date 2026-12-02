@@ -551,7 +551,7 @@ let
             ];
           additionalKeyFiles = lib.optional storagePlan.unlock.enrollsKeyInBoot "/tmp/luks.key";
           settings = {
-            allowDiscards = false;
+            allowDiscards = storagePlan.allowDiscards or false;
           };
           content = bootFsContent;
         } // lib.optionalAttrs (storagePlan.luksBoot.type == "luks1") {
@@ -635,7 +635,7 @@ let
       else
         lib.optional storagePlan.unlock.enrollsKeyInRoot "/tmp/luks.key";
     settings = {
-      allowDiscards = false;
+      allowDiscards = storagePlan.allowDiscards or false;
     } // lib.optionalAttrs (!storagePlan.boot.isUnified) {
       bypassWorkqueues = true;
     } // lib.optionalAttrs storagePlan.detachedHeader {
@@ -649,7 +649,7 @@ let
       if [ -f /tmp/luks.key ] && ! cryptsetup open --test-passphrase --header "${detachedHdrStagingFile}" --key-file=/tmp/luks.key "${storagePlan.targetDisk}" 2>/dev/null; then
         echo "Enrolling Stage-1 initrd keyfile (/tmp/luks.key) into detached LUKS header (${detachedHdrStagingFile})..." >&2
         if [ -n "''${password:-}" ]; then
-          cryptsetup luksAddKey --header "${detachedHdrStagingFile}" --key-file <(set +x; printf '%s' "$password"; set -x) "${storagePlan.targetDisk}" /tmp/luks.key
+          cryptsetup luksAddKey --header "${detachedHdrStagingFile}" --key-file <(set +x; printf '%s' "$password") "${storagePlan.targetDisk}" /tmp/luks.key
         elif [ -r /dev/tty ]; then
           cryptsetup luksAddKey --header "${detachedHdrStagingFile}" "${storagePlan.targetDisk}" /tmp/luks.key </dev/tty
         else

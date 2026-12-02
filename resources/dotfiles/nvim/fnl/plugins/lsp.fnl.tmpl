@@ -194,11 +194,6 @@
     (tset vim.lsp.config name merged)
     (vim.lsp.enable [name])))
 
-<%- if and .languages.ada .lsp.servers.ada %>
-;; Ada / SPARK (ada_language_server)
-(setup-server :als {:cmd ["ada_language_server"] :filetypes ["ada"]})
-<%- end %>
-
 <%- if and .languages.asm .lsp.servers.asm %>
 ;; Assembly: NASM / YASM / GAS / Go-ASM (asm-lsp)
 (setup-server :asm_lsp
@@ -206,32 +201,21 @@
    :filetypes ["asm" "nasm" "vasm" "s" "S"]})
 <%- end %>
 
-<%- if or (and .languages.c .lsp.servers.c (eq .lsp.providers.c "clangd")) (and .languages.cpp .lsp.servers.cpp (eq .lsp.providers.cpp "clangd")) (and .languages.objc .lsp.servers.objc (eq .lsp.providers.c "clangd")) (and .languages.carp .lsp.servers.carp (eq .lsp.providers.c "clangd")) (and .languages.jank .lsp.servers.jank (eq .lsp.providers.cpp "clangd")) %>
-;; 0a. C / C++ / Objective-C / Objective-C++ / Carp & Jank C/C++ FFI (clangd)
+<%- if or (and .languages.c .lsp.servers.c (eq .lsp.providers.c "clangd")) (and .languages.cpp .lsp.servers.cpp (eq .lsp.providers.cpp "clangd")) (and .languages.objc .lsp.servers.objc (eq .lsp.providers.c "clangd")) (and .languages.carp .lsp.servers.carp (eq .lsp.providers.c "clangd")) %>
+;; 0a. C / C++ / Objective-C / Objective-C++ / Carp C FFI (clangd)
 (setup-server :clangd
   {:cmd ["clangd" "--background-index" "--clang-tidy" "--header-insertion=iwyu"]
-   :filetypes [<%- if or (and .languages.c .lsp.servers.c (eq .lsp.providers.c "clangd")) (and .languages.carp .lsp.servers.carp (eq .lsp.providers.c "clangd")) %> "c"<%- end %><%- if or (and .languages.cpp .lsp.servers.cpp (eq .lsp.providers.cpp "clangd")) (and .languages.jank .lsp.servers.jank (eq .lsp.providers.cpp "clangd")) %> "cpp" "cuda" "proto"<%- end %><%- if and .languages.objc .lsp.servers.objc (eq .lsp.providers.c "clangd") %> "objc" "objcpp"<%- end %>]})
+   :filetypes [<%- if or (and .languages.c .lsp.servers.c (eq .lsp.providers.c "clangd")) (and .languages.carp .lsp.servers.carp (eq .lsp.providers.c "clangd")) %> "c"<%- end %><%- if and .languages.cpp .lsp.servers.cpp (eq .lsp.providers.cpp "clangd") %> "cpp" "cuda" "proto"<%- end %><%- if and .languages.objc .lsp.servers.objc (eq .lsp.providers.c "clangd") %> "objc" "objcpp"<%- end %>]})
 <%- end %>
 
-<%- if or (and .languages.c .lsp.servers.c (eq .lsp.providers.c "ccls")) (and .languages.cpp .lsp.servers.cpp (eq .lsp.providers.cpp "ccls")) (and .languages.objc .lsp.servers.objc (eq .lsp.providers.c "ccls")) (and .languages.carp .lsp.servers.carp (eq .lsp.providers.c "ccls")) (and .languages.jank .lsp.servers.jank (eq .lsp.providers.cpp "ccls")) %>
+<%- if or (and .languages.c .lsp.servers.c (eq .lsp.providers.c "ccls")) (and .languages.cpp .lsp.servers.cpp (eq .lsp.providers.cpp "ccls")) (and .languages.objc .lsp.servers.objc (eq .lsp.providers.c "ccls")) (and .languages.carp .lsp.servers.carp (eq .lsp.providers.c "ccls")) %>
 ;; 0b. C / C++ / Objective-C (ccls)
 (setup-server :ccls
   {:cmd ["ccls"]
-   :filetypes [<%- if or (and .languages.c .lsp.servers.c (eq .lsp.providers.c "ccls")) (and .languages.carp .lsp.servers.carp (eq .lsp.providers.c "ccls")) %> "c"<%- end %><%- if or (and .languages.cpp .lsp.servers.cpp (eq .lsp.providers.cpp "ccls")) (and .languages.jank .lsp.servers.jank (eq .lsp.providers.cpp "ccls")) %> "cpp" "cuda"<%- end %><%- if and .languages.objc .lsp.servers.objc (eq .lsp.providers.c "ccls") %> "objc" "objcpp"<%- end %>]})
+   :filetypes [<%- if or (and .languages.c .lsp.servers.c (eq .lsp.providers.c "ccls")) (and .languages.carp .lsp.servers.carp (eq .lsp.providers.c "ccls")) %> "c"<%- end %><%- if and .languages.cpp .lsp.servers.cpp (eq .lsp.providers.cpp "ccls") %> "cpp" "cuda"<%- end %><%- if and .languages.objc .lsp.servers.objc (eq .lsp.providers.c "ccls") %> "objc" "objcpp"<%- end %>]})
 <%- end %>
 
-<%- if and .languages.chicken .lsp.servers.chicken %>
-;; 1. Chicken Scheme (scheme-langserver or chicken-lsp-server when installed; Conjure REPL otherwise)
-(if (= (vim.fn.executable "chicken-lsp-server") 1)
-    (setup-server :scheme_langserver
-      {:cmd ["chicken-lsp-server"]
-       :filetypes ["scheme" "chicken"]})
-    (setup-server :scheme_langserver
-      {:cmd ["scheme-langserver"]
-       :filetypes ["scheme" "chicken"]}))
-<%- end %>
-
-<%- if or (and .languages.clojure .lsp.servers.clojure) (and .languages.clojurescript .lsp.servers.clojurescript) (and .languages.carp .lsp.servers.carp) (and .languages.clojuredart .lsp.servers.clojuredart) (and .languages.jank .lsp.servers.jank) (and .languages.jolt .lsp.servers.jolt) (and .languages.letgo .lsp.servers.letgo) %>
+<%- if or (and .languages.clojure .lsp.servers.clojure) (and .languages.clojurescript .lsp.servers.clojurescript) (and .languages.carp .lsp.servers.carp) (and .languages.clojuredart .lsp.servers.clojuredart) (and .languages.letgo .lsp.servers.letgo) %>
 <%- if eq .lsp.providers.clojure "clojure-lsp" %>
 ;; 2. Clojure, ClojureScript & Clojure Dialects (clojure-lsp)
 (setup-server :clojure_lsp
@@ -386,15 +370,6 @@
 (setup-server :hls {:filetypes ["haskell" "lhaskell" "cabal"]})
 <%- end %>
 
-<%- if and .languages.haxe .lsp.servers.haxe %>
-;; Haxe (haxe-language-server)
-(setup-server :haxe_language_server
-  {:cmd ["haxe-language-server"]
-   :filetypes ["haxe"]
-   :root_markers ["build.hxml" "haxe_libraries" ".git"]
-   :init_options {:displayArguments ["build.hxml"]}})
-<%- end %>
-
 <%- if and .languages.html .lsp.servers.html %>
 <%- if eq .lsp.providers.html "superhtml" %>
 ;; HTML5 (SuperHTML) / Tailwind CSS / Emmet
@@ -453,15 +428,6 @@
                                         :includeInlayFunctionLikeReturnTypeHints true}}}})
 <%- end %>
 (setup-server :biome {})
-<%- end %>
-
-<%- if and .languages.julia .lsp.servers.julia %>
-;; Julia (LanguageServer.jl — enabled once installed in ~/.julia or JULIA_LSP_ENABLE=1)
-(when (or vim.g.kikko_lsp_force_register
-          (= vim.env.JULIA_LSP_ENABLE "1")
-          (= (vim.fn.isdirectory (vim.fn.expand "~/.julia/environments/nvim-lspconfig")) 1)
-          (not= (vim.fn.glob (vim.fn.expand "~/.julia/packages/LanguageServer/*")) ""))
-  (setup-server :julials {:filetypes ["julia"]}))
 <%- end %>
 
 <%- if and .languages.lua .lsp.servers.lua %>
@@ -579,14 +545,6 @@
                                            :lifetimeElisionHints {:enable "skip_trivial"}}}}})
 <%- end %>
 
-<%- if and .languages.sbcl .lsp.servers.sbcl %>
-;; 20. SBCL / Common Lisp (cl-lsp via Nix or `ros install cxxxr/cl-lsp`; Conjure REPL otherwise)
-(setup-server :cl_lsp
-  {:cmd ["cl-lsp"]
-   :filetypes ["lisp"]
-   :root_markers [".git"]})
-<%- end %>
-
 <%- if and .languages.scala .lsp.servers.scala %>
 ;; Scala 3 (Metals)
 (setup-server :metals
@@ -612,13 +570,6 @@
    :filetypes [<%- if and .languages.swift .lsp.servers.swift %>"swift"<%- end %><%- if and .languages.objc .lsp.servers.objc %> "objc" "objcpp"<%- end %>]})
 <%- end %>
 
-<%- if and .languages.v .lsp.servers.v %>
-;; V (v-analyzer)
-(setup-server :v_analyzer
-  {:cmd ["v-analyzer"]
-   :filetypes ["v" "vsh" "vv"]})
-<%- end %>
-
 <%- if and .languages.zig .lsp.servers.zig %>
 ;; 22. Zig
 (setup-server :zls
@@ -627,8 +578,9 @@
                     :inlay_hints_exclude_single_argument true}}})
 <%- end %>
 
-;; Typst (tinymist — unconditionally installed alongside typst on Sandbox Guest VMs)
-(setup-server :tinymist
-  {:cmd ["tinymist"]
-   :filetypes ["typst"]})
+;; Typst (tinymist — installed when `domains.office = true`)
+(when (= (vim.fn.executable "tinymist") 1)
+  (setup-server :tinymist
+    {:cmd ["tinymist"]
+     :filetypes ["typst"]}))
 <%- end %>

@@ -4,12 +4,18 @@ icons = false
 tilde_home = true
 
 [agents]
+gemini = "gemini"
 ante = "ante"
 herdr = "herdr"
 
 [layouts]
-default = "ante"
+default = "gemini"
 auto_launch_on_add = true
+
+[[layouts.presets]]
+name = "gemini"
+arrange = "main-vertical"
+panes = ["agent:gemini", ""]
 
 [[layouts.presets]]
 name = "ante"

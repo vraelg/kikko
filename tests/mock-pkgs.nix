@@ -62,12 +62,12 @@ let
     self;
 
   topPkgNames = [
-    "SDL2" "acpi" "age" "aircrack-ng" "alacritty" "alire" "amiri" "ante" "aquamarine" "aria2" "asm-lsp" "ast-grep"
+    "SDL2" "acpi" "aflplusplus" "age" "aircrack-ng" "alacritty" "alire" "amiri" "ante" "antigravity" "aquamarine" "aria2" "asm-lsp" "ast-grep"
     "atlas" "audacity" "autoconf" "automake" "avrdude" "babashka" "bandwhich" "basedpyright" "bash" "bashInteractive" "bat" "bats" "bc"
     "bcachefs-tools" "bear" "bettercap" "binaryen" "binwalk" "biome" "bison" "blas" "blender" "bloodhound-ce" "bloodhound-py" "bootiso"
     "boost" "borgbackup" "bottom" "brightnessctl" "bubblewrap" "bullet" "bundler" "burpsuite"
     "bzip2" "cabal-install" "cacert" "caddy" "cage" "caido-cli" "caido-desktop" "cairo" "can-utils" "cargo" "cargo-xwin"
-    "cargo-zigbuild" "carp" "catch2_3" "ccache" "ccls" "certbot" "chawan" "chez" "chicken"
+    "cargo-zigbuild" "carp" "catch2_3" "ccache" "ccls" "certbot" "chawan" "checksec" "chez" "chicken"
     "choose" "chrony" "clang" "clang-tools" "clickhouse" "cliphist" "clippy" "clj-kondo" "clj-pulse" "cljfmt" "clojure"
     "clojure-lsp" "clojuredart" "cloud-hypervisor" "cmake" "codesnap" "comview" "conan" "corepack_22" "coreutils" "coursier"
     "cppcheck" "cpio" "crosvm" "cryptsetup" "csharp-ls" "culmus" "curl" "cyberchef" "dart" "dbmate" "dcd" "dejavu_fonts" "delta" "dfmt" "dfu-util"
@@ -77,7 +77,7 @@ let
     "elixir" "elixir-ls" "elvish" "emmet-language-server" "emmylua-ls" "envfs" "erlang" "erlang-language-platform" "erofs-utils" "esptool" "ethtool" "exfatprogs" "eza"
     "fable" "fantomas" "fasm" "fcitx5" "fcitx5-bamboo" "fcitx5-black-simplicity" "fcitx5-chewing" "fcitx5-gtk" "fcitx5-hangul" "fcitx5-m17n" "fcitx5-mozc" "fcitx5-openbangla-keyboard" "fcitx5-rime" "fcitx5-table-other" "fd" "fennel-ls" "feroxbuster" "fetchurl" "ffmpeg-full" "ffuf" "file" "filen-cli" "filen-desktop" "findutils"
     "firefox" "fish" "flashrom" "flex" "flutter" "fmt" "fnlfmt" "fnott" "fontconfig" "foot" "fq" "freerdp" "frei0r" "frida-tools" "frr" "fsautocomplete"
-    "fuzzel" "fzf" "gambit" "gatus" "gawk" "gcc" "gdb" "gef" "gettext" "ghc" "ghidra" "gimp" "git"
+    "fuzzel" "fzf" "gambit" "gatus" "gawk" "gcc" "gdb" "gef" "gemini-cli" "gettext" "ghc" "ghidra" "gimp" "git"
     "git-prole" "gleam" "glib" "glibc" "glow" "glslang" "gmp" "gnat" "gnugrep"
     "gnum4" "gnumake" "gnupg" "gnused" "gnustep-base" "gnustep-libobjc" "gnustep-make" "gnutar"
     "go" "goaccess" "gobuster" "godot_4" "gomplate" "gopls" "gprbuild" "gptfdisk" "gradle" "grim"
@@ -87,7 +87,7 @@ let
     "hyprland-qt-support" "hyprland-qtutils" "hyprlang" "hyprlock" "hyprls"
     "hyprpaper" "hyprpicker" "hyprsunset" "hyprutils" "hyprwayland-scanner" "iaito" "ibm-plex" "icdiff" "icoutils" "icu"
     "ideviceinstaller" "ifuse" "imagemagick" "imhex" "imv" "include-what-you-use" "inkscape" "intel-media-driver" "intel-vaapi-driver" "intelephense" "ipcalc" "iperf3" "iproute2" "iputils"
-    "iw" "janet" "janet-lsp" "janet-spork" "jank" "jdk25" "jdt-language-server" "jetbrains-mono" "john" "jolt" "jq" "julia"
+    "iw" "janet" "janet-lsp" "janet-spork" "jdk25" "jdt-language-server" "jetbrains-mono" "john" "jq" "julia"
     "julia-bin" "just" "k6" "kbd" "keyutils" "kikko-ipc-helpers" "kikko-webdev-templates" "kismet" "kitty" "kmod" "krita" "kwt" "lapack" "lazysql" "ldc" "ldns"
     "leiningen" "less" "let-go" "libGL" "libavif" "libdisplay-info" "libdrm" "libev" "libevent" "libffi" "libfido2"
     "libgit2" "libglvnd" "libimobiledevice" "libinput" "libliftoff"
@@ -99,14 +99,14 @@ let
     "minicom" "minisign" "mise" "mitmproxy" "mkvtoolnix" "mlton" "mold" "moreutils" "mpfr" "mpv" "msitools" "msmtp" "mtr" "mujoco" "multipath-tools"
     "musl" "mycli" "nasm" "nbb" "ncurses" "neil" "neko" "neovim" "net-snmp" "netcat-gnu" "netexec" "nftables" "nginx" "nim"
     "nimble" "nimlangserver" "nimlsp" "ninja" "nixos-facter" "nlohmann_json" "nmap" "nodejs_22" "noto-fonts" "noto-fonts-cjk-sans" "noto-fonts-cjk-serif" "noto-fonts-monochrome-emoji" "nrepl-janet"
-    "nsis" "nuclei" "nushell" "nvidia-vaapi-driver" "nvme-cli" "obs-studio" "obsidian" "ocaml" "ollama" "omnisharp-roslyn" "oniguruma"
+    "nsis" "nuclei" "nushell" "nvidia-vaapi-driver" "nvme-cli" "obs-studio" "obsidian" "ocaml" "ollama" "omnisharp-roslyn" "one_gadget" "oniguruma"
     "opam" "opencv" "openocd" "openresolv" "openresty" "openssh" "openssl" "osslsigncode" "ouch" "p7zip"
     "pam" "pam_u2f" "pamixer" "pandoc" "pango" "parinfer-rust" "parted" "passt" "patch" "patchelf" "pciutils" "pcl" "pcre2" "pdfarranger" "perl" "perlnavigator" "peru"
     "pev" "pgcli" "php" "php84" "phpactor" "phpstan" "picocom" "picotool" "pinentry-tty" "pinta" "pipewire" "pixman" "pkg-config" "platformio-core" "playerctl" "playwright-test" "pnpm" "polyml"
     "poppler-utils" "postgresql" "postgresql_17" "powertop" "prek" "prettier" "probe-rs-tools" "procps" "procs" "prometheus" "prometheus-alertmanager" "prometheus-blackbox-exporter" "prose" "proxychains-ng" "psmisc" "pulseaudio" "pulseview" "pv" "pwgen"
     "pwru" "pyrefly" "pyright" "python3" "qbe" "qemu" "qemu_kvm" "qemu-user" "qpdf"
     "quickshell" "radare2" "rakudo" "raylib" "rcodesign" "re2" "readline" "readpe" "rebar3" "responder"
-    "ripgrep" "rizin" "rlwrap" "roslyn-ls" "roswell" "rsync" "rtl-sdr" "rubocop" "ruby" "ruby-lsp" "ruff" "rust-analyzer" "rust-docs" "rustc" "rustfmt" "rustscan" "rutabaga_gfx"
+    "ripgrep" "rizin" "rlwrap" "ropgadget" "roslyn-ls" "roswell" "rsync" "rtl-sdr" "rubocop" "ruby" "ruby-lsp" "ruff" "rust-analyzer" "rust-docs" "rustc" "rustfmt" "rustscan" "rutabaga_gfx"
     "sarasa-gothic" "satty" "sbcl" "sbctl" "sbt" "scala" "scala-cli"
     "scalafmt" "sccache" "scdoc" "scheherazade-new" "scooter" "sd" "sdl3" "seatd" "serve-d" "shaderc" "shadow-cljs"
     "shellcheck" "shotcut" "siege" "signal-desktop" "sigrok-cli" "sil-padauk" "silicon" "slurp" "smartmontools" "smlnj" "socat" "sof-firmware" "solargraph" "sourcekit-lsp" "sox" "spdlog" "spirv-tools" "spleen"
@@ -118,8 +118,8 @@ let
     "virtiofsd" "virglrenderer" "vkd3d" "vlang" "vpl-gpu-rt" "vscode-langservers-extracted" "vtsls" "vulkan-headers"
     "vulkan-loader" "vulkan-tools" "wabt" "wasmer" "wasmtime" "watchexec" "waybar" "wayland" "wayland-proxy-virtwl"
     "wayland-protocols" "wayland-scanner" "waypipe" "wezterm" "wf-recorder" "wget" "which"
-    "whois" "winetricks" "wireguard-tools" "wireless-regdb" "wireplumber" "wireshark" "wl-clipboard" "wlvncc"
-    "wlr-randr" "wob" "wpa_supplicant" "xcodegen" "xdg-desktop-portal" "xdg-desktop-portal-hyprland" "xfsprogs" "xournalpp" "xwayland"
+    "whois" "winetricks" "wireguard-tools" "wireless-regdb" "wireplumber" "wireshark" "wireshark-cli" "wl-clipboard" "wlvncc"
+    "wlr-randr" "wob" "wpa_supplicant" "xcodegen" "xdg-desktop-portal" "xdg-desktop-portal-gtk" "xdg-desktop-portal-hyprland" "xfsprogs" "xournalpp" "xwayland"
     "xwin" "xz" "yara" "yarn" "yasm" "yt-dlp" "zap" "zathura" "zef" "zellij" "zellij-send-keys" "zenoh" "zfs" "zig" "zigdoc" "ziglint" "zip" "zls" "zlib" "zstd" "zuban"
   ];
 
@@ -202,7 +202,9 @@ let
           mkDrv "fetchurl" attrs;
 
         nvtopPackages = {
-          full = mkDrv "nvtop" {};
+          full  = mkDrv "nvtop" {};
+          intel = mkDrv "nvtop" {};
+          amd   = mkDrv "nvtop" {};
         };
 
         nerd-fonts = {
@@ -306,11 +308,11 @@ let
         vimPlugins = lib.genAttrs [
           "actions-preview-nvim" "blink-cmp" "blink-indent" "blink-pairs"
           "colorful-menu-nvim" "conjure" "cutlass-nvim" "debugprint-nvim"
-          "diffview-nvim" "dropbar-nvim" "fidget-nvim" "friendly-snippets"
+          "diffview-nvim" "dropbar-nvim" "fidget-nvim" "friendly-snippets" "fzf-lua"
           "gitsigns-nvim" "goto-preview" "inc-rename-nvim" "lazy-nvim"
           "marks-nvim" "namu-nvim" "neogit" "nfnl" "nvim-bqf"
           "nvim-lightbulb" "nvim-lspconfig" "nvim-treesitter"
-          "nvim-treesitter-context" "plenary-nvim" "preto" "refactoring-nvim"
+          "nvim-treesitter-context" "oil-nvim" "plenary-nvim" "preto" "refactoring-nvim"
           "smart-splits-backend-tmux" "smart-splits-backend-zellij-lua"
           "smart-splits-nvim" "stickybuf-nvim" "symbol-usage-nvim"
           "textobj-diagnostic-nvim" "tiny-inline-diagnostic-nvim"
@@ -356,7 +358,7 @@ let
         python3Packages = lib.genAttrs [
           "gymnasium" "huggingface-hub" "hypothesis" "impacket" "jedi-language-server" "jupyterlab"
           "locust" "numpy" "onnxruntime" "opencv4" "pandas" "pip" "playwright"
-          "polars" "pybullet" "pymavlink" "python-lsp-server" "safetensors" "scikit-learn" "scipy"
+          "polars" "pwntools" "pybullet" "pymavlink" "python-lsp-server" "ropper" "safetensors" "scapy" "scikit-learn" "scipy"
           "tensorboard" "torch" "torchvision" "transformers" "virtualenv" "west"
         ] (n: mkDrv "python3-${n}" {});
 

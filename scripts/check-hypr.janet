@@ -221,12 +221,16 @@
   state.active_win.tags = { "terminal*" }
   state.dispatched = {}
   get_bind("SUPER + A").action()
-  assert(#state.dispatched == 0, "SUPER + A must be a no-op in +terminal windows so Ctrl+A is not injected into Vim/Tmux/Readline")
+  get_bind("SUPER + X").action()
+  assert(#state.dispatched == 0, "SUPER + A and SUPER + X must be no-ops in +terminal windows so Ctrl+A/Ctrl+X are not injected into Vim/Tmux/Readline")
   get_bind("SUPER + C").action()
   get_bind("SUPER + V").action()
   assert(#state.dispatched == 4, "expected 4 down/up events for terminal C/V")
   assert(state.dispatched[1].payload.mods == "CTRL" and state.dispatched[1].payload.key == "Insert")
   assert(state.dispatched[3].payload.mods == "SHIFT" and state.dispatched[3].payload.key == "Insert")
+
+  -- 5. Verify XF86PowerOff is NOT locked (prevents spawning Fuzzel invisibly behind hyprlock)
+  assert(get_bind("XF86PowerOff").opts.locked ~= true, "XF86PowerOff must not set locked = true")
   ```)
 
 (defn check-repo-hypr
@@ -260,6 +264,23 @@
               (array/push errors
                 (string hypr-rel " Lua harness failed:\n"
                         (string/trim (string (get res :stdout) (get res :stderr)))))))))))
+
+  # Verify `foot.ini` matches Hyprland's terminal clipboard bindings (`Ctrl+Insert` / `Shift+Insert`) and blocks OSC 52
+  (def foot-rel "resources/dotfiles/foot/foot.ini")
+  (def foot-path (common/path-join repo-root foot-rel))
+  (if (not (common/file-exists? foot-path))
+    (array/push errors (string "missing `" foot-rel "`"))
+    (let [ftxt (slurp foot-path)]
+      (each [needle msg]
+            [["osc52=disabled" "must disable OSC 52 clipboard injection"]
+             ["[key-bindings]" "must define `[key-bindings]` for Super+C/Super+V compatibility"]
+             ["clipboard-copy=" "must bind `clipboard-copy`"]
+             ["Control+Insert" "must bind `Control+Insert` to `clipboard-copy`"]
+             ["clipboard-paste=" "must bind `clipboard-paste`"]
+             ["Shift+Insert" "must bind `Shift+Insert` to `clipboard-paste`"]
+             ["primary-paste=" "must rebind `primary-paste` off `Shift+Insert` to avoid conflict"]]
+        (when (nil? (string/find needle ftxt))
+          (array/push errors (string foot-rel ": " msg))))))
 
   # Verify all stock themes under `resources/themes/*/colors.toml`
   (def themes-root (common/path-join repo-root "resources/themes"))

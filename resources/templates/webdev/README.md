@@ -41,9 +41,9 @@ cd ~/workspace/my-app
 
 ---
 
-## Forwarding Guest Ports to Host `127.0.0.1`
+## Forwarding Guest Ports to Host `127.0.0.1` & Inspecting `http://localhost:<port>` in `app-firefox`
 
-Expose only explicit Guest HTTP ports to Host `127.0.0.1` in `/etc/nixos/kikko.nix` so you can inspect your running app inside compartmentalized `kikko-app firefox`:
+Expose only explicit Guest HTTP ports to Host `127.0.0.1` on your webdev Sandbox, and opt in those exact ports on `app-firefox` via `vmLib.mixins.devPreviewPorts` so `http://localhost:3000` works natively inside compartmentalized Firefox (preserving browser `localhost` Secure Contexts & OAuth callbacks over kernel-authenticated `AF_VSOCK` without exposing general Host loopback services):
 
 ```nix
 vms = {
@@ -54,5 +54,11 @@ vms = {
       { host = 8080; guest = 8080; }
     ];
   };
+};
+
+appVms = {
+  firefox = guests.app-firefox [
+    (vmLib.mixins.devPreviewPorts [ 3000 8000 8080 ])
+  ];
 };
 ```

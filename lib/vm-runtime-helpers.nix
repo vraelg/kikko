@@ -113,6 +113,13 @@ let
       netArgsList =
         if netMode == "offline" || netMode == "airgap" || netMode == "none" then
           [ "-nic" "none" ]
+        else if netMode == "tap" then
+          [
+            "-netdev"
+            "tap,id=net0,ifname=${vm.network.tapIface or "ktap0"},script=no,downscript=no"
+            "-device"
+            "virtio-net-pci,netdev=net0"
+          ]
         else if netMode == "passt" then
           [
             "-netdev"

@@ -113,6 +113,7 @@ pub const F_DUPFD_CLOEXEC: c_int = 1030;
 pub const FD_CLOEXEC: c_int = 1;
 
 pub const LOCK_EX: c_int = 2;
+pub const LOCK_NB: c_int = 4;
 pub const LOCK_UN: c_int = 8;
 
 pub const SIGHUP: c_int = 1;
@@ -400,6 +401,7 @@ extern "C" {
     pub fn setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int;
     pub fn unsetenv(name: *const c_char) -> c_int;
     pub fn execvp(file: *const c_char, argv: *const *const c_char) -> c_int;
+    pub fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int;
     pub fn _exit(status: c_int) -> !;
     pub fn waitpid(pid: i32, status: *mut c_int, options: c_int) -> i32;
     pub fn kill(pid: i32, sig: c_int) -> c_int;

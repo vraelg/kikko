@@ -16,7 +16,7 @@
   # Inputs
 
   `ctx`
-  : Flake inputs record and optional prebuilt-binary policy (`{ inputs, allowPrebuiltBinaries ? true }`).
+  : Flake inputs record and optional prebuilt-binary policy (`{ inputs, allowPrebuiltBinaries ? false }`).
 
   `final`
   : Fixed-point `pkgs` overlay result.
@@ -24,7 +24,7 @@
   `prev`
   : Previous `pkgs` layer.
 */
-{ inputs, allowPrebuiltBinaries ? true }:
+{ inputs, allowPrebuiltBinaries ? false }:
 final: prev:
 let
   inherit (inputs)

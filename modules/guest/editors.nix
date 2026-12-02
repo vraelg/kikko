@@ -98,10 +98,8 @@ let
         haskell       = [ "haskell" ];
         html          = [ "html" "css" "scss" ];
         hyprland      = [ "cpp" "hyprlang" "qmljs" ];
-        jank          = [ "clojure" "cpp" ];
         java          = [ "java" ];
         javascript    = [ "javascript" "typescript" "tsx" "css" "scss" ];
-        jolt          = [ "clojure" "scheme" ];
         julia         = [ "julia" ];
         letgo         = [ "clojure" "go" ];
         mandrel       = [ "java" ];
@@ -151,9 +149,15 @@ let
           pkgsSet.vimPlugins.nvim-treesitter.withPlugins (
             p: lib.concatMap (g: lib.optional (p ? ${g}) p.${g}) wanted
           );
+      kikkoVimPretoPkg = pkgsSet.runCommand "kikko-vim-preto" {} ''
+        mkdir -p "$out/colors"
+        cat > "$out/colors/preto.vim" <<'EOF'
+        lua require("core.preto")
+        EOF
+      '';
       entries =
         [
-          { name = "vim-preto"; path = pkgsSet.vimPlugins.preto; }
+          { name = "vim-preto"; path = kikkoVimPretoPkg; }
         ]
         ++ lib.optional enableTreesitter {
           name = "nvim-treesitter";
@@ -187,6 +191,8 @@ let
         ++ (entry "debugprint.nvim"             [ "debugprint-nvim" ])
         ++ (entry "textobj-diagnostic.nvim"     [ "textobj-diagnostic-nvim" ])
         ++ (entry "marks.nvim"                  [ "marks-nvim" ])
+        ++ (entry "fzf-lua"                     [ "fzf-lua" ])
+        ++ (entry "oil.nvim"                    [ "oil-nvim" ])
         ++ (entry "refactoring.nvim"            [ "refactoring-nvim" ])
         ++ (entry "nvim-bqf"                    [ "nvim-bqf" ])
         ++ (entry "stickybuf.nvim"              [ "stickybuf-nvim" ])

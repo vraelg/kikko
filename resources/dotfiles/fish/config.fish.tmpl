@@ -95,29 +95,36 @@ set -g fish_pager_color_secondary_background
 set -g fish_pager_color_secondary_prefix        ffffff --bold
 set -g fish_pager_color_secondary_completion    bcbcbc
 set -g fish_pager_color_secondary_description   767676
+<%- if .isHost %>
 
-# 3. Role-Aware Monochrome Prompt (`[host]` vs `[vm]`, full dotted VM hostname, Git state & duration)
-function fish_prompt --description "Kikko vim-preto monochrome prompt"
+# Override Fish syntax, delta, fzf, eza & glow colors with live `kikko-theme` (dark & light themes)
+if test -r "$XDG_STATE_HOME/kikko/current/theme/fish.fish"
+    source "$XDG_STATE_HOME/kikko/current/theme/fish.fish"
+end
+<%- end %>
+
+# 3. Role-Aware Palette-Adaptive Prompt (`[host]` vs `[vm]`, full dotted VM hostname, Git state & duration)
+function fish_prompt --description "Kikko palette-adaptive prompt"
     set -l last_status $status
     set -l full_host (command hostname 2>/dev/null; or prompt_hostname)
     set -l role_badge "<% if .isHost %>host<% else %>vm<% end %>"
 
-    set_color 6c6c6c
+    set_color brblack
     printf "["
-    set_color --bold e4e4e4
+    set_color --bold blue
     printf "%s" "$role_badge"
-    set_color 6c6c6c
+    set_color brblack
     printf " // "
-    set_color bcbcbc
+    set_color normal
     printf "%s" "$USER"
-    set_color 6c6c6c
+    set_color brblack
     printf "@"
-    set_color --bold ffffff
+    set_color --bold normal
     printf "%s" "$full_host"
-    set_color 6c6c6c
+    set_color brblack
     printf "] "
 
-    set_color --bold d0d0d0
+    set_color --bold normal
     printf "%s" (prompt_pwd --full-length-dirs 2)
 
     if command -sq git
@@ -127,21 +134,21 @@ function fish_prompt --description "Kikko vim-preto monochrome prompt"
             if not command git diff --no-ext-diff --quiet --exit-code 2>/dev/null
                 set dirty "*"
             end
-            set_color 767676
+            set_color brblack
             printf " ("
-            set_color e4e4e4
+            set_color cyan
             printf "%s%s" "$branch" "$dirty"
-            set_color 767676
+            set_color brblack
             printf ")"
         end
     end
 
     if test $last_status -ne 0
-        set_color --bold ffffff
+        set_color --bold red
         printf " [!%d]" $last_status
     end
 
-    set_color --bold ffffff
+    set_color --bold normal
     if fish_is_root_user
         printf " # "
     else
@@ -150,10 +157,10 @@ function fish_prompt --description "Kikko vim-preto monochrome prompt"
     set_color normal
 end
 
-function fish_right_prompt --description "Kikko monochrome command duration right prompt"
+function fish_right_prompt --description "Kikko palette-adaptive command duration right prompt"
     if set -q CMD_DURATION; and test -n "$CMD_DURATION"; and test "$CMD_DURATION" -ge 500
         set -l secs (math --scale=1 "$CMD_DURATION / 1000")
-        set_color 767676
+        set_color brblack
         printf "%ss" "$secs"
         set_color normal
     end
@@ -185,8 +192,10 @@ if command -sq bat
 end
 
 if command -sq glow
-    function md --wraps=glow --description "Render Markdown with vim-preto Glow stylesheet"
-        if test -f "$XDG_CONFIG_HOME/glow/preto.json"
+    function md --wraps=glow --description "Render Markdown with active Glow stylesheet"
+        if set -q GLOW_STYLE; and test -n "$GLOW_STYLE"
+            command glow -s "$GLOW_STYLE" $argv
+        else if test -f "$XDG_CONFIG_HOME/glow/preto.json"
             command glow -s "$XDG_CONFIG_HOME/glow/preto.json" $argv
         else
             command glow $argv
@@ -227,7 +236,8 @@ abbr -a -- ksftp kikko-sftp
 abbr -a -- kdoc  kikko-doctor
 <%- else %>
 abbr -a -- nv    nvim
-abbr -a -- a     ante
+abbr -a -- gm    gemini
+abbr -a -- a     gemini
 abbr -a -- kw    kwt
 abbr -a -- hr    herdr
 abbr -a -- gr    gui-run

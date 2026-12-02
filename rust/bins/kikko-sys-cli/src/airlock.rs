@@ -479,7 +479,7 @@ fn airlock_open(cfg: &CtlConfig, target_mode: &str, ttl_arg: Option<(&str, u64)>
         }
     }
 
-    let now_ms = sys::monotonic_ms();
+    let now_ms = sys::boottime_ms();
     update_airlock_state(cfg, |s| {
         s.ssh = Some(match ttl_ms {
             Some(ms) => Expiry::MonoMs(now_ms.saturating_add(ms)),
@@ -542,7 +542,7 @@ pub fn airlock_reload(cfg: &CtlConfig) -> Result<(), String> {
 
     let st = load_airlock_state(cfg);
     let ssh_up = active_airlock_mode(cfg).is_some();
-    let plan = compute_airlock_restore_plan(&st, sys::monotonic_ms(), ssh_up, false);
+    let plan = compute_airlock_restore_plan(&st, sys::boottime_ms(), ssh_up, false);
     if !plan.ssh.open {
         nft_netlink_flush_ssh(fam)?;
     } else {
@@ -826,7 +826,7 @@ pub fn handle_lan(cfg: &CtlConfig, args: &[String]) -> i32 {
                 eprintln!("kikko-lan: {}", e);
                 return 1;
             }
-            let now = sys::monotonic_ms();
+            let now = sys::boottime_ms();
             let exp = match ttl_ms {
                 Some(ms) => Expiry::MonoMs(now.saturating_add(ms)),
                 None => Expiry::Unbounded,
@@ -992,7 +992,7 @@ pub fn handle_nft_sync(cfg: &CtlConfig, args: &[String]) -> i32 {
         }
         _ => {
             let persisted = load_airlock_state(cfg);
-            let plan = compute_airlock_restore_plan(&persisted, sys::monotonic_ms(), ssh_up, localsend_up);
+            let plan = compute_airlock_restore_plan(&persisted, sys::boottime_ms(), ssh_up, localsend_up);
             let cur_ssh_open = match nft_netlink_dump_set("ssh_allowed_ports", fam) {
                 Ok(v) => v.iter().any(|e| e.port == cfg.ssh_port),
                 // Fail closed when Netlink dump fails: treat port as open so !plan.ssh.open triggers Flush.

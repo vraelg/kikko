@@ -9,6 +9,7 @@ use std::ffi::{CString, c_int, c_void};
 use std::fs::{self, File};
 use std::io::Read;
 use std::mem::{size_of, zeroed};
+use std::net::TcpListener;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
@@ -27,11 +28,29 @@ use kikko_sys::{
 
 const DEFAULT_GUEST_JSON: &str = "/etc/kikko/guest-broker.json";
 const CLIP_FILE: &str = "/run/kikko-clip/buffer";
+const CLIP_MIME_FILE: &str = "/run/kikko-clip/mime";
+const AUDIO_SOCK: &str = "/run/kikko-audio/pulse.sock";
 const WL_DIR: &str = "/run/kikko-wayland";
 const WL_SOCK: &str = "/run/kikko-wayland/wayland-0";
 const MAX_CLIP_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LAUNCH_BYTES: usize = 64 * 1024;
 const MAX_ROOT_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+fn valid_clip_mime(s: &str) -> bool {
+    matches!(
+        s,
+        "text/plain"
+            | "text/plain;charset=utf-8"
+            | "text/html"
+            | "text/uri-list"
+            | "application/json"
+            | "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "image/svg+xml"
+    )
+}
 
 // =============================================================================
 // Configuration Loading (TOCTOU-Free Root-Owned File Reader)
@@ -42,6 +61,9 @@ struct GuestConfig {
     broker_vsock_port: u32,
     default_clip_port: u32,
     default_vsock_port: u32,
+    default_audio_port: u32,
+    default_dev_preview_port: u32,
+    dev_preview_ports: Vec<u16>,
     enable_clipboard: bool,
     is_app_vm: bool,
     is_crosvm_gpu: bool,
@@ -61,6 +83,9 @@ impl Default for GuestConfig {
             broker_vsock_port: 9900,
             default_clip_port: 8200,
             default_vsock_port: 6000,
+            default_audio_port: 6200,
+            default_dev_preview_port: 9200,
+            dev_preview_ports: Vec::new(),
             enable_clipboard: false,
             is_app_vm: false,
             is_crosvm_gpu: false,
@@ -87,6 +112,19 @@ impl GuestConfig {
         }
         if let Some(p) = val.get_u64("defaultVsockPort").and_then(|v| u32::try_from(v).ok()) {
             cfg.default_vsock_port = p;
+        }
+        if let Some(p) = val.get_u64("defaultAudioPort").and_then(|v| u32::try_from(v).ok()) {
+            cfg.default_audio_port = p;
+        }
+        if let Some(p) = val.get_u64("defaultDevPreviewPort").and_then(|v| u32::try_from(v).ok()) {
+            cfg.default_dev_preview_port = p;
+        }
+        if let Some(arr) = val.get_array("devPreviewPorts") {
+            cfg.dev_preview_ports = arr
+                .iter()
+                .filter_map(|v| v.as_u64().and_then(|p| u16::try_from(p).ok()))
+                .filter(|&p| p >= 1024)
+                .collect();
         }
         if let Some(b) = val.get_bool("enableClipboard") { cfg.enable_clipboard = b; }
         if let Some(b) = val.get_bool("isAppVm") { cfg.is_app_vm = b; }
@@ -472,40 +510,122 @@ fn handle_open(cfg: &GuestConfig, args: &[String]) -> i32 {
     }
 }
 
+fn which_in_path(prog: &str) -> Option<String> {
+    let path_var = std::env::var("PATH").unwrap_or_else(|_| "/run/current-system/sw/bin:/usr/bin:/bin".into());
+    for dir in path_var.split(':') {
+        if dir.is_empty() { continue; }
+        let cand = format!("{}/{}", dir.trim_end_matches('/'), prog);
+        if let Ok(m) = fs::metadata(&cand) {
+            if m.is_file() && (m.mode() & 0o111) != 0 {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
 fn handle_xdg_open(cfg: &GuestConfig, args: &[String]) -> i32 {
     let a0 = args.first().map(String::as_str).unwrap_or("");
     if a0.starts_with("http://") || a0.starts_with("https://") {
-        handle_open(cfg, &[a0.to_string()])
-    } else {
-        eprintln!("xdg-open: Only http(s) cross-realm URL forwarding (via kikko-open) is enabled in this headless/sandboxed VM.");
-        1
+        return handle_open(cfg, &[a0.to_string()]);
     }
+    // Local file handling strictly inside this Guest VM (never crosses to Host):
+    let local_path = a0.strip_prefix("file://").unwrap_or(a0);
+    if !local_path.is_empty() && Path::new(local_path).exists() {
+        let ext = Path::new(local_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let has_gui = !std::env::var("WAYLAND_DISPLAY").unwrap_or_default().is_empty() || socket_exists(WL_SOCK);
+        let candidates: &[&str] = match ext.as_str() {
+            "pdf" if has_gui => &["zathura", "firefox"],
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" if has_gui => &["imv", "firefox"],
+            "html" | "htm" if has_gui => &["firefox", "nvim", "less"],
+            _ => &["nvim", "vim", "less"],
+        };
+        for &bin in candidates {
+            if let Some(abs) = which_in_path(bin) {
+                let argv = vec![abs.clone(), local_path.to_string()];
+                if has_gui && matches!(bin, "zathura" | "imv" | "firefox") {
+                    let env = if std::env::var("WAYLAND_DISPLAY").unwrap_or_default().is_empty() {
+                        vec![
+                            ("XDG_RUNTIME_DIR".into(), WL_DIR.into()),
+                            ("WAYLAND_DISPLAY".into(), "wayland-0".into()),
+                        ]
+                    } else {
+                        Vec::new()
+                    };
+                    return if spawn_detached(&argv, &env, None).is_some() { 0 } else { 1 };
+                } else if sys::is_tty(STDIN_FILENO) {
+                    let _ = sys::execv_with_env(&abs, &argv, None, None);
+                    return 127;
+                }
+            }
+        }
+        eprintln!("xdg-open: local Guest path '{}' exists, but no interactive viewer is installed/attached (open with '$EDITOR' or 'gui-run <viewer>').", local_path);
+        return 1;
+    }
+    eprintln!("xdg-open: Only http(s) URLs (via kikko-open) or existing Guest-local files are supported.");
+    1
 }
 
 // =============================================================================
-// 2. GUEST `kikko-clip` CLI (`copy|paste|clear`) — GUARD-PAGED `SecBuf`
+// 2. GUEST `kikko-clip` CLI (`copy|paste|clear`) — GUARD-PAGED `SecBuf` + MIME
 // =============================================================================
 
 fn store_secbuf_to_clip(
     sb: &SecBuf,
     wl_copy_bin: &str,
+    mime: &str,
     timeout_ms: i32,
 ) -> bool {
+    let clean_mime = if valid_clip_mime(mime) { mime } else { "text/plain;charset=utf-8" };
     let env = wl_env();
     let mut stored = false;
     if socket_exists(WL_SOCK) && !wl_copy_bin.is_empty() {
-        let argv = vec![wl_copy_bin.to_string()];
+        let argv = vec![wl_copy_bin.to_string(), "--type".into(), clean_mime.to_string()];
         if matches!(sb.spawn_feed(&argv, &env, &FeedOpts::default(), None, 0, timeout_ms), Ok(0)) {
             stored = true;
             kikko_secbuf::wipe_and_unlink(Path::new(CLIP_FILE));
+            let _ = fs::remove_file(CLIP_MIME_FILE);
         }
     }
     if !stored {
         if kikko_secbuf::write_file_atomic(Path::new(CLIP_FILE), sb.as_slice(), 0o600).is_ok() {
+            let _ = fs::write(CLIP_MIME_FILE, format!("{}\n", clean_mime));
             stored = true;
         }
     }
     stored
+}
+
+fn detect_guest_wl_mime(wl_paste_bin: &str, timeout_ms: i32) -> (String, bool) {
+    let env = wl_env();
+    let Ok(mut sb) = SecBuf::alloc(4096) else {
+        return ("text/plain;charset=utf-8".into(), false);
+    };
+    let argv = vec![wl_paste_bin.to_string(), "--list-types".into()];
+    if matches!(sb.spawn_capture(&argv, &env, 4096, timeout_ms), Ok(0)) {
+        let text = String::from_utf8_lossy(sb.as_slice());
+        let types: Vec<String> = text
+            .lines()
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let has_text = types.iter().any(|t| t == "text/plain;charset=utf-8" || t == "text/plain");
+        if !has_text {
+            for cand in ["image/png", "image/jpeg", "image/webp", "image/gif", "image/svg+xml"] {
+                if types.iter().any(|t| t == cand) {
+                    return (cand.to_string(), true);
+                }
+            }
+        }
+        if types.iter().any(|t| t == "text/plain;charset=utf-8") {
+            return ("text/plain;charset=utf-8".into(), false);
+        }
+    }
+    ("text/plain".into(), false)
 }
 
 fn load_clip_to_secbuf(
@@ -513,13 +633,21 @@ fn load_clip_to_secbuf(
     wl_paste_bin: &str,
     max_bytes: usize,
     timeout_ms: i32,
-) -> Result<(), ReadError> {
+) -> Result<String, ReadError> {
     let env = wl_env();
     let mut too_large = false;
+    let mut mime = "text/plain;charset=utf-8".to_string();
     if socket_exists(WL_SOCK) && !wl_paste_bin.is_empty() {
-        let argv = vec![wl_paste_bin.to_string(), "-n".into()];
+        let (detected, is_bin) = detect_guest_wl_mime(wl_paste_bin, timeout_ms);
+        let argv = if is_bin {
+            vec![wl_paste_bin.to_string(), "--type".into(), detected.clone()]
+        } else {
+            vec![wl_paste_bin.to_string(), "-n".into()]
+        };
         match sb.spawn_capture(&argv, &env, max_bytes, timeout_ms) {
-            Ok(0) => {}
+            Ok(0) => {
+                mime = detected;
+            }
             Err(ReadError::TooLarge) => {
                 too_large = true;
             }
@@ -531,12 +659,19 @@ fn load_clip_to_secbuf(
     }
     if sb.is_empty() {
         match sb.read_file(Path::new(CLIP_FILE), max_bytes, true) {
-            Ok(()) => {}
+            Ok(()) => {
+                if let Ok(m) = fs::read_to_string(CLIP_MIME_FILE) {
+                    let clean = m.trim().to_ascii_lowercase();
+                    if valid_clip_mime(&clean) {
+                        mime = clean;
+                    }
+                }
+            }
             Err(ReadError::TooLarge) => return Err(ReadError::TooLarge),
             Err(_) => sb.clear(),
         }
     }
-    Ok(())
+    Ok(mime)
 }
 
 fn handle_guest_clip_cli(cfg: &GuestConfig, args: &[String]) -> i32 {
@@ -548,7 +683,7 @@ fn handle_guest_clip_cli(cfg: &GuestConfig, args: &[String]) -> i32 {
             if sb.read_fd(STDIN_FILENO, MAX_CLIP_BYTES, -1).is_err() {
                 return 1;
             }
-            if store_secbuf_to_clip(&sb, &cfg.bin_wl_copy, 5000) { 0 } else { 1 }
+            if store_secbuf_to_clip(&sb, &cfg.bin_wl_copy, "text/plain;charset=utf-8", 5000) { 0 } else { 1 }
         }
         "paste" | "get" | "out" => {
             let Ok(mut sb) = SecBuf::alloc(MAX_CLIP_BYTES) else { return 1; };
@@ -562,6 +697,7 @@ fn handle_guest_clip_cli(cfg: &GuestConfig, args: &[String]) -> i32 {
         }
         "clear" => {
             kikko_secbuf::wipe_and_unlink(Path::new(CLIP_FILE));
+            let _ = fs::remove_file(CLIP_MIME_FILE);
             if socket_exists(WL_SOCK) && !cfg.bin_wl_copy.is_empty() {
                 let Ok(dummy) = SecBuf::alloc(64) else { return 1; };
                 let argv = vec![cfg.bin_wl_copy.clone(), "--clear".into()];
@@ -716,11 +852,16 @@ fn handle_clip_daemon(cfg: &GuestConfig) -> i32 {
         if cmd == "PING" {
             let _ = kikko_secbuf::write_fd(raw_fd, b"PONG\n", 5000);
             unsafe { sys::shutdown(raw_fd, SHUT_WR) };
-        } else if enable_clip && cmd == "PUSH" {
+        } else if enable_clip && (cmd == "PUSH" || cmd.starts_with("PUSH ")) {
+            let req_mime = cmd
+                .strip_prefix("PUSH ")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| valid_clip_mime(s))
+                .unwrap_or_else(|| "text/plain;charset=utf-8".to_string());
             let stored = match SecBuf::alloc(MAX_CLIP_BYTES) {
                 Ok(mut sb) => {
                     if sb.read_fd(raw_fd, MAX_CLIP_BYTES, 5000).is_ok() {
-                        store_secbuf_to_clip(&sb, &cfg.bin_wl_copy, 5000)
+                        store_secbuf_to_clip(&sb, &cfg.bin_wl_copy, &req_mime, 5000)
                     } else {
                         false
                     }
@@ -730,12 +871,21 @@ fn handle_clip_daemon(cfg: &GuestConfig) -> i32 {
             let reply: &[u8] = if stored { b"OK\n" } else { b"ERR\n" };
             let _ = kikko_secbuf::write_fd(raw_fd, reply, 5000);
             unsafe { sys::shutdown(raw_fd, SHUT_WR) };
-        } else if enable_clip && cmd == "PULL" {
+        } else if enable_clip && (cmd == "PULL" || cmd == "PULL_MIME") {
+            let with_mime = cmd == "PULL_MIME";
             if let Ok(mut sb) = SecBuf::alloc(MAX_CLIP_BYTES) {
-                if load_clip_to_secbuf(&mut sb, &cfg.bin_wl_paste, MAX_CLIP_BYTES, 5000).is_ok()
-                    && !sb.is_empty()
-                {
-                    let _ = kikko_secbuf::write_fd(raw_fd, sb.as_slice(), 5000);
+                if let Ok(mime) = load_clip_to_secbuf(&mut sb, &cfg.bin_wl_paste, MAX_CLIP_BYTES, 5000) {
+                    if !sb.is_empty() {
+                        let ok_hdr = if with_mime {
+                            let hdr = format!("MIME {}\n", mime);
+                            kikko_secbuf::write_fd(raw_fd, hdr.as_bytes(), 5000).is_ok()
+                        } else {
+                            true
+                        };
+                        if ok_hdr {
+                            let _ = kikko_secbuf::write_fd(raw_fd, sb.as_slice(), 5000);
+                        }
+                    }
                 }
             }
             unsafe { sys::shutdown(raw_fd, SHUT_WR) };
@@ -747,6 +897,137 @@ fn handle_clip_daemon(cfg: &GuestConfig) -> i32 {
             unsafe { sys::shutdown(raw_fd, SHUT_WR) };
         }
     }
+}
+
+// =============================================================================
+// 3b. ZERO-SOCAT GUEST AUDIO & DEV-PREVIEW AF_VSOCK PROXIES
+// =============================================================================
+
+fn pump_pair(a: RawFd, b: RawFd) {
+    let mut buf = [0u8; 16384];
+    let mut a_eof = false;
+    let mut b_eof = false;
+    while !(a_eof && b_eof) {
+        let mut pfds = [
+            PollFd { fd: a, events: if a_eof { 0 } else { POLLIN }, revents: 0 },
+            PollFd { fd: b, events: if b_eof { 0 } else { POLLIN }, revents: 0 },
+        ];
+        let r = unsafe { sys::poll(pfds.as_mut_ptr(), 2, 10_000) };
+        if r < 0 {
+            if sys::last_errno() == EINTR {
+                continue;
+            }
+            break;
+        }
+        if r == 0 {
+            continue;
+        }
+        if !a_eof && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
+            let n = unsafe { sys::read(a, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+            if n <= 0 {
+                a_eof = true;
+                unsafe { sys::shutdown(b, SHUT_WR) };
+            } else if kikko_secbuf::write_fd(b, &buf[..n as usize], 10_000).is_err() {
+                break;
+            }
+        }
+        if !b_eof && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
+            let n = unsafe { sys::read(b, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+            if n <= 0 {
+                b_eof = true;
+                unsafe { sys::shutdown(a, SHUT_WR) };
+            } else if kikko_secbuf::write_fd(a, &buf[..n as usize], 10_000).is_err() {
+                break;
+            }
+        }
+    }
+}
+
+fn handle_audio_proxy(cfg: &GuestConfig) -> i32 {
+    let _ = sys::harden_process();
+    let audio_port: u32 = parse_cmdline_param(&read_proc_cmdline(), "kikko.audio_port")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(cfg.default_audio_port);
+    let _ = fs::remove_file(AUDIO_SOCK);
+    let lfd = match sys::bind_unix_listener(AUDIO_SOCK, 0o600, 32) {
+        Ok(fd) => fd,
+        Err(e) => {
+            eprintln!("kikko-guest-audio: failed to bind {} (errno {})", AUDIO_SOCK, e);
+            return 1;
+        }
+    };
+    loop {
+        let mut ss: SockaddrStorage = unsafe { zeroed() };
+        let mut len = size_of::<SockaddrStorage>() as u32;
+        let cfd_raw = unsafe {
+            sys::accept4(
+                lfd.as_raw_fd(),
+                &mut ss as *mut SockaddrStorage as *mut c_void,
+                &mut len,
+                SOCK_CLOEXEC,
+            )
+        };
+        if cfd_raw < 0 {
+            if sys::last_errno() == EINTR {
+                continue;
+            }
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        let cfd = unsafe { OwnedFd::from_raw_fd(cfd_raw) };
+        thread::spawn(move || {
+            let Ok(vfd) = sys::vsock_connect(VMADDR_CID_HOST, audio_port, 5000) else {
+                return;
+            };
+            pump_pair(cfd.as_raw_fd(), vfd.as_raw_fd());
+        });
+    }
+}
+
+fn handle_dev_preview(cfg: &GuestConfig) -> i32 {
+    let _ = sys::harden_process();
+    if cfg.dev_preview_ports.is_empty() {
+        return 0;
+    }
+    let dp_vsock_port: u32 = parse_cmdline_param(&read_proc_cmdline(), "kikko.dev_preview_port")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(cfg.default_dev_preview_port);
+
+    let mut handles = Vec::new();
+    for &port in &cfg.dev_preview_ports {
+        let listener = match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("kikko-guest-dev-preview: bind 127.0.0.1:{} failed: {}", port, e);
+                continue;
+            }
+        };
+        handles.push(thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(tcp) = stream else { continue };
+                thread::spawn(move || {
+                    let Ok(vfd) = sys::vsock_connect(VMADDR_CID_HOST, dp_vsock_port, 5000) else {
+                        return;
+                    };
+                    let req = format!("CONNECT {}\n", port);
+                    if kikko_secbuf::write_fd(vfd.as_raw_fd(), req.as_bytes(), 5000).is_err() {
+                        return;
+                    }
+                    let ack = fd_read_line(vfd.as_raw_fd(), 32, 5000);
+                    if ack.as_deref() != Some("OK") {
+                        return;
+                    }
+                    pump_pair(tcp.as_raw_fd(), vfd.as_raw_fd());
+                });
+            }
+        }));
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+    0
 }
 
 // =============================================================================
@@ -856,6 +1137,8 @@ fn main() {
         "xdg-open" => handle_xdg_open(&cfg, clean),
         "clip" => handle_guest_clip_cli(&cfg, clean),
         "clip-daemon" => handle_clip_daemon(&cfg),
+        "audio-proxy" => handle_audio_proxy(&cfg),
+        "dev-preview" => handle_dev_preview(&cfg),
         _ => {
             eprintln!("kikko-guest-ipc: unknown mode '{}'", mode);
             2

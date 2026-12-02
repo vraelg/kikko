@@ -28,22 +28,49 @@
 (map :n "<leader><leader>k" (fn [] (let [(ok ss) (pcall require :smart-splits)] (when ok (ss.swap_buf_up))))    {:silent true :desc "Swap buffer up"})
 (map :n "<leader><leader>l" (fn [] (let [(ok ss) (pcall require :smart-splits)] (when ok (ss.swap_buf_right)))) {:silent true :desc "Swap buffer right"})
 
-;; Ripgrep -> Nvim-Bqf Quickfix Search (<leader>fw word under cursor, <leader>fg prompted query)
+;; File Explorer (Oil.nvim) & Fuzzy Finder (fzf-lua with Ripgrep/BQF fallback)
+(map :n "-"          "<cmd>Oil<CR>" {:silent true :desc "Oil: Open parent directory"})
+(map :n "<leader>e"  "<cmd>Oil<CR>" {:silent true :desc "Oil: Open file explorer"})
+
+(map :n "<leader>ff"
+  (fn []
+    (let [(ok fzf) (pcall require :fzf-lua)]
+      (if ok (fzf.files) (vim.cmd "find "))))
+  {:silent true :desc "Find files (fzf-lua)"})
+
+(map :n "<leader>fb"
+  (fn []
+    (let [(ok fzf) (pcall require :fzf-lua)]
+      (if ok (fzf.buffers) (vim.cmd "buffers"))))
+  {:silent true :desc "Find open buffers (fzf-lua)"})
+
+(map :n "<leader>fh"
+  (fn []
+    (let [(ok fzf) (pcall require :fzf-lua)]
+      (if ok (fzf.help_tags) (vim.cmd "help "))))
+  {:silent true :desc "Search help tags (fzf-lua)"})
+
 (map :n "<leader>fw"
   (fn []
-    (local word (vim.fn.expand "<cword>"))
-    (when (not= word "")
-      (vim.cmd (.. "silent grep! " (vim.fn.shellescape word)))
-      (vim.cmd "copen")))
-  {:silent true :desc "Ripgrep: Search word under cursor into BQF"})
+    (let [(ok fzf) (pcall require :fzf-lua)]
+      (if ok
+          (fzf.grep_cword)
+          (let [word (vim.fn.expand "<cword>")]
+            (when (not= word "")
+              (vim.cmd (.. "silent grep! " (vim.fn.shellescape word)))
+              (vim.cmd "copen"))))))
+  {:silent true :desc "Search word under cursor (fzf-lua / BQF)"})
 
 (map :n "<leader>fg"
   (fn []
-    (local query (vim.fn.input "rg // "))
-    (when (not= query "")
-      (vim.cmd (.. "silent grep! " (vim.fn.shellescape query)))
-      (vim.cmd "copen")))
-  {:silent true :desc "Ripgrep: Project search into BQF"})
+    (let [(ok fzf) (pcall require :fzf-lua)]
+      (if ok
+          (fzf.live_grep)
+          (let [query (vim.fn.input "rg // ")]
+            (when (not= query "")
+              (vim.cmd (.. "silent grep! " (vim.fn.shellescape query)))
+              (vim.cmd "copen"))))))
+  {:silent true :desc "Live ripgrep project search (fzf-lua / BQF)"})
 
 ;; Namu.nvim: Fuzzy LSP/Treesitter Symbol, Call-Hierarchy & Diagnostic Navigator
 (map :n "<leader>ss" "<cmd>Namu symbols<CR>"       {:silent true :desc "Namu: Jump to buffer symbol"})
@@ -76,13 +103,14 @@
 ;; Debugprint.nvim: Bulk purge all debug print statements in buffer
 (map :n "<leader>dp" "<cmd>DeleteDebugPrints<CR>" {:silent true :desc "Delete all debugprint statements"})
 
-;; Git (Neogit, Diffview) & AI Agent Orchestration (Ante, kwt, Herdr)
+;; Git (Neogit, Diffview) & AI Agent Orchestration (Gemini CLI, opt-in Ante, kwt, Herdr)
 (map :n "<leader>gg" "<cmd>Neogit<CR>"                {:desc "Open Neogit status"})
 (map :n "<leader>gd" "<cmd>DiffviewOpen<CR>"          {:desc "Open Diffview worktree diff"})
 (map :n "<leader>gh" "<cmd>DiffviewFileHistory %<CR>" {:desc "Open Diffview file history"})
 (map :n "<leader>gX" "<cmd>DiffviewClose<CR>"         {:desc "Close Diffview tab"})
-(map :n "<leader>aa" "<cmd>AnteToggle<CR>"            {:desc "Toggle Ante AI Agent session"})
-(map :n "<leader>at" "<cmd>AnteTerm<CR>"              {:desc "Open Ante AI Agent in horizontal split"})
+(map :n "<leader>aa" "<cmd>GeminiToggle<CR>"          {:desc "Toggle Gemini CLI AI Agent split"})
+(map :n "<leader>at" "<cmd>GeminiTerm<CR>"            {:desc "Open Gemini CLI AI Agent in horizontal split"})
+(map :n "<leader>aA" "<cmd>AnteToggle<CR>"            {:desc "Toggle opt-in Ante AI Agent split"})
 (map :n "<leader>kw" "<cmd>KwtSwitch<CR>"             {:desc "Switch kwt Git worktree"})
 (map :n "<leader>hd" "<cmd>HerdrAttach<CR>"           {:desc "Jump to Herdr agent pane"})
 

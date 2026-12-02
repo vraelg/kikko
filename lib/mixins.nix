@@ -314,6 +314,23 @@ rec {
   # Editor capabilities:
 
   /**
+    Enables the experimental Steel-enabled Helix editor (`hx`, `helix.enable = true`)
+    plus 15 Steel Scheme plugins inside a Guest VM (opt-in; decoupled from default builds).
+
+    # Type
+
+    ```nix
+    helix :: AttrSet
+    ```
+  */
+  helix = {
+    helix = {
+      enable  = true;
+      vimMode = false;
+    };
+  };
+
+  /**
     Enables `vim.hx` modal Vim keybindings (`set-vim-keybindings!`) inside the Guest VM's Steel-enabled Helix editor (`hx`).
 
     # Type
@@ -491,7 +508,7 @@ rec {
   };
 
   /**
-    Additive Clojure and Clojure-dialect family mixin (`clojure`, `clojurescript`, `carp`, `clojuredart`, `jank`, `jolt`, `letgo`, `gambit`, `c`, `cpp`, `dart`, `go`).
+    Additive Clojure and Clojure-dialect family mixin (`clojure`, `clojurescript`, `carp`, `clojuredart`, `letgo`, `gambit`, `c`, `cpp`, `dart`, `go`).
 
     # Type
 
@@ -501,7 +518,7 @@ rec {
   */
   clojureDialects = {
     languages = enableLangs [
-      "clojure" "clojurescript" "carp" "clojuredart" "jank" "jolt" "letgo"
+      "clojure" "clojurescript" "carp" "clojuredart" "letgo"
       "gambit" "c" "cpp" "dart" "go"
     ];
   };
@@ -518,7 +535,7 @@ rec {
   clojure = clojureDialects;
 
   /**
-    Additive Lisp and Scheme family mixin (`clojure`, `clojurescript`, `carp`, `clojuredart`, `jank`, `jolt`, `letgo`, `sbcl`, `janet`, `guile`, `gambit`, `chicken`, `fennel`, `lua`, `c`, `cpp`, `dart`, `go`).
+    Additive Lisp and Scheme family mixin (`clojure`, `clojurescript`, `carp`, `clojuredart`, `letgo`, `sbcl`, `janet`, `guile`, `gambit`, `chicken`, `fennel`, `lua`, `c`, `cpp`, `dart`, `go`).
 
     # Type
 
@@ -528,7 +545,7 @@ rec {
   */
   lisp = {
     languages = enableLangs [
-      "clojure" "clojurescript" "carp" "clojuredart" "jank" "jolt" "letgo"
+      "clojure" "clojurescript" "carp" "clojuredart" "letgo"
       "sbcl" "janet" "guile" "gambit" "chicken" "fennel" "lua"
       "c" "cpp" "dart" "go"
     ];
@@ -1211,6 +1228,154 @@ rec {
   */
   gitPagerDelta = {
     gitPager = "delta";
+  };
+
+  /**
+    Forces Kikko's full strict KSPP Guest VM kernel (confidentiality lockdown,
+    `INIT_ON_FREE_DEFAULT_ON`, `ZERO_CALL_USED_REGS`, `slab_nomerge`, `pti=on`)
+    on a dev Sandbox VM (App VMs always enable strict Guest kernels automatically).
+
+    # Type
+
+    ```nix
+    strictGuestKernel :: AttrSet
+    ```
+  */
+  strictGuestKernel = {
+    strictGuestKernel = true;
+  };
+
+  /**
+    Opt-in AntigmaLabs `ante` AI coding agent inside a Guest VM (requires `system.allowPrebuiltBinaries = true`).
+
+    # Type
+
+    ```nix
+    ante :: AttrSet
+    ```
+  */
+  ante = {
+    ai.ante = true;
+  };
+
+  /**
+    Disables the default Apache-2.0 `gemini-cli` (`gemini`) AI coding agent inside a Guest VM.
+
+    # Type
+
+    ```nix
+    noGemini :: AttrSet
+    ```
+  */
+  noGemini = {
+    ai.gemini = false;
+  };
+
+  /**
+    Enables explicit opt-in Guest `127.0.0.1:<port>` -> Host `127.0.0.1:<port>`
+    TCP dev-preview forwarding over kernel-authenticated `AF_VSOCK` (e.g.
+    `vmLib.mixins.devPreviewPorts [ 3000 8000 8080 ]` on `app-firefox`) without
+    exposing general Host loopback services.
+
+    # Type
+
+    ```nix
+    devPreviewPorts :: [Int] -> AttrSet
+    ```
+
+    # Inputs
+
+    `ports`
+    : List of unprivileged TCP port integers (`1024..65535`, max 16) allowed through the AF_VSOCK dev-preview proxy.
+  */
+  devPreviewPorts = ports: {
+    network.devPreviewPorts = ports;
+  };
+
+  /**
+    Enables Disposable VM (`DispVM`) mode (`ephemeral = true`, `swapFileGiB = 0`):
+    mounts `/` and `/nix/.rw-store` exclusively in RAM `tmpfs`, skips creating or
+    attaching `root.ext4.img`, omits `/var/swapfile`, and leaves zero persistent
+    disk or CoW residue on shutdown.
+
+    # Type
+
+    ```nix
+    ephemeral :: AttrSet
+    ```
+  */
+  ephemeral = {
+    ephemeral   = true;
+    swapFileGiB = 0;
+  };
+
+  /**
+    Alias for `vmLib.mixins.ephemeral` (Qubes-style disposable RAM-only DispVM).
+
+    # Type
+
+    ```nix
+    dispVm :: AttrSet
+    ```
+  */
+  dispVm = ephemeral;
+
+  /**
+    Selects the opt-in `re-hardware` Guest VM kernel (`USB_SUPPORT`, `USB_XHCI_HCD`,
+    `USB_SERIAL`, `MAC80211`, `CAN`, `KPROBES`, `FTRACE`, `DEBUG_FS`, `USERFAULTFD`,
+    and `integrity` lockdown) for hardware hacking, SDR/JTAG, and exploit development.
+
+    # Type
+
+    ```nix
+    reHardwareKernel :: AttrSet
+    ```
+  */
+  reHardwareKernel = {
+    kernel = "re-hardware";
+  };
+
+  /**
+    Declares scoped Host-to-Guest QEMU/KVM hardware passthrough (`usb` `VVVV:PPPP`
+    pairs, `serial` `/dev/ttyUSB*`/`/dev/ttyACM*` adapters, and/or `vfioPci`
+    `DDDD:BB:DD.F` PCI BDFs), automatically wiring per-VM `DeviceAllow` drop-ins.
+
+    # Type
+
+    ```nix
+    hardwarePassthrough :: { usb ? [String], serial ? [String], vfioPci ? [String] } -> AttrSet
+    ```
+
+    # Inputs
+
+    `hw`
+    : Hardware passthrough specification (`{ usb ? [], serial ? [], vfioPci ? [] }`).
+  */
+  hardwarePassthrough = hw: {
+    hardware = hw;
+  };
+
+  /**
+    Switches a `qemu-kvm` Guest VM onto an opt-in Layer-2 `tap` interface
+    (`network.mode = "tap"`, `script=no,downscript=no`) for raw packet injection,
+    ARP/802.11 monitoring, or bridged lab topologies.
+
+    # Type
+
+    ```nix
+    tapNetwork :: { tapIface ? String, tapBridge ? String } -> AttrSet
+    ```
+
+    # Inputs
+
+    `cfg`
+    : TAP interface specification (`{ tapIface ? "", tapBridge ? "" }`).
+  */
+  tapNetwork = { tapIface ? "", tapBridge ? "" }: {
+    network = {
+      mode = "tap";
+      inherit tapIface tapBridge;
+    };
   };
 
   /**

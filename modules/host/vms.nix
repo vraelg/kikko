@@ -24,7 +24,7 @@
 , hostConfig
 , adminUser
 , devUser
-, isolateVmUids ? false
+, isolateVmUids ? true
 , vmWsGroup ? "kikko-vm-ws"
 , vmBaseStateDir
 , devWorkspacesDir
@@ -333,7 +333,6 @@ let
           "/dev/kvm rw"
           "/dev/vhost-vsock rw"
           "/dev/vhost-net rw"
-          "/dev/net/tun rw"
         ];
         ProtectKernelTunables = true;
         ProtectKernelModules = true;
@@ -345,6 +344,17 @@ let
         RestrictSUIDSGID = true;
         LockPersonality = true;
         SystemCallArchitectures = "native";
+        # Deny high-risk kernel syscall classes while retaining user/mount namespaces for `virtiofsd --sandbox=namespace`
+        SystemCallFilter = [
+          "~@clock"
+          "~@cpu-emulation"
+          "~@debug"
+          "~@module"
+          "~@obsolete"
+          "~@raw-io"
+          "~@reboot"
+          "~@swap"
+        ];
         BindPaths = [
           "/run/ai-vm-%i"
           "-${vmBaseStateDir}/%i"

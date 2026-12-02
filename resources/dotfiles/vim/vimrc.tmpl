@@ -52,16 +52,23 @@ if has('persistent_undo')
 endif
 
 set clipboard^=unnamed,unnamedplus
-" Nixpkgs' headless `pkgs.vim` omits X11/GTK3 (+clipboard) to keep the Host minimal
-" and X11/Python/Ruby-free; bridge Wayland clipboard transparently via `wl-copy`/`wl-paste`
-" whenever running inside a Wayland session without built-in `+clipboard`.
+" Nixpkgs' headless `pkgs.vim` omits X11/GTK3 (+clipboard) to keep the Host lean
+" and X11/Python/Ruby-free. Wire explicit `"+y`/`"+p`/`"+P`/`"*p` through non-blocking
+" `job_start(['wl-copy'])` (zero `TextYankPost` lag and zero stdout/stderr pipe hang).
 if !has('clipboard') && !has('wayland_clipboard') && !empty($WAYLAND_DISPLAY) && executable('wl-copy') && executable('wl-paste')
-  augroup KikkoWaylandClipboard
-    autocmd!
-    autocmd TextYankPost * if v:event.operator ==# 'y' | call system('wl-copy', join(v:event.regcontents, "\n") . (v:event.regtype ==# 'V' ? "\n" : '')) | endif
-  augroup END
-  nnoremap <silent> "+p :call append(line('.'), split(system('wl-paste --no-newline'), "\n", 1))<CR>
-  nnoremap <silent> "*p :call append(line('.'), split(system('wl-paste --primary --no-newline'), "\n", 1))<CR>
+  function! s:WlCopyReg() abort
+    let l:job = job_start(['wl-copy'], {'in_mode': 'raw', 'out_io': 'null', 'err_io': 'null'})
+    if job_status(l:job) ==# 'run'
+      let l:ch = job_getchannel(l:job)
+      call ch_sendraw(l:ch, getreg('"'))
+      call ch_close_in(l:ch)
+    endif
+  endfunction
+  xnoremap <silent> "+y y:call <SID>WlCopyReg()<CR>
+  nnoremap <silent> "+yy yy:call <SID>WlCopyReg()<CR>
+  nnoremap <silent> "+p :call setreg('"', system('wl-paste --no-newline'))<CR>p
+  nnoremap <silent> "+P :call setreg('"', system('wl-paste --no-newline'))<CR>P
+  nnoremap <silent> "*p :call setreg('"', system('wl-paste --primary --no-newline'))<CR>p
 endif
 set completeopt=menu,menuone,noselect
 set shortmess+=filnxtToOFc
@@ -89,22 +96,6 @@ nnoremap <silent> <Esc> :nohlsearch<CR>
 " Reselect visual block after indent/outdent
 vnoremap <silent> < <gv
 vnoremap <silent> > >gv
-
-" Cutlass-style blackhole delete/change (`d`/`c`/`x` do not clobber yank register; `m` cuts)
-nnoremap d "_d
-xnoremap d "_d
-nnoremap dd "_dd
-nnoremap D "_D
-nnoremap c "_c
-xnoremap c "_c
-nnoremap cc "_cc
-nnoremap C "_C
-nnoremap x "_x
-xnoremap x "_x
-nnoremap m d
-xnoremap m d
-nnoremap mm dd
-nnoremap M D
 
 " Ripgrep integration for :grep
 if executable('rg')
@@ -215,3 +206,9 @@ nnoremap <silent> <Leader>zp :ZellijSendCommand<CR>
 nnoremap <silent> <Leader>zt :ZellijTargetPane<CR>
 nnoremap <silent> <Leader>zL :ZellijListPanes<CR>
 nnoremap <silent> <Leader>zf :ZellijPickPane<CR>
+
+" Optional mutable per-user local overrides
+let s:kikko_local_vim = (empty($XDG_CONFIG_HOME) ? expand('~/.config') : $XDG_CONFIG_HOME) . '/vim/local.vim'
+if filereadable(s:kikko_local_vim)
+  execute 'source ' . fnameescape(s:kikko_local_vim)
+endif

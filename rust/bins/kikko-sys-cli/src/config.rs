@@ -88,6 +88,7 @@ pub struct CtlConfig {
     pub airgap: bool,
     pub minimal: bool,
     pub has_vms: bool,
+    pub expected_lockdown: String,
     pub sftp_upload_dir: String,
     pub etc_kikko_dir: String,
     pub run_dir: String,
@@ -129,6 +130,7 @@ impl CtlConfig {
             airgap: false,
             minimal: false,
             has_vms: true,
+            expected_lockdown: "confidentiality".into(),
             sftp_upload_dir: "/var/lib/sftp/upload".into(),
             etc_kikko_dir: "/etc/kikko".into(),
             run_dir: "/run".into(),
@@ -314,12 +316,21 @@ pub fn validate_ctl_config(val: &JsonValue, custom_override: bool) -> Result<Ctl
         if let Some(s) = st.get_str("zfsRootDataset") { storage.zfs_root_dataset = s.to_string(); }
     }
 
+    if let Some(bch) = bins.get("bcachefs") {
+        crate::storage_ops::set_bcachefs_bin(bch);
+    }
+
+    let expected_lockdown = match val.get_str("expectedLockdown") {
+        Some("integrity") => "integrity".to_string(),
+        _ => "confidentiality".to_string(),
+    };
+
     Ok(CtlConfig {
         host_name,
         priv_cmd,
         ssh_port: ssh_port_u64 as u16,
         disable_ipv6,
-        isolate_vm_uids: val.get_bool("isolateVmUids").unwrap_or(false),
+        isolate_vm_uids: val.get_bool("isolateVmUids").unwrap_or(true),
         nft_family: val.get_str("nftFamily").unwrap_or("inet").to_string(),
         tmp_noexec: val.get_bool("tmpNoexec").unwrap_or(true),
         enable_workspace_quota: val.get_bool("enableWorkspaceQuota").unwrap_or(true),
@@ -335,6 +346,7 @@ pub fn validate_ctl_config(val: &JsonValue, custom_override: bool) -> Result<Ctl
         airgap: val.get_bool("airgap").unwrap_or(false),
         minimal,
         has_vms,
+        expected_lockdown,
         sftp_upload_dir,
         etc_kikko_dir,
         run_dir,

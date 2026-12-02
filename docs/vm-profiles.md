@@ -63,12 +63,11 @@ defaultVm = {
   };
 
   languages = {
-    asm = true; c = true; cpp = true; hyprland = true; rust = true;
-    go = true; python = true; javascript = true; zig = true;
-    lua = true; fennel = true; janet = true; perl = true;
-    # All 37 other languages (ada, carp, clojure, clojuredart, clojurescript, csharp,
-    # fsharp, haskell, html, jank, java, jolt, letgo, mandrel, nim, objc, ocaml, php,
-    # scala, swift, etc.) default to false:
+    lua = true; fennel = true;
+    # All 46 other languages (ada, asm, c, carp, clojure, clojuredart, clojurescript,
+    # cpp, csharp, fsharp, go, haskell, html, hyprland, janet, java, javascript, letgo,
+    # mandrel, nim, objc, ocaml, perl, php, python, ruby, rust, scala, swift, zig, etc.)
+    # default to false — opt in per-VM or via `vmLib.mixins.*` (`systems`, `web`, ...):
     ada = false; /* ... */
   };
 
@@ -83,12 +82,17 @@ defaultVm = {
   lsp = {
     enable     = true;
     treesitter = true;
-    servers    = { c = true; cpp = true; rust = true; /* ... */ };
+    servers    = { lua = true; /* ... 41 gated LSPs ... */ };
   };
 
   helix = {
-    enable  = true;  # Steel-enabled Helix (`hx`, `mattwparas/helix` `steel-event-system`) + 15 Steel plugins
+    enable  = false; # Opt-in Steel-enabled Helix (`hx`, `vmLib.mixins.helix`) + 15 Steel plugins
     vimMode = false; # Set `true` (or `vmLib.mixins.helixVimMode`) to activate `vim.hx` modal keybindings at startup
+  };
+
+  ai = {
+    gemini = true;  # Apache-2.0 `gemini-cli` (`:GeminiToggle` in Neovim; opt-out via `vmLib.mixins.noGemini`)
+    ante   = false; # Opt-in binary-only `ante` (`vmLib.mixins.ante`, requires `system.allowPrebuiltBinaries = true`)
   };
 
   cross = {
@@ -107,7 +111,9 @@ defaultVm = {
   packagePatches    = {};
   provision         = [];
   rootfs            = null;
-  kernel            = "hardened-lts";
+  kernel            = "hardened-lts"; # "hardened-lts" | "re-hardware" | "6.18" | ...
+  strictGuestKernel = false;          # false = lean `dev-fast` Sandbox kernel; true = strict App VM kernel
+  ephemeral         = false;          # true (or `vmLib.mixins.ephemeral`) = RAM-only DispVM (no root.ext4.img, zero swap)
   kernelPatches     = [];
   extraKernelParams = [];
   extraSysctl       = {};
@@ -116,9 +122,17 @@ defaultVm = {
   bootScript        = "";
   userInitScript    = "";
   extraShares       = [];
+  hardware = {
+    usb     = []; # Opt-in QEMU `usb-host` passthrough (`"VID:PID"`, e.g. `"1d50:6089"`; qemu-kvm only)
+    serial  = []; # Opt-in Host UART passthrough (`"/dev/ttyUSB0"` / `"/dev/ttyACM0"`; qemu-kvm only)
+    vfioPci = []; # Opt-in VFIO PCI passthrough (`"0000:01:00.0"`; qemu-kvm + `LimitMEMLOCK=infinity`)
+  };
   network = {
-    mode         = "slirp";
-    forwardPorts = [];
+    mode            = "passt"; # "passt" (default rootless NAT) | "slirp" | "offline" | "tap" (opt-in L2 tap, qemu-kvm only)
+    forwardPorts    = [];      # Explicit port mappings (`{ host = 8080; guest = 8080; }`)
+    devPreviewPorts = [];      # Loopback-only Host dev preview ports (e.g. `[ 3000 5173 ]` -> `127.0.0.1:<p>`)
+    tapIface        = null;    # Required when `mode = "tap"` (e.g. `"tap-lab0"`)
+    tapBridge       = null;    # Optional bridge label metadata
   };
 };
 ```
@@ -126,13 +140,17 @@ defaultVm = {
 ### 1.2 Declaring Named VMs in `kikko.nix` (`vms = { ... };`)
 Because `normalizeFleet` recursively merges every dictionary in `kikkoVars.vms` over `defaultVm` (via `mergeVmDicts`), you can declare named VMs in pure Nix without calling any helper functions—and insert, remove, reorder, or customize VMs at any time without shifting any other VM's disk or workspace:
 
-* **10 Homogeneous Sandbox VMs (the default in [`kikko.nix`](../kikko.nix))**:
+* **Single Lean Daily-Driver Sandbox (the default in [`kikko.nix`](../kikko.nix))**:
   ```nix
   vms = {
-    sandbox = guests.sandbox [
-      "alpha" "bravo" "charlie" "delta" "echo"
-      "foxtrot" "golf" "hotel" "india" "juliet"
-    ]; # Expands to sandbox.alpha .. sandbox.juliet (sharing 1 SquashFS image)
+    sandbox = guests.sandbox; # 1 lean VM (`sandbox` — calm Waybar `SANDBOX ■` badge)
+  };
+  ```
+
+* **Scaling Out to a Multi-VM Fleet (`guests.sandbox [ "work" "agent" ]` or `guests.presets.classic`)**:
+  ```nix
+  vms = {
+    sandbox = guests.sandbox [ "work" "agent" ]; # Expands to sandbox.work, sandbox.agent (sharing 1 SquashFS image)
   };
   ```
 
@@ -219,7 +237,7 @@ For users who prefer a ready-made fleet configuration, [`guests/default.nix`](..
 | **`guests.presets.classic`**<br>*(alias: `guests.presets.ten`)* | **`sandbox.alpha`..`sandbox.juliet`**<br>*(10 VMs)* | **1** | **Classic 10-VM Fleet**: `sandbox = guests.sandbox [ "alpha" .. "juliet" ];` (`sandbox.alpha`..`sandbox.juliet`). |
 | **`guests.presets.guiWorkstation`** | **`gui.alpha..charlie`, `wine.alpha..bravo`**<br>*(5 VMs)* | **2** | **Desktop GUI Tester**: `gui.alpha..charlie` are lean Linux Wayland/X11 GUI VMs (`gui-run` + `gui-headless-shot`); `wine.alpha..bravo` add the full Windows Wine Wayland + DXVK runtime (`wine-gui`). |
 | **`guests.presets.specialist`**<br>*(alias: `guests.presets.atelier`)* | **`systems.alpha..bravo`, `web.alpha..bravo`, `hyprland`, `functional`, `enterprise`, `cross`, `windows.alpha..bravo`**<br>*(10 VMs)* | **7** | **Role-Specialized Polyglot Fleet**: Each named entry is purpose-built:<br>• `systems.alpha..bravo` (**`systems`**): C, C++, Rust, Zig, ASM, Ada, D, Hare, Nim, V<br>• `web.alpha..bravo` (**`web`**): TS/JS, Python, Go, Ruby, ClojureScript, Elm, Gleam<br>• `hyprland` (**`hyprland-dev`**): Hyprland Core C++26, QuickShell & Qt6 QML<br>• `functional`: Haskell, OCaml, SML, Clojure, SBCL, Guile, Gambit, Chicken, Janet<br>• `enterprise`: Java 25, Mandrel GraalVM, Scala, C#/.NET, F#/Fable, Swift, Obj-C<br>• `cross` (**`cross-linux`**): AArch64, RISC-V, ARM, musl, WASI + `qemu-user-static`<br>• `windows.alpha..bravo` (**`windows-dev`**): MinGW + MSVC `cargo-xwin` + Wine Wayland + `.msi`/`.exe` packaging |
-| **`guests.presets.omni`**<br>*(alias: `guests.presets.maximal`)* | **`omni.alpha`..`omni.juliet`**<br>*(10 VMs)* | **1** | **Turn Everything On Everywhere**: 10 identical VMs (`omni.alpha`..`omni.juliet`) with all 50 programming languages, all 49 LSPs, all 15 domain stacks (`domains.*`), Linux & Windows Wine GUI forwarding, and cross-compilation enabled. |
+| **`guests.presets.omni`**<br>*(alias: `guests.presets.maximal`)* | **`omni.alpha`..`omni.juliet`**<br>*(10 VMs)* | **1** | **Turn Everything On Everywhere**: 10 identical VMs (`omni.alpha`..`omni.juliet`) with all 48 programming languages, all 41 LSPs, all 15 domain stacks (`domains.*`), Linux & Windows Wine GUI forwarding, and cross-compilation enabled. |
 
 ---
 
@@ -234,8 +252,8 @@ Instead of blind numeric multiplication (which generates opaque anonymous indice
 If two role dictionaries both set all 50 keys of `languages` (`true` for their own languages and `false` for the other 35+), merging them with `lib.recursiveUpdate` would cause the second dictionary's `false` keys to overwrite the first dictionary's `true` keys.
 
 To make composition **additive (monotonic)** in pure Nix:
-* Each capability dictionary in **`vmLib.mixins.*`** (`minimal`, `minimalGui`, `pragmatic`, `gui`, `noGui`, `headlessGui`, `windowsGui`, `crosvmGpu`, `gpuAccel`, `audio`, `audioMic`, `fido2`, `explicitClipboard`, `erofsStore`, `hardlinkVirtiofsStore`, `fastStore`, `helixVimMode`, `noHelix`, `systems`, `rust`, `cpp`, `web`, `jvm`, `dotnet`, `apple`, `enterprise`, `functional`, `lisp`, `clojureDialects`, `scientific`, `mobile`, `flutter`, `hyprland`, `crossLinux`, `crossEmbedded`, `crossWindows`, `windowsDev`, `qa`, `ux`, `dba`, `gamedev`, `netadmin`, `pentest`, `streaming`, `video`, `webdev`, `webmaster`, `ai`, `robotics`, `embedded`, `office`, `tailscale`, `syncthing`, `localsend`, `filen`, `remoteDev`, `allDomains`, `allLanguages`, `omni`) is a **partial Nix dictionary** that **only sets the keys it enables (`true`)** (via `enableLangs` and `domains.*`).
-* Only `vmLib.mixins.minimal` (and `minimalGui`) resets the 50-language and 15-domain slate to `false`.
+* Each capability dictionary in **`vmLib.mixins.*`** (`minimal`, `minimalGui`, `pragmatic`, `gui`, `noGui`, `headlessGui`, `windowsGui`, `crosvmGpu`, `gpuAccel`, `audio`, `audioMic`, `fido2`, `explicitClipboard`, `erofsStore`, `hardlinkVirtiofsStore`, `fastStore`, `helix`, `helixVimMode`, `noHelix`, `ante`, `noGemini`, `strictGuestKernel`, `reHardwareKernel`, `ephemeral`, `dispVm`, `hardwarePassthrough`, `tapNetwork`, `systems`, `rust`, `cpp`, `web`, `jvm`, `dotnet`, `apple`, `enterprise`, `functional`, `lisp`, `clojureDialects`, `scientific`, `mobile`, `flutter`, `hyprland`, `crossLinux`, `crossEmbedded`, `crossWindows`, `windowsDev`, `qa`, `ux`, `dba`, `gamedev`, `netadmin`, `pentest`, `streaming`, `video`, `webdev`, `webmaster`, `ai`, `robotics`, `embedded`, `office`, `tailscale`, `syncthing`, `localsend`, `filen`, `remoteDev`, `allDomains`, `allLanguages`, `omni`) is a **partial Nix dictionary** that **only sets the keys it enables (`true`)** (via `enableLangs` and `domains.*`).
+* Only `vmLib.mixins.minimal` (and `minimalGui`) resets the 48-language and 15-domain slate to `false`.
 * Every Guest VM definition in **`./guests/<name>`** is both a complete standalone VM dictionary **and** carries its additive `_delta` so roles, mixins, `vmTemplate`, and explicit sub-name lists can be combined in three pure-Nix ways without clobbering each other:
 
 1. **Chaining Callable Guest VM Definitions (`__functor`)**:
@@ -299,7 +317,7 @@ appVms = {
 * **Compartmentalized Omarchy & Productivity `appVms` Catalog**: Beyond `guests.app-firefox` and `guests.app-libreoffice` (`libreoffice-fresh`, `hunspell`, `pdfarranger`, `poppler-utils`, `qpdf`, `pandoc`, `xournalpp`), [`./guests/`](../guests/default.nix) ships ready-to-enable compartmentalized App VMs (`kikko-app <name>`) so browsers, media tools, encrypted messengers, and file-sync daemons never execute on the Host hypervisor:
   * **Media & Studio**: `guests.app-obs` (`wrapOBS` + `wlrobs`, `obs-vkcapture`, `obs-pipewire-audio-capture`, `obs-websocket`, `ffmpeg-full`, mediated `audioMic`), `guests.app-kdenlive` (`kdePackages.kdenlive`, `shotcut`, `ffmpeg-full`, `audacity`).
   * **Omarchy Remote & Sync**: `guests.app-localsend` (LAN TCP+UDP `53317` peer transfer via `passt` + `kikko-mcast-join` `224.0.0.167` passive IGMP membership, auto-opening `53317/tcp+udp` in `@app_{tcp,udp}_allowed_ports` while running), `guests.app-syncthing` (`syncthing` P2P folder sync + `syncthingtray` Wayland GUI & `127.0.0.1:8384` loopback Web UI; optional direct LAN sync via `kikko-lan window syncthing 30m`), `guests.app-filen` (zero-knowledge encrypted cloud drive `filen-desktop` + `filen-cli`).
-  * **Notes, Graphics & Messaging**: `guests.app-obsidian` (Markdown knowledge base), `guests.app-pinta` (quick raster annotation), `guests.app-signal` (`signal-desktop` with `explicitClipboard` and playback audio).
+  * **Notes, Graphics, IDE & Messaging**: `guests.app-obsidian` (Markdown knowledge base), `guests.app-pinta` (quick raster annotation), `guests.app-antigravity` (opt-in unfree Google Antigravity GUI agentic IDE; requires `system.allowUnfree = true`), `guests.app-signal` (`signal-desktop` with `explicitClipboard` and playback audio).
 
 ### 4.4 Gated Domain Stacks (`domains.*`) & 23 Vendored Webdev Project Templates
 
@@ -307,7 +325,7 @@ Every specialized workflow stack is **strictly Guest VM-isolated** (`domains.<na
 
 | Blueprint (`guests.*`) | Domain Toggle / Mixin | Key Isolated Tooling & Guest Services |
 | :--- | :--- | :--- |
-| **`guests.clojure`** | `mixins.clojureDialects` | JVM `clojure` + `clojurescript` + all 5 native/cross-host Clojure dialects: `carp`, `clojuredart` (`cljd` + `flutter`), `jank` (C++/LLVM JIT/AOT), `jolt` (Chez/Gambit Scheme + C FFI), `let-go` (`lg` Go VM + nREPL). |
+| **`guests.clojure`** | `mixins.clojureDialects` | JVM `clojure` + `clojurescript` + all 3 native/cross-host Clojure dialects: `carp`, `clojuredart` (`cljd` + `flutter`), `let-go` (`lg` Go VM + nREPL). |
 | **`guests.qa`** | `domains.qa` / `mixins.qa` | End-to-end, load, API & property testing: `playwright-test` + Chromium/Firefox/WebKit drivers, `k6`, `vegeta`, `locust`, `hurl`, `hypothesis`, `bats`, `hyperfine`, `trivy`, `jq`. |
 | **`guests.wine-app`** *(alias `wineApp`)* | `guests.windows-gui` + `mixins.audio` | General-purpose Win32/.NET desktop application bottle (`wine-gui`, `wine-install`, `winetricks`, DXVK/VKD3D, automatic ClearType + synced `/usr/local/share/fonts`, playback `audio`), composable with any domain (`guests.wine-app vmLib.mixins.embedded`). |
 | **`guests.ux`** | `domains.ux` / `mixins.ux` | Accessibility, CWV & UI/vector design: `lighthouse`, `playwright-test` visual regression, `inkscape`, `krita`, `gimp`, `imagemagick`, `libwebp`, `libavif`, `freerdp`. |
@@ -315,7 +333,8 @@ Every specialized workflow stack is **strictly Guest VM-isolated** (`domains.<na
 | **`guests.dba`** | `domains.dba` / `mixins.dba` | PostgreSQL 17, MariaDB, SQLite, Valkey, DuckDB, ClickHouse + `pgcli`, `mycli`, `litecli`, `usql`, `lazysql`, `harlequin`, `sqlfluff`, `dbmate`, `atlas`, `sqitchPg`, `sqitchSqlite`. |
 | **`guests.gamedev`** | `domains.gamedev` / `mixins.gamedev` | `godot_4`, `blender`, `raylib`, `SDL2`, `sdl3`, `love`, `tiled`, `libresprite`, `glslang`, `shaderc`, `spirv-tools`, `vulkan-tools` + playback `audio`. |
 | **`guests.netadmin`** | `domains.netadmin` / `mixins.netadmin` | `wireshark`, `tshark`, `termshark`, `tcpdump`, `nmap`, `mtr`, `iperf3`, `ipcalc`, `bandwhich`, `trippy`, `doggo`, `dnsutils`, `netcat-gnu`, `socat`, `frr`, `wireguard-tools`, `nftables`, `net-snmp`. |
-| **`guests.pentest`** *(alias `defcon`)* | `domains.pentest` / `mixins.pentest` | **DefCon Security Research & Reversing VM** (`explicitClipboard`): `metasploit`, `burpsuite`, `zap`, `mitmproxy`, `caido-cli` + `caido-desktop`, `sqlmap`, `ffuf`, `feroxbuster`, `gobuster`, `nuclei`, `httpx`, `subfinder`, `nmap`, `rustscan`, `masscan`, `ghidra`, `rizin`, `radare2`, `iaito`, `gdb` + `gef`, `binwalk`, `imhex`, `fq`, `frida-tools`, `hashcat`, `john`, `thc-hydra`, `impacket`, `netexec`, `bloodhound-ce` + `bloodhound-py`, `responder`, `aircrack-ng`, `kismet`, `bettercap`, `yara`, `cyberchef`, `rtl-sdr`, `hackrf`, `urh`, `flashrom`. |
+| **`guests.pentest`** *(alias `defcon`)* | `domains.pentest` / `mixins.pentest` | **DefCon Security Research & Reversing VM** (`explicitClipboard`): `metasploit`, `burpsuite`, `zap`, `mitmproxy`, `caido-cli` + `caido-desktop`, `sqlmap`, `ffuf`, `feroxbuster`, `gobuster`, `nuclei`, `httpx`, `subfinder`, `nmap`, `rustscan`, `masscan`, `ghidra`, `rizin`, `radare2`, `iaito`, `gdb` + `gef`, `pwntools`, `ropper`, `scapy`, `aflplusplus`, `checksec`, `one_gadget`, `ropgadget`, `tcpdump`, `wireshark-cli`, `binwalk`, `imhex`, `fq`, `frida-tools`, `hashcat`, `john`, `thc-hydra`, `impacket`, `netexec`, `bloodhound-ce` + `bloodhound-py`, `responder`, `aircrack-ng`, `kismet`, `bettercap`, `yara`, `cyberchef`, `rtl-sdr`, `hackrf`, `urh`, `flashrom`. |
+| **`guests.pentest-hw`** *(alias `pentestHw`)* | `guests.pentest` + `mixins.reHardwareKernel` | **Hardware-Hacking & RE Lab VM**: Layers the opt-in `re-hardware` Guest kernel (`USB` xHCI/CDC-ACM/FTDI/CP210x/CH341/PL2303/HIDRAW, `AF_PACKET`, `BPF`, `DEBUGFS`, `FTRACE`, `KPROBES`, `PERF_EVENTS`, relaxed debugging sysctls) onto `guests.pentest` for pairing with `vmLib.mixins.hardwarePassthrough` (`usb`, `serial`, `vfioPci` with per-VM scoped systemd `DeviceAllow`) and `vmLib.mixins.tapNetwork` (`network.mode = "tap"`). |
 | **`guests.streaming`** | `domains.streaming` / `mixins.streaming` | `wrapOBS` (`wlrobs`, `obs-vkcapture`, `obs-pipewire-audio-capture`, `obs-websocket`), `ffmpeg-full`, `streamlink`, `yt-dlp`, `mpv`, `v4l-utils` + mediated `audioMic`. |
 | **`guests.video`** | `domains.video` / `mixins.video` | `kdePackages.kdenlive`, `shotcut`, `ffmpeg-full`, `mediainfo`, `mkvtoolnix`, `handbrake`, `frei0r`, `audacity`, `sox` + playback `audio`. |
 | **`guests.webdev`** | `domains.webdev` / `mixins.webdev` | Full-stack polyglot web compilers/runtimes (20 languages) + `hugo`, `live-server`, `luarocks`, `openresty`, `maven`, `gradle`, `Mojolicious`, and all **23 vendored starter templates** at `/usr/share/kikko/templates/webdev/<stack>`. |
@@ -358,7 +377,7 @@ glow README.md
 | **Perl** | [`mojolicious`](../resources/templates/webdev/mojolicious/README.md) | `Mojolicious::Lite` real-time web starter (`app.pl`, `cpanfile`) |
 | **PHP** | [`laravel`](../resources/templates/webdev/laravel/README.md) | Laravel 12 structure (`composer.json`, `routes/web.php`, `public/index.php`) |
 | **Python** | [`django`](../resources/templates/webdev/django/README.md), [`fastapi`](../resources/templates/webdev/fastapi/README.md) | Django 5 (`manage.py`, `app/`) & FastAPI + Uvicorn (`pyproject.toml`, `app/main.py`) |
-| **Ruby** | [`rails`](../resources/templates/webdev/rails/README.md) | Ruby on Rails 8 minimal API/web starter (`Gemfile`, `config.ru`, `config/application.rb`) |
+| **Ruby** | [`rails`](../resources/templates/webdev/rails/README.md) | Full Ruby on Rails 8 + SQLite3 + Hotwire (Turbo Streams + Stimulus) + Propshaft + Importmap + Minitest starter (`Gemfile`, `app/`, `db/migrate/`, `test/`) |
 | **Rust** | [`axum`](../resources/templates/webdev/axum/README.md), [`actix-web`](../resources/templates/webdev/actix-web/README.md) | Axum 0.8 + Tokio (`src/main.rs`) & Actix Web 4 (`src/main.rs`) |
 | **Scala** | [`play`](../resources/templates/webdev/play/README.md), [`zio-http`](../resources/templates/webdev/zio-http/README.md) | Play Framework 3 Scala 3 (`build.sbt`, `conf/routes`) & ZIO HTTP 3 (`build.sbt`, `Main.scala`) |
 | **Swift** | [`vapor`](../resources/templates/webdev/vapor/README.md) | Vapor 4 SwiftPM server (`Package.swift`, `Sources/App/main.swift`) |
@@ -632,10 +651,9 @@ Post-bootstrap, the entire Kikko repository lives in `/etc/nixos` (copied there 
 2. **Zero-Shift Named VM Identity (`vms = { <name> = <spec>; };`)**:
    * Because `vms` is an attribute set keyed by explicit VM name—and `guestCid`, `vsockPort`, `vmUid`, and `bcachefs` `projId` are deterministically SHA-256-derived from `vm.id` via `allocateHashOffsets`—adding, removing, reordering, or customizing any entry in `vms = { ... };` **never** shifts any other VM's `/var/lib/ai-vms/<name>/root.ext4.img`, `/home/dev/workspaces/<name>`, project quota, or `ai-vm@<name>.service` unit.
    * Moreover, graduating a cloned namespace (`sandbox = guests.sandbox [ "work" "agent" ];`) into nested per-VM overrides (`sandbox.work = guests.sandbox; sandbox.agent = guests.sandbox { diskSizeGiB = 128; };`) keeps the exact `sandbox.work` and `sandbox.agent` identities intact on disk.
-3. **Optional Static Per-VM Host UID Isolation (`system.isolateVmUids = true`)**:
-   * By default (`system.isolateVmUids = false`), all VMM processes share the unprivileged `dev` Host UID, relying on `MountFlags=slave`, per-VM `BindPaths`, and `ProtectProc=invisible` for separation.
-   * Setting **`system.isolateVmUids = true`** in [`kikko.nix`](../kikko.nix) adds a full kernel DAC boundary between sibling VMM processes: each Sandbox VM receives a deterministic static system account `<vmUserPrefix><uid>` (`10000..19999`, default `kikko-vm-<uid>` via customizable `system.vmUserPrefix`), each App VM receives `<vmUserPrefix><uid>` (`20000..20699`), optional licensed Windows KVM instances use customizable `system.winVmUser` (default `"kikko-win"`) at static UID/GID `system.winVmUid` (`20700..59999`, default `20999`, disjoint from upstream Nixpkgs `< 1000`, normal users, VM UIDs, and systemd `>= 60000`), per-VM systemd drop-ins set `User=<vmUserPrefix><uid>` / `Group=<vmUserPrefix><uid>`, state directories (`/var/lib/ai-vms/<id>`) become `0700 <vmUserPrefix><uid>:<vmUserPrefix><uid>`, checkpoints (`/var/lib/ai-vms/.checkpoints`) become `0700 root:root`, workspaces use `2770 dev:<vmUserPrefix><uid>` + POSIX ACLs (`g:<vmUserPrefix>ws:x` execute-only traversal on `/home/dev` & `/home/dev/workspaces`), and `dev` / `admin` join each `<vmUserPrefix><uid>` group so Host tools (`vmshell`, `vmgui`, `kikko-app`, `kikko-wayland-relay`) retain seamless access while sibling VMs have zero DAC access to each other's disks, workspaces, or sockets.
-   * **Enable early**: `system.isolateVmUids` is a global workstation switch best enabled at initial install (or before populating VM workspaces), because toggling it later requires stopping VMs (`ai-vm-ctl stop` / `kikko-app stop`) so `kikko-storage-init.service` and `kikko-app-vm-storage.service` can re-chown existing `/var/lib/ai-vms/<id>` and apply `setfacl` on existing `/home/dev/workspaces/<id>` directories cleanly.
+3. **Default Static Per-VM Host UID Isolation (`system.isolateVmUids = true`)**:
+   * Enabled **by default (`system.isolateVmUids = true`)** in [`kikko.nix`](../kikko.nix), placing a full Linux kernel DAC boundary between Host `dev` and every Sandbox / App VM process (and between sibling VMs): each Sandbox VM receives a deterministic static system account `<vmUserPrefix><uid>` (`10000..19999`, default `kikko-vm-<uid>` via customizable `system.vmUserPrefix`), each App VM receives `<vmUserPrefix><uid>` (`20000..20699`), optional licensed Windows KVM instances use customizable `system.winVmUser` (default `"kikko-win"`) at static UID/GID `system.winVmUid` (`20700..59999`, default `20999`, disjoint from upstream Nixpkgs `< 1000`, normal users, VM UIDs, and systemd `>= 60000`), per-VM systemd drop-ins set `User=<vmUserPrefix><uid>` / `Group=<vmUserPrefix><uid>`, state directories (`/var/lib/ai-vms/<id>`) are `0700 <vmUserPrefix><uid>:<vmUserPrefix><uid>`, checkpoints (`/var/lib/ai-vms/.checkpoints`) are `0700 root:root`, workspaces use `2770 dev:<vmUserPrefix><uid>` + POSIX ACLs (`g:<vmUserPrefix>ws:x` execute-only traversal on `/home/dev` & `/home/dev/workspaces`), and `dev` / `admin` join each `<vmUserPrefix><uid>` group so Host tools (`vmshell`, `vmgui`, `kikko-app`, `kikko-wayland-relay`) retain seamless access while sibling VMs have zero DAC access to each other's disks, workspaces, or sockets.
+   * **Legacy opt-out (`system.isolateVmUids = false`)**: Retained only for backwards compatibility on older shared-UID workstations (emitting a NixOS deprecation warning); toggling between `false` and `true` requires stopping VMs (`ai-vm-ctl stop` / `kikko-app stop`) so `kikko-storage-init.service` and `kikko-app-vm-storage.service` can re-chown existing `/var/lib/ai-vms/<id>` and apply `setfacl` on existing `/home/dev/workspaces/<id>` directories cleanly.
 4. **Growing `diskSizeGiB` on Existing `root.ext4.img`**:
    * `diskSizeGiB` sets the sparse `ext4` image size when `/var/lib/ai-vms/<name>/root.ext4.img` is first created. Increasing `diskSizeGiB` later in `./guests/<name>` or `kikko.nix` does not auto-resize existing images.
    * Either wipe the ephemeral root disk via `vmfind` → **H) Reset Root Disk** (which preserves `/home/dev/workspaces/<name>`), or grow the image offline while the VM is stopped:
@@ -824,29 +842,29 @@ flowchart LR
   4. **JSON-Hashable `profileIdentity` & Hash-Derived Kernel Integer Invariant (`normalizeFleet` & `allocateHashOffsets`):** `normalizeFleet` evaluates `pkgs:` lambdas and `patchPkg` functors in `extraPackages`, fingerprints regular file and `.patch` contents (`builtins.hashFile "sha256"`) across `provision`, `packagePatches`, `patchPkg`, and `kernelPatches`, and projects `kernel` down to deterministic strings (`extraPackageNames`, `packagePatchSpecs`, `provisionDirectiveSpecs`, `kernelId`, `kernelPatchSpecs`) so `builtins.toJSON profileIdentity` is always valid, fast, and collision-free—while deriving `guestCid`, `vsockPort`, and `projId` deterministically from `vm.id` via `allocateHashOffsets` so adding/removing VMs never shifts any other VM's kernel IDs.
   5. **Repo & `guests/<name>/files/` Path Normalization Invariant (`cleanRelPath`):** `cleanRelPath` strips `repoRootPrefix`, `"rootfs/"`, and `"guests/<name>/files/"` so writing `(installFile ./files/etc/myapp.conf)` inside `./guests/<name>/default.nix` automatically resolves to `/etc/myapp.conf` in the destination rootfs.
 
-#### 2. [`./guests/`](../guests/default.nix) (`./guests/<name>/{default.nix,files,patches}`)
-* **Houses:** 47 self-contained Guest & App VM definitions (`sandbox`, `minimal`, `linux-gui`, `windows-gui`, `wine-app`, `windows-dev`, `systems`, `rust`, `cpp`, `web`, `webdev`, `webmaster`, `hyprland-dev`, `functional`, `lisp`, `clojure`, `jvm`, `dotnet`, `enterprise`, `apple`, `scientific`, `ai`, `robotics`, `embedded`, `qa`, `ux`, `ux-wine`, `dba`, `gamedev`, `netadmin`, `pentest`, `streaming`, `video`, `remote`, `cross-linux`, `cross-embedded`, `omni`, `app-firefox`, `app-libreoffice`, `app-obs`, `app-kdenlive`, `app-localsend`, `app-syncthing`, `app-filen`, `app-obsidian`, `app-pinta`, `app-signal`) and attribute-set `presets`.
+#### 2. [`./guests/`](../guests/default.nix) (`./guests/catalog.nix` + `./guests/<name>/{default.nix,files,patches}`)
+* **Houses:** 49 self-contained Guest & App VM definitions (`sandbox`, `minimal`, `linux-gui`, `windows-gui`, `wine-app`, `windows-dev`, `systems`, `rust`, `cpp`, `web`, `webdev`, `webmaster`, `hyprland-dev`, `functional`, `lisp`, `clojure`, `jvm`, `dotnet`, `enterprise`, `apple`, `scientific`, `ai`, `robotics`, `embedded`, `qa`, `ux`, `ux-wine`, `dba`, `gamedev`, `netadmin`, `pentest`, `pentest-hw`, `streaming`, `video`, `remote`, `cross-linux`, `cross-embedded`, `omni`, `app-firefox`, `app-libreoffice`, `app-obs`, `app-kdenlive`, `app-localsend`, `app-syncthing`, `app-filen`, `app-obsidian`, `app-pinta`, `app-signal`, `app-antigravity`) and attribute-set `presets`.
 * **A) Imports / Dependencies:**
   * Each `./guests/<name>/default.nix` is a Nix function accepting `{ vmLib, lib ? ..., pkgs ? ... }:`.
 * **B) Invariants That Must Hold:**
-  1. **Auto-Discovery Convention (`builtins.readDir ./.`):** Every non-hidden subdirectory under `./guests/` containing a `default.nix` is automatically imported by `guests/default.nix` and exposed as `guests.<dir-name>`.
+  1. **Auto-Discovery Convention (`builtins.readDir ./.`):** Every non-hidden subdirectory under `./guests/` containing a `default.nix` is automatically imported by `guests/default.nix` and exposed as `guests.<dir-name>` alongside catalog entries from `guests/catalog.nix`.
   2. **Return Type Invariant:** Every `./guests/<name>/default.nix` must return either a Guest VM definition created with `vmLib.define` / `vmLib.mkVm` or a multi-VM group created with `vmLib.group`.
 
 #### 3. [`kikko.nix`](../kikko.nix) & [`flake.nix`](../flake.nix) — User Configuration & Single Source of Truth (`kikkoVars`)
-* **Houses:** [`kikko.nix`](../kikko.nix) is the clean, top-level Single Source of Truth defining `storage`, `bootstrap`, `system`, `host`, `rootfs`, `vmTemplate`, `appVms`, `defaultVm` (`= guests.sandbox;`), and `vms`. [`flake.nix`](../flake.nix) imports `./kikko.nix`, normalizes `kikkoVars` (`normalizedVms`, `vmIds`, `primaryVm`), and exposes the network-resilient `nix run .#install` installer plus custom `install-iso` / `install-iso-offline` LiveUSB images.
+* **Houses:** [`kikko.nix`](../kikko.nix) is the clean, top-level Single Source of Truth defining `storage`, `bootstrap`, `system`, `host`, `rootfs`, `vmTemplate`, `appVms`, `defaultVm` (`= guests.sandbox;`), and `vms`. [`flake.nix`](../flake.nix) imports `./kikko.nix`, normalizes `kikkoVars` (`normalizedVms`, `vmIds`), and exposes the network-resilient `nix run .#install` installer plus custom `install-iso` / `install-iso-offline` LiveUSB images.
 * **A) Imports / Dependencies:**
   * `flake.nix` imports `vmLib = import ./lib { inherit lib pkgs; };`, binds `guests = vmLib.guests;`, and passes `{ inherit lib pkgs vmLib guests; }` into `./kikko.nix`.
 * **B) Invariants That Must Hold:**
   1. **Clean Catalog vs. Fleet Separation (`guests` vs. `vms`):** `./guests` is passed as `{ guests, ... }:` (`guests.<name>` and `guests.presets.<name>`), cleanly distinct from `vms = { ... };` (`kikkoVars.vms`), which holds the live instantiated VM fleet.
   2. **`vmLib.define` Wrapping on `defaultVm` and `host`:** `defaultVm` (`guests.sandbox`) and `host` are wrapped in `vmLib.define` / `mkVm` so they can be called as functions (`guests.sandbox vmTemplate [ "work" "agent" ]`) while still behaving as attribute sets when read directly.
-  3. **Non-Empty `vms` Invariant:** `kikkoVars.vms` must expand to at least 1 VM (`totalCount >= 1`), because `primaryVm = builtins.head normalizedVms;` derives the Host-shared Lua/Fennel/Janet/Perl toggles and fallback defaults from the first normalized VM.
+  3. **Non-Empty `vms` Invariant (Desktop Mode):** On non-minimal full desktop workstations (`host.minimal = false`), `kikkoVars.vms` must expand to at least 1 VM (`totalCount >= 1`), whereas `host.minimal = true` and Host-only bootstrap stages (`workstation-phase1`, `workstation-host`, `workstation-host-full`) permit `vms = {}`.
 
 #### 4. [`configuration.nix`](../configuration.nix) & `./modules/{kernel,host,guest,microvm,cli,iso}` — NixOS Host, Guest SquashFS, LiveISO & `./rootfs` Realization
 * **Houses:**
   * [`configuration.nix`](../configuration.nix): Clean top-level NixOS module importer.
-  * [`modules/kernel/default.nix`](../modules/kernel/default.nix): `resolveKernelPackages` (including `linuxPackages_hardened_lts_guest_gpu` via `guestVirtioGpuHardenedKconfig`), GRUB2 cryptodisk + `grubPasswordHash` PBKDF2 superuser assertion, `cpuVendor` assertion, Stage-1 LUKS2/bcachefs initrd, kernel cmdline/modprobe/sysctl hardening, and `.4+` kernel point-release assertion.
-  * [`modules/host/default.nix`](../modules/host/default.nix): `gomplateBaseContext` (`sanitizeForJson`), `resolvePackageList`, `realizeFileAsset`, `mkRootfsSyncBundle` (`system.activationScripts.kikkoRootfs`), `renderedEtcDir`, `/etc/kikko/ctl.json`, `mkHjemUserConfig` (`xdg.{config,data,cache,mime-apps}` + `hostDesktopUserSystemd` including `kikko-url-broker.service`), Polkit-free `seatd` + PipeWire (`unix:kikko-vm-playback` + WirePlumber `PermissionManager` playback-only isolation) + `xdg-desktop-portal-hyprland`, Stage-1 initrd/VT XKB keymap synthesis (`console.useXkbConfig`), two-unit declarative `sshd.service` / `sshd-sftp.service` + `@ssh_allowed_ports` airlock, `devUser` never-in-`proc` assertion, customizable `system.winVmUser` / `system.winVmUid` (`20999`) / `system.vmUserPrefix` (`"kikko-vm-"`), `bcachefs` subvolumes/quotas, and `ai-vm@.service`.
-  * [`modules/guest/default.nix`](../modules/guest/default.nix) & `./modules/guest/{editors,toolchains,brokers}.nix`: `mkGuestVmProfile`, `kikko-guest-hostname.service` (`dev@<vm-name>`), `services.envfs`, 50-language, 49-LSP & 15-domain (`domains.*`) gating, 23 vendored `/usr/share/kikko/templates/webdev` starter projects, Guest-isolated `kikko-guest-{tailscaled,syncthing,ollama}` services, headless `mkCompiledNvimConfig` check, Wayland/X11/Wine GUI forwarding (`waypipe` or `wayland-proxy-virtwl` for `crosvm-gpu`), mediated `AF_VSOCK` PipeWire-Pulse audio (`kikko-guest-audio`), `/dev/uhid` CTAPHID FIDO2 proxy (`kikko-guest-fido2`), cross-realm `kikko-open` URL launcher & explicit clipboard agent (`kikko-guest-clip`), 11-target cross-compilation sysroots, `guestNixos`, isolated `storeBackend` (`squashfs` / `erofs` / closure-reflinked `hardlink-virtiofs`), and `uniqueVmProfiles`.
+  * [`modules/kernel/default.nix`](../modules/kernel/default.nix): `resolveKernelPackages` (including Clang KCFI Host kernels, `linuxPackages_dev_fast_guest`, `linuxPackages_hardened_lts_guest_gpu`, and `linuxPackages_re_hardware_guest`), GRUB2 cryptodisk + `grubPasswordHash` PBKDF2 superuser assertion, `cpuVendor` assertion, Stage-1 LUKS2/bcachefs initrd, kernel cmdline/modprobe/sysctl hardening, and `.4+` kernel point-release assertion.
+  * [`modules/host/default.nix`](../modules/host/default.nix): `gomplateBaseContext` (`sanitizeForJson`), `resolvePackageList`, `realizeFileAsset`, `mkRootfsSyncBundle` (`system.activationScripts.kikkoRootfs`), `renderedEtcDir`, `/etc/kikko/ctl.json`, `mkHjemUserConfig` (`xdg.{config,data,cache,mime-apps}` + `hostDesktopUserSystemd` including `kikko-url-broker.service`), Polkit-free `seatd` + PipeWire (`unix:kikko-vm-playback` + WirePlumber `PermissionManager` playback-only isolation) + `xdg-desktop-portal-hyprland` + `xdg-desktop-portal-gtk`, `host.memoryAllocator = "graphene-hardened-light"`, Stage-1 initrd/VT XKB keymap synthesis (`console.useXkbConfig`), two-unit declarative `sshd.service` / `sshd-sftp.service` + `@ssh_allowed_ports` airlock, `devUser` never-in-`proc` assertion, default per-VM UID isolation (`system.isolateVmUids = true`) + customizable `system.winVmUser` / `system.winVmUid` (`20999`) / `system.vmUserPrefix` (`"kikko-vm-"`), `bcachefs` subvolumes/quotas, and `ai-vm@.service`.
+  * [`modules/guest/default.nix`](../modules/guest/default.nix) & `./modules/guest/{editors,toolchains,brokers}.nix`: `mkGuestVmProfile`, `kikko-guest-hostname.service` (`dev@<vm-name>`), Guest `machineId` parity, ephemeral RAM-only DispVM `tmpfs` `/` + `/nix/.rw-store`, `services.envfs`, 48-language, 41-LSP & 15-domain (`domains.*`) gating, 23 vendored `/usr/share/kikko/templates/webdev` starter projects (including full Rails 8 + SQLite3 + Hotwire), Guest-isolated `kikko-guest-{tailscaled,syncthing,ollama}` services, headless `mkCompiledNvimConfig` check, Wayland/X11/Wine GUI forwarding (`waypipe` or `wayland-proxy-virtwl` for `crosvm-gpu`), mediated `AF_VSOCK` PipeWire-Pulse audio (`kikko-guest-audio`), `/dev/uhid` CTAPHID FIDO2 proxy (`kikko-guest-fido2`), cross-realm `kikko-open` URL launcher & MIME-aware explicit clipboard agent (`kikko-guest-clip`), 11-target cross-compilation sysroots, `guestNixos`, isolated `storeBackend` (`squashfs` / `erofs` / closure-reflinked `hardlink-virtiofs`), and `uniqueVmProfiles`.
   * [`modules/microvm/default.nix`](../modules/microvm/default.nix): Compartmentalized Desktop GUI App VMs (`appVms`, multi-backend `qemu-kvm` / `microvm` / `cloud-hypervisor` / `crosvm` + static-PIE `musl` `kikko-wayland-relay` `SCM_RIGHTS` FD relay + `virtiofsd` + rootless `passt` in `startKikkoAppVmInstance`, mediated Host audio & `kikko-fido2-broker` security-key sidecars, `network.forwardPorts`, `extraShares` `9p`/`virtiofs` + systemd `BindPaths`, `workspaceQuotaGiB` `bcachefs` project quotas, `kikko-app-vm@.service`, `kikko-app` CLI launcher, and `.desktop` entries).
   * [`modules/cli/default.nix`](../modules/cli/default.nix): `/etc/kikko/vms/<name>.json`, static-PIE Rust `kikko-vm-cli` (`start-ai-vm-instance`, `vmshell`, `vmfind`/`vmf`, `vmgui`, `kikko-broker`, `kikko-clip`), static-PIE Rust `kikko-sys-cli` (`ai-vm-ctl`, `kikko-ctl`, `kikko-ssh`, `kikko-sftp`, `kikko-lan`, `kikko-tmp`, `kikko-wg-server-{up,down}`), `kikkoVmCompletions` (Bash + Fish vendor completions), `kikko-menu`, `waybar-vm-status`, `waybar-desktop-status`, `kikko-capture`, `kikko-osd`, `kikko-nightlight`, `kikko-caffeine`, `kikko-keybindings`, `kikko-doctor`, and `alignment-validator`.
   * [`modules/options/default.nix`](../modules/options/default.nix): Typed, read-only NixOS module option schema (`options.kikko.{vars,kernel,host,guest,microvm,cli}`) governing all cross-module exports and `config.kikko.*` fixed-point resolution.

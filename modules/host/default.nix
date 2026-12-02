@@ -72,6 +72,7 @@ let
   grubUser            = kikkoVars.grubUser          or "grub";
   winVmUser           = kikkoVars.winVmUser         or "kikko-win";
   winVmUid            = kikkoVars.winVmUid          or 20999;
+  dnscryptUid         = if winVmUid == 20998 then 20997 else 20998;
   vmUserPrefix        = kikkoVars.vmUserPrefix      or "kikko-vm-";
   vmWsGroup           = if builtins.isString vmUserPrefix then "${vmUserPrefix}ws" else "kikko-vm-ws";
   adminPasswordHash   = kikkoVars.adminPasswordHash or null;
@@ -90,8 +91,9 @@ let
   sshPort             = kikkoVars.sshPort           or 22;
   disableIpv6         = kikkoVars.disableIpv6       or true;
   airgapHost          = kikkoVars.airgap            or false;
+  allowUnfree         = kikkoVars.allowUnfree       or false;
   effectiveEnableWifi = (kikkoVars.enableWifi       or true) && !airgapHost;
-  isolateVmUids       = kikkoVars.isolateVmUids     or false;
+  isolateVmUids       = kikkoVars.isolateVmUids     or true;
   bootCfg             = kikkoVars.bootstrap         or {};
   bootstrapMode       = bootCfg.mode                or "two-phase";
   bootstrapPhase      = bootCfg.phase               or "full";
@@ -104,7 +106,16 @@ let
   targetDisk          = storagePlan.targetDisk;
   luksRootSectorSize  = storagePlan.luksRootSectorSize;
   hostConfig          = kikkoVars.host              or {};
+  hostKernelSpec      = hostConfig.kernel           or "hardened-lts";
+  hostMemoryAllocator = hostConfig.memoryAllocator  or "graphene-hardened-light";
+  isBalancedHostKernel =
+    hostKernelSpec == "balanced"
+    || hostKernelSpec == "hardened-balanced";
+  isStockHostKernel =
+    builtins.isString hostKernelSpec
+    && builtins.elem hostKernelSpec [ "6.18" "lts" "6.12" "latest" "mainline" "zen" "xanmod" "rt" ];
   hostMinimal         = hostConfig.minimal          or false;
+  hostExtraShells     = hostConfig.extraShells      or [];
   hostEnableXwayland  = (!hostMinimal) && (hostConfig.enableXwayland or true);
   rawHostGpu          = if builtins.isAttrs (hostConfig.gpu or null) then hostConfig.gpu else {};
   hostGpu             = vmLib.defaultHostDict.gpu // rawHostGpu // {
@@ -147,49 +158,48 @@ let
     && hasAnyVm
     && (lib.any (v: v.gui.enable or false) (normalizedVms ++ normalizedAppVms));
 
-  # Radio-stripped firmware bundle for permanently air-gapped Hosts (`system.airgap = true`):
-  # retains GPU (i915/xe/amdgpu/nvidia), wired NIC, and storage firmware while deleting
-  # all Wi-Fi, Bluetooth, WWAN, and RF regulatory blobs from `/lib/firmware`.
+  # Radio-stripped firmware symlink farm for permanently air-gapped Hosts (`system.airgap = true`):
+  # symlinks GPU (i915/xe/amdgpu/nvidia), wired NIC, and storage firmware directly from
+  # `pkgs.linux-firmware` (zero 1 GB store duplication) while omitting all Wi-Fi, Bluetooth,
+  # WWAN, and RF regulatory blobs.
   airgapRadioFreeFirmware = pkgs.runCommand "kikko-airgap-firmware" {} ''
     mkdir -p "$out/lib/firmware"
-    if [ -d "${pkgs.linux-firmware}/lib/firmware" ]; then
-      cp -a "${pkgs.linux-firmware}/lib/firmware/." "$out/lib/firmware/"
-      chmod -R u+w "$out/lib/firmware"
-      rm -rf \
-        "$out/lib/firmware"/iwlwifi* \
-        "$out/lib/firmware"/intel/ibt* \
-        "$out/lib/firmware"/intel/iwl* \
-        "$out/lib/firmware"/ath* \
-        "$out/lib/firmware"/rtw* \
-        "$out/lib/firmware"/rtlwifi* \
-        "$out/lib/firmware"/rtl_bt* \
-        "$out/lib/firmware"/mt76* \
-        "$out/lib/firmware"/mediatek/mt7* \
-        "$out/lib/firmware"/mediatek/BT* \
-        "$out/lib/firmware"/brcm* \
-        "$out/lib/firmware"/cypress* \
-        "$out/lib/firmware"/qca* \
-        "$out/lib/firmware"/ti-connectivity* \
-        "$out/lib/firmware"/mrvl* \
-        "$out/lib/firmware"/mwifiex* \
-        "$out/lib/firmware"/libertas* \
-        "$out/lib/firmware"/rt2* \
-        "$out/lib/firmware"/rt3* \
-        "$out/lib/firmware"/rt73* \
-        "$out/lib/firmware"/carl9170* \
-        "$out/lib/firmware"/ar3k* \
-        "$out/lib/firmware"/ar5523* \
-        "$out/lib/firmware"/htc_* \
-        "$out/lib/firmware"/zd1211* \
-        "$out/lib/firmware"/mwl8k* \
-        "$out/lib/firmware"/mwlwifi* \
-        "$out/lib/firmware"/rsi* \
-        "$out/lib/firmware"/wil6210* \
-        "$out/lib/firmware"/wfx* \
-        "$out/lib/firmware"/atmel* \
-        "$out/lib/firmware"/nxp* \
-        "$out/lib/firmware"/regulatory.* \
-        2>/dev/null || true
+    src="${pkgs.linux-firmware}/lib/firmware"
+    if [ -d "$src" ]; then
+      for entry in "$src"/*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        base="$(basename "$entry")"
+        case "$base" in
+          iwlwifi*|ath*|rtw*|rtlwifi*|rtl_bt*|mt76*|brcm*|cypress*|qca*|ti-connectivity*|mrvl*|mwifiex*|libertas*|rt2*|rt3*|rt73*|carl9170*|ar3k*|ar5523*|htc_*|zd1211*|mwl8k*|mwlwifi*|rsi*|wil6210*|wfx*|atmel*|nxp*|regulatory.*)
+            continue
+            ;;
+          intel)
+            mkdir -p "$out/lib/firmware/intel"
+            for sub in "$entry"/*; do
+              [ -e "$sub" ] || [ -L "$sub" ] || continue
+              sbase="$(basename "$sub")"
+              case "$sbase" in
+                ibt*|iwl*) continue ;;
+                *) ln -s "$sub" "$out/lib/firmware/intel/$sbase" ;;
+              esac
+            done
+            ;;
+          mediatek)
+            mkdir -p "$out/lib/firmware/mediatek"
+            for sub in "$entry"/*; do
+              [ -e "$sub" ] || [ -L "$sub" ] || continue
+              sbase="$(basename "$sub")"
+              case "$sbase" in
+                mt7*|BT*) continue ;;
+                *) ln -s "$sub" "$out/lib/firmware/mediatek/$sbase" ;;
+              esac
+            done
+            ;;
+          *)
+            ln -s "$entry" "$out/lib/firmware/$base"
+            ;;
+        esac
+      done
     fi
   '';
 
@@ -259,6 +269,7 @@ let
       pkgs
       lib
       kikkoCli
+      hostExtraShells
       languages
       lsp
       helix
@@ -430,7 +441,7 @@ in
         let
           baseReserved = [
             "root" adminUser devUser sftpUser
-            "proc" "kvm" "wheel" "users" "vmconsole" "fido"
+            "proc" "kvm" "wheel" "users" "vmconsole" "fido" "dnscrypt-proxy"
             "seat" "video" "audio" "input" "render" "nobody"
           ];
           matchesPrefUid = s:
@@ -469,7 +480,7 @@ in
             && builtins.match "^[0-9]+$" (builtins.substring plen (slen - plen) winVmUser) != null;
           reservedNames = [
             "root" adminUser devUser sftpUser
-            "proc" "kvm" "wheel" "users" "vmconsole" "fido" vmWsGroup
+            "proc" "kvm" "wheel" "users" "vmconsole" "fido" "dnscrypt-proxy" vmWsGroup
             "seat" "video" "audio" "input" "render" "nobody"
           ] ++ map (v: v.vmUser) (normalizedVms ++ normalizedAppVms);
         in
@@ -478,6 +489,21 @@ in
         && !matchesVmPrefixUid
         && !(builtins.elem winVmUser reservedNames);
       message = "system.winVmUser (${builtins.toJSON winVmUser}) must be a valid POSIX username distinct from root, Host accounts, reserved system groups (proc/kvm/fido/vmconsole/...), and VM UID users.";
+    }
+    {
+      # Security invariant: Guest VMs must NEVER mount Host `/nix/store` directly
+      # (only SquashFS, EROFS, or closure-scoped `/nix/.kikko-vm-closures/<profileKey>`).
+      assertion =
+        let
+          allFleetVms = normalizedVms ++ normalizedAppVms;
+          validStoreBackend = vm:
+            builtins.elem (vm.storeBackend or "squashfs") [ "squashfs" "erofs" "hardlink-virtiofs" ];
+          shareTouchesNixStore = s:
+            let p = s.hostPath or ""; in
+            p == "/nix" || p == "/nix/store" || lib.hasPrefix "/nix/store/" p || lib.hasPrefix "/nix/" p;
+        in
+        lib.all (vm: validStoreBackend vm && !(builtins.any shareTouchesNixStore (vm.extraShares or []))) allFleetVms;
+      message = "Security invariant violated: Guest VMs must never mount Host `/nix/store` (use squashfs, erofs, or closure-scoped hardlink-virtiofs; extraShares must not expose /nix/store).";
     }
     {
       # Force typed `config.kikko.settings` submodule validation during real NixOS builds
@@ -490,11 +516,14 @@ in
         s == null
         || (
           builtins.isString s.storage.filesystem
+          && builtins.isBool s.storage.allowDiscards
+          && builtins.isBool s.storage.suspendLock
           && builtins.isInt s.bootstrap.maxRetries
           && builtins.isInt s.system.fileMax
           && builtins.isString s.system.winVmUser
           && builtins.isInt s.system.winVmUid
           && builtins.isString s.system.vmUserPrefix
+          && builtins.isBool s.system.randomizeMac
           && builtins.isString s.pam.u2fControl
           && builtins.isInt s.pam.pwquality.minlen
           && builtins.isInt s.serialConsole.hostBaud
@@ -505,6 +534,12 @@ in
       message = "config.kikko.settings failed typed submodule validation.";
     }
   ];
+
+  warnings =
+    lib.optional (!isolateVmUids)
+      "Security warning: `system.isolateVmUids = false` collapses Host desktop, App VM, Sandbox VM, and Windows VM hypervisors onto shared `${devUser}` UID 1001. Leave `isolateVmUids = true` (default) for kernel DAC boundaries."
+    ++ lib.optional (storagePlan.suspendLock && storagePlan.encryption.hasLuks)
+      "`storage.suspendLock = true` masks Host S3/s2idle sleep targets (`sleep.target`, `suspend.target`, `hibernate.target`, `hybrid-sleep.target`) so cold-boot LUKS2 keys are never left resident in suspended RAM; use full S5 poweroff instead.";
 
   # 1. Nix binary-cache policy, firmware, microcode, PAM/login.defs hardening, locale & Spleen TTY console
   nix.settings =
@@ -537,10 +572,10 @@ in
       }
     );
 
-  nixpkgs.config.allowUnfree = true;
+  nixpkgs.config.allowUnfree = allowUnfree;
   nixpkgs.overlays = lib.optional ((hostConfig.packagePatches or {}) != {}) (vmLib.mkPackagePatchesOverlay hostConfig.packagePatches);
 
-  hardware.enableAllFirmware = !airgapHost && !isPhase1;
+  hardware.enableAllFirmware = !airgapHost && !isPhase1 && allowUnfree;
   hardware.enableRedistributableFirmware = !airgapHost;
   hardware.wirelessRegulatoryDatabase = effectiveEnableWifi;
   hardware.firmware = lib.mkIf airgapHost (
@@ -687,9 +722,11 @@ in
       hasDelay = pamCfg.failDelayMicros > 0;
     in {
     loginLimits = [
-      { domain = "*"; type = "hard"; item = "core";   value = "0"; }
-      { domain = "*"; type = "soft"; item = "core";   value = "0"; }
-      { domain = "*"; type = "hard"; item = "nofile"; value = "524288"; }
+      { domain = "*"; type = "hard"; item = "core";    value = "0"; }
+      { domain = "*"; type = "soft"; item = "core";    value = "0"; }
+      { domain = "*"; type = "hard"; item = "nofile";  value = "524288"; }
+      { domain = "*"; type = "soft"; item = "memlock"; value = "65536"; }
+      { domain = "*"; type = "hard"; item = "memlock"; value = "65536"; }
     ];
     # Configure global U2F defaults without injecting `pam_u2f` globally into all 25 PAM services
     # (`passwd`, `chsh`, `runuser`, etc.); enable selectively on `login`, `sudo`, `doas`, `hyprlock`, `sshd`.
@@ -911,6 +948,9 @@ in
       fido = {};
       ${sftpUser} = {};
     }
+    // lib.optionalAttrs (!airgapHost) {
+      dnscrypt-proxy.gid = dnscryptUid;
+    }
     // lib.optionalAttrs isolateVmUids (
       { ${vmWsGroup} = {}; }
       // builtins.listToAttrs (map (vm: {
@@ -964,6 +1004,9 @@ in
   services.dnscrypt-proxy   = netLib.dnscryptProxyConfig;
   services.openssh          = netLib.opensshConfig;
 
+  # Hardened-Gentoo-inspired system-wide glibc memory allocator (`environment.memoryAllocator.provider`)
+  environment.memoryAllocator.provider = hostMemoryAllocator;
+
   # 5. KVM/VSOCK/FIDO2 udev, Polkit-free seatd, PipeWire playback-only VM socket & Hyprland
   boot.kernelModules =
     lib.optionals hasAnyVm (
@@ -971,18 +1014,18 @@ in
       ++ lib.optional (effectiveCpuVendor == "intel") "kvm-intel"
       ++ [ "vhost-vsock" ]
     )
-    ++ [ "tcp_bbr" ];
+    ++ [ "tcp_bbr" "sch_fq" ];
   services.udev.extraRules = ''
-    KERNEL=="vhost-vsock", GROUP="kvm", MODE="0660"
+    ACTION=="add|change", KERNEL=="vhost-vsock", GROUP="kvm", MODE="0660"
     ${lib.optionalString (!isPhase1) ''
-    SUBSYSTEM=="hidraw", KERNEL=="hidraw*", PROGRAM="${pkgs.kikko-ipc-helpers}/bin/kikko-fido2-broker --match-hidraw-rd /sys%p/device/report_descriptor", GROUP="fido", MODE="0660"
+    ACTION=="add|change", SUBSYSTEM=="hidraw", KERNEL=="hidraw*", PROGRAM="${pkgs.kikko-ipc-helpers}/bin/kikko-fido2-broker --match-hidraw-rd /sys%p/device/report_descriptor", GROUP="fido", MODE="0660"
     ''}# Disable Linux framebuffer TTY cursor blinking (pairs with systemd.tmpfiles.rules for late-bound DRM drivers)
     ACTION=="add|change", SUBSYSTEM=="graphics", KERNEL=="fbcon", ATTR{cursor_blink}="0"
-    # Voidvault block-device I/O schedulers (none for NVMe/SSD; bfq for rotational HDD & SD/MMC)
-    ACTION=="add|change", KERNEL=="nvme[0-9]n[0-9]", ATTR{queue/scheduler}="none"
-    ACTION=="add|change", KERNEL=="sd[a-z]", ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="none"
-    ACTION=="add|change", KERNEL=="sd[a-z]", ATTR{queue/rotational}=="1", ATTR{queue/scheduler}="bfq"
-    ACTION=="add|change", KERNEL=="mmcblk[0-9]", ATTR{queue/scheduler}="bfq"
+    # Whole-disk block-device I/O schedulers (none for NVMe/SSD; bfq for rotational HDD & SD/MMC)
+    ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="nvme[0-9]*n[0-9]*", ATTR{queue/scheduler}="none"
+    ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="sd[a-z]*", ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="none"
+    ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="sd[a-z]*", ATTR{queue/rotational}=="1", ATTR{queue/scheduler}="bfq"
+    ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="mmcblk[0-9]*", ATTR{queue/scheduler}="bfq"
   '';
 
   services.seatd.enable = !hostMinimal;
@@ -1197,7 +1240,10 @@ in
       enable = !hostMinimal;
     }
     // lib.optionalAttrs (!hostMinimal) {
-      extraPortals = [ pkgs.xdg-desktop-portal-hyprland ];
+      extraPortals = [
+        pkgs.xdg-desktop-portal-hyprland
+        pkgs.xdg-desktop-portal-gtk
+      ];
       config.common.default = [ "hyprland" "gtk" ];
     };
   programs.hyprland = {
@@ -1232,7 +1278,12 @@ in
   programs.zsh.enable = false;
   programs.fish.enable = !hostMinimal;
   documentation.man.cache.enable = false;
-  environment.shells = if hostMinimal then [] else [ pkgs.fish pkgs.nushell pkgs.elvish ];
+  environment.shells =
+    if hostMinimal then []
+    else
+      [ pkgs.fish ]
+      ++ lib.optional (builtins.elem "nushell" hostExtraShells) pkgs.nushell
+      ++ lib.optional (builtins.elem "elvish" hostExtraShells) pkgs.elvish;
   programs.bash.interactiveShellInit = ''
     if [ -r "''${XDG_CONFIG_HOME:-$HOME/.config}/bash/bashrc" ]; then
       . "''${XDG_CONFIG_HOME:-$HOME/.config}/bash/bashrc"
@@ -1334,6 +1385,7 @@ in
           minimal         = hostMinimal;
           hasVms          = hasAnyVm;
           gpuDriver       = hostGpu.driver;
+          expectedLockdown = if isBalancedHostKernel then "integrity" else "confidentiality";
           staticMachineId = resolvedMachineId != null;
           storage         = storagePlan.ctlSummary;
           sftpUploadDir = "${sftpChrootDir}/upload";
@@ -1365,6 +1417,8 @@ in
             dnscryptProxy = "${pkgs.dnscrypt-proxy}/bin/dnscrypt-proxy";
           } // lib.optionalAttrs effectiveEnableWifi {
             wpaCli     = "${pkgs.wpa_supplicant}/bin/wpa_cli";
+          } // lib.optionalAttrs (storagePlan.filesystem == "bcachefs") {
+            bcachefs   = "${pkgs.bcachefs-tools}/bin/bcachefs";
           } // lib.optionalAttrs (storagePlan.filesystem == "zfs") {
             zfs        = "${pkgs.zfs}/bin/zfs";
             zpool      = "${pkgs.zfs}/bin/zpool";
@@ -1385,8 +1439,8 @@ in
           allFleetVms = normalizedVms ++ normalizedAppVms;
           hasChVm     = lib.any (v: (v.hypervisor or "qemu-kvm") == "cloud-hypervisor") normalizedAppVms;
           hasCrosvmVm = lib.any (v: (v.hypervisor or "qemu-kvm") == "crosvm") normalizedAppVms;
-          hasVfsVm    = hasChVm || hasCrosvmVm || lib.any (v: (v.storeBackend or "squashfs") == "hardlink-virtiofs") allFleetVms;
-          hasPasstVm  = hasChVm || hasCrosvmVm || lib.any (v: (v.network.mode or "slirp") == "passt") allFleetVms;
+          hasVfsVm    = hasAnyVm || hasChVm || hasCrosvmVm || lib.any (v: (v.storeBackend or "squashfs") == "hardlink-virtiofs") allFleetVms;
+          hasPasstVm  = hasChVm || hasCrosvmVm || lib.any (v: (v.network.mode or "passt") == "passt") allFleetVms;
           appAliasMap = builtins.listToAttrs (lib.concatMap (vm: [
             { name = vm.shortAlias; value = vm.appKey; }
             { name = vm.appKey;     value = vm.appKey; }
@@ -1508,7 +1562,10 @@ in
           ++ lib.optionals (!hostMinimal) [ "seat" "video" "audio" "input" "render" ]
           ++ lib.optionals (hostMinimal && enableHostGraphics) [ "video" "render" ]
           ++ lib.optional effectiveEnableWifi "wpa_supplicant"
-          ++ lib.optionals isolateVmUids (map (vm: vm.vmUser) (normalizedVms ++ normalizedAppVms));
+          ++ lib.optionals isolateVmUids (
+            (map (vm: vm.vmUser) (normalizedVms ++ normalizedAppVms))
+            ++ lib.optional (hostConfig.windowsKvm or false) winVmUser
+          );
         shell = pkgs.bashInteractive;
         openssh.authorizedKeys.keys = sshAuthorizedKeys.admin or [];
       } // lib.optionalAttrs (adminPasswordHash != null) {
@@ -1524,7 +1581,10 @@ in
           ++ lib.optionals (!hostMinimal) [ "seat" "video" "audio" "input" "render" ]
           ++ lib.optional (!hostMinimal && effectiveEnableWifi) "wpa_supplicant"
           ++ lib.optionals (hostMinimal && enableHostGraphics) [ "video" "render" ]
-          ++ lib.optionals isolateVmUids (map (vm: vm.vmUser) (normalizedVms ++ normalizedAppVms));
+          ++ lib.optionals isolateVmUids (
+            (map (vm: vm.vmUser) (normalizedVms ++ normalizedAppVms))
+            ++ lib.optional (hostConfig.windowsKvm or false) winVmUser
+          );
         shell = pkgs.bashInteractive;
       } // lib.optionalAttrs (devPasswordHash != null) {
         hashedPassword = devPasswordHash;
@@ -1541,6 +1601,14 @@ in
         openssh.authorizedKeys.keys = sshAuthorizedKeys.sftp or [];
       } // lib.optionalAttrs (sftpPasswordHash != null) {
         hashedPassword = sftpPasswordHash;
+      };
+    }
+    // lib.optionalAttrs (!airgapHost) {
+      dnscrypt-proxy = {
+        isSystemUser = true;
+        uid = dnscryptUid;
+        group = "dnscrypt-proxy";
+        description = "Kikko Static DNSCrypt-Proxy Resolver Account";
       };
     }
     // lib.optionalAttrs isolateVmUids (
@@ -1579,7 +1647,7 @@ in
   systemd.user.tmpfiles.rules =
     commonUserXdgTmpfilesRules
     ++ lib.optionals (!hostMinimal) [
-      "d %h/.local/share/cliphist 0700 - - -"
+      "d %t/cliphist 0700 - - -"
       "d %h/.local/state/kikko 0700 - - -"
       "d %h/.local/state/kikko/current 0700 - - -"
       "d %h/.local/state/kikko/workspace-layouts 0700 - - -"
@@ -1593,7 +1661,22 @@ in
       "d %h/Videos/Screencasts 0750 - - -"
     ];
 
-  security.sudo = {
+  security.sudo =
+    let
+      declaredVmUnits =
+        (map (vm: "ai-vm@${vm.id}.service") normalizedVms)
+        ++ (map (vm: "kikko-app-vm@${vm.appKey}.service") normalizedAppVms);
+      devVmUnitSudoRules = lib.concatMap (
+        unit:
+        lib.concatMap (
+          verb: [
+            { command = "${pkgs.systemd}/bin/systemctl ${verb} ${unit}"; options = [ "NOPASSWD" ]; }
+            { command = "/run/current-system/sw/bin/systemctl ${verb} ${unit}"; options = [ "NOPASSWD" ]; }
+          ]
+        ) [ "start" "stop" "restart" ]
+      ) declaredVmUnits;
+    in
+    {
     enable = !useDoas;
     wheelNeedsPassword = true;
     extraConfig = ''
@@ -1613,7 +1696,8 @@ in
         ];
       }
     ] ++ lib.optional (!hostMinimal) {
-      # Allow desktop `devUser` session controls (power/suspend) without unrestricted `wheel` root.
+      # Allow desktop `devUser` session power controls and tightly enumerated start/stop/restart
+      # strictly for declared Sandbox & App VM systemd units (zero wildcards, zero `wheel`/`proc`).
       users = [ devUser ];
       commands = [
         { command = "/run/current-system/sw/bin/reboot"; options = [ "NOPASSWD" ]; }
@@ -1621,11 +1705,27 @@ in
         { command = "/run/current-system/sw/bin/poweroff"; options = [ "NOPASSWD" ]; }
         { command = "/run/current-system/sw/bin/halt"; options = [ "NOPASSWD" ]; }
         { command = "/run/current-system/sw/bin/systemctl suspend"; options = [ "NOPASSWD" ]; }
-      ];
+      ] ++ devVmUnitSudoRules;
     };
   };
 
-  security.doas = {
+  security.doas =
+    let
+      declaredVmUnits =
+        (map (vm: "ai-vm@${vm.id}.service") normalizedVms)
+        ++ (map (vm: "kikko-app-vm@${vm.appKey}.service") normalizedAppVms);
+      devVmUnitDoasRules = lib.concatMap (
+        unit:
+        lib.concatMap (
+          verb: [
+            { users = [ devUser ]; runAs = "root"; noPass = true; cmd = "${pkgs.systemd}/bin/systemctl"; args = [ verb unit ]; }
+            { users = [ devUser ]; runAs = "root"; noPass = true; cmd = "/run/current-system/sw/bin/systemctl"; args = [ verb unit ]; }
+            { users = [ devUser ]; runAs = "root"; noPass = true; cmd = "systemctl"; args = [ verb unit ]; }
+          ]
+        ) [ "start" "stop" "restart" ]
+      ) declaredVmUnits;
+    in
+    {
     enable = useDoas;
     wheelNeedsPassword = true;
     extraRules = [
@@ -1639,8 +1739,9 @@ in
       { groups = [ "wheel" ]; runAs = "root"; noPass = true; cmd = "/run/current-system/sw/bin/halt";     args = []; }
       { groups = [ "wheel" ]; runAs = "root"; noPass = true; cmd = "systemctl"; args = [ "suspend" ]; }
       { groups = [ "wheel" ]; runAs = "root"; noPass = true; cmd = "/run/current-system/sw/bin/systemctl"; args = [ "suspend" ]; }
-    ] ++ lib.optionals (!hostMinimal) [
-      # Allow desktop `devUser` session power controls without granting unrestricted `wheel` root.
+    ] ++ lib.optionals (!hostMinimal) ([
+      # Allow desktop `devUser` session power controls and strictly enumerated VM unit controls
+      # without granting unrestricted `wheel` root or `proc` group membership.
       { users = [ devUser ]; runAs = "root"; noPass = true; cmd = "reboot";   args = []; }
       { users = [ devUser ]; runAs = "root"; noPass = true; cmd = "/run/current-system/sw/bin/reboot";   args = []; }
       { users = [ devUser ]; runAs = "root"; noPass = true; cmd = "poweroff"; args = []; }
@@ -1649,7 +1750,7 @@ in
       { users = [ devUser ]; runAs = "root"; noPass = true; cmd = "/run/current-system/sw/bin/halt";     args = []; }
       { users = [ devUser ]; runAs = "root"; noPass = true; cmd = "systemctl"; args = [ "suspend" ]; }
       { users = [ devUser ]; runAs = "root"; noPass = true; cmd = "/run/current-system/sw/bin/systemctl"; args = [ "suspend" ]; }
-    ];
+    ] ++ devVmUnitDoasRules);
   };
 
   environment.extraInit = ''
@@ -1674,7 +1775,7 @@ in
       enable   = true;
       interval = "weekly";
     };
-    trim.enable = false;
+    trim.enable = storagePlan.allowDiscards or false;
   };
 
   systemd.slices   = vmsLib.systemdSlices;
@@ -1688,6 +1789,22 @@ in
       systemd-logind.serviceConfig.SupplementaryGroups = [ "proc" ];
       dbus.serviceConfig.SupplementaryGroups           = [ "proc" ];
       dbus-broker.serviceConfig.SupplementaryGroups    = [ "proc" ];
+    }
+    // lib.optionalAttrs (!isPhase1) {
+      kikko-sleep-airlock = {
+        description = "Close Kikko Timed Airlocks and Lock Sessions Prior to Sleep";
+        wantedBy    = [ "sleep.target" ];
+        before      = [ "sleep.target" ];
+        unitConfig.StopWhenUnneeded = true;
+        serviceConfig.Type = "oneshot";
+        script = ''
+          ${pkgs.kikko-ipc-helpers}/bin/kikko-sys-cli --multicall=kikko-ssh down >/dev/null 2>&1 || true
+          ${pkgs.kikko-ipc-helpers}/bin/kikko-sys-cli --multicall=kikko-lan down >/dev/null 2>&1 || true
+          ${pkgs.kikko-ipc-helpers}/bin/kikko-sys-cli --multicall=kikko-tmp lock >/dev/null 2>&1 || true
+          ${pkgs.systemd}/bin/loginctl lock-sessions >/dev/null 2>&1 || true
+          ${pkgs.coreutils}/bin/sync
+        '';
+      };
     }
     // lib.optionalAttrs (effectiveCpuVendor == "auto" && hasAnyVm) {
       kikko-kvm-autoload = {
@@ -1706,6 +1823,13 @@ in
         '';
       };
     };
+
+  systemd.targets = lib.mkIf (storagePlan.suspendLock && storagePlan.encryption.hasLuks) {
+    sleep.enable        = false;
+    suspend.enable      = false;
+    hibernate.enable    = false;
+    hybrid-sleep.enable = false;
+  };
 
   systemd.tmpfiles.rules = [
     "d /.snapshots 0700 root root -"
@@ -1779,7 +1903,7 @@ in
       fi
     '');
 
-  # 8. Host session environment, GnuPG & neutered package base (with QuickShell/Qt6 for Hyprland UX)
+  # 8. Host session environment, GnuPG & lean Host hypervisor package base
   programs.bash.completion.enable = true;
   environment.localBinInPath = true;
   environment.pathsToLink = [ "/share/doc/kikko" ];
@@ -1838,11 +1962,12 @@ in
       imv
       libnotify
       lm_sensors
-      nvtopPackages.full
+      (if isNvidiaGpu && allowUnfree then nvtopPackages.full
+       else if hostGpu.driver == "amd" || (hostGpu.driver == "auto" && effectiveCpuVendor == "amd") then nvtopPackages.amd
+       else nvtopPackages.intel)
       pamixer
       parted
       playerctl
-      powertop
       satty
       seatd
       slurp
@@ -1855,6 +1980,7 @@ in
       wob
       zathura
     ])
+    ++ lib.optional (!hostMinimal && (isBalancedHostKernel || isStockHostKernel)) pkgs.powertop
     ++ lib.optional (!airgapHost) pkgs.dhcpcd
     ++ lib.optionals effectiveEnableWifi [ pkgs.iw pkgs.wpa_supplicant ]
     ++ lib.optional (storagePlan.filesystem == "bcachefs") pkgs.bcachefs-tools
@@ -1866,7 +1992,6 @@ in
     ++ lib.optional (storagePlan.boot.isLimine && storagePlan.boot.limine.secureBoot) pkgs.sbctl
     ++ lib.optional (pamCfg.u2fEnable or false) pkgs.pam_u2f
     ++ lib.optional (pamCfg.pwqualityEnable or false) pkgs.libpwquality
-    ++ lib.optional (!hostMinimal) pkgs.quickshell
     ++ hostResolvedExtraPackages;
 
   system.stateVersion = "26.05";

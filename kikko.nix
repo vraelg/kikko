@@ -82,6 +82,8 @@ in
     rootPartitionSize    = "100%";         # Root/pool partition (`"100%"` or fixed size like `"500G"`)
     tmpNoexec            = true;           # Mount Host `/tmp` tmpfs `nodev,nosuid,noexec` (toggle live via `kikko-tmp window 15m` for `mise`/`cpanm`/`zef`)
     enableWorkspaceQuota = true;           # Enforce 64 GiB per-VM workspace project/dataset quotas
+    allowDiscards        = false;          # Opt-in NVMe TRIM on LUKS volumes (default `false` prevents ciphertext free-space leak; set `true` for NVMe longevity/perf)
+    suspendLock          = false;          # Opt-in anti-cold-boot sleep hardening (masks S3/s2idle sleep targets so LUKS2 keys never sit in suspended RAM; forces S5 poweroff)
 
     # 1a. Filesystem & Optional LVM Volume Topology:
     #     - `filesystem`: "bcachefs" (default) | "zfs" | "xfs" | "ext4"
@@ -126,7 +128,7 @@ in
       limine = {
         biosSupport             = false; # Dual UEFI + Legacy BIOS stage (`limine bios-install`)
         enableEditor            = false; # Interactive boot cmdline editor (default locked; unauthenticated if `true`)
-        secureBoot              = false; # Sign Limine + kernels via `sbctl` (`sudo sbctl create-keys && sudo sbctl enroll-keys --microsoft`)
+        secureBoot              = false; # Sign Limine + kernels via custom-only `sbctl` keys (`sudo sbctl create-keys && sudo sbctl enroll-keys`; avoid `--microsoft` with TPM2!)
         panicOnChecksumMismatch = true;  # Halt boot immediately on BLAKE2b kernel/initrd hash mismatch
       };
     };
@@ -138,7 +140,7 @@ in
       policy = "two-prompts";
       cryptenroll = {
         method   = "tpm2+pin"; # "tpm2" | "tpm2+pin" | "fido2"
-        tpm2Pcrs = "0+7";      # Firmware + Secure Boot policy (re-enroll "0+2+4+7" after first NVMe boot if binding PCR 4)
+        tpm2Pcrs = "0+4+7+11"; # Firmware + EFI boot + Secure Boot + UKI/kernel measurements (seal after first NVMe boot with custom-only Secure Boot keys)
       };
     };
 
@@ -211,7 +213,7 @@ in
     bakeIsoPhase1Store         = false; # Embed compact Phase-1 base closure (~1 GiB) into `nix build .#install-iso` for 100% offline Phase-1 install (also built directly via `nix build .#install-iso-phase1`)
     bakeIsoWorkstationStore    = false; # Embed full Host + Guest VM `/nix/store` closure in `nix build .#install-iso` (also built via `nix build .#install-iso-offline`)
     fallbackStockKernels       = false; # Temporary fast-bootstrap override: substitute stock `"6.18"` LTS kernels (with out-of-tree `bcachefs` / `zfs_2_4` from `cache.nixos.org`)
-    fallbackBinaryFriendly     = false; # Temporary fast-bootstrap override: skip uncached heavy source builds (`helix-steel`, `herdr`, `carp`/`jank`/`jolt`, source-only overlays, patches) during LiveUSB bootstrap
+    fallbackBinaryFriendly     = false; # Temporary fast-bootstrap override: skip uncached heavy source builds (`helix-steel`, `herdr`, `carp`, source-only overlays, patches) during LiveUSB bootstrap
   };
 
   # 2. System Identity, CPU Vendor, Bootloader & Account Hashes, Keymap & Hardened Networking
@@ -268,8 +270,9 @@ in
     xkbOptions           = "caps:backspace";   # XKB options (binds CapsLock -> Backspace everywhere from Stage-1 initrd/VTs to Hyprland)
     inetInterface        = "wlan0";            # Primary network interface for nftables
     enableWifi           = true;               # Set `false` on wired-only Hosts (strips `wpa_supplicant`, `iw`, Wi-Fi Kconfig & kernel modules)
-    airgap               = false;              # Set `true` for permanently air-gapped Hosts (implies `enableWifi = false`, disables dhcpcd/chrony/dnscrypt, loopback-only nftables output)
-    allowPrebuiltBinaries = true;              # Set `false` to compile all open-source overlay tools (`kwt`, `comview`, `clj-pulse`, `zigdoc`, `let-go`) from source and omit closed-source `ante`
+    airgap                = false;             # Set `true` for permanently air-gapped Hosts (implies `enableWifi = false`, disables dhcpcd/chrony/dnscrypt, loopback-only nftables output)
+    allowPrebuiltBinaries = false;             # Default `false` builds all open-source overlay tools (`kwt`, `comview`, `clj-pulse`, `zigdoc`, `let-go`) from source; set `true` for fast upstream release tarballs & opt-in closed-source `ante`
+    allowUnfree           = false;             # Default `false` enforces strictly free/open-source Nixpkgs packages; set `true` to opt into unfree firmware (`enableAllFirmware`), Nvidia proprietary drivers, or `guests.app-antigravity`
     sshPort              = 22;
     sshAutoStart         = false;              # Default-closed airlock; open full SSH+SFTP (`kikko-ssh up`), strict SFTP-only dropbox (`kikko-sftp up`), or via `kikko-ctl`
     sshPasswordAuth      = false;
@@ -278,14 +281,13 @@ in
     disableIpv6          = true;
     disableThunderbolt   = true;
     disableBluetooth     = true;
+    randomizeMac         = true;               # Randomize Wi-Fi probe/assoc MAC (`wpa_supplicant`) & Ethernet MAC (`udev` link policy)
     enableClassicIfnames = true;
     enableNftIncludes    = false;
     strictOvercommit     = false;
     # Static per-VM hypervisor UIDs (`<vmUserPrefix><uid>`, default `kikko-vm-<uid>`: 10000..19999 Sandbox, 20000..20699 App VMs).
-    # Global fleet setting: recommended to enable early before creating persistent VM state/workspaces
-    # whenever running untrusted multi-tenant VMs; toggling later requires migrating ownership/ACLs
-    # on existing `/var/lib/ai-vms/*` and `/home/dev/workspaces/*` directories.
-    isolateVmUids        = false;
+    # Enabled by default for kernel DAC isolation between Host desktop, App VMs, and Sandboxes.
+    isolateVmUids        = true;
     fileMax              = 2097152;
     sysrqMask            = 0;
     swappiness           = 100;
@@ -339,36 +341,43 @@ in
     hostUnit = 0;
   };
 
-  # 2d. Multilingual Desktop & Guest VM Language Support (Fonts, UTF-8 Locales, Wayland Fcitx5 IME & Spellcheck)
-  #     Covers Asian scripts (CJK, Thai, Burmese, Lao, Vietnamese, Tibetan, Bahasa Indonesia,
-  #     Hindi, Bengali/Bangla, Marathi, Sinhala, Tamil, Gujarati, Urdu, Kannada, Malayalam,
-  #     Punjabi, Kashmiri, Nepali), Hebrew (RTL), Arabic (RTL), and Russian (Cyrillic).
+  # 2d. Opt-In Multilingual Desktop & Guest VM Language Support (Fonts, UTF-8 Locales, Wayland Fcitx5 IME & Spellcheck)
+  #     Disabled by default to keep base closures lean; set `i18n = true;` to enable all packs,
+  #     or toggle `enable = true`, `inputMethod = true`, and individual `packs.*` flags below.
   i18n = {
-    enable      = true;  # Install multilingual fonts, fontconfig fallbacks, glibc UTF-8 locales & Office Hunspell dicts
-    inputMethod = true;  # Run Host Hyprland Wayland `fcitx5` (`waylandFrontend = true`, `Ctrl+Space` toggle, proxied to Guest `waypipe` apps)
+    enable      = false; # Install multilingual fonts, fontconfig fallbacks, glibc UTF-8 locales & Office Hunspell dicts
+    inputMethod = false; # Run Host Hyprland Wayland `fcitx5` (`waylandFrontend = true`, `Ctrl+Space` toggle, proxied to Guest `waypipe` apps)
     packs = {
-      cjk            = true; # Chinese (Simplified & Traditional), Japanese, Korean (Noto CJK, Sarasa Mono, Pinyin/Rime/Chewing, Mozc, Hangul)
-      southeastAsian = true; # Thai, Burmese (Myanmar), Lao, Vietnamese, Bahasa Indonesia (Noto, Padauk, Unikey/Bamboo, m17n)
-      tibetan        = true; # Tibetan (Noto Serif Tibetan, Tibetan Machine Uni, m17n Wylie/EWTS)
-      southAsian     = true; # Hindi, Bengali/Bangla, Marathi, Sinhala, Tamil, Gujarati, Urdu, Kannada, Malayalam, Punjabi, Kashmiri, Nepali (Noto, Lohit, LKLUG, OpenBangla, m17n)
-      hebrew         = true; # Hebrew RTL (Noto Hebrew, Culmus, XKB `il`, m17n, Hunspell `he_IL`)
-      arabic         = true; # Arabic RTL (Noto Arabic/Nastaliq, Amiri, Scheherazade New, Vazir, XKB `ara`, m17n)
-      russian        = true; # Russian Cyrillic (JetBrains Mono, IBM Plex, Noto, DejaVu, XKB `ru`, m17n, Hunspell `ru_RU`)
+      cjk            = false; # Chinese (Simplified & Traditional), Japanese, Korean (Noto CJK, Sarasa Mono, Pinyin/Rime/Chewing, Mozc, Hangul)
+      southeastAsian = false; # Thai, Burmese (Myanmar), Lao, Vietnamese, Bahasa Indonesia (Noto, Padauk, Unikey/Bamboo, m17n)
+      tibetan        = false; # Tibetan (Noto Serif Tibetan, Tibetan Machine Uni, m17n Wylie/EWTS)
+      southAsian     = false; # Hindi, Bengali/Bangla, Marathi, Sinhala, Tamil, Gujarati, Urdu, Kannada, Malayalam, Punjabi, Kashmiri, Nepali (Noto, Lohit, LKLUG, OpenBangla, m17n)
+      hebrew         = false; # Hebrew RTL (Noto Hebrew, Culmus, XKB `il`, m17n, Hunspell `he_IL`)
+      arabic         = false; # Arabic RTL (Noto Arabic/Nastaliq, Amiri, Scheherazade New, Vazir, XKB `ara`, m17n)
+      russian        = false; # Russian Cyrillic (JetBrains Mono, IBM Plex, Noto, DejaVu, XKB `ru`, m17n, Hunspell `ru_RU`)
     };
     # Optional extra Fcitx5 input methods pre-populated in the default profile alongside `keyboard-<xkbLayout>`:
     # e.g. [ "mozc" "pinyin" "hangul" "bamboo" "openbangla" "keyboard-ru" "keyboard-il" "keyboard-ara" ]
     extraInputMethods = [];
   };
 
-  # 3. Host Hypervisor Customization (Minimal Hyprland Desktop, Zero Host GUI Bloat)
+  # 3. Host Hypervisor Customization (Minimal Hyprland Desktop, Lean Default Footprint)
+  #    Editors, LSP servers, and language toolchains are omitted from the Host by default
+  #    for Qubes-style compartmentalization (not forbidden — add any Host package via `extraPackages`).
   #    For a stripped-down headless/TTY-only deployment, set `minimal = true`
   #    (or append `// vmLib.hostPresets.minimal` / `// vmLib.hostPresets.hypervisor` to this file).
   host = vmLib.defineHost {
     kernel            = "hardened-lts"; # "hardened-lts" (strict default) | "balanced" (KSPP + ftrace/kprobes/webcams) | "6.18" (stock cache.nixos.org LTS)
-    minimal           = false;          # `true` omits Hyprland, XWayland, PipeWire, seatd, Qt6/QuickShell, fcitx5, extra shells, and desktop UX (also permits `vms = {}`)
+    kernelToolchain   = "gcc";          # "gcc" (default, max out-of-tree kmod compat) | "clang-cfi" (LLVM Clang + LLD + ThinLTO + CONFIG_CFI_CLANG KCFI)
+    memoryAllocator   = "graphene-hardened-light"; # Host glibc allocator: "graphene-hardened-light" (default) | "graphene-hardened" | "scudo" | "libc"
+    minimal           = false;          # `true` omits Hyprland, XWayland, PipeWire, seatd, fcitx5, extra shells, and desktop UX (also permits `vms = {}`)
+    extraShells       = [];             # Opt-in extra interactive Host shells (`"nushell"`, `"elvish"`); `bash` + `fish` ship by default
     enableXwayland    = true;           # Set `false` for a pure-Wayland Host with zero X11 compatibility bridge (ignored when `minimal = true`)
     windowsKvm        = false;          # Set `true` to enable `kikko-win-vm` (licensed Windows 10/11 KVM + OVMF SecureBoot + swtpm TPM 2.0 + virtio-win.iso + loopback FreeRDP)
     disableSmt        = false;          # Opt-in SMT/Hyper-Threading disable (`nosmt=force`, `mds=full,nosmt`, `tsx_async_abort=full,nosmt`)
+    enableWebcam      = false;          # Opt-in Host USB UVC webcam (`MEDIA_SUPPORT`/`uvcvideo`) on `strict-hardened` without switching to `"balanced"`
+    dnscryptCache     = false;          # Opt-in in-memory DNS cache in `dnscrypt-proxy` (`false` = paranoid default)
+    dnscryptForceTcp  = true;           # Force TCP for DNSCrypt/DoH upstream queries (`true` = paranoid default; `false` allows lower-latency UDP DNSCrypt)
     gpu = {
       driver                = "auto";   # "auto" | "modesetting" | "intel" | "amd" | "nvidia" | "nvidia-open" | "none"
       hardwareVideoAccel    = true;     # Wire VA-API / Intel media driver (`intel-media-driver`, `vpl-gpu-rt`) / AMD Mesa VA-API / Nvidia VA-API
@@ -411,15 +420,16 @@ in
 
   # 5. Compartmentalized Desktop GUI App VMs (Wayland-Forwarded to Host Hyprland)
   #    Launch from Host via `kikko-app firefox`, `kikko-app libreoffice`, or Fuzzel (`Super+Space`).
-  #    Optional Omarchy / media / sync App VMs (uncomment as needed):
-  #      obs       = guests.app-obs;       # OBS Studio + wlrobs/websocket + mediated audioMic
-  #      kdenlive  = guests.app-kdenlive;  # Offline Kdenlive non-linear video editor + audio
-  #      localsend = guests.app-localsend; # Isolated LAN LocalSend file drop (port 53317)
-  #      syncthing = guests.app-syncthing; # Isolated P2P Syncthing daemon (127.0.0.1:8384)
-  #      filen     = guests.app-filen;     # Isolated Filen E2EE cloud drive client
-  #      obsidian  = guests.app-obsidian;  # Offline Obsidian Markdown vault
-  #      pinta     = guests.app-pinta;     # Offline Pinta raster editor
-  #      signal    = guests.app-signal;    # Signal Desktop messenger (explicit clipboard)
+  #    Optional App VMs (uncomment as needed):
+  #      antigravity = guests.app-antigravity; # Google Antigravity Agentic IDE (requires `system.allowUnfree = true;`)
+  #      obs         = guests.app-obs;         # OBS Studio + wlrobs/websocket + mediated audioMic
+  #      kdenlive    = guests.app-kdenlive;    # Offline Kdenlive non-linear video editor + audio
+  #      localsend   = guests.app-localsend;   # Isolated LAN LocalSend file drop (port 53317)
+  #      syncthing   = guests.app-syncthing;   # Isolated P2P Syncthing daemon (127.0.0.1:8384)
+  #      filen       = guests.app-filen;       # Isolated Filen E2EE cloud drive client
+  #      obsidian    = guests.app-obsidian;    # Offline Obsidian Markdown vault
+  #      pinta       = guests.app-pinta;       # Offline Pinta raster editor
+  #      signal      = guests.app-signal;      # Signal Desktop messenger (explicit clipboard)
   appVms = {
     firefox     = guests.app-firefox;
     libreoffice = guests.app-libreoffice;
@@ -444,7 +454,7 @@ in
   #      vms = guests.presets.specialist;          # { systems = guests.systems [ "alpha" "bravo" ]; ... }
   #      vms = {
   #        sandbox = guests.sandbox vmTemplate [ "work" "agent" ]; # -> sandbox.work, sandbox.agent (1 SquashFS)
-  #        clj     = guests.clojure;                               # -> Carp, ClojureDart, Jank, Jolt, let-go, Clojure, CLJS
+  #        clj     = guests.clojure;                               # -> Carp, ClojureDart, let-go, Clojure, CLJS
   #        web     = guests.webdev;                                # -> 23 vendored templates in /usr/share/kikko/templates/webdev
   #        sec     = guests.pentest;                               # -> VM-isolated DefCon pentesting & RE lab
   #        ai      = guests.ai;                                    # -> PyTorch, OpenCV, Gymnasium, ONNX, Ollama, llama.cpp
@@ -458,10 +468,9 @@ in
   #      };
   defaultVm = guests.sandbox;
 
+  # Default single lean Sandbox VM (`vmshell sandbox`). Scale out anytime with
+  # `sandbox = guests.sandbox [ "alpha" "bravo" ... ];` or `vms = guests.presets.classic;`.
   vms = {
-    sandbox = guests.sandbox [
-      "alpha" "bravo" "charlie" "delta" "echo"
-      "foxtrot" "golf" "hotel" "india" "juliet"
-    ];
+    sandbox = guests.sandbox;
   };
 }

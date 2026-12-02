@@ -1,14 +1,14 @@
 # guests/catalog.nix
 # =============================================================================
-# Kikko Built-In Guest & App VM Blueprint Catalog (46 Declarative Definitions)
+# Kikko Built-In Guest & App VM Blueprint Catalog (48 Declarative Definitions)
 # =============================================================================
-# Replaces 46 identical 20-line `./guests/<name>/default.nix` boilerplate
+# Replaces 48 identical 20-line `./guests/<name>/default.nix` boilerplate
 # directories with a single readable attrset table while `guests/default.nix`
 # preserves directory auto-discovery for `./guests/sandbox` and any custom user
 # `./guests/<name>/default.nix` carrying co-located `./files/` or `./patches/`.
 # =============================================================================
 /**
-  Declarative catalog of Kikko's 46 built-in specialized Sandbox and desktop GUI
+  Declarative catalog of Kikko's 48 built-in specialized Sandbox and desktop GUI
   App VM blueprints, composed atop `vmLib.defaultVmDict` and `vmLib.mixins.*`.
 
   Merged by `guests/default.nix` underneath filesystem-discovered
@@ -72,7 +72,7 @@ in
 
   minimal = mkMin vmLib.mixins.minimal {
     name        = "minimal";
-    description = "Minimal CLI sandbox VM (C, Lua, Fennel, Janet, Perl; no GUI)";
+    description = "Minimal CLI sandbox VM (C, Lua, Fennel; no GUI)";
   };
 
   linux-gui = vmLib.mkVm {
@@ -87,7 +87,7 @@ in
     base  = vmLib.defaultVmDict;
     delta = vmLib.mixins.omni // {
       name        = "omni";
-      description = "Maximalist polyglot & multi-domain VM (All 50 languages + All 15 Domains + Linux/Windows GUI + Full Cross-Compilation)";
+      description = "Maximalist polyglot & multi-domain VM (All 48 languages + All 15 Domains + Linux/Windows GUI + Full Cross-Compilation)";
     };
   };
 
@@ -105,7 +105,7 @@ in
 
   clojure = mkMinGui vmLib.mixins.clojureDialects {
     name        = "clojure";
-    description = "Clojure & Dialects VM (Clojure, ClojureScript, Carp, ClojureDart, Jank, Jolt, let-go)";
+    description = "Clojure & Dialects VM (Clojure, ClojureScript, Carp, ClojureDart, let-go)";
   };
 
   cpp = mkMinGui vmLib.mixins.cpp {
@@ -174,7 +174,7 @@ in
 
   lisp = mkMinGui vmLib.mixins.lisp {
     name        = "lisp";
-    description = "Lisp, Clojure-dialect & Scheme VM (Clojure, CLJS, Carp, ClojureDart, Jank, Jolt, let-go, SBCL, Guile, Gambit, Chicken, Janet, Fennel)";
+    description = "Lisp, Clojure-dialect & Scheme VM (Clojure, CLJS, Carp, ClojureDart, let-go, SBCL, Guile, Gambit, Chicken, Janet, Fennel)";
   };
 
   netadmin = mkMinGui vmLib.mixins.netadmin {
@@ -186,7 +186,15 @@ in
     base  = minGuiBase;
     delta = (vmLib.combineDicts {} [ vmLib.mixins.pentest vmLib.mixins.explicitClipboard ]) // {
       name        = "pentest";
-      description = "DefCon Security Research & Pentesting VM (Metasploit, Burp/ZAP/Caido, Ghidra/Rizin, Nuclei, Impacket)";
+      description = "DefCon Security Research & Pentesting VM (Metasploit, Burp/ZAP/Caido, Ghidra/Rizin, pwntools/AFL++, Nuclei, Impacket)";
+    };
+  };
+
+  pentest-hw = vmLib.mkVm {
+    base  = minGuiBase;
+    delta = (vmLib.combineDicts {} [ vmLib.mixins.pentest vmLib.mixins.reHardwareKernel vmLib.mixins.explicitClipboard ]) // {
+      name        = "pentest-hw";
+      description = "DefCon Hardware Hacking, SDR, Exploit-Dev & Kernel RE VM (`re-hardware` kernel: USB xHCI/serial, mac80211, CAN, kprobes/ftrace/debugfs/userfaultfd; compose with `vmLib.mixins.hardwarePassthrough` & `vmLib.mixins.tapNetwork`)";
     };
   };
 
@@ -258,6 +266,19 @@ in
   };
 
   # --- Compartmentalized Desktop GUI App VMs ---
+  app-antigravity = mkApp {
+    mixins        = [ vmLib.mixins.minimal vmLib.mixins.gui ];
+    name          = "app-antigravity";
+    description   = "Compartmentalized Google Antigravity Agentic IDE App VM (`waypipe --vsock`; requires `system.allowUnfree = true;`)";
+    appCommand    = "antigravity --enable-wayland-ime";
+    desktopName   = "Antigravity (Sandbox App VM)";
+    maxCpuPercent = 75;
+    maxRamPercent = 50;
+    diskSizeGiB   = 32;
+    swapFileGiB   = 4;
+    extraPackages = [ "antigravity" ];
+  };
+
   app-firefox = mkApp {
     mixins        = [ vmLib.mixins.minimal vmLib.mixins.gui vmLib.mixins.audio vmLib.mixins.fido2 ];
     name          = "app-firefox";

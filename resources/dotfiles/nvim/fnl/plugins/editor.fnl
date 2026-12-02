@@ -80,16 +80,36 @@
     (vim.keymap.set :n "<leader>;" dropbar-api.pick
       {:silent true :desc "Dropbar: Interactive breadcrumb picker"})))
 
-;; 3. Cutlass.nvim: Separate delete/change (blackhole) from cut ('m' key; marks.nvim moved to <leader>m)
-(local (ok-cutlass cutlass) (pcall require :cutlass))
-(when ok-cutlass
-  (cutlass.setup
-    {:cut_key "m"
-     :override_del true
-     :exclude []
-     :registers {:select "_"
-                 :delete "_"
-                 :change "_"}}))
+;; 2b. Fzf-Lua (fuzzy files/grep/buffers) & Oil.nvim (buffer-native file explorer)
+(local (ok-fzf fzf-lua) (pcall require :fzf-lua))
+(when ok-fzf
+  (fzf-lua.setup
+    {:winopts {:border "single"
+               :preview {:border "single" :layout "horizontal"}}
+     :fzf_opts {:--layout "reverse" :--info "inline-right"}
+     :files {:fd_opts "--color=never --type f --hidden --follow --exclude .git"}
+     :grep {:rg_opts "--column --line-number --no-heading --color=never --smart-case --max-columns=4096 -e"}}))
+
+(local (ok-oil oil) (pcall require :oil))
+(when ok-oil
+  (oil.setup
+    {:default_file_explorer true
+     :columns ["permissions" "size" "mtime"]
+     :view_options {:show_hidden true}
+     :float {:border "single"}}))
+
+;; 3. Cutlass.nvim: Strictly opt-in (`vim.g.kikko_enable_cutlass = true` in `~/.config/nvim-local/init.lua`)
+;; Preserves native Vim `m` marks by default.
+(when (= vim.g.kikko_enable_cutlass true)
+  (local (ok-cutlass cutlass) (pcall require :cutlass))
+  (when ok-cutlass
+    (cutlass.setup
+      {:cut_key "m"
+       :override_del true
+       :exclude []
+       :registers {:select "_"
+                   :delete "_"
+                   :change "_"}})))
 
 ;; 4. Nvim-Bqf: Enhanced Quickfix Window with Treesitter Preview & fzf
 (local (ok-bqf bqf) (pcall require :bqf))
@@ -108,7 +128,7 @@
                                     (local fsize (vim.fn.getfsize bufname))
                                     (< fsize (* 100 1024)))}}))
 
-;; 5. Stickybuf.nvim: Pin special splits (:AnteToggle, :KwtSwitch, Conjure log, quickfix, Neogit)
+;; 5. Stickybuf.nvim: Pin special splits (:GeminiToggle, :AnteToggle, :KwtSwitch, Conjure log, quickfix, Neogit)
 (local (ok-sticky stickybuf) (pcall require :stickybuf))
 (when ok-sticky
   (stickybuf.setup
@@ -195,10 +215,11 @@
              :ellipsis "..."}})
   (pcall which-key.add
     [{1 "<leader><leader>" :group "Swap Split Buffer"}
-     {1 "<leader>a" :group "Ante AI Agent"}
+     {1 "<leader>a" :group "AI Agent (Gemini / Ante)"}
      {1 "<leader>c" :group "CodeLens / Code Action"}
      {1 "<leader>d" :group "Debugprint"}
-     {1 "<leader>f" :group "Ripgrep -> BQF"}
+     {1 "<leader>e" :group "Oil File Explorer"}
+     {1 "<leader>f" :group "Find / Live Grep (fzf-lua)"}
      {1 "<leader>g" :group "Git (Neogit / Diffview)"}
      {1 "<leader>h" :group "Git Hunks / Herdr"}
      {1 "<leader>i" :group "Inlay Hints"}

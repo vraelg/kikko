@@ -115,10 +115,12 @@ let
     hyprlandDev    = discoveredGuests.hyprland-dev;
     /** Alias for `guests.lisp` (Clojure, Clojure dialects, Common Lisp, Scheme & Janet Guest VM). */
     scheme         = discoveredGuests.lisp;
-    /** Alias for `guests.clojure` (Clojure, ClojureScript, Carp, ClojureDart, Jank, Jolt & let-go Guest VM). */
+    /** Alias for `guests.clojure` (Clojure, ClojureScript, Carp, ClojureDart & let-go Guest VM). */
     clojureDialects = discoveredGuests.clojure;
     /** Alias for `guests.pentest` (DefCon security research, reverse engineering & pentesting Guest VM). */
     defcon         = discoveredGuests.pentest;
+    /** CamelCase alias for `guests.pentest-hw` (Hardware hacking, USB/serial/VFIO/L2-tap & kernel RE Guest VM). */
+    pentestHw      = discoveredGuests.pentest-hw;
     /** CamelCase alias for `guests.ux-wine` (Wine-enabled UX & Win32/.NET prototyping Guest VM). */
     uxWine         = discoveredGuests.ux-wine;
     /** Alias for `guests.video` (Kdenlive, Shotcut, FFmpeg-full & Audacity video editing Guest VM). */
@@ -131,8 +133,10 @@ let
     crossLinux     = discoveredGuests.cross-linux;
     /** CamelCase alias for `guests.cross-embedded` (Bare-metal ARM/RISC-V/AVR/MIPS embedded Guest VM). */
     crossEmbedded  = discoveredGuests.cross-embedded;
-    /** Alias for `guests.omni` (Maximalist 51-language + 15-domain + Wine + Cross-Compilation Guest VM). */
+    /** Alias for `guests.omni` (Maximalist 48-language + 15-domain + Wine + Cross-Compilation Guest VM). */
     maximal        = discoveredGuests.omni;
+    /** CamelCase alias for `guests.app-antigravity` (Compartmentalized Google Antigravity Agentic IDE App VM; requires `system.allowUnfree = true;`). */
+    appAntigravity = discoveredGuests.app-antigravity;
     /** CamelCase alias for `guests.app-firefox` (Compartmentalized Firefox Wayland App VM). */
     appFirefox     = discoveredGuests.app-firefox;
     /** CamelCase alias for `guests.app-libreoffice` (Compartmentalized offline LibreOffice Wayland App VM). */

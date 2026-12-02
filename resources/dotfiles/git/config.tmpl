@@ -55,6 +55,22 @@
   line-numbers-plus-style = bold "<% .palette.white %>"
   line-numbers-zero-style = "<% .palette.gray07 %>"
 
+[delta "light"]
+  light = true
+  syntax-theme = ansi
+  file-style = bold "#111111"
+  file-decoration-style = "#888888" ul
+  hunk-header-style = file line-number syntax
+  hunk-header-decoration-style = "#888888" box
+  plus-style = bold "#0b4f26" "#e6f4ea"
+  plus-emph-style = bold "#052e16" "#b7e4c7"
+  minus-style = "#7a1c1c" "#fce8e6"
+  minus-emph-style = bold "#4a0f0f" "#f5c2c7"
+  zero-style = syntax
+  line-numbers-minus-style = "#7a1c1c"
+  line-numbers-plus-style = bold "#0b4f26"
+  line-numbers-zero-style = "#666666"
+
 [diff]
   algorithm = histogram
   colorMoved = default
@@ -85,3 +101,8 @@
 
 [init]
   defaultBranch = main
+
+# Mutable user overrides (`~/.gitconfig` is seeded writable for `git config --global`;
+# `~/.config/git/local.gitconfig` also loads cleanly for XDG-style overrides).
+[include]
+  path = ~/.config/git/local.gitconfig

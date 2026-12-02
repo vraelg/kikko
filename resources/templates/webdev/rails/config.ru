@@ -1,4 +1,4 @@
-require_relative "config/application"
+require_relative "config/environment"
 
-Rails.application.initialize!
 run Rails.application
+Rails.application.load_server

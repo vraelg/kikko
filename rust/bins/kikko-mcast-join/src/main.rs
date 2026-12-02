@@ -118,15 +118,14 @@ fn refresh_all_interfaces(
                 drop_on_ifindex(fd, group, old_idx);
             }
         }
+        let mut succeeded_ifs = Vec::with_capacity(active_ifs.len());
         for &idx in &active_ifs {
             if join_on_ifindex(fd, group, idx, warned_enobufs) {
+                succeeded_ifs.push(idx);
                 joined += 1;
             }
         }
-        *joined_ifs = active_ifs;
-    }
-    if join_on_ifindex(fd, group, 0, warned_enobufs) {
-        joined += 1;
+        *joined_ifs = succeeded_ifs;
     }
     joined
 }

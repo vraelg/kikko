@@ -16,8 +16,8 @@ use std::thread;
 use std::time::Duration;
 
 use kikko_sys::{
-    self as sys, EAGAIN, EINTR, EWOULDBLOCK, MSG_NOSIGNAL, POLLERR, POLLHUP, POLLIN, POLLNVAL,
-    POLLOUT, PollFd, SIGINT, SIGTERM, SOCK_CLOEXEC, SOCK_NONBLOCK,
+    self as sys, EAGAIN, EINTR, EWOULDBLOCK, MSG_NOSIGNAL, Osc52Filter, POLLERR, POLLHUP, POLLIN,
+    POLLNVAL, POLLOUT, PollFd, SIGINT, SIGTERM, SOCK_CLOEXEC, SOCK_NONBLOCK,
 };
 
 const MAX_CONSOLE_CLIENTS: usize = 16;
@@ -174,14 +174,19 @@ fn run_hub(serial_path: &str, console_path: &str) -> Result<(), String> {
 
     let mut crosvm_fd: Option<OwnedFd> = None;
     let mut vmm_out = OutBuf::new();
+    let mut osc_filter = Osc52Filter::new();
+    let mut filtered_buf: Vec<u8> = Vec::with_capacity(16384);
     let mut clients: Vec<ClientSlot> = (0..MAX_CONSOLE_CLIENTS).map(|_| ClientSlot::new()).collect();
     let mut buf = [0u8; 16384];
+    let my_euid = sys::current_euid();
 
     while !STOP.load(Ordering::Relaxed) {
         let mut pfds = Vec::with_capacity(3 + MAX_CONSOLE_CLIENTS);
         let mut slot_map = Vec::with_capacity(3 + MAX_CONSOLE_CLIENTS);
 
-        pfds.push(PollFd { fd: srv_serial.as_raw_fd(), events: POLLIN, revents: 0 });
+        // Single-owner backend lock: only accept on `srv_serial` when no VMM is currently attached
+        let serial_ev = if crosvm_fd.is_none() { POLLIN } else { 0 };
+        pfds.push(PollFd { fd: srv_serial.as_raw_fd(), events: serial_ev, revents: 0 });
         slot_map.push(usize::MAX);
         pfds.push(PollFd { fd: srv_console.as_raw_fd(), events: POLLIN, revents: 0 });
         slot_map.push(usize::MAX);
@@ -197,10 +202,12 @@ fn run_hub(serial_path: &str, console_path: &str) -> Result<(), String> {
             slot_map.push(usize::MAX);
         }
 
+        // Backpressure console clients when `vmm_out` approaches capacity instead of silently dropping bytes
+        let vmm_can_accept = vmm_out.data.len().saturating_sub(vmm_out.off) <= OUT_BUF_CAP / 2;
         let client_start = pfds.len();
         for (i, slot) in clients.iter().enumerate() {
             if let Some(ref cfd) = slot.fd {
-                let mut ev = POLLIN;
+                let mut ev = if vmm_can_accept { POLLIN } else { 0 };
                 if slot.out.has_pending() {
                     ev |= POLLOUT;
                 }
@@ -220,7 +227,7 @@ fn run_hub(serial_path: &str, console_path: &str) -> Result<(), String> {
             continue;
         }
 
-        if (pfds[0].revents & POLLIN) != 0 {
+        if crosvm_fd.is_none() && (pfds[0].revents & POLLIN) != 0 {
             let nfd = unsafe {
                 sys::accept4(
                     srv_serial.as_raw_fd(),
@@ -230,12 +237,19 @@ fn run_hub(serial_path: &str, console_path: &str) -> Result<(), String> {
                 )
             };
             if nfd >= 0 {
-                crosvm_fd = Some(unsafe { OwnedFd::from_raw_fd(nfd) });
-                crosvm_pidx = None;
-                if vmm_out.has_pending() {
-                    let raw = crosvm_fd.as_ref().unwrap().as_raw_fd();
-                    if !vmm_out.flush(raw) {
-                        crosvm_fd = None;
+                let candidate = unsafe { OwnedFd::from_raw_fd(nfd) };
+                // Authenticate VMM backend peer via kernel SO_PEERCRED (must match hub euid or root)
+                let peer_ok = sys::get_peer_cred(candidate.as_raw_fd())
+                    .map(|c| c.uid == my_euid || c.uid == 0)
+                    .unwrap_or(false);
+                if peer_ok {
+                    crosvm_fd = Some(candidate);
+                    crosvm_pidx = None;
+                    if vmm_out.has_pending() {
+                        let raw = crosvm_fd.as_ref().unwrap().as_raw_fd();
+                        if !vmm_out.flush(raw) {
+                            crosvm_fd = None;
+                        }
                     }
                 }
             }
@@ -282,10 +296,15 @@ fn run_hub(serial_path: &str, console_path: &str) -> Result<(), String> {
             }
             if (rev & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
                 loop {
-                    let n = unsafe { sys::recv(cfd, buf.as_mut_ptr() as *mut c_void, buf.len(), 0) };
+                    let avail = OUT_BUF_CAP.saturating_sub(vmm_out.data.len().saturating_sub(vmm_out.off));
+                    if avail == 0 {
+                        break;
+                    }
+                    let want = buf.len().min(avail);
+                    let n = unsafe { sys::recv(cfd, buf.as_mut_ptr() as *mut c_void, want, 0) };
                     if n > 0 {
                         let vfd = crosvm_fd.as_ref().map(|f| f.as_raw_fd());
-                        if !vmm_out.enqueue(vfd, &buf[..n as usize], true) {
+                        if !vmm_out.enqueue(vfd, &buf[..n as usize], false) {
                             crosvm_fd = None;
                             crosvm_pidx = None;
                         }
@@ -320,11 +339,13 @@ fn run_hub(serial_path: &str, console_path: &str) -> Result<(), String> {
                     loop {
                         let n = unsafe { sys::recv(vfd, buf.as_mut_ptr() as *mut c_void, buf.len(), 0) };
                         if n > 0 {
-                            let chunk = &buf[..n as usize];
-                            for slot in clients.iter_mut() {
-                                if let Some(cfd) = slot.fd.as_ref().map(|f| f.as_raw_fd()) {
-                                    if !slot.out.enqueue(Some(cfd), chunk, false) {
-                                        slot.close();
+                            osc_filter.filter(&buf[..n as usize], &mut filtered_buf);
+                            if !filtered_buf.is_empty() {
+                                for slot in clients.iter_mut() {
+                                    if let Some(cfd) = slot.fd.as_ref().map(|f| f.as_raw_fd()) {
+                                        if !slot.out.enqueue(Some(cfd), &filtered_buf, false) {
+                                            slot.close();
+                                        }
                                     }
                                 }
                             }

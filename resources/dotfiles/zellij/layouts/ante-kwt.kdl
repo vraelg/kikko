@@ -9,7 +9,7 @@ layout {
         pane split_direction="vertical" {
             pane size="62%" name="nvim" focus=true command="nvim"
             pane split_direction="horizontal" size="38%" {
-                pane size="70%" name="ante" command="ante"
+                pane size="70%" name="gemini" command="gemini"
                 pane size="30%" name="kwt" command="kwt"
             }
         }

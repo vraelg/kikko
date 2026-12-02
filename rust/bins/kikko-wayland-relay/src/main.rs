@@ -219,13 +219,20 @@ fn wl_send_all(fd: RawFd, buf: &[u8], fds: &[RawFd], deadline: Instant) -> bool 
             }
             Err(EINTR) => continue,
             Err(EAGAIN) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    return false;
-                }
-                let rem = deadline.duration_since(now).as_millis().min(i32::MAX as u128) as c_int;
                 let mut pfd = PollFd { fd, events: POLLOUT, revents: 0 };
-                let pr = unsafe { sys::poll(&mut pfd, 1, rem) };
+                let pr = loop {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return false;
+                    }
+                    let rem = deadline.duration_since(now).as_millis().min(i32::MAX as u128) as c_int;
+                    pfd.revents = 0;
+                    let r = unsafe { sys::poll(&mut pfd, 1, rem) };
+                    if r < 0 && sys::last_errno() == EINTR {
+                        continue;
+                    }
+                    break r;
+                };
                 if pr <= 0 {
                     return false;
                 }
@@ -607,10 +614,14 @@ enum PumpRes {
     Error,
 }
 
-fn pump_direction(pair: &mut RelayPair, from_client: bool, no_clipboard: bool) -> PumpRes {
+fn pump_direction(
+    pair: &mut RelayPair,
+    from_client: bool,
+    no_clipboard: bool,
+    data_buf: &mut [u8],
+) -> PumpRes {
     let src_fd = if from_client { pair.a.as_raw_fd() } else { pair.b.as_raw_fd() };
     let dst_fd = if from_client { pair.b.as_raw_fd() } else { pair.a.as_raw_fd() };
-    let mut data_buf = vec![0u8; DATA_BUF_LEN];
 
     for _ in 0..MAX_MSGS_PER_TURN {
         {
@@ -737,7 +748,8 @@ fn test_scm_rights_passthrough() -> Result<(), String> {
     drop(pr);
 
     let mut pair = RelayPair::new(d1, u0);
-    if !matches!(pump_direction(&mut pair, true, false), PumpRes::Ok) {
+    let mut scratch = vec![0u8; DATA_BUF_LEN];
+    if !matches!(pump_direction(&mut pair, true, false, &mut scratch), PumpRes::Ok) {
         return Err("pump_direction failed".into());
     }
     drop(pair);
@@ -893,6 +905,7 @@ fn test_no_clipboard_split_scm_rights() -> Result<(), String> {
     drop(p2w);
 
     let mut pair = RelayPair::new(d1, u0);
+    let mut scratch = vec![0u8; DATA_BUF_LEN];
 
     // Case A: partial 8B frame + SCM_RIGHTS FD -> must hold FD until remaining 4B arrive
     let mut part1 = Vec::new();
@@ -901,7 +914,7 @@ fn test_no_clipboard_split_scm_rights() -> Result<(), String> {
     sys::sendmsg_with_fds(d0.as_raw_fd(), &part1, &[p1r.as_raw_fd()]).map_err(|e| format!("{}", e))?;
     drop(p1r);
 
-    if !matches!(pump_direction(&mut pair, true, true), PumpRes::Ok)
+    if !matches!(pump_direction(&mut pair, true, true, &mut scratch), PumpRes::Ok)
         || pair.a_rx.as_ref().map(|s| s.fds.len()) != Some(1)
     {
         return Err("Case A did not hold buffered FD".into());
@@ -909,7 +922,7 @@ fn test_no_clipboard_split_scm_rights() -> Result<(), String> {
 
     let part2 = 42u32.to_ne_bytes();
     sys::sendmsg_with_fds(d0.as_raw_fd(), &part2, &[]).map_err(|e| format!("{}", e))?;
-    if !matches!(pump_direction(&mut pair, true, true), PumpRes::Ok)
+    if !matches!(pump_direction(&mut pair, true, true, &mut scratch), PumpRes::Ok)
         || pair.a_rx.as_ref().map(|s| s.fds.len()) != Some(0)
     {
         return Err("Case A did not flush FD with tail".into());
@@ -936,7 +949,7 @@ fn test_no_clipboard_split_scm_rights() -> Result<(), String> {
     sys::sendmsg_with_fds(d0.as_raw_fd(), &batch_b, &[p2r.as_raw_fd()]).map_err(|e| format!("{}", e))?;
     drop(p2r);
 
-    if !matches!(pump_direction(&mut pair, true, true), PumpRes::Ok)
+    if !matches!(pump_direction(&mut pair, true, true, &mut scratch), PumpRes::Ok)
         || pair.a_rx.as_ref().map(|s| s.fds.len()) != Some(0)
     {
         return Err("Case B withheld FD past owning frame".into());
@@ -1203,6 +1216,7 @@ fn main() {
     let bound_ino = bound_meta.ino();
 
     let mut pairs: Vec<Option<RelayPair>> = (0..MAX_PAIRS).map(|_| None).collect();
+    let mut scratch = vec![0u8; DATA_BUF_LEN];
     let mut next_lstat = Instant::now() + Duration::from_secs(1);
 
     while !STOP.load(Ordering::Relaxed) {
@@ -1337,7 +1351,7 @@ fn main() {
                     if !close_it && (rev & (POLLIN | POLLHUP | POLLERR)) != 0 {
                         let self_eof = if is_a { p.a_eof } else { p.b_eof };
                         if !self_eof {
-                            match pump_direction(p, is_a, no_clipboard) {
+                            match pump_direction(p, is_a, no_clipboard, &mut scratch) {
                                 PumpRes::Error => close_it = true,
                                 PumpRes::Eof => {
                                     if is_a { p.a_eof = true; } else { p.b_eof = true; }

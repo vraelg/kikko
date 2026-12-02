@@ -97,6 +97,22 @@ let
       "$HYPRCTL" eval "$expr" >/dev/null 2>&1 || "$HYPRCTL" dispatch "$@" >/dev/null 2>&1 || true
     }
 
+    sync_toggles_lua() {
+      local tmp="''${TOGGLES_LUA}.tmp.$$"
+      : > "$tmp"
+      if [ -f "''${STATE_DIR}/gaps.off" ]; then
+        printf 'hl.config({ general = { gaps_in = 0, gaps_out = 0, border_size = 0 } })\n' >> "$tmp"
+      fi
+      if [ -f "''${STATE_DIR}/square-aspect.on" ]; then
+        printf 'hl.config({ layout = { single_window_aspect_ratio = "1 1" } })\n' >> "$tmp"
+      fi
+      if [ -s "$tmp" ]; then
+        mv -f "$tmp" "$TOGGLES_LUA"
+      else
+        rm -f "$tmp" "$TOGGLES_LUA"
+      fi
+    }
+
     case "''${1:-layout-status}" in
       layout-status)
         "$HYPRCTL" activeworkspace -j 2>/dev/null | "$JQ" -r '.tiledLayout // "dwindle"' 2>/dev/null || echo "dwindle"
@@ -176,23 +192,26 @@ let
         ;;
       gaps-toggle)
         if [ -f "''${STATE_DIR}/gaps.off" ]; then
-          rm -f "''${STATE_DIR}/gaps.off" "$TOGGLES_LUA"
-          "$HYPRCTL" reload >/dev/null 2>&1 || true
+          rm -f "''${STATE_DIR}/gaps.off"
+          sync_toggles_lua
+          "$HYPRCTL" --batch "keyword general:gaps_in 5 ; keyword general:gaps_out 10 ; keyword general:border_size 2" >/dev/null 2>&1 || true
           "$NOTIFY" -h string:x-canonical-private-synchronous:kikko-hypr -t 1400 "Window Gaps" "Restored default gaps & borders" 2>/dev/null || true
         else
           touch "''${STATE_DIR}/gaps.off"
-          printf 'hl.config({ general = { gaps_in = 0, gaps_out = 0, border_size = 0 } })\n' > "$TOGGLES_LUA"
-          "$HYPRCTL" reload >/dev/null 2>&1 || true
+          sync_toggles_lua
+          "$HYPRCTL" --batch "keyword general:gaps_in 0 ; keyword general:gaps_out 0 ; keyword general:border_size 0" >/dev/null 2>&1 || true
           "$NOTIFY" -h string:x-canonical-private-synchronous:kikko-hypr -t 1400 "Window Gaps" "Zero gaps & borderless active" 2>/dev/null || true
         fi
         ;;
       aspect-toggle)
         if [ -f "''${STATE_DIR}/square-aspect.on" ]; then
           rm -f "''${STATE_DIR}/square-aspect.on"
+          sync_toggles_lua
           "$HYPRCTL" keyword layout:single_window_aspect_ratio "0 0" >/dev/null 2>&1 || true
           "$NOTIFY" -h string:x-canonical-private-synchronous:kikko-hypr -t 1400 "1-Window Aspect" "Full workspace width" 2>/dev/null || true
         else
           touch "''${STATE_DIR}/square-aspect.on"
+          sync_toggles_lua
           "$HYPRCTL" keyword layout:single_window_aspect_ratio "1 1" >/dev/null 2>&1 || true
           "$NOTIFY" -h string:x-canonical-private-synchronous:kikko-hypr -t 1400 "1-Window Aspect" "Centered 1:1 ratio active" 2>/dev/null || true
         fi
@@ -256,8 +275,9 @@ let
 
   /**
     Waybar JSON module script (`waybar-vm-status`, refreshed immediately on `SIGRTMIN+8`
-    from `ai-vm@.service` with a 30s fallback interval) reporting live
-    running and restart-pending indicators across configured Sandbox Guest VMs.
+    from `ai-vm@.service` with a 30s fallback interval) reporting live running and
+    restart-pending indicators: a calm single-VM badge (`SANDBOX ■` / `SANDBOX □`)
+    when `totalVmCount == 1`, or the multi-VM fleet bar (`VMs [...]`) when `> 1`.
 
     # Type
 
@@ -265,29 +285,46 @@ let
     Derivation
     ```
   */
-  waybarVmStatusCli = pkgs.writeShellScriptBin "waybar-vm-status" ''
-    ACTIVE=0
-    PENDING=0
-    DOTS=""
-    for id in ${lib.escapeShellArgs vmIds}; do
-      if systemctl is-active --quiet "ai-vm@''${id}.service"; then
-        ACTIVE=$((ACTIVE + 1))
-        if [ -r "/run/ai-vm-''${id}/booted.json" ] && ! ${pkgs.diffutils}/bin/cmp -s "/etc/kikko/vms/''${id}.json" "/run/ai-vm-''${id}/booted.json"; then
-          PENDING=$((PENDING + 1))
-          DOTS="''${DOTS}◈"
+  waybarVmStatusCli =
+    let
+      singleVmId    = if totalVmCount == 1 then builtins.head vmIds else "";
+      singleVmLabel = lib.toUpper singleVmId;
+    in
+    pkgs.writeShellScriptBin "waybar-vm-status" (
+      if totalVmCount == 1 then ''
+        if systemctl is-active --quiet ${lib.escapeShellArg "ai-vm@${singleVmId}.service"}; then
+          if [ -r ${lib.escapeShellArg "/run/ai-vm-${singleVmId}/booted.json"} ] && ! ${pkgs.diffutils}/bin/cmp -s ${lib.escapeShellArg "/etc/kikko/vms/${singleVmId}.json"} ${lib.escapeShellArg "/run/ai-vm-${singleVmId}/booted.json"}; then
+            printf '{"text": "%s ◈*", "tooltip": "%s: running (restart pending — run ai-vm-ctl restart-updated)"}\n' ${lib.escapeShellArg singleVmLabel} ${lib.escapeShellArg singleVmId}
+          else
+            printf '{"text": "%s ■", "tooltip": "%s: running (click or run vmshell %s)"}\n' ${lib.escapeShellArg singleVmLabel} ${lib.escapeShellArg singleVmId} ${lib.escapeShellArg singleVmId}
+          fi
         else
-          DOTS="''${DOTS}■"
+          printf '{"text": "%s □", "tooltip": "%s: stopped (click or run vmshell %s to start)"}\n' ${lib.escapeShellArg singleVmLabel} ${lib.escapeShellArg singleVmId} ${lib.escapeShellArg singleVmId}
         fi
-      else
-        DOTS="''${DOTS}□"
-      fi
-    done
-    if [ "$PENDING" -gt 0 ]; then
-      printf '{"text": "VMs [%s] %02d/%02d (%d*)", "tooltip": "Active Sandbox VMs: %d / %d (%d restart pending — run ai-vm-ctl restart-updated)"}\n' "$DOTS" "$ACTIVE" ${toString totalVmCount} "$PENDING" "$ACTIVE" ${toString totalVmCount} "$PENDING"
-    else
-      printf '{"text": "VMs [%s] %02d/%02d", "tooltip": "Active Sandbox VMs: %d / %d"}\n' "$DOTS" "$ACTIVE" ${toString totalVmCount} "$ACTIVE" ${toString totalVmCount}
-    fi
-  '';
+      '' else ''
+        ACTIVE=0
+        PENDING=0
+        DOTS=""
+        for id in ${lib.escapeShellArgs vmIds}; do
+          if systemctl is-active --quiet "ai-vm@''${id}.service"; then
+            ACTIVE=$((ACTIVE + 1))
+            if [ -r "/run/ai-vm-''${id}/booted.json" ] && ! ${pkgs.diffutils}/bin/cmp -s "/etc/kikko/vms/''${id}.json" "/run/ai-vm-''${id}/booted.json"; then
+              PENDING=$((PENDING + 1))
+              DOTS="''${DOTS}◈"
+            else
+              DOTS="''${DOTS}■"
+            fi
+          else
+            DOTS="''${DOTS}□"
+          fi
+        done
+        if [ "$PENDING" -gt 0 ]; then
+          printf '{"text": "VMs [%s] %02d/%02d (%d*)", "tooltip": "Active Sandbox VMs: %d / %d (%d restart pending — run ai-vm-ctl restart-updated)"}\n' "$DOTS" "$ACTIVE" ${toString totalVmCount} "$PENDING" "$ACTIVE" ${toString totalVmCount} "$PENDING"
+        else
+          printf '{"text": "VMs [%s] %02d/%02d", "tooltip": "Active Sandbox VMs: %d / %d"}\n' "$DOTS" "$ACTIVE" ${toString totalVmCount} "$ACTIVE" ${toString totalVmCount}
+        fi
+      ''
+    );
 
   /**
     Waybar JSON module script (`waybar-desktop-status`, refreshed immediately on
@@ -453,14 +490,33 @@ let
         ;;
       window)
         WIN_JSON="$(${pkgs.hyprland}/bin/hyprctl activewindow -j 2>/dev/null || echo '{}')"
+        MON_JSON="$(${pkgs.hyprland}/bin/hyprctl monitors -j 2>/dev/null || echo '[]')"
         ADDR="$(printf '%s' "$WIN_JSON" | ${pkgs.jq}/bin/jq -r '.address // empty')"
         if [ -z "$ADDR" ]; then
           ${pkgs.libnotify}/bin/notify-send "Window Capture" "No active window on this workspace" 2>/dev/null || true
           exit 0
         fi
-        GEOM="$(printf '%s' "$WIN_JSON" | ${pkgs.jq}/bin/jq -r '"\(.at[0]),\(.at[1]) \(.size[0])x\(.size[1])"')"
+        # Intersect active window box with its monitor bounds so negative/off-screen coordinates never break `grim -g`
+        GEOM="$(printf '%s' "$WIN_JSON" | ${pkgs.jq}/bin/jq -r --argjson mons "$MON_JSON" '
+          . as $w
+          | ($mons | map(select(.id == $w.monitor)) | .[0]) as $m
+          | ($w.at[0]) as $x1 | ($w.at[1]) as $y1
+          | ($w.at[0] + $w.size[0]) as $x2 | ($w.at[1] + $w.size[1]) as $y2
+          | if $m then
+              ($m.x) as $mx1 | ($m.y) as $my1
+              | ($m.x + (($m.width / ($m.scale // 1)) | floor)) as $mx2
+              | ($m.y + (($m.height / ($m.scale // 1)) | floor)) as $my2
+              | (if $x1 < $mx1 then $mx1 else $x1 end) as $cx1
+              | (if $y1 < $my1 then $my1 else $y1 end) as $cy1
+              | (if $x2 > $mx2 then $mx2 else $x2 end) as $cx2
+              | (if $y2 > $my2 then $my2 else $y2 end) as $cy2
+              | "\($cx1),\($cy1) \([$cx2 - $cx1, 1] | max)x\([$cy2 - $cy1, 1] | max)"
+            else
+              "\($x1),\($y1) \([$w.size[0], 1] | max)x\([$w.size[1], 1] | max)"
+            end
+        ')"
         OUT="$SHOT_DIR/window-''${TS}.png"
-        ${pkgs.grim}/bin/grim -g "$GEOM" "$OUT"
+        ${pkgs.grim}/bin/grim -g "$GEOM" -- "$OUT"
         ${pkgs.wl-clipboard}/bin/wl-copy < "$OUT"
         ${pkgs.libnotify}/bin/notify-send "Window Captured" "Copied & saved to ''${OUT#$HOME/}" 2>/dev/null || true
         ;;
@@ -478,6 +534,11 @@ let
         if [[ "$REC_PID" =~ ^[0-9]+$ ]] && [ -r "/proc/''${REC_PID}/comm" ] && [ "$(cat "/proc/''${REC_PID}/comm" 2>/dev/null || true)" = "wf-recorder" ]; then
           SAVED="$(cat "$REC_OUT_FILE" 2>/dev/null || echo "$CAST_DIR")"
           kill -INT "$REC_PID" 2>/dev/null || true
+          # Wait up to 5s for `wf-recorder` to finalize and flush the MP4 `moov` atom before notifying
+          for _ in $(${pkgs.coreutils}/bin/seq 1 50); do
+            [ -d "/proc/''${REC_PID}" ] || break
+            ${pkgs.coreutils}/bin/sleep 0.1
+          done
           rm -f "$REC_PID_FILE" "$REC_OUT_FILE"
           ${signalWaybarDesktop}
           ${pkgs.libnotify}/bin/notify-send "Recording Saved" "''${SAVED#$HOME/}" 2>/dev/null || true
@@ -611,9 +672,20 @@ let
     [ -r "$CFG" ] || exit 1
 
     RECORDS="$(
-      ${pkgs.lua5_5}/bin/lua - "$CFG" <<'LUA'
+      ${pkgs.lua5_5}/bin/lua - "$CFG" "${pkgs.hyprland}/bin/hyprctl" <<'LUA'
+local hyprctl = arg[2] or "hyprctl"
+local function q(s)
+  local sq = string.char(39)
+  return sq .. tostring(s):gsub(sq, sq .. "\\" .. sq .. sq) .. sq
+end
+local function hdsp(name, val)
+  if val and val ~= "" then
+    return string.format("%s dispatch %s %s", q(hyprctl), name, q(val))
+  end
+  return string.format("%s dispatch %s", q(hyprctl), name)
+end
 local noop = function() return { set_enabled = function() end, unbind = function() end } end
-local function dsp_stub(expr) return { _expr = expr } end
+local function dsp_stub(cmd) return { _cmd = cmd } end
 _G.hl = {
   monitor = noop, env = noop, on = noop, exec_cmd = noop, config = noop,
   curve = noop, animation = noop, window_rule = noop, workspace_rule = noop,
@@ -623,13 +695,64 @@ _G.hl = {
   get_active_workspace = function() return nil end,
   get_windows = function() return {} end,
   dsp = {
-    exec_cmd = function(c) return dsp_stub(string.format("hl.dsp.exec_cmd(%q)", c)) end,
-    focus = function(t) return dsp_stub("focus") end,
-    layout = function(m) return dsp_stub(string.format("hl.dsp.layout(%q)", m)) end,
-    send_key_state = function() return dsp_stub("send_key_state") end,
-    window = setmetatable({}, { __index = function(_, k) return function() return dsp_stub("window." .. k) end end }),
-    workspace = setmetatable({}, { __index = function(_, k) return function() return dsp_stub("workspace." .. k) end end }),
-    group = setmetatable({}, { __index = function(_, k) return function() return dsp_stub("group." .. k) end end }),
+    exec_cmd = function(c) return dsp_stub(c) end,
+    focus = function(t)
+      t = t or {}
+      if t.direction then return dsp_stub(hdsp("movefocus", t.direction)) end
+      if t.workspace then return dsp_stub(hdsp("workspace", t.workspace)) end
+      if t.monitor then return dsp_stub(hdsp("focusmonitor", t.monitor)) end
+      return dsp_stub("")
+    end,
+    layout = function(m) return dsp_stub(hdsp("layoutmsg", m)) end,
+    send_key_state = function() return dsp_stub("") end,
+    window = {
+      close = function() return dsp_stub(hdsp("killactive")) end,
+      pseudo = function() return dsp_stub(hdsp("pseudo")) end,
+      float = function() return dsp_stub(hdsp("togglefloating")) end,
+      fullscreen = function(t)
+        local mode = (t and t.mode == "maximized") and "1" or "0"
+        return dsp_stub(hdsp("fullscreen", mode))
+      end,
+      resize = function(t)
+        t = t or {}
+        if t.x or t.y then
+          return dsp_stub(hdsp("resizeactive", string.format("%d %d", t.x or 0, t.y or 0)))
+        end
+        return dsp_stub("")
+      end,
+      move = function(t)
+        t = t or {}
+        if t.direction then return dsp_stub(hdsp("movewindow", t.direction)) end
+        if t.workspace then
+          local d = (t.follow == false) and "movetoworkspacesilent" or "movetoworkspace"
+          return dsp_stub(hdsp(d, t.workspace))
+        end
+        if t.into_group then return dsp_stub(hdsp("moveintogroup", t.into_group)) end
+        if t.out_of_group then return dsp_stub(hdsp("moveoutofgroup")) end
+        return dsp_stub("")
+      end,
+      swap = function(t)
+        t = t or {}
+        return dsp_stub(t.direction and hdsp("swapwindow", t.direction) or "")
+      end,
+      cycle_next = function(t)
+        return dsp_stub(hdsp("cyclenext", (t and t.next == false) and "prev" or ""))
+      end,
+      bring_to_top = function() return dsp_stub(hdsp("bringactivetotop")) end,
+      drag = function() return dsp_stub("") end,
+    },
+    workspace = {
+      move = function(t)
+        return dsp_stub((t and t.monitor) and hdsp("movecurrentworkspacetomonitor", t.monitor) or "")
+      end,
+      toggle_special = function(s) return dsp_stub(hdsp("togglespecialworkspace", s)) end,
+    },
+    group = {
+      toggle = function() return dsp_stub(hdsp("togglegroup")) end,
+      next = function() return dsp_stub(hdsp("changegroupactive", "f")) end,
+      prev = function() return dsp_stub(hdsp("changegroupactive", "b")) end,
+      active = function(t) return dsp_stub(hdsp("changegroupactive", tostring((t and t.index) or 1))) end,
+    },
   },
 }
 local key_names = {
@@ -644,7 +767,7 @@ end
 dofile(arg[1])
 for _, b in ipairs(_G.KIKKO_BINDS or {}) do
   local pk = pretty_keys(b.keys)
-  local cmd = b.cmd or ""
+  local cmd = b.cmd or (type(b.action) == "table" and b.action._cmd) or ""
   print(string.format("%-30s │ %s\t%s", pk, b.description or "", cmd))
 end
 LUA

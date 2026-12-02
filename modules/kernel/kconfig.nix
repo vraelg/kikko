@@ -26,12 +26,14 @@
   ```nix
   { lib :: AttrSet } -> {
     commonHardenedKconfig :: AttrSet,
+    clangCfiKconfig :: AttrSet,
     mkHostHardenedKconfig :: AttrSet -> AttrSet,
     hostHardenedKconfig :: AttrSet,
     mkHostBalancedKconfig :: AttrSet -> AttrSet,
     balancedHostKconfig :: AttrSet,
     mkGuestVirtioHardenedKconfig :: AttrSet -> AttrSet,
     guestVirtioHardenedKconfig :: AttrSet,
+    guestVirtioDevFastKconfig :: AttrSet,
     guestVirtioCanHardenedKconfig :: AttrSet,
     guestVirtioGpuHardenedKconfig :: AttrSet,
   }
@@ -80,13 +82,15 @@ let
     RUST                           = lib.mkForce (option no);
 
     # --- Slab & Page Allocator Hardening ---
+    # Zero on free ONLY (prevents UAF/cold-boot infoleaks & ensures fresh allocations
+    # are already zeroed without paying double-zeroing via INIT_ON_ALLOC + PAGE_POISONING).
     SLAB_MERGE_DEFAULT             = lib.mkForce no;
     SLAB_FREELIST_RANDOM           = yes;
     SLAB_FREELIST_HARDENED         = yes;
     SHUFFLE_PAGE_ALLOCATOR         = yes;
-    INIT_ON_ALLOC_DEFAULT_ON       = yes;
+    INIT_ON_ALLOC_DEFAULT_ON       = lib.mkForce no;
     INIT_ON_FREE_DEFAULT_ON        = yes;
-    PAGE_POISONING                 = yes;
+    PAGE_POISONING                 = lib.mkForce no;
     HARDENED_USERCOPY              = yes;
     FORTIFY_SOURCE                 = yes;
     ZERO_CALL_USED_REGS            = yes;
@@ -105,6 +109,7 @@ let
     RANDOMIZE_MEMORY               = yes;
     LIST_HARDENED                  = yes;
     BUG_ON_DATA_CORRUPTION         = yes;
+    X86_USER_SHADOW_STACK          = option yes;
 
     # --- Lockdown LSM & Syscall / Memory Attack-Surface Reduction ---
     # Note: In Linux 6.18+, `SECURITY_LOCKDOWN_LSM` unconditionally selects
@@ -147,7 +152,8 @@ let
     MEM_ALLOC_PROFILING            = lib.mkForce no;
     CFG80211_DEBUGFS               = lib.mkForce (option no);
     MAC80211_DEBUGFS               = lib.mkForce (option no);
-    EDAC                           = lib.mkForce no;
+    # Retain EDAC + RAS_CEC for ECC RAM hardware error detection & CECC page offlining
+    EDAC                           = yes;
     PUNIT_ATOM_DEBUG               = lib.mkForce (option no);
     GPIO_VIRTUSER                  = lib.mkForce (option no);
     DRM_I915_GVT                   = lib.mkForce (option no);
@@ -166,6 +172,7 @@ let
     SERIAL_8250                    = yes;
     SERIAL_8250_CONSOLE            = yes;
     NET_SCHED                      = yes;
+    NET_SCH_FQ                     = module;
     NET_SCH_FQ_CODEL               = module;
     TCP_CONG_ADVANCED              = yes;
     TCP_CONG_BBR                   = module;
@@ -255,7 +262,7 @@ let
     "SCHED_TRACER" "HID_BPF" "NET_DROP_MONITOR" "RING_BUFFER_BENCHMARK"
     "DAMON_LRU_SORT" "DAMON_PADDR" "DAMON_RECLAIM" "DAMON_STAT" "DAMON_SYSFS" "DAMON_VADDR"
     "DRM_I915_GVT_KVMGT" "MEM_ALLOC_PROFILING_ENABLED_BY_DEFAULT"
-    "PRINTK_INDEX" "RAS_CEC" "PM_TRACE_RTC" "DRM_AMD_SECURE_DISPLAY"
+    "PRINTK_INDEX" "PM_TRACE_RTC" "DRM_AMD_SECURE_DISPLAY"
     # Stripped network/FS/bus children from Nixpkgs `common-config.nix`
     "CEPH_FSCACHE" "CEPH_FS_POSIX_ACL"
     "CIFS_DFS_UPCALL" "CIFS_FSCACHE" "CIFS_UPCALL" "CIFS_XATTR"
@@ -264,9 +271,25 @@ let
     "NFSD_V3_ACL" "NFSD_V4" "NFSD_V4_SECURITY_LABEL"
     "NFS_FSCACHE" "NFS_LOCALIO" "NFS_SWAP" "NFS_V3_ACL" "NFS_V4_1" "NFS_V4_2" "NFS_V4_SECURITY_LABEL"
     "SCSI_LOWLEVEL_PCMCIA" "STAGING_MEDIA"
-    # Optional x86 CPU feature gated on binutils/gcc support in cross-builds
-    "X86_USER_SHADOW_STACK"
   ];
+
+  /**
+    Optional Clang + ThinLTO + Kernel Control-Flow Integrity (`CONFIG_CFI` on
+    Linux 6.18+, transitional `CONFIG_CFI_CLANG` on older trees) overlay applied
+    when `host.kernelToolchain = "clang-cfi"`.
+
+    # Type
+
+    ```nix
+    AttrSet
+    ```
+  */
+  clangCfiKconfig = {
+    LTO_NONE       = option no;
+    LTO_CLANG_THIN = option yes;
+    CFI            = option yes;
+    CFI_CLANG      = option yes;
+  };
 
   #############################################################################
   # 2. WHITTLED HOST HYPERVISOR KCONFIG (`mkHostHardenedKconfig` & `hostHardenedKconfig`)
@@ -301,6 +324,8 @@ let
       disableBluetooth   = storagePlan.disableBluetooth or true;
       disableThunderbolt = storagePlan.disableThunderbolt or true;
       enableWifi         = storagePlan.enableWifi or true;
+      enableWebcam       = storagePlan.enableWebcam or false;
+      sysrqMask          = storagePlan.sysrqMask or 0;
       hasOutOfTreeKmods  = (storagePlan.hasOutOfTreeKmods or false) || fs == "bcachefs" || fs == "zfs";
       needsExt4          = fs == "ext4" || (!isUnified && !isLimine);
       needsDm         = hasLuks || hasGrubLuks || lvmEnable;
@@ -389,25 +414,34 @@ let
       HID                            = yes;
       HIDRAW                         = yes;
 
-      # Strip Guest Paravirtualization, Intel MEI & Webcam/Capture Subsystems on the Host
+      # Strip Guest Paravirtualization, Intel MEI & (unless opted in) Webcam/Capture Subsystems on the Host
+      MAGIC_SYSRQ                    = if sysrqMask != 0 then yes else lib.mkForce no;
       INTEL_MEI                      = lib.mkForce no;
       INTEL_MEI_ME                   = lib.mkForce (option no);
       XEN                            = lib.mkForce no;
       HYPERV                         = lib.mkForce no;
       VMWARE_BALLOON                 = lib.mkForce no;
       VBOXGUEST                      = lib.mkForce no;
-      MEDIA_SUPPORT                  = lib.mkForce no;
-      USB_VIDEO_CLASS                = lib.mkForce (option no);
+      MEDIA_SUPPORT                  = if enableWebcam then module else lib.mkForce no;
+      USB_VIDEO_CLASS                = if enableWebcam then module else lib.mkForce (option no);
       SLIP                           = lib.mkForce no;
       PPP                            = lib.mkForce no;
     }
-    // unsetAll [
-      # Host-stripped `HYPERV`, `MEDIA_SUPPORT`, `PPP`, `SLIP`, and Nouveau SVM children
-      "DRM_HYPERV" "FB_HYPERV" "DRM_NOUVEAU_SVM"
-      "MEDIA_ANALOG_TV_SUPPORT" "MEDIA_ATTACH" "MEDIA_CAMERA_SUPPORT" "MEDIA_CONTROLLER"
-      "MEDIA_DIGITAL_TV_SUPPORT" "MEDIA_PCI_SUPPORT" "MEDIA_USB_SUPPORT"
-      "PPP_FILTER" "PPP_MULTILINK" "SLIP_COMPRESSED" "SLIP_SMART"
-    ]
+    // lib.optionalAttrs enableWebcam {
+      MEDIA_CAMERA_SUPPORT           = yes;
+      MEDIA_USB_SUPPORT              = yes;
+    }
+    // unsetAll (
+      # Host-stripped `HYPERV`, `PPP`, `SLIP`, and Nouveau SVM children (+ `MEDIA_SUPPORT` when webcam disabled)
+      [
+        "DRM_HYPERV" "FB_HYPERV" "DRM_NOUVEAU_SVM"
+        "PPP_FILTER" "PPP_MULTILINK" "SLIP_COMPRESSED" "SLIP_SMART"
+      ]
+      ++ lib.optionals (!enableWebcam) [
+        "MEDIA_ANALOG_TV_SUPPORT" "MEDIA_ATTACH" "MEDIA_CAMERA_SUPPORT" "MEDIA_CONTROLLER"
+        "MEDIA_DIGITAL_TV_SUPPORT" "MEDIA_PCI_SUPPORT" "MEDIA_USB_SUPPORT"
+      ]
+    )
     // lib.optionalAttrs (!disableBluetooth) {
       BT_BREDR                       = yes;
       BT_LE                          = yes;
@@ -564,18 +598,32 @@ let
     # Inputs
 
     `opts`
-    : Optional feature flags (`{ enableCan ? false, enableGpu ? false, enableWineLdt ? false }`).
+    : Optional feature flags (`{ enableCan ? false, enableGpu ? false, enableWineLdt ? false, strictGuest ? true }`).
   */
   mkGuestVirtioHardenedKconfig =
     { enableCan ? false
     , enableGpu ? false
     , disableIpv6 ? true
     , enableWineLdt ? false
+    , strictGuest ? true
     }:
     let
       _ = disableIpv6; # IPv6 stays compiled in (`IPV6 = yes`) and is gated at runtime via `ipv6.disable=1`
     in
     commonHardenedKconfig
+    // lib.optionalAttrs (!strictGuest) {
+      # Lean `dev-fast` Guest Sandbox kernel: keeps KVM hypervisor boundary +
+      # STACKPROTECTOR_STRONG + VMAP_STACK + STRICT_KERNEL_RWX + KASLR + SLAB_FREELIST_HARDENED +
+      # YAMA + SECCOMP + VirtIO-only stripping, while dropping heavy per-call/per-alloc
+      # tax (`INIT_ON_FREE_DEFAULT_ON`, `ZERO_CALL_USED_REGS`, `SHUFFLE_PAGE_ALLOCATOR`,
+      # `RANDOMIZE_KSTACK_OFFSET_DEFAULT`) on passwordless-root compiler sandboxes.
+      INIT_ON_FREE_DEFAULT_ON                = lib.mkForce no;
+      SHUFFLE_PAGE_ALLOCATOR                 = lib.mkForce no;
+      ZERO_CALL_USED_REGS                    = lib.mkForce no;
+      RANDOMIZE_KSTACK_OFFSET_DEFAULT        = lib.mkForce no;
+      LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY = lib.mkForce no;
+      LOCK_DOWN_KERNEL_FORCE_INTEGRITY       = yes;
+    }
     // {
       # --- Strictly Required KVM Guest & VirtIO Transport Subsystems ---
       HYPERVISOR_GUEST               = yes;
@@ -605,6 +653,7 @@ let
       EROFS_FS_ZIP_LZ4HC             = option yes;
       OVERLAY_FS                     = yes;
       TMPFS                          = yes;
+      TMPFS_XATTR                    = yes;
       ZRAM                           = module;
       WIREGUARD                      = module;
       HID                            = yes;
@@ -721,7 +770,7 @@ let
     };
 
   /**
-    Default whittled `virtio`-only Guest VM structured Kconfig (`CAN = no`).
+    Default strict whittled `virtio`-only Guest VM structured Kconfig (`CAN = no`, `strictGuest = true`, used by App VMs and `vmLib.mixins.strictGuestKernel`).
 
     # Type
 
@@ -730,6 +779,19 @@ let
     ```
   */
   guestVirtioHardenedKconfig = mkGuestVirtioHardenedKconfig {};
+
+  /**
+    Lean `dev-fast` whittled `virtio`-only Guest Sandbox structured Kconfig (`strictGuest = false`),
+    retaining KVM isolation, VirtIO-only driver stripping, KASLR, W^X, VMAP_STACK, and SLAB_FREELIST_HARDENED
+    without per-allocation/per-syscall overhead on passwordless-root compiler sandboxes.
+
+    # Type
+
+    ```nix
+    AttrSet
+    ```
+  */
+  guestVirtioDevFastKconfig = mkGuestVirtioHardenedKconfig { strictGuest = false; };
 
   /**
     Whittled `virtio` + virtual SocketCAN (`vcan` / `can_raw`) Guest VM Kconfig used
@@ -759,16 +821,84 @@ let
     ```
   */
   guestVirtioGpuHardenedKconfig = mkGuestVirtioHardenedKconfig { enableGpu = true; };
+
+  #############################################################################
+  # 5. OPT-IN HARDWARE HACKING & EXPLOIT-DEV GUEST KCONFIG (`guestReHardwareKconfig`)
+  #############################################################################
+  /**
+    Opt-in `re-hardware` Guest VM structured Kconfig (`kernel = "re-hardware"` /
+    `vmLib.mixins.reHardwareKernel` / `guests.pentest-hw`) extending the lean
+    `dev-fast` VirtIO Guest base with QEMU xHCI USB passthrough (`USB_SUPPORT`,
+    `USB_XHCI_HCD`, `USB_SERIAL`, `USB_ACM`), wireless monitor/injection
+    (`WIRELESS`, `CFG80211`, `MAC80211`), SocketCAN (`CAN`, `CAN_RAW`, `CAN_GS_USB`),
+    and in-Guest kernel RE/tracing primitives (`KPROBES`, `FTRACE`, `DEBUG_FS`,
+    `USERFAULTFD`, `BPF_SYSCALL`, `integrity` lockdown). Never used on the Host.
+
+    # Type
+
+    ```nix
+    AttrSet
+    ```
+  */
+  mkGuestReHardwareKconfig =
+    mkGuestVirtioHardenedKconfig {
+      enableCan   = true;
+      strictGuest = false;
+    }
+    // {
+      USB_SUPPORT                            = lib.mkForce yes;
+      USB                                    = lib.mkForce yes;
+      USB_XHCI_HCD                           = lib.mkForce yes;
+      USB_XHCI_PCI                           = lib.mkForce yes;
+      USB_ACM                                = lib.mkForce module;
+      USB_SERIAL                             = lib.mkForce module;
+      USB_SERIAL_GENERIC                     = lib.mkForce yes;
+      USB_SERIAL_FTDI_SIO                    = lib.mkForce module;
+      USB_SERIAL_CP210X                      = lib.mkForce module;
+      USB_SERIAL_CH341                       = lib.mkForce module;
+      USB_SERIAL_PL2303                      = lib.mkForce module;
+      USB_HIDDEV                             = lib.mkForce yes;
+      WIRELESS                               = lib.mkForce yes;
+      WLAN                                   = lib.mkForce yes;
+      CFG80211                               = lib.mkForce module;
+      MAC80211                               = lib.mkForce module;
+      CAN_GS_USB                             = lib.mkForce module;
+
+      KPROBES                                = lib.mkForce yes;
+      FTRACE                                 = lib.mkForce yes;
+      FUNCTION_TRACER                        = lib.mkForce (option yes);
+      DEBUG_FS                               = lib.mkForce yes;
+      USERFAULTFD                            = lib.mkForce yes;
+      BPF_SYSCALL                            = lib.mkForce yes;
+      BPF_JIT                                = lib.mkForce yes;
+      LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY = lib.mkForce no;
+      LOCK_DOWN_KERNEL_FORCE_INTEGRITY       = lib.mkForce yes;
+    };
+
+  /**
+    Default opt-in `re-hardware` Guest VM Kconfig alias (`mkGuestReHardwareKconfig`).
+
+    # Type
+
+    ```nix
+    AttrSet
+    ```
+  */
+  guestReHardwareKconfig = mkGuestReHardwareKconfig;
 in
 {
   inherit
     commonHardenedKconfig
+    clangCfiKconfig
     mkHostHardenedKconfig
     hostHardenedKconfig
     mkHostBalancedKconfig
     balancedHostKconfig
     mkGuestVirtioHardenedKconfig
     guestVirtioHardenedKconfig
+    guestVirtioDevFastKconfig
     guestVirtioCanHardenedKconfig
-    guestVirtioGpuHardenedKconfig;
+    guestVirtioGpuHardenedKconfig
+    mkGuestReHardwareKconfig
+    guestReHardwareKconfig;
 }

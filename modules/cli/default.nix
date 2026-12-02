@@ -88,7 +88,7 @@ let
       vmCgroupMemorySwapMax
       vmCgroupTasksMax;
     disableIpv6 = kikkoVars.disableIpv6 or true;
-    isolateVmUids = kikkoVars.isolateVmUids or false;
+    isolateVmUids = kikkoVars.isolateVmUids or true;
     winVmUser = kikkoVars.winVmUser or "kikko-win";
     inherit (adminClis) kikkoCtlCli;
   };

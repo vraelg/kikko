@@ -384,6 +384,8 @@ let
   etcGomplateContext =
     let
       inetIface = kikkoVars.inetInterface or "wlan0";
+      winVmUid  = kikkoVars.winVmUid or 20999;
+      dnscryptUid = if winVmUid == 20998 then 20997 else 20998;
       _checkIface =
         if builtins.match "^[A-Za-z0-9._-]+$" inetIface == null then
           throw "kikko.system.inetInterface: Invalid interface name '${inetIface}' (must match ^[A-Za-z0-9._-]+$)."
@@ -396,6 +398,7 @@ let
       sshAutoStart      = kikkoVars.sshAutoStart or false;
       sshPort           = kikkoVars.sshPort or 22;
       airgap            = kikkoVars.airgap or false;
+      dnscryptUid       = dnscryptUid;
       falseBin          = "${pkgs.coreutils}/bin/false";
     };
 

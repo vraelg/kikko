@@ -1,0 +1,9 @@
+<article id="<%= dom_id(note) %>">
+  <header>
+    <strong><%= note.title %></strong>
+    <%= button_to "Delete", note_path(note), method: :delete %>
+  </header>
+  <% if note.body.present? %>
+    <p><%= note.body %></p>
+  <% end %>
+</article>

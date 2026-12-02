@@ -1,2 +1,2 @@
-# forward WireGuard traffic
-iifname $WIREGUARD_INTERFACE counter accept
+# forward WireGuard traffic strictly out the primary internet interface (block Host LAN RFC1918 pivoting)
+iifname $WIREGUARD_INTERFACE oifname $INET_INTERFACE counter accept
