@@ -318,7 +318,7 @@ EOF
         pluginPackPath = "${pack}";
         vmLanguages    = vmSpec.languages;
         vmLsp          = vmSpec.lsp;
-        vmHelix        = vmSpec.helix or { enable = true; vimMode = false; };
+        vmHelix        = vmSpec.helix or { enable = false; vimMode = false; };
         vmGui          = vmSpec.gui;
         vmCross        = vmSpec.cross;
         vmGitPager     = vmSpec.gitPager or null;
@@ -348,7 +348,7 @@ EOF
         pluginPackPath = "";
         vmLanguages    = vmSpec.languages;
         vmLsp          = vmSpec.lsp;
-        vmHelix        = vmSpec.helix or { enable = true; vimMode = false; };
+        vmHelix        = vmSpec.helix or { enable = false; vimMode = false; };
         vmGui          = vmSpec.gui;
         vmCross        = vmSpec.cross;
         vmGitPager     = vmSpec.gitPager or null;

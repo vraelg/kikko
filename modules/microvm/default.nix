@@ -24,6 +24,7 @@
 
 let
   inherit (kikkoVars)
+    adminUser
     devUser
     vmBaseStateDir
     devWorkspacesDir
@@ -64,7 +65,12 @@ let
   vmRuntimeHelpers = import ../../lib/vm-runtime-helpers.nix { inherit lib; };
 
   inherit (config.kikko.guest) mkGuestVmProfile uniqueVmProfiles;
-  inherit (config.kikko.host) prepareVmClosureStore prepareVfsClosureStore kikkoVirtiofsSupervisor kikkoNftSyncCmd;
+  inherit (config.kikko.host) prepareVmClosureStore prepareVfsClosureStore kikkoVirtiofsSupervisor teardownVmHw kikkoNftSyncCmd;
+  ldPreloadSource =
+    if (config.environment.etc or {}) ? "ld-nix.so.preload" then
+      config.environment.etc."ld-nix.so.preload".source
+    else
+      null;
 
   /**
     Deduplicated map from `profileKey` to built Guest VM artifacts for `normalizedAppVms`,
@@ -117,16 +123,19 @@ let
           ++ lib.optionals (guiAccel == "crosvm-gpu" && (config ? hardware) && (config.hardware ? graphics)) (
             lib.optional ((config.hardware.graphics.package or null) != null) config.hardware.graphics.package
             ++ (config.hardware.graphics.extraPackages or [])
-          );
+          )
+          ++ lib.optional (ldPreloadSource != null) ldPreloadSource;
       };
       vfsClosureInfo =
         if needsVfs then
           pkgs.closureInfo {
-            rootPaths = [
-              kikkoVirtiofsSupervisor
-              pkgs.kikko-ipc-helpers
-              pkgs.virtiofsd
-            ];
+            rootPaths =
+              [
+                kikkoVirtiofsSupervisor
+                pkgs.kikko-ipc-helpers
+                pkgs.virtiofsd
+              ]
+              ++ lib.optional (ldPreloadSource != null) ldPreloadSource;
           }
         else
           null;
@@ -281,8 +290,7 @@ in
           RequiresMountsFor = [ vmBaseStateDir devWorkspacesDir ];
         };
         path =
-          (with pkgs; [ coreutils e2fsprogs linuxquota ])
-          ++ lib.optional isolateVmUids pkgs.acl
+          (with pkgs; [ coreutils e2fsprogs linuxquota acl ])
           ++ lib.optional (storagePlan.filesystem == "btrfs") pkgs.btrfs-progs
           ++ lib.optional (storagePlan.filesystem == "bcachefs") pkgs.bcachefs-tools
           ++ lib.optional (storagePlan.filesystem == "xfs") pkgs.xfsprogs
@@ -304,6 +312,12 @@ in
               setfacl -m g:${vmWsGroup}:x "${devWorkspacesDir}" || true
             fi
           ''}
+          if [ -d "/home/${devUser}" ] && [ ! -L "/home/${devUser}" ]; then
+            setfacl -m u:${adminUser}:x "/home/${devUser}" || true
+          fi
+          if [ -d "${devWorkspacesDir}" ] && [ ! -L "${devWorkspacesDir}" ]; then
+            setfacl -m u:${adminUser}:rx "${devWorkspacesDir}" || true
+          fi
           ${lib.optionalString (enableWorkspaceQuota && storagePlan.filesystem == "ext4") ''
             quotaon -P ${lib.escapeShellArg storagePlan.capabilities.workspaceQuotaMount} 2>/dev/null || true
           ''}
@@ -359,15 +373,17 @@ in
               ${if isolateVmUids then ''
                 chown -h ${devUser}:${vm.vmUser} "$work_dir"
                 chmod 2770 "$work_dir"
-                setfacl -m "u:${vm.vmUser}:rwX,d:u:${vm.vmUser}:rwX,u:${devUser}:rwX,d:u:${devUser}:rwX" "$work_dir" || true
+                setfacl -m "u:${vm.vmUser}:rwX,d:u:${vm.vmUser}:rwX,u:${devUser}:rwX,d:u:${devUser}:rwX,u:${adminUser}:rwX,d:u:${adminUser}:rwX" "$work_dir" || true
               '' else ''
                 chown -h ${devUser}:users "$work_dir"
                 chmod 0750 "$work_dir"
+                setfacl -m "u:${devUser}:rwX,d:u:${devUser}:rwX,u:${adminUser}:rwX,d:u:${adminUser}:rwX" "$work_dir" || true
               ''}
 
               # Host-owned per-App-VM socket directory (2750 devUser:vmGroup, setgid) so Host relays
               # (`kikko-wayland-relay` for crosvm-gpu) create sockets group-owned by vmGroup without
-              # ever binding/unlinking inside a VM-owned `/run` dir.
+              # ever binding/unlinking inside a VM-owned `/run` dir. Grant `adminUser` `rwx` ACL so
+              # `admin` runs `crosvm-gpu` App VMs with full parity while `vm.vmUser` stays `r-x`.
               host_sock_dir="/run/kikko-host-app-${vm.appKey}"
               if [ -L "$host_sock_dir" ]; then
                 echo "kikko-app-vm-storage: refusing symlinked host socket dir ($host_sock_dir)" >&2
@@ -376,6 +392,7 @@ in
               install -d -m 2750 -o ${devUser} -g ${if isolateVmUids then vm.vmUser else "vmconsole"} "$host_sock_dir"
               chown -h ${devUser}:${if isolateVmUids then vm.vmUser else "vmconsole"} "$host_sock_dir"
               chmod 2750 "$host_sock_dir"
+              setfacl -m "u:${adminUser}:rwx" "$host_sock_dir" || true
 
               ${lib.optionalString enableWorkspaceQuota (
                 if storagePlan.filesystem == "btrfs" then ''
@@ -421,7 +438,10 @@ in
           TimeoutStopSec = 35;
           KillMode      = "mixed";
           ExecStartPost = "-+${kikkoNftSyncCmd} app-open %i";
-          ExecStopPost  = "-+${kikkoNftSyncCmd} app-close %i";
+          ExecStopPost  = [
+            "-+${teardownVmHw} /etc/kikko/app-vms/%i.json"
+            "-+${kikkoNftSyncCmd} app-close %i"
+          ];
           Restart = "on-failure";
           # Exceed `supervise_helpers_teardown`'s 1500 ms SIGTERM->SIGKILL bound so
           # `kikko-virtiofs-app@%i` finishes tearing down single-accept `virtiofsd`
@@ -442,6 +462,7 @@ in
 
           NoNewPrivileges = true;
           PrivateTmp = true;
+          PrivatePIDs = true;
           ProtectSystem = "strict";
           ProtectHome = "tmpfs";
           # Isolate `/run` into a private tmpfs with strictly this App VM's runtime directory
@@ -477,6 +498,9 @@ in
             "~@raw-io"
             "~@reboot"
             "~@swap"
+            "~io_uring_setup"
+            "~io_uring_enter"
+            "~io_uring_register"
           ];
           BindPaths = [
             "/run/kikko-app-%i"
@@ -495,6 +519,7 @@ in
         after = [ "kikko-storage-init.service" "kikko-app-vm-storage.service" ];
         requires = [ "kikko-app-vm-storage.service" ];
         partOf = [ "kikko-app-vm@%i.service" ];
+        onFailure = [ "kikko-virtiofs-fail-app@%i.service" ];
         unitConfig.StopWhenUnneeded = true;
         restartIfChanged = false;
 
@@ -517,6 +542,7 @@ in
 
           NoNewPrivileges = true;
           PrivateTmp = true;
+          PrivatePIDs = true;
           PrivateNetwork = true;
           ProtectSystem = "strict";
           ProtectHome = "tmpfs";
@@ -543,11 +569,22 @@ in
             "~@raw-io"
             "~@reboot"
             "~@swap"
+            "~io_uring_setup"
+            "~io_uring_enter"
+            "~io_uring_register"
           ];
           BindPaths = [
             "/run/kikko-vfs-app-%i"
             "-/run/systemd/notify"
           ];
+        };
+      };
+
+      "kikko-virtiofs-fail-app@" = lib.mkIf (normalizedAppVms != []) {
+        description = "Recover GUI App VM (%i) After Unexpected VirtIO-FS Daemon Crash";
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = "${pkgs.systemd}/bin/systemctl try-restart kikko-app-vm@%i.service";
         };
       };
     }
@@ -561,8 +598,9 @@ in
           hwUsb    = hw.usb or [];
           hwSerial = hw.serial or [];
           hwVfio   = hw.vfioPci or [];
-          isTap    = (vm.network.mode or "passt") == "tap";
-          hv       = vm.hypervisor or "qemu-kvm";
+          isTap     = (vm.network.mode or "passt") == "tap";
+          isOffline = builtins.elem (vm.network.mode or "passt") [ "offline" "airgap" "none" ];
+          hv        = vm.hypervisor or "qemu-kvm";
           useVfsWs = (vm.workspaceBackend or "virtiofs") == "virtiofs" || builtins.elem hv [ "cloud-hypervisor" "crosvm" ];
           useVfsSt = (vm.storeBackend or "squashfs") == "hardlink-virtiofs";
           needsVfs = useVfsWs || useVfsSt;
@@ -610,6 +648,10 @@ in
                 // (lib.optionalAttrs (!needsMountNs) {
                   SystemCallFilter = [ "~@mount" ];
                 })
+                // (lib.optionalAttrs isOffline {
+                  IPAddressDeny = "any";
+                  RestrictAddressFamilies = [ "AF_UNIX" "AF_VSOCK" ];
+                })
                 // (lib.optionalAttrs isGpu {
                   SupplementaryGroups = [ "video" "render" ];
                 })
@@ -623,8 +665,9 @@ in
                   LimitMEMLOCK = "infinity";
                 });
             } // (lib.optionalAttrs needsVfs {
+              # Use `requires` + `after` (never `bindsTo`) so clean `0` EOF exits of single-accept
+              # `virtiofsd` on a VMM crash never cancel `kikko-app-vm@`'s `Restart=on-failure` timer.
               requires = [ "kikko-virtiofs-app@${vm.appKey}.service" ];
-              bindsTo  = [ "kikko-virtiofs-app@${vm.appKey}.service" ];
               after    = [ "kikko-virtiofs-app@${vm.appKey}.service" ];
             });
           }

@@ -773,14 +773,12 @@
      "clj-pulse-source"      true
      "zigdoc-source"         true
      "let-go-source"         true
-     "carp-source"           true
-     "jank-source"           true
-     "jolt-source"           true})
+     "carp-source"           true})
   (def selected
     (if (or (nil? targets-csv) (= targets-csv "") (= targets-csv "auto"))
       (or (get (or (get rep "sourceBuilds") @{}) "recommendedTargets") @[])
       (if (= targets-csv "all")
-        ["guest-source-bundle" "source-overlay-bundle" "carp-source" "jank-source" "jolt-source"]
+        ["guest-source-bundle" "source-overlay-bundle" "carp-source"]
         (map (fn [t]
                (def tok (string/trim t))
                (when (not (has-key? allowed-sources tok))
@@ -818,7 +816,7 @@
     (when (and include-kmods? (> (length (or (get (get matrix full) "extraKmods") @[])) 0))
       (array/push flake-refs (string "packages.x86_64-linux." full "-bundle"))))
   (when include-sources?
-    (each st ["guest-source-bundle" "source-overlay-bundle" "carp-source" "jank-source" "jolt-source"]
+    (each st ["guest-source-bundle" "source-overlay-bundle" "carp-source"]
       (array/push flake-refs (string "packages.x86_64-linux." st))))
   (build-and-push flake-dir flake-refs cache-raw sign-key pub-key push-mode substituter-url dry-run? manifest-path
                   (if include-sources? "kernel/source matrix" "kernel matrix")))
@@ -940,7 +938,7 @@ Commands:
         [--substituter-url <url>] [--sign-key <path>] [--public-key <key>]
         [--push <auto|nix-copy|attic|cachix>] [--manifest <path>] [--dry-run]
       Compile & publish required heavy source-built software (guest-source-bundle,
-      source-overlay-bundle, carp-source, jank-source, jolt-source) to a cache
+      source-overlay-bundle, carp-source) to a cache
       before running kikko-install on a LiveUSB.
 
   publish-matrix --cache <uri|path> [--flake <dir>] [--targets <default|all|csv>]

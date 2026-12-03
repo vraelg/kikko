@@ -3,6 +3,7 @@
 //! Directly manages `@ssh_allowed_ports`, `@app_tcp_allowed_ports`, and `@app_udp_allowed_ports`
 //! in `table inet filter` without spawning `nft(8)` or Bash.
 
+use std::collections::BTreeSet;
 use std::ffi::{c_int, c_void};
 use std::io;
 use std::mem::{size_of, zeroed};
@@ -303,10 +304,68 @@ pub fn frame_has_terminal_nlmsg(frame: &[u8]) -> bool {
     false
 }
 
+fn collect_expected_ack_seqs(tx: &[u8]) -> BTreeSet<u32> {
+    let mut seqs = BTreeSet::new();
+    let mut off = 0usize;
+    while off + 16 <= tx.len() {
+        let len = u32::from_ne_bytes(tx[off..off + 4].try_into().unwrap()) as usize;
+        let flags = u16::from_ne_bytes(tx[off + 6..off + 8].try_into().unwrap());
+        let seq = u32::from_ne_bytes(tx[off + 8..off + 12].try_into().unwrap());
+        if len < 16 || off + len > tx.len() {
+            break;
+        }
+        if (flags & NLM_F_ACK) != 0 {
+            seqs.insert(seq);
+        }
+        let step = nl_align4(len);
+        if step == 0 || off + step > tx.len() {
+            break;
+        }
+        off += step;
+    }
+    seqs
+}
+
+fn frame_update_ack_state(frame: &[u8], pending_acks: &mut BTreeSet<u32>) -> bool {
+    if frame.len() < 16 {
+        return true;
+    }
+    let mut saw_done = false;
+    let mut saw_err_code = false;
+    let mut off = 0usize;
+    while off + 16 <= frame.len() {
+        let len = u32::from_ne_bytes(frame[off..off + 4].try_into().unwrap()) as usize;
+        let mtype = u16::from_ne_bytes(frame[off + 4..off + 6].try_into().unwrap());
+        let flags = u16::from_ne_bytes(frame[off + 6..off + 8].try_into().unwrap());
+        let seq = u32::from_ne_bytes(frame[off + 8..off + 12].try_into().unwrap());
+        if len < 16 || off + len > frame.len() {
+            return true;
+        }
+        if mtype == NLMSG_ERROR {
+            pending_acks.remove(&seq);
+            if len >= 20 {
+                let code = i32::from_ne_bytes(frame[off + 16..off + 20].try_into().unwrap());
+                if code != 0 {
+                    saw_err_code = true;
+                }
+            }
+        } else if mtype == NLMSG_DONE || (flags & NLM_F_MULTI) == 0 {
+            saw_done = true;
+        }
+        let step = nl_align4(len);
+        if step == 0 {
+            return true;
+        }
+        off += step;
+    }
+    saw_err_code || (pending_acks.is_empty() && (saw_done || frame_has_terminal_nlmsg(frame)))
+}
+
 pub fn netlink_netfilter_txrx(tx: &[u8]) -> Result<(u32, Vec<Vec<u8>>), String> {
     if tx.len() < 16 || tx.len() > 16384 {
         return Err("netlink message length out of bounds (16..=16384)".into());
     }
+    let mut pending_acks = collect_expected_ack_seqs(tx);
     let raw_fd = unsafe { sys::socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_NETFILTER) };
     let fd = if raw_fd >= 0 {
         unsafe { OwnedFd::from_raw_fd(raw_fd) }
@@ -440,7 +499,7 @@ pub fn netlink_netfilter_txrx(tx: &[u8]) -> Result<(u32, Vec<Vec<u8>>), String> 
             std::slice::from_raw_parts(aligned_buf.as_ptr() as *const u8, nr as usize)
         };
         let frame = byte_slice.to_vec();
-        let term = frame_has_terminal_nlmsg(&frame);
+        let term = frame_update_ack_state(&frame, &mut pending_acks);
         frames.push(frame);
         if term {
             draining = true;

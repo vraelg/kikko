@@ -545,6 +545,8 @@ in
         "Idempotent minimal `virtiofsd`-only store staging helper (`kikko-prepare-vfs-store`) for `kikko-virtiofs-{vm,app}@`.";
       kikkoVirtiofsSupervisor = mkReadOnlyOpt types.package
         "Dedicated `--sandbox=namespace` `virtiofsd` supervisor (`kikko-virtiofs-supervisor`) for `kikko-virtiofs-{vm,app}@`.";
+      teardownVmHw = mkReadOnlyOpt types.package
+        "Stop-time root hardware passthrough cleanup helper (`kikko-teardown-vm-hw`) revoking VFIO ACLs and ephemeral TAP devices.";
       kikkoNftSyncCmd = mkReadOnlyOpt types.str
         "Stateless `kikko-sys-cli --mode=nft-sync` Netlink firewall set synchronization command.";
       dnscryptBaseToml = mkReadOnlyOpt types.package

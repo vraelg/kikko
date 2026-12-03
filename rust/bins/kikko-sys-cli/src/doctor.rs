@@ -610,7 +610,7 @@ pub fn handle_doctor_entry(mode: &str, ctl_override: Option<&str>, args: &[Strin
                     push("quota:btrfs-squota", "warn", format!("Btrfs simple quotas not yet enabled on {} (run 'btrfs quota enable --simple {}')", cfg.storage.workspace_quota_mount, cfg.storage.workspace_quota_mount));
                 }
             } else {
-                push("quota:btrfs-squota", "pass", format!("Btrfs simple quotas configured on {}", cfg.storage.workspace_quota_mount));
+                push("quota:btrfs-squota", "warn", format!("Run 'sudo kikko-doctor' to inspect Btrfs simple quotas on {}", cfg.storage.workspace_quota_mount));
             }
         } else if cfg.storage.quota_backend == "zfs-projectquota" {
             if Path::new("/etc/projid").is_file() {

@@ -302,9 +302,9 @@ let
     */
     atelier = specialist;
 
-    # 6. `omni` / `maximal`: 10 maximalist VMs (`omni.alpha`..`omni.juliet`) with all 50 languages + 15 domains + Wine + Cross.
+    # 6. `omni` / `maximal`: 10 maximalist VMs (`omni.alpha`..`omni.juliet`) with all 48 languages + 15 domains + Wine + Cross.
     /**
-      Ten maximalist polyglot VMs (`omni.alpha` through `omni.juliet`) with all 50
+      Ten maximalist polyglot VMs (`omni.alpha` through `omni.juliet`) with all 48
       languages, all 15 domain stacks, Linux/Windows GUI forwarding, and full cross-compilation enabled.
 
       # Type

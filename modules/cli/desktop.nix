@@ -22,6 +22,7 @@
 , privCmd
 , defaultHostTheme
 , hostEnableGuiForwarding
+, mkRenderedDotfilesDir ? null
 , storagePlan ? {}
 , vmIds
 , totalVmCount
@@ -655,9 +656,10 @@ let
   '';
 
   /**
-    Interactive Fuzzel Hyprland keybinding cheatsheet & dispatcher (`kikko-keybindings`,
-    bound to `Super + /`) evaluating `_G.KIKKO_BINDS` from `$XDG_CONFIG_HOME/hypr/hyprland.lua`
-    via Lua 5.5 (`--print` outputs plain rows; default opens Fuzzel and dispatches selection).
+    Build-time compiled Hyprland keybindings TSV (`kikko-keybindings.tsv`)
+    evaluated once inside the Nix build sandbox with `nativeBuildInputs = [ pkgs.lua5_5 ]`
+    against the rendered Host `hyprland.lua` so `pkgs.lua5_5` never enters the Host
+    runtime closure.
 
     # Type
 
@@ -665,13 +667,26 @@ let
     Derivation
     ```
   */
-  kikkoKeybindingsCli = pkgs.writeShellScriptBin "kikko-keybindings" ''
-    set -euo pipefail
-    CFG="''${XDG_CONFIG_HOME:-$HOME/.config}/hypr/hyprland.lua"
-    [ -r "$CFG" ] || exit 1
+  hostKeybindingsSource =
+    if mkRenderedDotfilesDir != null then
+      "${mkRenderedDotfilesDir { isHost = true; profileTag = "host"; }}/hypr/hyprland.lua"
+    else
+      "${repoRoot + "/resources/dotfiles/hypr/hyprland.lua.tmpl"}";
 
-    RECORDS="$(
-      ${pkgs.lua5_5}/bin/lua - "$CFG" "${pkgs.hyprland}/bin/hyprctl" <<'LUA'
+  /**
+    Static pre-evaluated TSV table of `_G.KIKKO_BINDS` entries (`display<TAB>cmd`)
+    produced at Nix build time by Lua 5.5 (`nativeBuildInputs` only).
+
+    # Type
+
+    ```nix
+    Derivation
+    ```
+  */
+  kikkoKeybindingsTsv = pkgs.runCommand "kikko-keybindings.tsv" {
+    nativeBuildInputs = [ pkgs.lua5_5 ];
+  } ''
+    lua - "${hostKeybindingsSource}" "${pkgs.hyprland}/bin/hyprctl" > "$out" <<'LUA'
 local hyprctl = arg[2] or "hyprctl"
 local function q(s)
   local sq = string.char(39)
@@ -770,21 +785,36 @@ for _, b in ipairs(_G.KIKKO_BINDS or {}) do
   print(string.format("%-30s │ %s\t%s", pk, b.description or "", cmd))
 end
 LUA
-    )"
+  '';
+
+  /**
+    Interactive Fuzzel Hyprland keybinding cheatsheet & dispatcher (`kikko-keybindings`,
+    bound to `Super + /`) backed by the Nix build-time pre-generated TSV table
+    (`kikkoKeybindingsTsv`) with zero Host runtime Lua dependency (`--print` outputs
+    plain rows; default opens Fuzzel and dispatches the selected binding).
+
+    # Type
+
+    ```nix
+    Derivation
+    ```
+  */
+  kikkoKeybindingsCli = pkgs.writeShellScriptBin "kikko-keybindings" ''
+    set -euo pipefail
+    TSV="${kikkoKeybindingsTsv}"
+    [ -r "$TSV" ] || exit 1
 
     if [ "''${1:-}" = "--print" ] || [ "''${1:-}" = "-p" ]; then
-      printf '%s\n' "$RECORDS" | ${pkgs.coreutils}/bin/cut -f1
-      exit 0
+      exec ${pkgs.coreutils}/bin/cut -f1 "$TSV"
     fi
 
     SELECTED="$(
-      printf '%s\n' "$RECORDS" \
-        | ${pkgs.coreutils}/bin/cut -f1 \
+      ${pkgs.coreutils}/bin/cut -f1 "$TSV" \
         | ${pkgs.fuzzel}/bin/fuzzel --dmenu --width=76 --lines=18 --prompt="  Keybindings ❯ "
     )" || exit 0
 
     [ -n "$SELECTED" ] || exit 0
-    CMD="$(printf '%s\n' "$RECORDS" | ${pkgs.gawk}/bin/awk -F'\t' -v sel="$SELECTED" '$1 == sel { print $2; exit }')"
+    CMD="$(SEL="$SELECTED" ${pkgs.gawk}/bin/awk -F'\t' '$1 == ENVIRON["SEL"] { print $2; exit }' "$TSV")"
     if [ -n "$CMD" ]; then
       exec sh -c "$CMD"
     fi

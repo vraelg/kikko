@@ -6,7 +6,8 @@ Importmap, Hotwire (Turbo Streams + Stimulus), HTML views, `/healthz`, and Minit
 ## Copy into Writable Workspace
 
 ```bash
-cp -R --no-preserve=mode /usr/share/kikko/templates/webdev/rails ~/workspace/my-rails-app
+cp -r /usr/share/kikko/templates/webdev/rails ~/workspace/my-rails-app
+chmod -R u+w ~/workspace/my-rails-app
 cd ~/workspace/my-rails-app
 ```
 

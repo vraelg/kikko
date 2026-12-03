@@ -1,5 +1,5 @@
 {
-  description = "Kikko NixOS Workstation: bcachefs on LUKS2, Hjem + nfnl Fennel Neovim + Gemini/Antigravity AI Workflows + Opt-In Steel Helix, and vim-preto Grayscale Hyprland Desktop";
+  description = "Kikko NixOS Workstation: btrfs on LUKS2, Hjem + nfnl Fennel Neovim + Gemini/Antigravity AI Workflows + Opt-In Steel Helix, and vim-preto Grayscale Hyprland Desktop";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
@@ -191,26 +191,6 @@
       hasPkg = set: attr:
         builtins.isAttrs set && (set ? ${attr}) && (builtins.tryEval set.${attr}).success;
 
-      # Probe `system.{allowPrebuiltBinaries,allowUnfree}` so `./kikko.nix` receives
-      # the exact `pkgs` instance matching the user's policy (defaulting both to `false`).
-      userConfigProbe = import ./kikko.nix {
-        inherit lib;
-        pkgs   = pkgsProbe;
-        vmLib  = vmLibProbe;
-        guests = vmLibProbe.guests;
-      };
-      wantsPrebuilt = (userConfigProbe.system.allowPrebuiltBinaries or userConfigProbe.allowPrebuiltBinaries or false);
-      wantsUnfree   = (userConfigProbe.system.allowUnfree or userConfigProbe.allowUnfree or false);
-      pkgs = mkPkgs {
-        allowPrebuiltBinaries = wantsPrebuilt;
-        allowUnfree           = wantsUnfree;
-      };
-      vmLib  = import ./lib { inherit lib pkgs; };
-      guests = vmLib.guests;
-      userConfig = import ./kikko.nix {
-        inherit lib pkgs vmLib guests;
-      };
-
       tuiBootstrapOverrides =
         if builtins.pathExists ./kikko-bootstrap.json then
           let
@@ -239,6 +219,27 @@
               [ "fleet" "appVms" ]
             ]
         ) lhs rhs;
+
+      # Probe `system.{allowPrebuiltBinaries,allowUnfree}` (including any overrides in
+      # `./kikko-bootstrap.json`) so `./kikko.nix` receives the exact `pkgs` instance
+      # matching the user's policy (defaulting both to `false`).
+      userConfigProbe = mergeUserConfig (import ./kikko.nix {
+        inherit lib;
+        pkgs   = pkgsProbe;
+        vmLib  = vmLibProbe;
+        guests = vmLibProbe.guests;
+      }) tuiBootstrapOverrides;
+      wantsPrebuilt = (userConfigProbe.system.allowPrebuiltBinaries or userConfigProbe.allowPrebuiltBinaries or false);
+      wantsUnfree   = (userConfigProbe.system.allowUnfree or userConfigProbe.allowUnfree or false);
+      pkgs = mkPkgs {
+        allowPrebuiltBinaries = wantsPrebuilt;
+        allowUnfree           = wantsUnfree;
+      };
+      vmLib  = import ./lib { inherit lib pkgs; };
+      guests = vmLib.guests;
+      userConfig = import ./kikko.nix {
+        inherit lib pkgs vmLib guests;
+      };
 
       baseEffectiveUserConfig = mergeUserConfig userConfig tuiBootstrapOverrides;
 

@@ -40,7 +40,7 @@ in
     };
     boot = {
       loader         = "grub";          # "grub" (default) | "limine" (`split` + `encryption = "none"`, `2G` FAT32 `/boot` ESP)
-      layout         = "split";         # "split" (default) | "unified" (`btrfs`/`ext4`/`xfs` [+LVM] single-LUKS `/boot` + `/`)
+      layout         = "split";         # "split" (default) | "unified" (`ext4`/`xfs` [+LVM] single-LUKS `/boot` + `/`)
       encryption     = "grub-luks1";    # "none" | "grub-luks1" (default) | "grub-luks2"
       maxGenerations = 10;              # Bounded boot menu generations (`limine.maxGenerations` / `grub.configurationLimit`)
     };
@@ -299,7 +299,7 @@ kikko-app restart-updated     # Restart updated GUI App VMs
 By default (`system.sshAutoStart = false`), `sshd.service` does not start at boot and TCP `system.sshPort` stays closed in `nftables` (`@ssh_allowed_ports`). Kikko separates full remote administration (`kikko-ssh` -> `/etc/ssh/sshd_config`) from strict write-only dropbox transfers (`kikko-sftp` -> `/etc/ssh/sshd_config_sftp`):
 
 ```bash
-kikko-ctl                     # Launch monochrome Janet + fzf Kikko Control Center TUI
+kikko-ctl                     # Launch monochrome static-PIE Rust + fzf Kikko Control Center TUI
 kikko-sftp up                 # Strict dropbox-only (`AllowUsers sftp` ONLY, `PermitTTY no`; admin SSH rejected)
 kikko-sftp window 30m         # Open a self-expiring 30-minute strict SFTP-only dropbox window
 kikko-ssh up                  # Full SSH+SFTP (`AllowUsers admin sftp`: admin login/exec + chrooted sftp)
@@ -317,9 +317,9 @@ sudo kikko-tmp down           # Restore `/tmp` `nodev,nosuid,noexec` immediately
 # Interactive fzf finder (`Super + Shift + V` in Hyprland runs `vmfind --gui` via fuzzel; `Super + Space` opens `kikko-menu`)
 vmfind                        # Alias: `vmf` (filter by role, `ACTIVE*`, `lang:rust`, `git:main`, ...)
 
-# Attach to VirtIO consoles (`hvc0` = unprivileged `dev`, `hvc1` = `admin`)
-vmshell sandbox.work -s -r    # Auto-start (-s) and sync terminal dimensions (-r)
-vmshell win --admin -s -r     # Attach as `admin`
+# Attach to VirtIO consoles (`hvc0` = unprivileged `dev`, `hvc1` = `admin`; auto-starts & syncs PTY size by default)
+vmshell sandbox.work          # Auto-starts VM if stopped and syncs live terminal dimensions via AF_VSOCK
+vmshell win --admin           # Attach as `admin` (`--no-start` / `--no-resize` to opt out)
 
 # Launch compartmentalized App VMs or forward Sandbox GUI windows over virtio-vsock
 kikko-app firefox             # Starts Firefox App VM (playback-only audio + Fuzzel-mediated FIDO2 proxy)
@@ -352,7 +352,7 @@ systemctl list-timers 'btrfs-scrub*'          # Check monthly xxhash data/metada
 
 # Tailored offline documentation (works on Host & inside airgapped Guest VMs; `Super + F1` in Hyprland)
 kikko-docs                                 # Interactive fzf + glow picker (guides + RFC 145 Nix API docs)
-kikko-docs --html                          # Static zero-JS vim-preto HTML handbook in terminal (`cha`)
+kikko-docs --html                          # Static zero-JS vim-preto HTML handbook (`app-firefox` on Host; `cha` inside Guest VMs)
 man 7 kikko                                # Host manual customized to active kikko.nix options & VM fleet
 man 8 kikko-ctl                            # Kikko Control Center & SSH/SFTP airlock manual (`man kikko-sftp`)
 man 7 kikko-vm                             # Inside Guest VM: manual scoped to that VM's SquashFS profile

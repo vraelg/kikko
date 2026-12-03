@@ -36,6 +36,7 @@
 , disableIpv6 ? true
 , isolateVmUids ? true
 , winVmUser ? "kikko-win"
+, ldPreloadSource ? null
 , kikkoVirtiofsSupervisor
 }:
 
@@ -101,16 +102,19 @@ let
             pkgs.e2fsprogs
             pkgs.qemu_kvm
           ]
-          ++ lib.optional (compiledNet.netMode == "passt") pkgs.passt;
+          ++ lib.optional (compiledNet.netMode == "passt") pkgs.passt
+          ++ lib.optional (ldPreloadSource != null) ldPreloadSource;
       };
       vfsClosureInfo =
         if needsVfs then
           pkgs.closureInfo {
-            rootPaths = [
-              kikkoVirtiofsSupervisor
-              pkgs.kikko-ipc-helpers
-              pkgs.virtiofsd
-            ];
+            rootPaths =
+              [
+                kikkoVirtiofsSupervisor
+                pkgs.kikko-ipc-helpers
+                pkgs.virtiofsd
+              ]
+              ++ lib.optional (ldPreloadSource != null) ldPreloadSource;
           }
         else
           null;
@@ -307,7 +311,19 @@ let
           --flags not-need-init &
         SWTPM_PID="$!"
         PASST_PID=""
-        trap 'kill "$SWTPM_PID" 2>/dev/null || true; [ -n "$PASST_PID" ] && kill "$PASST_PID" 2>/dev/null || true' EXIT INT TERM
+        QEMU_PID=""
+        cleanup_win_vm() {
+          if [ -n "$QEMU_PID" ]; then
+            kill -TERM "$QEMU_PID" 2>/dev/null || true
+            for _ in $(seq 1 60); do
+              kill -0 "$QEMU_PID" 2>/dev/null || break
+              sleep 0.1
+            done
+          fi
+          kill "$SWTPM_PID" 2>/dev/null || true
+          [ -n "$PASST_PID" ] && kill "$PASST_PID" 2>/dev/null || true
+        }
+        trap 'cleanup_win_vm' EXIT INT TERM
 
         for _ in $(seq 1 80); do
           [ -S "$TPM_SOCK" ] && break
@@ -394,7 +410,9 @@ let
           -device virtio-balloon-pci,deflate-on-oom=on \
           -netdev "stream,id=net0,server=off,addr.type=unix,addr.path=''${PASST_SOCK}" \
           -device "virtio-net-pci,netdev=net0" \
-          "''${DISPLAY_ARGS[@]}"
+          "''${DISPLAY_ARGS[@]}" &
+        QEMU_PID="$!"
+        wait "$QEMU_PID"
       '';
 
   /**
@@ -826,18 +844,18 @@ EOF
               exec "$PRIV_BIN" "$0" "$SUB" "$NAME"
             fi
             CONF_FILE="${winVmEtcRoot}/''${NAME}.conf"
-            DROPIN_DIR="/etc/systemd/system/kikko-win-vm@''${NAME}.service.d"
-            DROPIN_FILE="''${DROPIN_DIR}/offline.conf"
             VAL="0"
             [ "$SUB" = "offline" ] && VAL="1"
             ${pkgs.gnused}/bin/sed -i "s/^WIN_NET_RESTRICT=.*/WIN_NET_RESTRICT=''${VAL}/" "$CONF_FILE"
+            # Mirror the offline flag on `/` (`/etc/kikko/win-vm-offline/<name>`, outside
+            # NixOS's read-only `/etc/systemd/system`) so `systemd.generators."kikko-win-vm-offline"`
+            # can read it at Stage-2 generator time BEFORE separate `/var` mounts arrive.
+            OFFLINE_DIR="/etc/kikko/win-vm-offline"
             if [ "$VAL" = "1" ]; then
-              ${pkgs.coreutils}/bin/install -d -m 0755 "$DROPIN_DIR"
-              printf '[Service]\nIPAddressDeny=any\nIPAddressAllow=127.0.0.1/32\n' > "$DROPIN_FILE"
-              ${pkgs.coreutils}/bin/chmod 0644 "$DROPIN_FILE"
+              ${pkgs.coreutils}/bin/install -d -m 0755 "$OFFLINE_DIR"
+              : > "$OFFLINE_DIR/''${NAME}"
             else
-              ${pkgs.coreutils}/bin/rm -f "$DROPIN_FILE"
-              ${pkgs.coreutils}/bin/rmdir "$DROPIN_DIR" 2>/dev/null || true
+              ${pkgs.coreutils}/bin/rm -f "$OFFLINE_DIR/''${NAME}"
             fi
             systemctl daemon-reload
             if systemctl is-active --quiet "kikko-win-vm@''${NAME}.service"; then
@@ -895,13 +913,64 @@ EOF
   winVmmClosureInfo =
     if enableWindowsKvm then
       pkgs.closureInfo {
-        rootPaths = [
-          startWindowsKvmInstance
-          acpiStopWinVm
-        ];
+        rootPaths =
+          [
+            startWindowsKvmInstance
+            acpiStopWinVm
+          ]
+          ++ lib.optional (ldPreloadSource != null) ldPreloadSource;
       }
     else
       null;
+
+  /**
+    Systemd generator (`kikko-win-vm-offline`) translating offline markers in
+    `/etc/kikko/win-vm-offline/<name>` (on `/` so it is mounted before Stage-2
+    generators run, even when `/var` is a separate subvolume/LV/dataset) into
+    persistent runtime cgroup-BPF drop-ins (`IPAddressDeny=any` +
+    `IPAddressAllow=127.0.0.1/32`) without mutating NixOS's read-only
+    `/etc/systemd/system`.
+
+    # Type
+
+    ```nix
+    AttrSet
+    ```
+  */
+  systemdGenerators = lib.optionalAttrs enableWindowsKvm {
+    "kikko-win-vm-offline" = pkgs.writeShellScript "kikko-win-vm-offline-generator" ''
+      set -eu
+      OUT_DIR="''${1:-}"
+      [ -n "$OUT_DIR" ] || exit 0
+      emit_dropin() {
+        local name="$1"
+        case "$name" in
+          ""|*/*|*..*) return 0 ;;
+        esac
+        local dir="$OUT_DIR/kikko-win-vm@''${name}.service.d"
+        ${pkgs.coreutils}/bin/mkdir -p "$dir"
+        printf '[Service]\nIPAddressDeny=any\nIPAddressAllow=127.0.0.1/32\n' > "$dir/offline.conf"
+      }
+      if [ -d /etc/kikko/win-vm-offline ]; then
+        for flag in /etc/kikko/win-vm-offline/*; do
+          [ -f "$flag" ] && [ ! -L "$flag" ] || continue
+          emit_dropin "''${flag##*/}"
+        done
+      fi
+      # Also scan `${winVmEtcRoot}/*.conf` when `/var` is already mounted (e.g., live `daemon-reload`).
+      CONF_DIR="${winVmEtcRoot}"
+      if [ -d "$CONF_DIR" ]; then
+        for conf in "$CONF_DIR"/*.conf; do
+          [ -f "$conf" ] && [ ! -L "$conf" ] || continue
+          base="''${conf##*/}"
+          name="''${base%.conf}"
+          if ${pkgs.gnugrep}/bin/grep -Eq '^WIN_NET_RESTRICT=1$' "$conf"; then
+            emit_dropin "$name"
+          fi
+        done
+      fi
+    '';
+  };
 
   systemdServices =
     {
@@ -941,6 +1010,7 @@ EOF
 
           NoNewPrivileges = true;
           PrivateTmp = true;
+          PrivatePIDs = true;
           ProtectSystem = "strict";
           ProtectHome = "tmpfs";
           TemporaryFileSystem = "/run:mode=0755";
@@ -967,6 +1037,9 @@ EOF
             "~@raw-io"
             "~@reboot"
             "~@swap"
+            "~io_uring_setup"
+            "~io_uring_enter"
+            "~io_uring_register"
           ];
           BindPaths = [
             "/run/kikko-win-%i"
@@ -988,8 +1061,9 @@ EOF
           hwUsb    = hw.usb or [];
           hwSerial = hw.serial or [];
           hwVfio   = hw.vfioPci or [];
-          isTap    = (vm.network.mode or "passt") == "tap";
-          useVfsWs = (vm.workspaceBackend or "virtiofs") == "virtiofs";
+          isTap     = (vm.network.mode or "passt") == "tap";
+          isOffline = builtins.elem (vm.network.mode or "passt") [ "offline" "airgap" "none" ];
+          useVfsWs  = (vm.workspaceBackend or "virtiofs") == "virtiofs";
           useVfsSt = (vm.storeBackend or "squashfs") == "hardlink-virtiofs";
           needsVfs = useVfsWs || useVfsSt;
           needsMountNs = (vm.network.mode or "passt") == "passt";
@@ -1034,12 +1108,18 @@ EOF
                 // (lib.optionalAttrs (!needsMountNs) {
                   SystemCallFilter = [ "~@mount" ];
                 })
+                // (lib.optionalAttrs isOffline {
+                  IPAddressDeny = "any";
+                  RestrictAddressFamilies = [ "AF_UNIX" "AF_VSOCK" ];
+                })
                 // (lib.optionalAttrs (allRwBindPaths != []) { BindPaths = allRwBindPaths; })
                 // (lib.optionalAttrs (hwDeviceAllow != []) { DeviceAllow = hwDeviceAllow; })
                 // (lib.optionalAttrs (hwVfio != []) { LimitMEMLOCK = "infinity"; });
             } // (lib.optionalAttrs needsVfs {
+              # Use `requires` + `after` (never `bindsTo`) so clean `0` EOF exits of single-accept
+              # `virtiofsd` on a VMM crash never cancel `ai-vm@`'s `Restart=on-failure` timer;
+              # unexpected non-zero `virtiofsd` crashes trigger `kikko-virtiofs-fail-vm@%i`.
               requires = [ "kikko-virtiofs-vm@${vm.id}.service" ];
-              bindsTo  = [ "kikko-virtiofs-vm@${vm.id}.service" ];
               after    = [ "kikko-virtiofs-vm@${vm.id}.service" ];
             });
           }
@@ -1068,5 +1148,6 @@ in
     startAiVmInstance
     startWindowsKvmInstance
     kikkoWinVmCli
-    systemdServices;
+    systemdServices
+    systemdGenerators;
 }

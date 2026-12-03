@@ -96,9 +96,14 @@ fn build_subvol_delete_args(dst_path: &str) -> Vec<String> {
 }
 
 pub fn build_lvm_thin_snap_create_args(vg: &str, lv: &str, snap_name: &str) -> Vec<String> {
+    // Keep thin snapshots read-only (`-p r`) and activation-skipped (`-ky`) so duplicate
+    // Ext4/XFS UUIDs never auto-activate at boot or race `/dev/disk/by-uuid/*`.
+    // Recovery mount: `lvchange -ay -K <vg>/<snap>` + `mount -o ro,nouuid` (XFS).
     vec![
         "-s".to_string(),
-        "-kn".to_string(),
+        "-ky".to_string(),
+        "-p".to_string(),
+        "r".to_string(),
         "-n".to_string(),
         snap_name.to_string(),
         format!("{}/{}", vg, lv),
@@ -891,7 +896,14 @@ pub fn bch_subvol_rollback(
         return Err(OpErr::from_errno("fchmod staged rollback dir", e));
     }
 
-    let stage_st = sys::statx_fd(stage_fd.as_raw_fd()).map_err(|e| OpErr::from_errno("statx staged rollback dir", e))?;
+    let stage_st = match sys::statx_fd(stage_fd.as_raw_fd()) {
+        Ok(st) => st,
+        Err(e) => {
+            drop(stage_fd);
+            let _ = destroy_subvol_at(base_dir, base_fd.as_raw_fd(), &c_new, base_st.dev_id(), backend);
+            return Err(OpErr::from_errno("statx staged rollback dir", e));
+        }
+    };
     let img_c = unsafe { CStr::from_bytes_with_nul_unchecked(b"root.ext4.img\0") };
     let img_raw = unsafe {
         sys::openat(stage_fd.as_raw_fd(), img_c.as_ptr(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0)
@@ -1845,7 +1857,7 @@ pub fn run_storage_ops_self_test() -> Result<(), String> {
         return Err("SnapshotBackend BtrfsSubvol mapping mismatch".into());
     }
     if build_lvm_thin_snap_create_args("vg0", "root", "root-pre-upgrade")
-        != vec!["-s", "-kn", "-n", "root-pre-upgrade", "vg0/root"]
+        != vec!["-s", "-ky", "-p", "r", "-n", "root-pre-upgrade", "vg0/root"]
     {
         return Err("lvm thin snap create argv mismatch".into());
     }

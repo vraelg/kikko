@@ -540,8 +540,8 @@ EOF
           '';
         };
 
-        kikko-guest-clip = lib.mkIf (enableGuestClipboard || (isAppVm && appCommand != "")) {
-          description = "Kikko Guest Explicit Clipboard & App-Launch AF_VSOCK Endpoint";
+        kikko-guest-clip = lib.mkIf (!isAppVm || enableGuestClipboard || (isAppVm && appCommand != "")) {
+          description = "Kikko Guest Control, Resize, Sync & Explicit Clipboard AF_VSOCK Endpoint";
           wantedBy = [ "multi-user.target" ];
           after = [ "local-fs.target" ];
           serviceConfig = {

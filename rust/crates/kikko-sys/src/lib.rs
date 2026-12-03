@@ -34,6 +34,7 @@ pub const O_WRONLY: c_int = 1;
 pub const O_RDWR: c_int = 2;
 pub const O_CREAT: c_int = 0x40;
 pub const O_EXCL: c_int = 0x80;
+pub const O_NOCTTY: c_int = 0x100;
 pub const O_NONBLOCK: c_int = 0x800;
 pub const O_CLOEXEC: c_int = 0x80000;
 
@@ -48,6 +49,7 @@ pub const AF_VSOCK: c_int = 40;
 
 pub const SOCK_STREAM: c_int = 1;
 pub const SOCK_DGRAM: c_int = 2;
+pub const SOCK_SEQPACKET: c_int = 5;
 pub const SOCK_NONBLOCK: c_int = 0x800;
 pub const SOCK_CLOEXEC: c_int = 0x80000;
 
@@ -123,6 +125,7 @@ pub const SIGKILL: c_int = 9;
 pub const SIGPIPE: c_int = 13;
 pub const SIGTERM: c_int = 15;
 pub const SIGCHLD: c_int = 17;
+pub const SIGWINCH: c_int = 28;
 
 pub const SIG_DFL: usize = 0;
 pub const SIG_IGN: usize = 1;
@@ -132,13 +135,16 @@ pub const WNOHANG: c_int = 1;
 
 pub const _SC_PAGESIZE: c_int = 30;
 
+pub const ESRCH: c_int = 3;
 pub const EINTR: c_int = 4;
 pub const EIO: c_int = 5;
 pub const EAGAIN: c_int = 11;
 pub const EWOULDBLOCK: c_int = 11;
 pub const EINVAL: c_int = 22;
+pub const ENOSYS: c_int = 38;
 pub const EOVERFLOW: c_int = 75;
 pub const ENOTSOCK: c_int = 88;
+pub const EPROTOTYPE: c_int = 91;
 pub const EADDRINUSE: c_int = 98;
 pub const ENOBUFS: c_int = 105;
 pub const ETIMEDOUT: c_int = 110;
@@ -408,6 +414,7 @@ extern "C" {
     pub fn _exit(status: c_int) -> !;
     pub fn waitpid(pid: i32, status: *mut c_int, options: c_int) -> i32;
     pub fn kill(pid: i32, sig: c_int) -> c_int;
+    pub fn __errno_location() -> *mut c_int;
 }
 
 // =============================================================================
@@ -417,6 +424,17 @@ extern "C" {
 #[inline]
 pub fn last_errno() -> c_int {
     io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+/// Async-signal-safe `errno` save/restore for signal handlers that invoke syscalls.
+#[inline]
+pub unsafe fn save_errno() -> c_int {
+    unsafe { *__errno_location() }
+}
+
+#[inline]
+pub unsafe fn restore_errno(saved: c_int) {
+    unsafe { *__errno_location() = saved; }
 }
 
 #[inline]

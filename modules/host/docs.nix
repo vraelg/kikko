@@ -343,7 +343,9 @@ let
       # 2. Stage tailored Markdown overview, guides, RFC 145 API reference & custom tldr pages
       cp "${renderedDocs}/system-overview.md" "$out/share/doc/kikko/index.md"
       cp -r "${renderedDocs}/tldr/custom-pages" "$out/share/doc/kikko/tldr/custom-pages"
-      ln -s "${tealdeerOfflineCache}" "$out/share/doc/kikko/tldr/cache"
+      ${lib.optionalString (!(isHost && ((kikkoVars.host or {}).minimal or false))) ''
+        ln -s "${tealdeerOfflineCache}" "$out/share/doc/kikko/tldr/cache"
+      ''}
 
       sed 's|(\./docs/|(\./|g; s|(docs/|(|g' "${repoRoot}/README.md" > "$out/share/doc/kikko/guides/README.md"
       sed 's|(\./docs/|(\./|g; s|(docs/|(|g' "${repoRoot}/AGENTS.md" > "$out/share/doc/kikko/guides/AGENTS.md"
@@ -545,23 +547,39 @@ let
         ''}
       }
 
+      emit_browser_err() {
+        local msg="$1"
+        echo "kikko-docs: $msg" >&2
+        if [ ! -t 2 ] && [ -n "''${WAYLAND_DISPLAY:-}" ] && command -v notify-send >/dev/null 2>&1; then
+          notify-send -u normal "Kikko Offline Handbook" "$msg" || true
+        fi
+        exit 1
+      }
+
       open_browser() {
         local html_target="$1"
         local rel_html="''${html_target#"$DOC_ROOT/html/"}"
         if [ "$rel_html" = "$html_target" ] || [ -z "$rel_html" ]; then
           rel_html="index.html"
         fi
-        if command -v kikko-app >/dev/null 2>&1 && [ -r /etc/kikko/app-vms/app-firefox.json ] && [ -d "$DOC_ROOT/html" ]; then
-          # Stage a copy of Host HTML docs into app-firefox's mounted workspace so isolated
-          # Firefox can render offline docs without reading Host `/usr/share`.
-          local ff_ws="${devWorkspacesDir}/app-firefox"
-          if [ -d "$ff_ws" ] && [ -w "$ff_ws" ]; then
-            mkdir -p "$ff_ws/.kikko-docs-html"
-            ${pkgsSet.coreutils}/bin/cp -rL --no-preserve=mode "$DOC_ROOT/html/." "$ff_ws/.kikko-docs-html/" 2>/dev/null || true
-            exec kikko-app firefox "file:///home/${devUser}/workspace/.kikko-docs-html/$rel_html"
-          fi
+        if [ ! -d "$DOC_ROOT/html" ]; then
+          emit_browser_err "HTML documentation directory missing at $DOC_ROOT/html"
         fi
-        open_html_tui "$html_target"
+        if ! command -v kikko-app >/dev/null 2>&1 || [ ! -r /etc/kikko/app-vms/app-firefox.json ]; then
+          emit_browser_err "Firefox App VM (app-firefox) is not declared on this host; run 'kikko-docs' in a terminal to browse Markdown guides."
+        fi
+        # Stage a clean copy of Host HTML docs into app-firefox's mounted workspace so
+        # isolated Firefox can render offline docs without reading Host `/usr/share` or
+        # colliding across Host users (`dev` vs `admin`).
+        local ff_ws="${devWorkspacesDir}/app-firefox"
+        if [ ! -d "$ff_ws" ] || [ ! -w "$ff_ws" ]; then
+          emit_browser_err "Firefox App VM workspace '$ff_ws' is missing or not writable; start app-firefox once or run 'kikko-docs' in a terminal."
+        fi
+        local stage_dir="$ff_ws/.kikko-docs-html-''${USER:-${devUser}}"
+        ${pkgsSet.coreutils}/bin/rm -rf "$stage_dir"
+        ${pkgsSet.coreutils}/bin/mkdir -p "$stage_dir"
+        ${pkgsSet.coreutils}/bin/cp -rL --no-preserve=mode "$DOC_ROOT/html/." "$stage_dir/"
+        exec kikko-app firefox "file:///home/${devUser}/workspace/.kikko-docs-html-''${USER:-${devUser}}/$rel_html"
       }
 
       list_docs() {
@@ -580,8 +598,13 @@ let
       Offline Kikko Workstation & Guest VM Handbook Viewer:
         (no args)   Fuzzy-search Markdown guides & RFC 145 Nix API docs (fzf + glow)
         <query>     Open matching guide or API manual directly
+        ${if (!allowChawan || minimal) then ''
+        --html      Open static monochrome HTML handbook in Firefox App VM (alias of --browser on Host)
+        --browser   Open HTML handbook in compartmentalized Firefox App VM (Host)
+        '' else ''
         --html      Browse static monochrome HTML handbook in terminal (chawan / cha)
         --browser   Open HTML handbook in compartmentalized Firefox App VM (Host)
+        ''}
         --list      List installed offline documentation paths
       EOF
           exit 0
@@ -591,7 +614,11 @@ let
           exit 0
           ;;
         --html)
-          open_html_tui "$DOC_ROOT/html/index.html"
+          ${if (!allowChawan || minimal) then ''
+            open_browser "$DOC_ROOT/html/index.html"
+          '' else ''
+            open_html_tui "$DOC_ROOT/html/index.html"
+          ''}
           ;;
         --browser)
           open_browser "$DOC_ROOT/html/index.html"

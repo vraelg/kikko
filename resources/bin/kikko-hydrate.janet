@@ -441,7 +441,7 @@
         sandboxVms = kv.normalizedVms or [];
         appVms     = kv.normalizedAppVms or [];
         fbBin = ((kv.bootstrap or {}).fallbackBinaryFriendly or false) == true;
-        allowPre = kv.allowPrebuiltBinaries or true;
+        allowPre = kv.allowPrebuiltBinaries or false;
         guestProfSet = ws.config.kikko.guest.uniqueVmProfiles or {};
         appProfSet   = ws.config.kikko.microvm.appVmProfiles or {};
         sandboxKeys = builtins.attrNames guestProfSet;
@@ -454,7 +454,7 @@
             aMembers = builtins.filter (v: (v.profileKey or "") == k) appVms;
             sIds = map (v: v.id) sMembers;
             aIds = builtins.concatLists (map (v: dedup [ v.shortAlias v.appKey ]) aMembers);
-            anyHelix = builtins.any (v: ((v.helix or {}).enable or true)) sMembers;
+            anyHelix = builtins.any (v: ((v.helix or {}).enable or false)) sMembers;
             patchedNames = dedup (builtins.concatLists (map (v: builtins.attrNames (v.packagePatches or {})) (sMembers ++ aMembers)));
             sysPkgs = prof.guestConfig.environment.systemPackages or [];
             patchedDrvs =
@@ -468,18 +468,16 @@
                   else [])
               ++ (if !fbBin && !allowPre && sMembers != [] then
                     optDrv p "kwt"
-                    ++ optDrv p "comview"
+                    ++ (if (kv.gitPager or "delta") == "comview" || builtins.any (v: (v.gitPager or null) == "comview") sMembers then optDrv p "comview" else [])
                     ++ (if builtins.any (v: (v.languages or {}).zig or false) sMembers then optDrv p "zigdoc" else [])
                     ++ (if builtins.any (v:
                           ((v.lsp or {}).enable or true)
                           && ((((v.lsp or {}).providers or {}).clojure or "clj-pulse") == "clj-pulse")
-                          && (((v.languages or {}).clojure or false) || ((v.languages or {}).clojurescript or false) || ((v.languages or {}).letgo or false) || ((v.languages or {}).carp or false) || ((v.languages or {}).clojuredart or false) || ((v.languages or {}).jank or false) || ((v.languages or {}).jolt or false))
+                          && (((v.languages or {}).clojure or false) || ((v.languages or {}).clojurescript or false) || ((v.languages or {}).letgo or false) || ((v.languages or {}).carp or false) || ((v.languages or {}).clojuredart or false))
                         ) sMembers then optDrv p "clj-pulse" else [])
                     ++ (if builtins.any (v: (v.languages or {}).letgo or false) sMembers then optDrv p "let-go" else [])
                   else [])
               ++ (if !fbBin && builtins.any (v: (v.languages or {}).carp or false) sMembers then optDrv p "carp" else [])
-              ++ (if !fbBin && builtins.any (v: (v.languages or {}).jank or false) sMembers then optDrv p "jank" else [])
-              ++ (if !fbBin && builtins.any (v: (v.languages or {}).jolt or false) sMembers then optDrv p "jolt" else [])
               ++ patchedDrvs
             );
             baseAttr =

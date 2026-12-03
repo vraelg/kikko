@@ -136,6 +136,7 @@ let
           mkGuestDevPackages {
             pkgsSet     = pkgs;
             vmLanguages = languages;
+            vmGitPager  = vmSpec.gitPager or null;
           };
       domains              = vmSpec.domains or vmLib.mkAllFalseDomains;
       remoteDomains        = domains.remote or {
@@ -1023,7 +1024,12 @@ EOF
           };
         };
 
-        systemd.user.tmpfiles.rules = commonUserXdgTmpfilesRules;
+        systemd.user.tmpfiles.rules =
+          commonUserXdgTmpfilesRules
+          ++ lib.optionals (!isAppVm) [
+            "d %h/.config/nvim-local 0700 - - -"
+            "d %h/.config/nvim-local/lua 0700 - - -"
+          ];
 
         environment.interactiveShellInit = ''
           ${lib.optionalString enableHelix ''

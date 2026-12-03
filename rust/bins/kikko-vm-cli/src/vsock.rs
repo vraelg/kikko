@@ -83,6 +83,13 @@ pub fn valid_http_url(u: &str) -> bool {
     if rest.is_empty() {
         return false;
     }
+    // Reject `@` userinfo in the authority portion (`https://trusted.org@evil.example/...`)
+    // so attackers cannot spoof the visible domain in Fuzzel prompts.
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
     rest.bytes().all(|b| {
         b.is_ascii_alphanumeric()
             || matches!(
@@ -92,6 +99,29 @@ pub fn valid_http_url(u: &str) -> bool {
                     | b'=' | b'%' | b'-'
             )
     })
+}
+
+fn format_broker_url_display(url: &str) -> String {
+    if url.len() <= 96 {
+        return url.to_string();
+    }
+    let scheme_end = url.find("://").map(|i| i + 3).unwrap_or(0);
+    let rest = &url[scheme_end..];
+    let auth_end = scheme_end + rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let origin = &url[..auth_end];
+    let tail = &url[auth_end..];
+    if origin.len() >= 90 {
+        // Keep trailing suffix of an overlong host so the registrable domain stays visible.
+        let keep = origin.len().saturating_sub(64);
+        format!("{}...{}...", &url[..scheme_end], &origin[keep..])
+    } else {
+        let budget = 93usize.saturating_sub(origin.len());
+        if tail.len() <= budget {
+            format!("{}{}", origin, tail)
+        } else {
+            format!("{}{}...", origin, &tail[..budget])
+        }
+    }
 }
 
 pub fn resolve_vm_label_by_cid(etc_dir: &Path, cid: u32, require_root: bool) -> Option<String> {
@@ -232,15 +262,12 @@ fn handle_broker_conn(rt: &RuntimeConfig, cfd: OwnedFd, vm_label: Option<&str>) 
         return;
     }
 
-    let short_url = if url.len() > 96 {
-        format!("{}...", &url[..93])
-    } else {
-        url.to_string()
-    };
+    let short_url = format_broker_url_display(url);
     let fuzzel = bin_of(rt, "fuzzel", "fuzzel").to_string();
+    // Default line 1 to Deny so a focus-stealing popup during typing never opens a URL by accident.
     let menu = format!(
-        "Open in Firefox App VM  │ {}\nCopy URL to Clipboard   │ {}\nDeny                    │ Block cross-realm request from {}\n",
-        short_url, short_url, label
+        "Deny                    │ Block cross-realm request from {}\nOpen in Firefox App VM  │ {}\nCopy URL to Clipboard   │ {}\n",
+        label, short_url, short_url
     );
     let prompt = format!("URL [{}] // ", label);
     let choice = run_capture_timeout(
@@ -1027,8 +1054,14 @@ pub fn run_vsock_self_test() -> Result<(), String> {
     if !valid_http_url("https://nixos.org/manual/")
         || valid_http_url("file:///etc/passwd")
         || valid_http_url("https://bad host/x")
+        || valid_http_url("https://nixos.org@evil.example/login")
     {
         return Err("valid_http_url check failed".into());
+    }
+    let long_url = format!("https://{}.evil.example/{}", "a".repeat(90), "b".repeat(40));
+    let shown_url = format_broker_url_display(&long_url);
+    if !shown_url.contains("evil.example") {
+        return Err(format!("format_broker_url_display hid real host: {}", shown_url));
     }
     if sanitize_vm_label("app-firefox;rm -rf /") != "app-firefoxrm-rf" {
         return Err("sanitize_vm_label failed".into());

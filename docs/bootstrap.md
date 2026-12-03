@@ -21,11 +21,11 @@ In Kikko's two-phase architecture:
 
 | Phase / Stage | Flake Target (`nixosConfigurations.*`) | What Is Installed | Kernel & Cache Posture |
 | :--- | :--- | :--- | :--- |
-| **Phase 1 (LiveUSB)** | **`workstation-phase1`** | **100% of final disk, LUKS/native encryption, LVM/ZFS/bcachefs, GRUB/Limine + Secure Boot, TPM2/FIDO2 `cryptenroll`, Softpanorama mounts, NIC/Wi-Fi firmware, networking, and `kikko-hydrate`**. Zero GUI, zero Guest VMs, zero `pkgsMusl` C builds. | Stock Linux 6.18 LTS + pre-cached out-of-tree `bcachefs` / `zfs_2_4` from `cache.nixos.org` (**zero heavy local compilation**; or **100% offline** via `install-iso-phase1`). |
+| **Phase 1 (LiveUSB)** | **`workstation-phase1`** | **100% of final disk, LUKS/native encryption, Btrfs/LVM/ZFS/bcachefs, GRUB/Limine + Secure Boot, TPM2/FIDO2 `cryptenroll`, Softpanorama mounts, NIC/Wi-Fi firmware, networking, and `kikko-hydrate`**. Zero GUI, zero Guest VMs, zero `pkgsMusl` C builds. | Stock Linux 6.18 LTS + pre-cached out-of-tree `bcachefs` / `zfs_2_4` from `cache.nixos.org` (**zero heavy local compilation**; or **100% offline** via `install-iso-phase1`). |
 | **Stage 2a (On NVMe)** | **`workstation-host`** | Full Host Hyprland desktop, GPU/PRIME/`facter`, PipeWire, Waybar, Foot, themes, `kikko-ctl`, docs (`host.minimal` honored if set). Zero Guest VMs. | Stock Linux 6.18 LTS (`cache.nixos.org`). Fast GUI readiness decoupled from custom kernels and Guest VMs. |
 | **Stage 2b (On NVMe)** | **`workstation-host-full`** | Full Host desktop + your custom `hardened-lts` / `balanced` Host kernel and `host.packagePatches`. Still decoupled from Guest VMs. | Substitutes from configured Attic/USB cache or compiles safely on NVMe while Phase-1 and Stage-2a generations remain bootable in GRUB/Limine. |
 | **Stage 2c (On NVMe)** | Per-profile Guest/App VM targets | Realizes and GC-roots each unique Sandbox & App VM profile individually into `/nix/var/nix/gcroots/kikko-vms/<profileKey>` (`--keep-going-vms`, resumable across reboots). | Decoupled from Host rebuilds; an upstream failure in one optional VM (e.g., `guests.omni`) never bricks or delays the Host or other VMs. |
-| **Stage 2d (On NVMe)** | **`workstation`** | Activates final `nixos-rebuild switch --flake /etc/nixos#workstation` using already-realized `/nix/store` closures. | Offline-safe activation; preserves `/nix/var/nix/gcroots/kikko-phase1-rescue` until explicitly pruned. |
+| **Stage 2d (On NVMe)** | **`workstation`** | Activates final `nixos-rebuild switch --flake path:/etc/nixos#workstation` using already-realized `/nix/store` closures. | Offline-safe activation; preserves `/nix/var/nix/gcroots/kikko-phase1-rescue` until explicitly pruned. |
 
 > **Out-of-Tree `bcachefs` & OpenZFS on Linux 6.18 LTS**: Linux 6.18 moved `bcachefs` out-of-tree and NixOS has always shipped OpenZFS out-of-tree. When `storage.filesystem` is `"bcachefs"` or `"zfs"`, NixOS automatically wires `linuxPackages_6_18.bcachefs` (`bcachefs-6.18.x`) or `linuxPackages_6_18.zfs_2_4` (`zfs-kernel-2.4.x`), both of which Hydra pre-builds and caches on `https://cache.nixos.org`.
 
@@ -224,7 +224,7 @@ sudo nixos-rebuild switch --flake path:/etc/nixos#workstation
 
 ### Step 3: Refresh Your Session (or Reboot) and Launch Hyprland
 
-Switching adds `admin` and `dev` to the `seat`, `video`, `audio`, `input`, and `render` groups and exports `LIBSEAT_BACKEND=seatd` and `NIXOS_OZONE_WL=1`. Active TTY shells do **not** inherit newly added groups or session variables:
+Switching adds `admin` and `dev` to the `seat`, `video`, `audio`, and `render` groups (strictly omitting `input` so unprivileged processes cannot sniff `/dev/input/event*` keystrokes behind `seatd`) and exports `LIBSEAT_BACKEND=seatd` and `NIXOS_OZONE_WL=1`. Active TTY shells do **not** inherit newly added groups or session variables:
 
 - **Reboot (`sudo systemctl reboot`)** if you changed `host.gpu.driver` (especially enabling `nvidia`/`nvidia-open` or switching away from `"none"`), enabled GPU firmware, or switched `host.kernel` (e.g., stock `"6.18"` to `"hardened-lts"`).
 - **Log out and back in on TTY1** if your kernel and DRM GPU driver were already loaded.
@@ -232,7 +232,7 @@ Switching adds `admin` and `dev` to the `seat`, `video`, `audio`, `input`, and `
 Kikko intentionally runs with zero display manager and zero Polkit. After logging into TTY1 as `admin` or `dev`, start the compositor:
 
 ```bash
-Hyprland
+kikko-hyprland
 ```
 
 `~/.config/hypr/hyprland.lua` automatically executes `hl.on("hyprland.start", ...)`, running `kikko-theme init`, importing Wayland variables into `systemd --user`, and starting `kikko-hyprland-session.target` (`swaybg`, `waybar`, `fnott`, `hypridle`, `cliphist`, `wob`, `kikko-url-broker`, and `fcitx5` when enabled).
@@ -240,7 +240,7 @@ Hyprland
 Verify the upgraded desktop and VM fleet from a `foot` terminal (`Super + Return`):
 
 ```bash
-id                                                     # Confirm seat, video, audio, input, render groups
+id                                                     # Confirm seat, video, audio, render groups (and zero proc/input)
 systemctl --user status kikko-hyprland-session.target  # Confirm Hjem Wayland session daemons are active
 sudo kikko-doctor                                      # Run full security, alignment & desktop health audit
 ai-vm-ctl list                                         # Inspect Sandbox VMs

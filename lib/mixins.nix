@@ -1348,8 +1348,9 @@ rec {
 
   /**
     Selects the opt-in `re-hardware` Guest VM kernel (`USB_SUPPORT`, `USB_XHCI_HCD`,
-    `USB_SERIAL`, `MAC80211`, `CAN`, `KPROBES`, `FTRACE`, `DEBUG_FS`, `USERFAULTFD`,
-    and `integrity` lockdown) for hardware hacking, SDR/JTAG, and exploit development.
+    `USB_SERIAL`, `MAC80211`, `CAN`, `KPROBES`, `FTRACE`, `UPROBES`, `PROFILING`,
+    `DEBUG_FS`, `USERFAULTFD`, and `LOCK_DOWN_KERNEL_FORCE_NONE`) for hardware hacking,
+    SDR/JTAG, and exploit development.
 
     # Type
 

@@ -14,7 +14,7 @@ Whether you prefer to write a **plain Nix attribute set of named VMs**, pick or 
 
 In the Nix expression language, an **attribute set (`{ key = value; ... }`)** is the universal associative map. Kikko uses attribute sets at both levels:
 * Each **Guest VM definition** is a plain attribute set (`{ kernel = "hardened-lts"; languages.rust = true; ... }`).
-* Your **VM fleet (`vms = { ... };`)** is an attribute set whose **keys are the persistent identities** of your VMs across `/var/lib/ai-vms/<name>`, `/home/dev/workspaces/<name>`, `ai-vm@<name>.service`, `bcachefs` project quotas, `vmshell <name>`, `vmgui <name>`, and the Guest VM's own hostname (`dev@<name>`):
+* Your **VM fleet (`vms = { ... };`)** is an attribute set whose **keys are the persistent identities** of your VMs across `/var/lib/ai-vms/<name>`, `/home/dev/workspaces/<name>`, `ai-vm@<name>.service`, per-workspace storage quotas (Btrfs `squota` / `bcachefs` / `XFS` project quotas / `ZFS` dataset quotas), `vmshell <name>`, `vmgui <name>`, and the Guest VM's own hostname (`dev@<name>`):
   * **Singleton**: Uses the exact attribute key (`win = guests.windows-dev;` → **`win`**).
   * **Named Clone List (`[ "a" "b" ]`)**: Expands under that key's dotted namespace (`sandbox = guests.sandbox [ "work" "agent" ];` → **`sandbox.work`**, **`sandbox.agent`**).
   * **Nested Nix Attribute Set**: Flattens with `.` (`sandbox.work = guests.sandbox; sandbox.agent = guests.sandbox { diskSizeGiB = 128; };` → **`sandbox.work`**, **`sandbox.agent`**), so graduating one cloned VM into a customized sibling keeps the exact same on-disk path and workspace.
@@ -30,7 +30,7 @@ defaultVm = {
   storeBackend      = "squashfs"; # Isolated Guest store ("squashfs" | "erofs" | "hardlink-virtiofs" — NEVER Host /nix/store)
   diskSizeGiB       = 64; # Sparse ext4 root disk size (/var/lib/ai-vms/<name>/root.ext4.img)
   swapFileGiB       = 16; # In-guest NVMe overflow swapfile (/var/swapfile)
-  workspaceQuotaGiB = 64; # bcachefs project quota (/home/dev/workspaces/<name>)
+  workspaceQuotaGiB = 64; # Per-VM workspace quota (/home/dev/workspaces/<name>)
   maxCpuPercent     = 75; # vCPU burst ceiling (% of Host logical CPU threads)
   maxRamPercent     = 75; # RAM burst ceiling (% of Host physical RAM)
 
@@ -195,7 +195,7 @@ When a workstation defines multiple Guest VMs, evaluating `pkgs.nixos` and build
 [`lib/engine.nix`](../lib/engine.nix) solves both image deduplication and zero-shift kernel addressing:
 1. **`normalizeFleet`** expands `kikkoVars.vms` into individual VM records (`id`, `groupKey`, `guestCid`, `vsockPort`, `audioVsockPort`, `fido2VsockPort`, `clipboardVsockPort`, `projId`) and computes:
    * A deterministic 16-character SHA-256 **`profileKey`** over each VM's effective software specification (`{ kernelId, kernelPatchSpecs, extraKernelParams, extraSysctl, storeBackend, languages, domains, lsp, helix, gui, audio, fido2, broker, cross, swapFileGiB, extraPackageNames, packagePatchSpecs, provisionDirectiveSpecs, extraShareMounts, rootfsRouteForVm, env, shellAliases, bootScript, userInitScript }`) — **excluding** `id` so identical VMs share one Guest `/nix/.ro-store` image while setting `/proc/sys/kernel/hostname` dynamically from `kikko.vm_id=<id>` at boot (`dev@<vm-name>`).
-   * Deterministic collision-free SHA-256-derived integers (`allocateHashOffsets`) from `vm.id` for `vhost-vsock` Context ID (`guestCid` in `1000..50999`), Wayland forwarding port (`vsockPort` in `10000..59999`), mediated peripheral sidecar ports (`audioVsockPort`, `fido2VsockPort`, `clipboardVsockPort`), and `bcachefs` workspace quota project ID (`projId` in `1000..50999`).
+   * Deterministic collision-free SHA-256-derived integers (`allocateHashOffsets`) from `vm.id` for `vhost-vsock` Context ID (`guestCid` in `1000..50999`), Wayland forwarding port (`vsockPort` in `10000..59999`), mediated peripheral sidecar ports (`audioVsockPort`, `fido2VsockPort`, `clipboardVsockPort`), and workspace quota project ID (`projId` in `1000..50999`).
    * **Strict Zero Host `/nix/store` Sharing Across All 3 `storeBackend` Modes**: Unlike `astro/microvm.nix` (which defaults to sharing the entire Host `/nix/store` over `virtiofs`/`9p`, leaking Host store contents and `st_nlink` metadata), Kikko enforces `virtualisation.mountHostNixStore = false` via build-time NixOS assertions on every VM:
      * `"squashfs"` *(default)*: Immutable uncompressed SquashFS image (`make-squashfs.nix`, `-noI -noId -noD -noF -noX` so builds finish in seconds without CPU decompression overhead) over read-only `virtio-blk`.
      * `"erofs"` (`vmLib.mixins.erofsStore`): Block-aligned LZ4HC EROFS image (`mkfs.erofs -zlz4hc --tar=f`) over read-only `virtio-blk` for sub-millisecond random page-cache reads.
@@ -348,7 +348,7 @@ Every specialized workflow stack is **strictly Guest VM-isolated** (`domains.<na
 
 When `domains.webdev = true` (enabled automatically in `guests.webdev` and `guests.omni`, or added to any VM via `vmLib.mixins.webdev`), Kikko mounts `pkgs.kikko-webdev-templates` from [`resources/templates/webdev/`](../resources/templates/webdev/README.md) at **`/usr/share/kikko/templates/webdev`** (`$KIKKO_WEBDEV_TEMPLATES`).
 
-Because `/usr/share/kikko/templates/webdev` links into the immutable read-only Guest `/nix/store` (`0444` files / `0555` directories), scaffold any project into your writable workspace with `cp -R --no-preserve=mode` (or `chmod -R u+w` after `cp -R`):
+Because `/usr/share/kikko/templates/webdev` links into the immutable read-only Guest `/nix/store` (`0444`/`0555` files), scaffold any project into your writable workspace with `cp -r` followed by `chmod -R u+w` (preserving `+x` on binstubs such as `rails/bin/*`):
 
 ```bash
 # List all 23 vendored templates and read the catalog overview:
@@ -356,7 +356,8 @@ ls /usr/share/kikko/templates/webdev
 glow /usr/share/kikko/templates/webdev/README.md
 
 # Copy any starter into your writable workspace and run it (see each stack's README.md):
-cp -R --no-preserve=mode /usr/share/kikko/templates/webdev/axum ~/workspace/my-axum-app
+cp -r /usr/share/kikko/templates/webdev/axum ~/workspace/my-axum-app
+chmod -R u+w ~/workspace/my-axum-app
 cd ~/workspace/my-axum-app
 glow README.md
 ```
@@ -385,15 +386,15 @@ glow README.md
 #### Licensed Windows & Proprietary Applications (`guests.wine-app`, `guests.ux-wine` & `kikko-win-vm`)
 
 1. **Tier 1 — Wine-Compatible Win32/.NET Apps (`guests.wine-app` / `guests.ux-wine` + `wine-install`)**:
-   Declare `wine = guests.wine-app;` (or `ux = guests.ux-wine;` for UX tooling) in [`kikko.nix`](../kikko.nix), start `vmgui ux` on the Host, run `wine-install ~/workspace/Setup.exe` inside `vmshell ux` (or `wine-install prep --dotnet` first), and capture a live zero-downtime QMP-quiesced `bcachefs` CoW checkpoint on the Host via `ai-vm-ctl checkpoint ux activated`.
+   Declare `wine = guests.wine-app;` (or `ux = guests.ux-wine;` for UX tooling) in [`kikko.nix`](../kikko.nix), start `vmgui ux` on the Host, run `wine-install ~/workspace/Setup.exe` inside `vmshell ux` (or `wine-install prep --dotnet` first), and capture a live zero-downtime QMP-quiesced CoW checkpoint on the Host via `ai-vm-ctl checkpoint ux activated`.
 2. **Tier 2 — Full Licensed Windows 10/11 Guest VM under QEMU/KVM + Loopback FreeRDP (`host.windowsKvm = true` + `kikko-win-vm`)**:
    For Adobe Creative Cloud, AppX/MSIX, or WebView2 apps requiring the real Windows NT kernel without installing `libvirtd` or Polkit on the Host, set `windowsKvm = true;` inside `host = vmLib.defineHost { ... };` in [`kikko.nix`](../kikko.nix):
    ```bash
-   kikko-win-vm init ux --disk 96G                 # Uncompressed bcachefs subvolume + OVMF SecureBoot + TPM 2.0
+   kikko-win-vm init ux --disk 96G                 # Uncompressed CoW subvolume + OVMF SecureBoot + TPM 2.0
    kikko-win-vm install ux ~/Downloads/Win11.iso   # Auto-mounts signed virtio-win.iso + opens Wayland VNC for OOBE
    kikko-win-vm eject-iso ux                       # Switch to pure headless loopback RDP (InaccessiblePaths=-/run/user)
    kikko-win-vm offline ux                         # Optional: sever Windows internet (passt --no-dns --no-gw + cgroup-BPF IPAddressDeny=any) after activation
-   kikko-win-vm checkpoint ux activated            # Live QMP-quiesced CoW bcachefs subvolume checkpoint (millisecond pause)
+   kikko-win-vm checkpoint ux activated            # Live QMP-quiesced CoW subvolume checkpoint (millisecond pause)
    kikko-win-vm rdp ux                             # Native Wayland FreeRDP + \\tsclient\workspace drive share
    ```
 
@@ -612,15 +613,15 @@ host = vmLib.defineHost {
 * **Resource Caps & SquashFS Profile Key**: `cpu:75%`, `ram:75%`, `disk:64G`, `quota:64G`, `profile:<16-char-hash>`
 
 Selecting a VM opens its **Interactive Action Menu** (or use direct `fzf` hotkeys):
-* **A) Summon VM as `admin` (`Ctrl-A`)**: Enters the VM as `admin` on dedicated VirtIO console `hvc1` (`vmshell <name> --admin --auto-start -r`), auto-booting the VM if stopped.
-* **B) Summon VM as `dev` (`Ctrl-D`)**: Enters the VM as `dev` on VirtIO console `hvc0` (`vmshell <name> --auto-start -r`), auto-booting the VM if stopped.
+* **A) Summon VM as `admin` (`Ctrl-A`)**: Enters the VM as `admin` on dedicated VirtIO console `hvc1` (`vmshell <name> --admin`), auto-booting the VM if stopped.
+* **B) Summon VM as `dev` (`Ctrl-D`)**: Enters the VM as `dev` on VirtIO console `hvc0` (`vmshell <name>`), auto-booting the VM and syncing terminal dimensions out-of-band over `AF_VSOCK`.
 * **C) Summon GUI Listener (`Ctrl-G`)**: Launches `vmgui <name>` (`waypipe` vsock client on Host Hyprland).
 * **D) Power Off VM (`Ctrl-X`)**: Stops `ai-vm@<name>.service`.
 * **E) Start / Boot VM**: Starts `ai-vm@<name>.service` in the background.
 * **F) Reboot / Restart VM (`Ctrl-R`)**: Restarts `ai-vm@<name>.service`.
-* **G) Snapshot VM State (`Ctrl-S`)**: Creates an instant `bcachefs` Copy-on-Write subvolume snapshot of `/var/lib/ai-vms/<name>` in `/.snapshots/<name>-<timestamp>`.
+* **G) Snapshot VM State (`Ctrl-S`)**: Creates a live QMP-quiesced CoW checkpoint of `/var/lib/ai-vms/<name>` (`ai-vm-ctl checkpoint`).
 * **H) Reset Root Disk**: Stops the VM and wipes its ephemeral `root.ext4.img` (while preserving `/home/dev/workspaces/<name>`).
-* **I) Inspect Workspace & Quota**: Shows disk usage, `repquota -P`, and `git status -sb` for `/home/dev/workspaces/<name>`.
+* **I) Inspect Workspace & Quota**: Shows disk usage, workspace quota, and pure-Rust `.git/HEAD` branch summary for `/home/dev/workspaces/<name>` (zero Host `git` subprocess execution over Guest-writable repos).
 * **J) Follow Live VM Logs**: Tails `journalctl -u ai-vm@<name>.service -f`.
 * **K) Open Host Workspace**: Spawns a Host shell inside `/home/dev/workspaces/<name>`.
 
@@ -649,7 +650,7 @@ Post-bootstrap, the entire Kikko repository lives in `/etc/nixos` (copied there 
    * Running `nixos-rebuild switch` **never** kills live `tmux`, `nvim`, `ante`, or GUI App VM sessions. Instead, each booted VM snapshots its launch manifest to `/run/ai-vm-<name>/booted.json` (or `/run/kikko-app-<name>/booted.json`). When `/etc/kikko/...` changes under a running VM, `ai-vm-ctl list`, `vmfind`, `kikko-app list`, and Waybar (`◈`) flag that specific VM as **`ACTIVE*` (`restart pending`)**.
    * Run `ai-vm-ctl restart-updated` (or `kikko-app restart-updated`) when you are ready to restart *only* the running VMs whose configuration changed.
 2. **Zero-Shift Named VM Identity (`vms = { <name> = <spec>; };`)**:
-   * Because `vms` is an attribute set keyed by explicit VM name—and `guestCid`, `vsockPort`, `vmUid`, and `bcachefs` `projId` are deterministically SHA-256-derived from `vm.id` via `allocateHashOffsets`—adding, removing, reordering, or customizing any entry in `vms = { ... };` **never** shifts any other VM's `/var/lib/ai-vms/<name>/root.ext4.img`, `/home/dev/workspaces/<name>`, project quota, or `ai-vm@<name>.service` unit.
+   * Because `vms` is an attribute set keyed by explicit VM name—and `guestCid`, `vsockPort`, `vmUid`, and workspace quota `projId` are deterministically SHA-256-derived from `vm.id` via `allocateHashOffsets`—adding, removing, reordering, or customizing any entry in `vms = { ... };` **never** shifts any other VM's `/var/lib/ai-vms/<name>/root.ext4.img`, `/home/dev/workspaces/<name>`, project quota, or `ai-vm@<name>.service` unit.
    * Moreover, graduating a cloned namespace (`sandbox = guests.sandbox [ "work" "agent" ];`) into nested per-VM overrides (`sandbox.work = guests.sandbox; sandbox.agent = guests.sandbox { diskSizeGiB = 128; };`) keeps the exact `sandbox.work` and `sandbox.agent` identities intact on disk.
 3. **Default Static Per-VM Host UID Isolation (`system.isolateVmUids = true`)**:
    * Enabled **by default (`system.isolateVmUids = true`)** in [`kikko.nix`](../kikko.nix), placing a full Linux kernel DAC boundary between Host `dev` and every Sandbox / App VM process (and between sibling VMs): each Sandbox VM receives a deterministic static system account `<vmUserPrefix><uid>` (`10000..19999`, default `kikko-vm-<uid>` via customizable `system.vmUserPrefix`), each App VM receives `<vmUserPrefix><uid>` (`20000..20699`), optional licensed Windows KVM instances use customizable `system.winVmUser` (default `"kikko-win"`) at static UID/GID `system.winVmUid` (`20700..59999`, default `20999`, disjoint from upstream Nixpkgs `< 1000`, normal users, VM UIDs, and systemd `>= 60000`), per-VM systemd drop-ins set `User=<vmUserPrefix><uid>` / `Group=<vmUserPrefix><uid>`, state directories (`/var/lib/ai-vms/<id>`) are `0700 <vmUserPrefix><uid>:<vmUserPrefix><uid>`, checkpoints (`/var/lib/ai-vms/.checkpoints`) are `0700 root:root`, workspaces use `2770 dev:<vmUserPrefix><uid>` + POSIX ACLs (`g:<vmUserPrefix>ws:x` execute-only traversal on `/home/dev` & `/home/dev/workspaces`), and `dev` / `admin` join each `<vmUserPrefix><uid>` group so Host tools (`vmshell`, `vmgui`, `kikko-app`, `kikko-wayland-relay`) retain seamless access while sibling VMs have zero DAC access to each other's disks, workspaces, or sockets.

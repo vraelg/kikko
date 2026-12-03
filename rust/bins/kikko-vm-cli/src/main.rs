@@ -203,6 +203,8 @@ fn main() {
         "prepare-vfs-store".into()
     } else if prog_base.ends_with("kikko-virtiofs-supervisor") {
         "virtiofs-supervisor".into()
+    } else if prog_base.ends_with("kikko-teardown-vm-hw") {
+        "teardown-hw".into()
     } else if prog_base.ends_with("kikko-gc-vm-closure-stores") {
         "gc-closure-stores".into()
     } else if prog_base.ends_with("kikko-acpi-stop") {
@@ -260,6 +262,7 @@ fn main() {
         "prepare-closure-store" => launch::handle_prepare_closure_store(clean),
         "prepare-vfs-store" => launch::handle_prepare_vfs_store(clean),
         "virtiofs-supervisor" => launch::handle_virtiofs_supervisor(clean),
+        "teardown-hw" => launch::handle_teardown_hw(clean),
         "prepare-win-vmm-store" => launch::handle_prepare_win_vmm_store(clean),
         "gc-closure-stores" => launch::handle_gc_closure_stores(),
         "acpi-stop" => launch::handle_acpi_stop(clean),

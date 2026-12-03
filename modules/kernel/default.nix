@@ -279,7 +279,7 @@ let
   /**
     Opt-in `re-hardware` Linux 6.18 LTS Guest kernel package set built with
     `guestReHardwareKconfig` (USB xHCI, USB serial, mac80211, CAN, kprobes,
-    ftrace, debugfs, userfaultfd, and integrity lockdown).
+    ftrace, uprobes, profiling, debugfs, userfaultfd, and `LOCK_DOWN_KERNEL_FORCE_NONE`).
 
     # Type
 
@@ -496,9 +496,9 @@ let
   pinnedKernelPackages =
     if zfsNeedsStockLtsFallback then (pkgs.linuxPackages_6_18 or pkgs.linuxPackages_6_12) else rawPinnedKernelPackages;
 
-  # True when using Kikko's whittled Kconfig (`MODULE_SIG = no`), where early-boot
-  # `lockdown=confidentiality` on the kernel cmdline never blocks out-of-tree `.ko`
-  # modules (`bcachefs.ko`) in Stage-1 initrd.
+  # True when using Kikko's whittled Kconfig (`MODULE_SIG = y`, `MODULE_SIG_ALL = y`,
+  # `MODULE_SIG_FORCE = n`), where in-tree `.ko` modules are auto-signed and out-of-tree
+  # kmods defer Lockdown LSM latch until `kikko-kernel-lockdown.service`.
   isWhittledHardenedKernel =
     !zfsNeedsStockLtsFallback
     && (
@@ -509,6 +509,15 @@ let
       || hostKernelSpec == "hardened-balanced"
       || hostKernelSpec == "default"
     );
+
+  # Stock Nixpkgs `linuxPackages_6_18` builds with `CONFIG_SECURITY_LOCKDOWN_LSM=n`, so
+  # `/sys/kernel/security/lockdown` does not exist on Phase-1, Stage-2a, or stock-6.18 boots.
+  # Only enable fail-closed `kikko-kernel-lockdown.service` when Lockdown LSM is compiled in.
+  kernelHasLockdown =
+    isWhittledHardenedKernel
+    || ((((pinnedKernelPackages.kernel.configfile or {}).structuredConfig or {}).SECURITY_LOCKDOWN_LSM or {}).tristate or "n") == "y"
+    || hostKernelSpec == "hardened"
+    || hostKernelSpec == "linux-hardened";
 
   # Future-proof detection of in-tree vs. out-of-tree `bcachefs`:
   # Inspects the selected kernel's source tree for `fs/bcachefs` (present in 6.7..6.16,
@@ -546,6 +555,7 @@ let
         "fs.file-max"                              = fileMax;
         "kernel.kptr_restrict"                    = if isBalancedHostKernel then 1 else 2;
         "kernel.dmesg_restrict"                    = 1;
+        "-kernel.io_uring_disabled"                = 2;
         "kernel.printk"                            = "3 3 3 3";
         "kernel.unprivileged_bpf_disabled"         = 1;
         "kernel.perf_cpu_time_max_percent"         = if isBalancedHostKernel then 25 else 1;
@@ -723,6 +733,10 @@ in
       assertion = !(hostKernelToolchain == "clang-cfi" && hostEnableKernelRust);
       message = "host.enableKernelRust = true conflicts with host.kernelToolchain = \"clang-cfi\" (Linux 6.18 CONFIG_RUST requires !LTO when DEBUG_INFO_BTF=y is enabled in Nixpkgs common-config.nix). Choose either host.enableKernelRust = true with host.kernelToolchain = \"gcc\", or host.kernelToolchain = \"clang-cfi\" with host.enableKernelRust = false.";
     }
+    {
+      assertion = !(hostKernelToolchain == "clang-cfi" && !isWhittledHardenedKernel);
+      message = "host.kernelToolchain = \"clang-cfi\" only applies to Kikko's whittled kernels (\"hardened-lts\" or \"balanced\"); kernel \"${toString hostKernelSpec}\" would silently ignore Clang ThinLTO + KCFI. Switch host.kernel to \"hardened-lts\"/\"balanced\" or set host.kernelToolchain = \"gcc\".";
+    }
   ];
 
   #############################################################################
@@ -816,40 +830,27 @@ in
     tpm2.enable =
       storagePlan.unlock.usesCryptenroll
       && storagePlan.unlock.cryptenroll.method != "fido2";
-    mounts = lib.optionals storagePlan.detachedHeader [
-      {
-        what =
-          if storagePlan.boot.isLimine then
-            "/dev/disk/by-partlabel/disk-boot-esp"
-          else if storagePlan.boot.hasGrubLuks then
-            "/dev/mapper/${bootMapper}"
-          else
-            "/dev/disk/by-partlabel/disk-boot-boot";
-        where = "/boot";
-        type  = if storagePlan.boot.isLimine then "vfat" else "ext4";
-        options =
-          if storagePlan.boot.isLimine then
-            "ro,nodev,nosuid,noexec,fmask=0077,dmask=0077"
-          else
-            "ro,nodev,nosuid,noexec";
-        unitConfig.DefaultDependencies = false;
-        wantedBy  = [ "cryptsetup.target" ];
-        after     =
-          [ "systemd-modules-load.service" ]
-          ++ lib.optional storagePlan.boot.hasGrubLuks bootCryptUnit;
-        requires  = lib.optional storagePlan.boot.hasGrubLuks bootCryptUnit;
-        before    = [ rootCryptUnit "initrd-switch-root.target" ];
-        conflicts = [ "initrd-switch-root.target" ];
-      }
-    ];
-    # Ensure Stage-1 `zfs-import-<pool>` waits for LUKS unlock before polling the pool
-    # (otherwise 60s wait loop spams the passphrase prompt and bricks boot under `emergencyAccess = false`).
-    services = lib.optionalAttrs (storagePlan.filesystem == "zfs" && storagePlan.encryption.hasLuks) {
-      "zfs-import-${storagePlan.zfs.poolName}" = {
-        after    = [ "cryptsetup.target" ];
-        requires = [ "cryptsetup.target" ];
-      };
-    };
+    # Stage-1 service ordering:
+    # - Detached LUKS header uses native `crypttab(5)` `header=/kikko-root-luks.hdr:<dev>`
+    #   so `systemd-cryptsetup-generator` mounts/unmounts the header volume transiently
+    #   without a persistent Stage-1 `boot.mount` colliding with `initrd-switch-root.target`.
+    #   When `/boot` itself is encrypted (`grub-luks1`/`grub-luks2`), order `rootCryptUnit`
+    #   strictly after `bootCryptUnit`.
+    # - Ensure Stage-1 `zfs-import-<pool>` waits for LUKS unlock before polling the pool.
+    services =
+      (lib.optionalAttrs (storagePlan.detachedHeader && storagePlan.boot.hasGrubLuks) {
+        ${lib.removeSuffix ".service" rootCryptUnit} = {
+          overrideStrategy = "asDropin";
+          after    = [ bootCryptUnit ];
+          requires = [ bootCryptUnit ];
+        };
+      })
+      // (lib.optionalAttrs (storagePlan.filesystem == "zfs" && storagePlan.encryption.hasLuks) {
+        "zfs-import-${storagePlan.zfs.poolName}" = {
+          after    = [ "cryptsetup.target" ];
+          requires = [ "cryptsetup.target" ];
+        };
+      });
   };
 
   # Embed /etc/secrets/initrd/luks.key into Stage-1 initrd only when keyfile chaining is active.
@@ -876,6 +877,13 @@ in
           storagePlan.targetDisk
         else
           "/dev/disk/by-partlabel/disk-main-luks_root";
+      detachedBootDevPath =
+        if storagePlan.boot.isLimine then
+          "/dev/disk/by-partlabel/disk-boot-esp"
+        else if storagePlan.boot.hasGrubLuks then
+          "/dev/mapper/${bootMapper}"
+        else
+          "/dev/disk/by-partlabel/disk-boot-boot";
     in
     (lib.optionalAttrs (!storagePlan.boot.isUnified && storagePlan.boot.hasGrubLuks) {
       ${bootMapper} = {
@@ -893,7 +901,9 @@ in
           keyFile = "/etc/secrets/initrd/luks.key";
         }
         // lib.optionalAttrs storagePlan.detachedHeader {
-          header = lib.mkForce storagePlan.headerPathOnBoot;
+          # Native `crypttab(5)` `header=<relpath>:<device>` syntax lets
+          # `systemd-cryptsetup-generator` transiently mount and unmount the header volume.
+          header = lib.mkForce "/kikko-root-luks.hdr:${detachedBootDevPath}";
         }
         // lib.optionalAttrs (cryptenrollOpts != []) {
           crypttabExtraOpts = cryptenrollOpts;
@@ -910,10 +920,6 @@ in
     enable      = true;
     interval    = "monthly";
     fileSystems = [ "/" ];
-  };
-  services.lvm = lib.mkIf (storagePlan.lvm.enable && storagePlan.lvm.thinPool) {
-    dmeventd.enable  = true;
-    boot.thin.enable = true;
   };
   environment.etc."lvm/lvm.conf" = lib.mkIf (storagePlan.lvm.enable && storagePlan.lvm.thinPool) {
     text = ''
@@ -1007,9 +1013,7 @@ in
     # on cmdline and latch post-udev via `kikko-kernel-lockdown.service` after drivers load.
     ++ (if isWhittledHardenedKernel && !hostHasOutOfTreeKmods then [
       (if isBalancedHostKernel then "lockdown=integrity" else "lockdown=confidentiality")
-    ] else [
-      "lsm=landlock,lockdown,yama,integrity,bpf"
-    ])
+    ] else lib.optional kernelHasLockdown "lsm=landlock,lockdown,yama,integrity,bpf")
     ++ lib.optionals kikkoVars.enableClassicIfnames [ "net.ifnames=0" "biosdevname=0" ]
     ++ lib.optional kikkoVars.disableIpv6 "ipv6.disable=1"
     ++ lib.optionals (serialConsoleCfg.host or false) [
@@ -1019,41 +1023,43 @@ in
     ++ (hostConfig.extraKernelParams or []);
 
   # Latch `/sys/kernel/security/lockdown` after boot modules & udev trigger complete
-  # (`integrity` for `"balanced"`, `confidentiality` otherwise). Fails loudly (no `|| true`)
-  # if lockdown cannot be latched, without relying on deprecated `systemd-udev-settle.service`.
-  systemd.services = {
-    kikko-kernel-lockdown =
-      let
-        targetLockdown = if isBalancedHostKernel then "integrity" else "confidentiality";
-      in {
-        description = "Enforce Kernel ${targetLockdown} Lockdown Post-Module Load";
-        wantedBy = [ "multi-user.target" ];
-        after = [
-          "systemd-modules-load.service"
-          "systemd-udev-trigger.service"
-          "local-fs.target"
-          "kikko-kvm-autoload.service"
-        ];
-        serviceConfig = {
-          Type = "oneshot";
-          RemainAfterExit = true;
+  # (`integrity` for `"balanced"`, `confidentiality` otherwise). Only enabled when
+  # the selected kernel compiles `CONFIG_SECURITY_LOCKDOWN_LSM=y` (stock Nixpkgs 6.18
+  # omits Lockdown LSM, so Phase-1 / Stage-2a / `stock-6.18` hosts never boot degraded).
+  systemd.services =
+    lib.optionalAttrs kernelHasLockdown {
+      kikko-kernel-lockdown =
+        let
+          targetLockdown = if isBalancedHostKernel then "integrity" else "confidentiality";
+        in {
+          description = "Enforce Kernel ${targetLockdown} Lockdown Post-Module Load";
+          wantedBy = [ "multi-user.target" ];
+          after = [
+            "systemd-modules-load.service"
+            "systemd-udev-trigger.service"
+            "local-fs.target"
+            "kikko-kvm-autoload.service"
+          ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+          };
+          script = ''
+            if [ ! -e /sys/kernel/security/lockdown ]; then
+              echo "kikko-kernel-lockdown: /sys/kernel/security/lockdown absent (CONFIG_SECURITY_LOCKDOWN_LSM disabled)" >&2
+              exit 1
+            fi
+            if grep -q '\[${targetLockdown}\]' /sys/kernel/security/lockdown; then
+              exit 0
+            fi
+            # Wait (bounded) for async udevd workers to finish loading PCI/USB/out-of-tree drivers
+            # before latching Lockdown LSM, without depending on deprecated systemd-udev-settle.service.
+            ${pkgs.systemd}/bin/udevadm settle --timeout=15 || true
+            printf '%s\n' "${targetLockdown}" > /sys/kernel/security/lockdown
+            grep -q '\[${targetLockdown}\]' /sys/kernel/security/lockdown
+          '';
         };
-        script = ''
-          if [ ! -e /sys/kernel/security/lockdown ]; then
-            echo "kikko-kernel-lockdown: /sys/kernel/security/lockdown absent (CONFIG_SECURITY_LOCKDOWN_LSM disabled)" >&2
-            exit 1
-          fi
-          if grep -q '\[${targetLockdown}\]' /sys/kernel/security/lockdown; then
-            exit 0
-          fi
-          # Wait (bounded) for async udevd workers to finish loading PCI/USB/out-of-tree drivers
-          # before latching Lockdown LSM, without depending on deprecated systemd-udev-settle.service.
-          ${pkgs.systemd}/bin/udevadm settle --timeout=15 || true
-          printf '%s\n' "${targetLockdown}" > /sys/kernel/security/lockdown
-          grep -q '\[${targetLockdown}\]' /sys/kernel/security/lockdown
-        '';
-      };
-  } // lib.optionalAttrs storagePlan.boot.isLimine {
+    } // lib.optionalAttrs storagePlan.boot.isLimine {
     # NixOS's Limine module does not expose `extraInstallCommands`, so mirror `/boot`
     # metadata whenever `limine-install` updates `limine.conf` (triggered by path unit).
     kikko-boot-meta-mirror = {

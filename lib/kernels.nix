@@ -86,7 +86,8 @@ let
     BUG_ON_DATA_CORRUPTION          = "Immediately traps corrupted kernel data structures rather than continuing in an exploited state.";
     X86_USER_SHADOW_STACK           = "Enables Intel CET / AMD hardware Shadow Stack ROP protection for userspace processes.";
     LTO_CLANG_THIN                  = "Compiles custom kernels with Clang ThinLTO (enabled via host.kernelToolchain = \"clang-cfi\").";
-    CFI_CLANG                       = "Enables Clang Kernel Control-Flow Integrity (KCFI) indirect-call signature validation (host.kernelToolchain = \"clang-cfi\").";
+    CFI                             = "Enables Linux 6.18 Clang Kernel Control-Flow Integrity (KCFI) indirect-call signature validation (host.kernelToolchain = \"clang-cfi\").";
+    CFI_CLANG                       = "Transitional Kconfig alias for Clang Kernel Control-Flow Integrity (KCFI) indirect-call signature validation (host.kernelToolchain = \"clang-cfi\").";
     EDAC                            = "Retains ECC RAM Error Detection and Correction reporting and CECC page offlining.";
     IOSCHED_BFQ                     = "Retains BFQ I/O scheduler so rotational HDD / SD-MMC udev rules (`ATTR{queue/scheduler}=\"bfq\"`) apply cleanly without EINVAL.";
     NET_SCH_FQ                      = "Fair Queue packet scheduler paired with TCP BBR pacing.";
@@ -397,7 +398,7 @@ let
       id             = "stock-6.18";
       hostKernelValue = "6.18";
       title          = "Stock Nixpkgs Linux 6.18 LTS (100% cache.nixos.org Hit — Zero Local Kernel Compile)";
-      summary        = "Unmodified upstream Nixpkgs Linux 6.18 LTS kernel relying on Kikko's runtime sysctls, modprobe blacklists, and post-boot `kikko-kernel-lockdown.service` (no custom kernel compilation).";
+      summary        = "Unmodified upstream Nixpkgs Linux 6.18 LTS kernel relying on Kikko's runtime sysctls and modprobe blacklists (no custom kernel compilation; note upstream Nixpkgs 6.18 disables CONFIG_SECURITY_LOCKDOWN_LSM — choose hardened-lts or balanced for Lockdown LSM).";
       cacheNote      = "Pre-cached on https://cache.nixos.org (fastest bootstrap when no custom kernel binary cache is available).";
       kconfig        = {};
     };

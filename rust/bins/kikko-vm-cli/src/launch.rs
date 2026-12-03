@@ -254,12 +254,52 @@ fn spawn_helper_or_abort(helpers: &mut Vec<i32>, prog: &str, argv: &[String]) ->
     }
 }
 
+fn helper_exited_early(helpers: &[i32]) -> Option<(i32, i32)> {
+    for &h in helpers {
+        if h <= 0 {
+            continue;
+        }
+        let mut st: std::ffi::c_int = 0;
+        let w = unsafe { sys::waitpid(h, &mut st, sys::WNOHANG) };
+        if w == h {
+            let code = if sys::w_if_exited(st) {
+                sys::w_exit_status(st)
+            } else if sys::w_if_signaled(st) {
+                128 + sys::w_term_sig(st)
+            } else {
+                1
+            };
+            return Some((h, code));
+        }
+    }
+    None
+}
+
 fn wait_sock_or_abort(helpers: &[i32], sock: &Path, label: &str) -> Result<(), String> {
-    if sys::wait_path_inotify(sock, WaitPathKind::Socket, 6000, None) {
-        Ok(())
-    } else {
-        supervise_helpers_teardown(helpers);
-        Err(format!("timed out waiting for {} socket: {}", label, sock.display()))
+    let deadline = std::time::Instant::now() + Duration::from_millis(6000);
+    loop {
+        if socket_exists(sock) {
+            return Ok(());
+        }
+        if let Some((pid, code)) = helper_exited_early(helpers) {
+            supervise_helpers_teardown(helpers);
+            return Err(format!(
+                "{} helper (pid {}) exited early (status {}) before creating socket {}",
+                label,
+                pid,
+                code,
+                sock.display()
+            ));
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            supervise_helpers_teardown(helpers);
+            return Err(format!("timed out waiting for {} socket: {}", label, sock.display()));
+        }
+        let slice_ms = deadline.duration_since(now).as_millis().min(100).max(1) as i32;
+        if sys::wait_path_inotify(sock, WaitPathKind::Socket, slice_ms, None) {
+            return Ok(());
+        }
     }
 }
 
@@ -379,6 +419,7 @@ fn qemu_virtiofs_share_args(
 /// `--sandbox=namespace --seccomp=kill` `virtiofsd` process per share and sending
 /// `sd_notify("READY=1\n")` once every socket is live and every child survived `pivot_root`.
 pub fn handle_virtiofs_supervisor(args: &[String]) -> i32 {
+    let _ = sys::harden_process();
     if args.len() < 2 {
         eprintln!("Usage: kikko-virtiofs-supervisor <sandbox|app> <instance>");
         return 2;
@@ -543,30 +584,45 @@ enum StageMode {
     CopyFallback,
 }
 
-fn try_ficlone_file(src: &Path, dst: &Path) -> Result<bool, String> {
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum CloneOutcome {
+    Cloned,
+    PerFileFallback,
+    FsUnsupported,
+}
+
+fn try_ficlone_file(src: &Path, dst: &Path) -> Result<CloneOutcome, String> {
     let in_f = fs::File::open(src).map_err(|e| format!("open {}: {}", src.display(), e))?;
     let out_f = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(dst)
         .map_err(|e| format!("create {}: {}", dst.display(), e))?;
-    let cloned = unsafe { sys::ioctl(out_f.as_raw_fd(), FICLONE, in_f.as_raw_fd() as c_ulong) } == 0;
-    drop(in_f);
-    drop(out_f);
-    if cloned {
+    let rc = unsafe { sys::ioctl(out_f.as_raw_fd(), FICLONE, in_f.as_raw_fd() as c_ulong) };
+    let err = if rc == 0 { 0 } else { sys::last_errno() };
+    if rc == 0 {
         if let Ok(meta) = fs::symlink_metadata(src) {
-            let _ = fs::set_permissions(dst, meta.permissions());
+            let _ = unsafe { sys::fchmod(out_f.as_raw_fd(), meta.permissions().mode() & 0o7777) };
         }
-        Ok(true)
+        drop(out_f);
+        drop(in_f);
+        return Ok(CloneOutcome::Cloned);
+    }
+    drop(out_f);
+    drop(in_f);
+    let _ = fs::remove_file(dst);
+    // Only downgrade globally when the filesystem itself lacks reflink support;
+    // per-file `EINVAL` (e.g. ZFS embedded blocks < recordsize) falls back on that file only.
+    if err == sys::EOPNOTSUPP || err == sys::EXDEV || err == sys::ENOSYS || err == sys::ENOTTY {
+        Ok(CloneOutcome::FsUnsupported)
     } else {
-        let _ = fs::remove_file(dst);
-        Ok(false)
+        Ok(CloneOutcome::PerFileFallback)
     }
 }
 
 /// Fast in-process recursive store-path stager (`FICLONE` CoW reflink -> `hard_link` -> `fs::copy`),
-/// isolating Host `/nix/store` inode metadata on CoW filesystems (`bcachefs`/`xfs`) while eliminating
-/// thousands of per-path `fork()+exec(cp)` subprocesses on cold VM start.
+/// isolating Host `/nix/store` inode metadata on CoW filesystems (`btrfs`/`bcachefs`/`xfs`/`zfs`)
+/// while eliminating thousands of per-path `fork()+exec(cp)` subprocesses on cold VM start.
 fn stage_store_tree(src: &Path, dst: &Path, mode: &mut StageMode) -> Result<(), String> {
     let meta = fs::symlink_metadata(src).map_err(|e| format!("lstat {}: {}", src.display(), e))?;
     let ft = meta.file_type();
@@ -589,10 +645,18 @@ fn stage_store_tree(src: &Path, dst: &Path, mode: &mut StageMode) -> Result<(), 
     }
     if ft.is_file() {
         if *mode == StageMode::FicloneFirst {
-            if try_ficlone_file(src, dst)? {
-                return Ok(());
+            match try_ficlone_file(src, dst)? {
+                CloneOutcome::Cloned => return Ok(()),
+                CloneOutcome::PerFileFallback => {
+                    fs::copy(src, dst)
+                        .map_err(|e| format!("copy {} -> {}: {}", src.display(), dst.display(), e))?;
+                    let _ = fs::set_permissions(dst, meta.permissions());
+                    return Ok(());
+                }
+                CloneOutcome::FsUnsupported => {
+                    *mode = StageMode::HardlinkFallback;
+                }
             }
-            *mode = StageMode::HardlinkFallback;
         }
         if *mode == StageMode::HardlinkFallback {
             if fs::hard_link(src, dst).is_ok() {
@@ -612,6 +676,7 @@ fn stage_store_tree(src: &Path, dst: &Path, mode: &mut StageMode) -> Result<(), 
 // =============================================================================
 
 pub fn handle_start_ai_vm(args: &[String]) -> i32 {
+    let _ = sys::harden_process();
     let Some(id) = args.first() else {
         eprintln!("Usage: start-ai-vm-instance <vm-id>");
         return 2;
@@ -850,6 +915,7 @@ pub fn handle_start_ai_vm(args: &[String]) -> i32 {
 // =============================================================================
 
 pub fn handle_start_app_vm(args: &[String]) -> i32 {
+    let _ = sys::harden_process();
     let Some(instance) = args.first() else {
         eprintln!("Usage: start-kikko-app-vm-instance <app-key>");
         return 2;
@@ -1650,9 +1716,18 @@ fn stage_vmm_store_atomic(
         fs::write(&staged_ready, signature.as_bytes())
             .map_err(|e| format!("write .ready: {}", e))?;
         let _ = fs::set_permissions(&staged_ready, fs::Permissions::from_mode(0o444));
-        let _ = fs::remove_dir_all(&slot_dir);
-        fs::rename(&stage_dir, &slot_dir)
-            .map_err(|e| format!("rename {} -> {}: {}", stage_dir.display(), slot_dir.display(), e))?;
+        let old_dir = root.join(format!(".old-{}-{}", slot_key, unsafe { sys::getpid() }));
+        let _ = fs::remove_dir_all(&old_dir);
+        let moved_old = slot_dir.exists() && fs::rename(&slot_dir, &old_dir).is_ok();
+        if let Err(e) = fs::rename(&stage_dir, &slot_dir) {
+            if moved_old {
+                let _ = fs::rename(&old_dir, &slot_dir);
+            }
+            return Err(format!("rename {} -> {}: {}", stage_dir.display(), slot_dir.display(), e));
+        }
+        if moved_old {
+            let _ = fs::remove_dir_all(&old_dir);
+        }
         Ok(())
     })();
 
@@ -1661,6 +1736,18 @@ fn stage_vmm_store_atomic(
     }
     flock_unlock_file(lock_fd);
     res
+}
+
+fn resolve_user_uid(username: &str) -> Option<u32> {
+    let raw = fs::read_to_string("/etc/passwd").ok()?;
+    for line in raw.lines() {
+        let mut parts = line.split(':');
+        if parts.next()? == username {
+            let _ = parts.next()?;
+            return parts.next()?.parse::<u32>().ok();
+        }
+    }
+    None
 }
 
 fn prepare_tap_interface(rt: &RuntimeConfig, vm: &VmManifest) -> Result<(), String> {
@@ -1673,6 +1760,19 @@ fn prepare_tap_interface(rt: &RuntimeConfig, vm: &VmManifest) -> Result<(), Stri
     }
     let ip_bin = bin_of(rt, "ip", "ip").to_string();
     let sys_link = PathBuf::from(format!("/sys/class/net/{}", iface));
+    let want_uid: Option<u32> = if rt.isolate_vm_uids {
+        vm.vm_uid
+    } else {
+        resolve_user_uid(&rt.dev_user)
+    };
+    if sys_link.exists() {
+        let cur_owner = fs::read_to_string(sys_link.join("owner"))
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok());
+        if want_uid.map(|u| cur_owner != Some(u as i64)).unwrap_or(false) {
+            let _ = run_capture(&[ip_bin.clone(), "link".into(), "del".into(), "dev".into(), iface.to_string()], None);
+        }
+    }
     let mut argv = vec![
         ip_bin.clone(),
         "tuntap".into(),
@@ -1701,7 +1801,7 @@ fn prepare_tap_interface(rt: &RuntimeConfig, vm: &VmManifest) -> Result<(), Stri
         if !valid_net_ifname(&vm.tap_bridge) {
             return Err(format!("invalid tap bridge name '{}'", vm.tap_bridge));
         }
-        let _ = run_capture(
+        let br = run_capture(
             &[
                 ip_bin.clone(),
                 "link".into(),
@@ -1712,7 +1812,16 @@ fn prepare_tap_interface(rt: &RuntimeConfig, vm: &VmManifest) -> Result<(), Stri
                 vm.tap_bridge.clone(),
             ],
             None,
-        );
+        )
+        .ok_or_else(|| format!("failed to run {} link set master", ip_bin))?;
+        if br.exit_code != 0 {
+            return Err(format!(
+                "ip link set {} master {} failed: {}",
+                iface,
+                vm.tap_bridge,
+                br.stderr.trim()
+            ));
+        }
     }
     let up = run_capture(
         &[ip_bin, "link".into(), "set".into(), "dev".into(), iface.to_string(), "up".into()],
@@ -1743,21 +1852,85 @@ fn prepare_vfio_acls(rt: &RuntimeConfig, vm: &VmManifest) -> Result<(), String> 
             return Err(format!("invalid hardware.vfioPci '{}'", bdf));
         }
         let grp_link = PathBuf::from(format!("/sys/bus/pci/devices/{}/iommu_group", bdf));
-        if let Ok(target) = fs::read_link(&grp_link) {
-            if let Some(grp_name) = target.file_name().and_then(|s| s.to_str()) {
-                if !grp_name.is_empty() && grp_name.bytes().all(|b| b.is_ascii_digit()) {
-                    let vfio_dev = format!("/dev/vfio/{}", grp_name);
-                    if Path::new(&vfio_dev).exists() {
-                        let _ = run_capture(
-                            &[setfacl_bin.clone(), "-m".into(), format!("u:{}:rw", acl_principal), vfio_dev],
-                            None,
-                        );
+        let target = fs::read_link(&grp_link)
+            .map_err(|e| format!("VFIO device {} missing IOMMU group ({}): {}", bdf, grp_link.display(), e))?;
+        let grp_name = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|g| !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or_else(|| format!("VFIO device {} resolved invalid IOMMU group", bdf))?;
+        let vfio_dev = format!("/dev/vfio/{}", grp_name);
+        if !Path::new(&vfio_dev).exists() {
+            return Err(format!(
+                "VFIO group device {} absent (ensure {} is bound to vfio-pci)",
+                vfio_dev, bdf
+            ));
+        }
+        let r = run_capture(
+            &[setfacl_bin.clone(), "-m".into(), format!("u:{}:rw", acl_principal), vfio_dev.clone()],
+            None,
+        )
+        .ok_or_else(|| format!("failed to run {}", setfacl_bin))?;
+        if r.exit_code != 0 {
+            return Err(format!("setfacl {} failed: {}", vfio_dev, r.stderr.trim()));
+        }
+    }
+    Ok(())
+}
+
+/// Stop-time root cleanup (`ExecStopPost=-+`) revoking per-VM `/dev/vfio/<group>` ACLs
+/// and deleting ephemeral Host L2 `tap` interfaces when a VM stops.
+pub fn handle_teardown_hw(args: &[String]) -> i32 {
+    let Some(manifest_path) = args.first() else {
+        return 0;
+    };
+    if manifest_path.is_empty() || !Path::new(manifest_path).exists() {
+        return 0;
+    }
+    let Ok(rt) = load_runtime_config() else {
+        return 0;
+    };
+    let expect_app = manifest_path.contains("/app-vms/");
+    let Ok(vm) = config::load_vm_manifest(Path::new(manifest_path), expect_app) else {
+        return 0;
+    };
+    if vm.net_mode == "tap" {
+        let iface = if vm.tap_iface.is_empty() { "ktap0" } else { vm.tap_iface.as_str() };
+        if valid_net_ifname(iface) && Path::new(&format!("/sys/class/net/{}", iface)).exists() {
+            let ip_bin = bin_of(&rt, "ip", "ip").to_string();
+            let _ = run_capture(&[ip_bin, "link".into(), "del".into(), "dev".into(), iface.to_string()], None);
+        }
+    }
+    if !vm.hw_vfio_pci.is_empty() {
+        let acl_principal = if rt.isolate_vm_uids {
+            vm.vm_uid.map(|u| u.to_string())
+        } else {
+            Some(rt.dev_user.clone())
+        };
+        if let Some(principal) = acl_principal {
+            let setfacl_bin = bin_of(&rt, "setfacl", "setfacl").to_string();
+            for bdf in &vm.hw_vfio_pci {
+                if !valid_hw_vfio_pci(bdf) {
+                    continue;
+                }
+                let grp_link = PathBuf::from(format!("/sys/bus/pci/devices/{}/iommu_group", bdf));
+                if let Ok(target) = fs::read_link(&grp_link) {
+                    if let Some(grp_name) = target.file_name().and_then(|s| s.to_str()) {
+                        if !grp_name.is_empty() && grp_name.bytes().all(|b| b.is_ascii_digit()) {
+                            let vfio_dev = format!("/dev/vfio/{}", grp_name);
+                            if Path::new(&vfio_dev).exists() {
+                                let _ = run_capture(
+                                    &[setfacl_bin.clone(), "-x".into(), format!("u:{}", principal), vfio_dev],
+                                    None,
+                                );
+                            }
+                        }
                     }
                 }
             }
         }
     }
-    Ok(())
+    0
 }
 
 pub fn handle_prepare_win_vmm_store(args: &[String]) -> i32 {
@@ -1772,7 +1945,8 @@ pub fn handle_prepare_win_vmm_store(args: &[String]) -> i32 {
         return 2;
     }
     let slot_key = format!("win-{}", name);
-    let etc_list: [&Path; 6] = [
+    let etc_list: [&Path; 7] = [
+        Path::new("/etc/ld-nix.so.preload"),
         Path::new("/etc/nsswitch.conf"),
         Path::new("/etc/hosts"),
         Path::new("/etc/services"),
@@ -1781,9 +1955,10 @@ pub fn handle_prepare_win_vmm_store(args: &[String]) -> i32 {
         Path::new("/etc/localtime"),
     ];
     let sig = format!(
-        "win|{}|{}|{}|{}",
+        "win|{}|{}|{}|{}|{}",
         closure_paths,
         canonical_sig("/etc/static"),
+        canonical_sig("/etc/ld-nix.so.preload"),
         canonical_sig("/etc/nsswitch.conf"),
         canonical_sig("/etc/localtime"),
     );
@@ -1869,10 +2044,18 @@ fn prepare_hardlink_closure_store(vm: &VmManifest) -> Result<(), String> {
         return Err("failed to write .ready marker".into());
     }
     let _ = fs::set_permissions(&ready_path, fs::Permissions::from_mode(0o444));
-    let _ = fs::remove_dir_all(&closure_dir);
+    let old_dir = root.join(format!(".old-{}-{}", vm.profile_key, unsafe { sys::getpid() }));
+    let _ = fs::remove_dir_all(&old_dir);
+    let moved_old = closure_dir.exists() && fs::rename(&closure_dir, &old_dir).is_ok();
     let res = if fs::rename(&stage_dir, &closure_dir).is_ok() {
+        if moved_old {
+            let _ = fs::remove_dir_all(&old_dir);
+        }
         Ok(())
     } else {
+        if moved_old {
+            let _ = fs::rename(&old_dir, &closure_dir);
+        }
         let _ = fs::remove_dir_all(&stage_dir);
         Err(format!("failed to rename {} -> {}", stage_dir.display(), closure_dir.display()))
     };
@@ -1903,15 +2086,17 @@ pub fn handle_prepare_vfs_store(args: &[String]) -> i32 {
         } else {
             format!("vfs-sandbox-{}", vm.id)
         };
-        let etc_list: [&Path; 3] = [
+        let etc_list: [&Path; 4] = [
+            Path::new("/etc/ld-nix.so.preload"),
             Path::new(VM_RUNTIME_JSON),
             Path::new(manifest_path),
             Path::new("/etc/nsswitch.conf"),
         ];
         let sig = format!(
-            "vfs|{}|{}|{}|{}",
+            "vfs|{}|{}|{}|{}|{}",
             vm.vfs_closure_paths,
             canonical_sig("/etc/static"),
+            canonical_sig("/etc/ld-nix.so.preload"),
             canonical_sig(VM_RUNTIME_JSON),
             canonical_sig(manifest_path),
         );
@@ -1965,7 +2150,8 @@ pub fn handle_prepare_closure_store(args: &[String]) -> i32 {
         } else {
             format!("sandbox-{}", vm.id)
         };
-        let etc_list: [&Path; 7] = [
+        let etc_list: [&Path; 8] = [
+            Path::new("/etc/ld-nix.so.preload"),
             Path::new(VM_RUNTIME_JSON),
             Path::new(manifest_path),
             Path::new("/etc/nsswitch.conf"),
@@ -1975,13 +2161,14 @@ pub fn handle_prepare_closure_store(args: &[String]) -> i32 {
             Path::new("/etc/gai.conf"),
         ];
         let sig = format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}",
             vm.vmm_closure_paths,
             vm.toplevel,
             vm.store_img,
             vm.store_backend,
             vm.gui_accel,
             canonical_sig("/etc/static"),
+            canonical_sig("/etc/ld-nix.so.preload"),
             canonical_sig(VM_RUNTIME_JSON),
             canonical_sig(manifest_path),
         );
@@ -2207,10 +2394,25 @@ pub fn handle_acpi_stop(args: &[String]) -> i32 {
     }
 
     if sent {
+        // Under `PrivatePIDs = true`, systemd exports Host `$MAINPID`, which is invisible
+        // (`ESRCH`) inside the unit's private PID namespace. Only track `$MAINPID` when
+        // `kill(pid, 0)` succeeds on entry; otherwise poll control-socket liveness cleanly.
         let main_pid = std::env::var("MAINPID")
             .ok()
             .and_then(|s| s.trim().parse::<i32>().ok())
-            .filter(|&p| p > 0);
+            .filter(|&p| p > 0 && kill_pid(p, 0));
+        let ctl_sock_alive = |p: &Path, sock_type: i32| -> bool {
+            if !socket_exists(p) {
+                return false;
+            }
+            match sys::connect_unix_type_timeout(&p.to_string_lossy(), sock_type, 150) {
+                Ok(_) => true,
+                // Active listener using a different AF_UNIX socket type still indicates
+                // a live peer (dead/unlinked sockets return ECONNREFUSED/ENOENT).
+                Err(e) if e == sys::EPROTOTYPE => true,
+                Err(_) => false,
+            }
+        };
         for _ in 0..50 {
             if let Some(pid) = main_pid {
                 if !kill_pid(pid, 0) {
@@ -2218,6 +2420,13 @@ pub fn handle_acpi_stop(args: &[String]) -> i32 {
                 }
             }
             if !socket_exists(&qmp_sock) && !socket_exists(&ch_sock) && !socket_exists(&crosvm_sock) {
+                break;
+            }
+            if main_pid.is_none()
+                && !ctl_sock_alive(&qmp_sock, sys::SOCK_STREAM)
+                && !ctl_sock_alive(&ch_sock, sys::SOCK_STREAM)
+                && !ctl_sock_alive(&crosvm_sock, sys::SOCK_SEQPACKET)
+            {
                 break;
             }
             thread::sleep(Duration::from_millis(500));

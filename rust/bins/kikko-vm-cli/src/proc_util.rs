@@ -372,6 +372,7 @@ static SUPERVISE_SIG: AtomicI32 = AtomicI32::new(0);
 static SUPERVISE_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn supervise_sig_handler(sig: c_int) {
+    let saved = unsafe { sys::save_errno() };
     SUPERVISE_SIG.store(sig, Ordering::SeqCst);
     let c = SUPERVISE_CHILD.load(Ordering::SeqCst);
     if c > 0 {
@@ -382,14 +383,17 @@ extern "C" fn supervise_sig_handler(sig: c_int) {
         let byte: u8 = 1;
         let _ = unsafe { sys::write(wfd, &byte as *const u8 as *const c_void, 1) };
     }
+    unsafe { sys::restore_errno(saved) };
 }
 
 extern "C" fn supervise_chld_handler(_sig: c_int) {
+    let saved = unsafe { sys::save_errno() };
     let wfd = SUPERVISE_WAKE_FD.load(Ordering::Acquire);
     if wfd >= 0 {
         let byte: u8 = 2;
         let _ = unsafe { sys::write(wfd, &byte as *const u8 as *const c_void, 1) };
     }
+    unsafe { sys::restore_errno(saved) };
 }
 
 pub fn supervise_helpers_teardown(helpers: &[i32]) {
@@ -441,6 +445,7 @@ pub fn supervise(
     let mut env_ptrs: Vec<*const c_char> = c_envp.iter().map(|e| e.as_ptr()).collect();
     env_ptrs.push(ptr::null());
 
+    SUPERVISE_WAKE_FD.store(-1, Ordering::Release);
     SUPERVISE_CHILD.store(0, Ordering::SeqCst);
     SUPERVISE_SIG.store(0, Ordering::SeqCst);
     let old_term = sys::install_signal_handler_save(SIGTERM, supervise_sig_handler, 0).ok();
@@ -510,6 +515,7 @@ pub fn supervise_helpers_group<F: FnOnce()>(helpers: &[i32], settle_ms: i32, on_
     let _ = sys::set_nonblock(wake_rd.as_raw_fd());
     let _ = sys::set_nonblock(wake_wr.as_raw_fd());
 
+    SUPERVISE_WAKE_FD.store(-1, Ordering::Release);
     SUPERVISE_CHILD.store(0, Ordering::SeqCst);
     SUPERVISE_SIG.store(0, Ordering::SeqCst);
     SUPERVISE_WAKE_FD.store(wake_wr.as_raw_fd(), Ordering::Release);
@@ -638,6 +644,7 @@ pub fn supervise_group(
     let mut env_ptrs: Vec<*const c_char> = c_envp.iter().map(|e| e.as_ptr()).collect();
     env_ptrs.push(ptr::null());
 
+    SUPERVISE_WAKE_FD.store(-1, Ordering::Release);
     SUPERVISE_CHILD.store(0, Ordering::SeqCst);
     SUPERVISE_SIG.store(0, Ordering::SeqCst);
     let old_term = sys::install_signal_handler_save(SIGTERM, supervise_sig_handler, 0).ok();
@@ -724,6 +731,7 @@ pub fn supervise_until_signal(helper_pids: &[i32]) -> i32 {
     let wake_rd = unsafe { OwnedFd::from_raw_fd(pfds[0]) };
     let wake_wr = unsafe { OwnedFd::from_raw_fd(pfds[1]) };
 
+    SUPERVISE_WAKE_FD.store(-1, Ordering::Release);
     SUPERVISE_CHILD.store(0, Ordering::SeqCst);
     SUPERVISE_SIG.store(0, Ordering::SeqCst);
     SUPERVISE_WAKE_FD.store(wake_wr.as_raw_fd(), Ordering::Release);
@@ -932,12 +940,22 @@ pub fn ch_vsock_connect(sock_path: &str, port: u32, timeout_ms: i32) -> Result<O
 // =============================================================================
 
 static TTY_STOP: AtomicI32 = AtomicI32::new(0);
+static TTY_WINCH: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn tty_stop_handler(_sig: c_int) {
     TTY_STOP.store(1, Ordering::SeqCst);
 }
 
-pub fn unix_tty_attach(sock_path: &str, init_bytes: Option<&[u8]>, esc_byte: u8) -> i32 {
+extern "C" fn tty_winch_handler(_sig: c_int) {
+    TTY_WINCH.store(1, Ordering::SeqCst);
+}
+
+pub fn unix_tty_attach(
+    sock_path: &str,
+    init_bytes: Option<&[u8]>,
+    esc_byte: u8,
+    mut on_resize: Option<&mut dyn FnMut(u16, u16)>,
+) -> i32 {
     let Ok(sfd) = sys::connect_unix_timeout(sock_path, 5000) else {
         return 1;
     };
@@ -948,9 +966,15 @@ pub fn unix_tty_attach(sock_path: &str, init_bytes: Option<&[u8]>, esc_byte: u8)
     }
 
     TTY_STOP.store(0, Ordering::SeqCst);
+    TTY_WINCH.store(0, Ordering::SeqCst);
     let old_term = sys::install_signal_handler_save(SIGTERM, tty_stop_handler, 0).ok();
     let old_hup = sys::install_signal_handler_save(SIGHUP, tty_stop_handler, 0).ok();
     let old_int = sys::install_signal_handler_save(SIGINT, tty_stop_handler, 0).ok();
+    let old_winch = if on_resize.is_some() {
+        sys::install_signal_handler_save(sys::SIGWINCH, tty_winch_handler, 0).ok()
+    } else {
+        None
+    };
 
     let mut orig_tio: Termios = unsafe { zeroed() };
     let is_tty = sys::is_tty(STDIN_FILENO) && unsafe { sys::tcgetattr(STDIN_FILENO, &mut orig_tio) } == 0;
@@ -959,6 +983,11 @@ pub fn unix_tty_attach(sock_path: &str, init_bytes: Option<&[u8]>, esc_byte: u8)
         unsafe {
             sys::cfmakeraw(&mut raw_tio);
             let _ = sys::tcsetattr(STDIN_FILENO, TCSANOW, &raw_tio);
+        }
+        if let Some(cb) = on_resize.as_deref_mut() {
+            if let Some((r, c)) = sys::tty_size() {
+                cb(r, c);
+            }
         }
     }
 
@@ -969,6 +998,13 @@ pub fn unix_tty_attach(sock_path: &str, init_bytes: Option<&[u8]>, esc_byte: u8)
     let mut filtered_out: Vec<u8> = Vec::with_capacity(4096);
 
     while TTY_STOP.load(Ordering::SeqCst) == 0 {
+        if is_tty && TTY_WINCH.swap(0, Ordering::SeqCst) != 0 {
+            if let Some(cb) = on_resize.as_deref_mut() {
+                if let Some((r, c)) = sys::tty_size() {
+                    cb(r, c);
+                }
+            }
+        }
         let mut pfds = [
             PollFd { fd: sfd.as_raw_fd(), events: POLLIN, revents: 0 },
             PollFd { fd: STDIN_FILENO, events: POLLIN, revents: 0 },
@@ -1046,6 +1082,7 @@ pub fn unix_tty_attach(sock_path: &str, init_bytes: Option<&[u8]>, esc_byte: u8)
     if let Some(o) = old_term { sys::restore_signal_handler(SIGTERM, &o); }
     if let Some(o) = old_hup { sys::restore_signal_handler(SIGHUP, &o); }
     if let Some(o) = old_int { sys::restore_signal_handler(SIGINT, &o); }
+    if let Some(o) = old_winch { sys::restore_signal_handler(sys::SIGWINCH, &o); }
     rc
 }
 

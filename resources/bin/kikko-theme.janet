@@ -863,12 +863,6 @@
   (def state-home (getenv-nonempty "XDG_STATE_HOME" (path-join home ".local/state")))
   (path-join state-home "kikko/current"))
 
-(defn- cache-wallpapers-dir
-  []
-  (def home (getenv-nonempty "HOME" "/tmp"))
-  (def cache-home (getenv-nonempty "XDG_CACHE_HOME" (path-join home ".cache")))
-  (path-join cache-home "kikko/wallpapers"))
-
 (defn current-theme-slug
   []
   (def name-file (path-join (state-current-dir) "theme.name"))
@@ -917,32 +911,6 @@
         (os/rename tmp-link link-path))
       ([_]
         (try (os/rm tmp-link) ([_] nil))))))
-
-(def- interactive-shells
-  {"sh" true "bash" true "zsh" true "fish" true "nu" true "elvish" true
-   "dash" true "ksh" true "mksh" true "oksh" true "janet" true})
-
-(defn- idle-shell-on-pid?
-  "Return true when `/proc/<pid>/stat` shows an interactive shell owning the foreground `tpgid`."
-  [pid]
-  (def stat-raw (try (slurp (string "/proc/" pid "/stat")) ([_] nil)))
-  (if (nil? stat-raw)
-    false
-    (do
-      (def lparen (string/find "(" stat-raw))
-      (def rparen (last (string/find-all ")" stat-raw)))
-      (if (or (nil? lparen) (nil? rparen) (<= rparen lparen))
-        false
-        (do
-          (def comm (string/trim (string/slice stat-raw (+ lparen 1) rparen) "-"))
-          (def rest-fields
-            (filter |(not= $ "")
-                    (string/split " " (string/trim (string/slice stat-raw (+ rparen 1))))))
-          (def pgrp (get rest-fields 2))
-          (def tpgid (get rest-fields 5))
-          (and (get interactive-shells comm false)
-               (string? pgrp)
-               (= pgrp tpgid)))))))
 
 (defn- write-tty-bounded
   "Write OSC bytes to a slave PTY in a short-lived non-controlling child so an XOFF-paused

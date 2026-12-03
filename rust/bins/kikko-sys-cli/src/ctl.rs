@@ -1629,6 +1629,7 @@ fn handle_wifi(cfg: &CtlConfig, args: &[String]) -> i32 {
             println!("[KIKKO WIFI] Enabled & saved network '{}' (id {}).", ssid, net_id);
             0
         }
+        "disconnect" => run_interactive(&wrap_cmd(&["disconnect"])),
         "-h" | "--help" | "help" => {
             println!("Usage: kikko-ctl wifi {{status|scan|list|connect <ssid>|disconnect}}");
             0

@@ -196,13 +196,16 @@ let
           ''}
         fi
         if findmnt -M "/mnt/var" >/dev/null 2>&1; then
-          install -d -m 0755 -o root -g root "/mnt/var/opt" "/mnt/var/spool" "/mnt/var/tmp"
+          install -d -m 0755 -o root -g root "/mnt/var/opt" "/mnt/var/spool"
+          install -d -m 1777 -o root -g root "/mnt/var/tmp"
           mkdir -p "/mnt/${relSftpChrootDir}"
         fi
 
         # Per-VM state subvolumes under `/@ai-vms` with `chattr +C` (nodatacow) to eliminate
-        # CoW write amplification on raw `root.ext4.img` disks while keeping atomic snapshots.
+        # CoW write amplification & compression on raw `root.ext4.img` disks (note Btrfs
+        # `compress=zstd:3` is superblock-wide, so `chattr +C` is what actually disables CoW/zstd).
         if findmnt -M "/mnt/${relVmBaseStateDir}" >/dev/null 2>&1; then
+          chattr +C "/mnt/${relVmBaseStateDir}" || true
           for id in ${lib.escapeShellArgs allVmDiskIds}; do
             sv="/mnt/${relVmBaseStateDir}/$id"
             if ! btrfs subvolume show "$sv" >/dev/null 2>&1; then
@@ -400,7 +403,8 @@ let
           ''}
         ''
         else if lv.name == "var" then ''
-          ${pkgs.coreutils}/bin/install -d -m 0755 -o root -g root "/mnt/var/log" "/mnt/var/opt" "/mnt/var/spool" "/mnt/var/tmp"
+          ${pkgs.coreutils}/bin/install -d -m 0755 -o root -g root "/mnt/var/log" "/mnt/var/opt" "/mnt/var/spool"
+          ${pkgs.coreutils}/bin/install -d -m 1777 -o root -g root "/mnt/var/tmp"
           ${pkgs.coreutils}/bin/mkdir -p "/mnt/${relSftpChrootDir}"
         ''
         else if lv.name == "ai-vms" then ''

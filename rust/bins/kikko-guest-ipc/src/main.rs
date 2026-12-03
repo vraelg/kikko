@@ -859,6 +859,34 @@ fn handle_clip_daemon(cfg: &GuestConfig) -> i32 {
             unsafe { sys::sync() };
             let _ = kikko_secbuf::write_fd(raw_fd, b"OK\n", 5000);
             unsafe { sys::shutdown(raw_fd, SHUT_WR) };
+        } else if let Some(rest) = cmd.strip_prefix("RESIZE ") {
+            // Out-of-band Host-only (`VMADDR_CID_HOST == 2`) `TIOCSWINSZ` resize for
+            // the `devUser` virtio-console (`/dev/hvc0`) — zero keystrokes injected into
+            // active Neovim/Tmux/shell sessions, and zero access to admin `/dev/hvc1`.
+            let mut it = rest.split_whitespace();
+            let parsed = match (it.next(), it.next(), it.next()) {
+                (Some(r), Some(c), None) => match (r.parse::<u16>(), c.parse::<u16>()) {
+                    (Ok(rows), Ok(cols)) if (4..=500).contains(&rows) && (10..=1000).contains(&cols) => {
+                        Some((rows, cols))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            let ok = if let Some((rows, cols)) = parsed {
+                sys::open_fd(
+                    Path::new("/dev/hvc0"),
+                    sys::O_RDWR | sys::O_NOCTTY | sys::O_NONBLOCK | sys::O_CLOEXEC,
+                    0,
+                )
+                .map(|tfd| sys::set_tty_size(tfd.as_raw_fd(), rows, cols))
+                .unwrap_or(false)
+            } else {
+                false
+            };
+            let reply: &[u8] = if ok { b"OK\n" } else { b"ERR\n" };
+            let _ = kikko_secbuf::write_fd(raw_fd, reply, 5000);
+            unsafe { sys::shutdown(raw_fd, SHUT_WR) };
         } else if enable_clip && (cmd == "PUSH" || cmd.starts_with("PUSH ")) {
             let req_mime = cmd
                 .strip_prefix("PUSH ")

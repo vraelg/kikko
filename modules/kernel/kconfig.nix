@@ -119,6 +119,8 @@ let
     # `zfs.ko`, `nvidia.ko`) use `LOCK_DOWN_KERNEL_FORCE_NONE = yes` and latch
     # confidentiality/integrity post-udev via `kikko-kernel-lockdown.service`.
     MODULE_SIG                     = yes;
+    MODULE_SIG_ALL                 = yes;
+    MODULE_SIG_SHA512              = yes;
     MODULE_SIG_FORCE               = lib.mkForce no;
     SECURITY                       = yes;
     SECURITY_YAMA                  = yes;
@@ -526,12 +528,22 @@ let
       TCG_TIS                        = yes;
       TCG_CRB                        = yes;
     }
-    // lib.optionalAttrs hasVfioPassthrough {
+    // {
+      # Always strip `VFIO_NOIOMMU` — raw DMA without IOMMU violates Kikko's `iommu=force` invariant.
+      VFIO_NOIOMMU                   = lib.mkForce (option no);
+    }
+    // (if hasVfioPassthrough then {
       # Declarative PCIe VFIO passthrough (`hardware.vfioPci != []`)
       VFIO                           = module;
       VFIO_PCI                       = module;
       VFIO_IOMMU_TYPE1               = module;
-    };
+    } else (unsetAll [
+      "KVM_VFIO"
+      "VFIO_PCI_VGA"
+      "VFIO_DEVICE_CDEV"
+    ] // {
+      VFIO                           = lib.mkForce no;
+    }));
 
   /**
     Default whittled Host hypervisor structured Kconfig (`mkHostHardenedKconfig {}`
@@ -858,8 +870,9 @@ let
     `dev-fast` VirtIO Guest base with QEMU xHCI USB passthrough (`USB_SUPPORT`,
     `USB_XHCI_HCD`, `USB_SERIAL`, `USB_ACM`), wireless monitor/injection
     (`WIRELESS`, `CFG80211`, `MAC80211`), SocketCAN (`CAN`, `CAN_RAW`, `CAN_GS_USB`),
-    and in-Guest kernel RE/tracing primitives (`KPROBES`, `FTRACE`, `DEBUG_FS`,
-    `USERFAULTFD`, `BPF_SYSCALL`, `integrity` lockdown). Never used on the Host.
+    and in-Guest kernel RE/tracing primitives (`KPROBES`, `FTRACE`, `UPROBES`,
+    `PROFILING`, `KALLSYMS_ALL`, `DEBUG_FS`, `USERFAULTFD`, `BPF_SYSCALL`,
+    and `LOCK_DOWN_KERNEL_FORCE_NONE`). Never used on the Host.
 
     # Type
 
@@ -901,6 +914,9 @@ let
       KPROBES                                = lib.mkForce yes;
       FTRACE                                 = lib.mkForce yes;
       FUNCTION_TRACER                        = lib.mkForce (option yes);
+      UPROBES                                = lib.mkForce (option yes);
+      PROFILING                              = lib.mkForce yes;
+      KALLSYMS_ALL                           = lib.mkForce yes;
       DEBUG_FS                               = lib.mkForce yes;
       USERFAULTFD                            = lib.mkForce yes;
       BPF_SYSCALL                            = lib.mkForce yes;

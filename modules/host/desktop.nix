@@ -4,8 +4,8 @@
 # =============================================================================
 /**
   Defines Kikko's shared XDG Base Directory and `vim-preto` monochrome CLI
-  environment variables, user `tmpfiles` directories, geometric grayscale
-  wallpaper builder, Hjem-supervised `systemd --user` Hyprland Wayland daemons,
+  environment variables, user `tmpfiles` directories, `swaybg` solid/wallpaper
+  launcher, Hjem-supervised `systemd --user` Hyprland Wayland daemons,
   and role-separated `mkHjemUserConfig` constructor.
 
   # Type
@@ -100,8 +100,6 @@ let
   commonUserXdgTmpfilesRules = [
     "d %h/.config 0700 - - -"
     "d %h/.config/git 0700 - - -"
-    "d %h/.config/nvim-local 0700 - - -"
-    "d %h/.config/nvim-local/lua 0700 - - -"
     "f %h/.gitconfig 0600 - - -"
     "d %h/.local 0755 - - -"
     "d %h/.local/bin 0755 - - -"
@@ -445,7 +443,6 @@ let
             "fuzzel/fuzzel.ini".source    = "${renderedDotfiles}/fuzzel/fuzzel.ini";
             "satty/config.toml".source    = "${renderedDotfiles}/satty/config.toml";
             "imv/config".source           = "${renderedDotfiles}/imv/config";
-            "zathura/zathurarc".source    = "${renderedDotfiles}/zathura/zathurarc";
             "user-dirs.dirs".source       = "${renderedDotfiles}/user-dirs.dirs";
             "user-dirs.locale".source     = "${renderedDotfiles}/user-dirs.locale";
           })
@@ -470,7 +467,6 @@ let
         };
       } // lib.optionalAttrs effectiveDesktop {
         mime-apps.default-applications = {
-          "application/pdf" = [ "org.pwmt.zathura.desktop" ];
           "image/png"       = [ "imv.desktop" ];
           "image/jpeg"      = [ "imv.desktop" ];
           "image/gif"       = [ "imv.desktop" ];

@@ -93,6 +93,7 @@ pub const BLKALIGNOFF: IoctlReq = 0x127a as IoctlReq;
 pub const BLKIOOPT: IoctlReq = 0x1279 as IoctlReq;
 pub const FICLONE: IoctlReq = 0x4004_9409u32 as IoctlReq;
 pub const TIOCGWINSZ: IoctlReq = 0x5413 as IoctlReq;
+pub const TIOCSWINSZ: IoctlReq = 0x5414 as IoctlReq;
 
 pub const IN_ATTRIB: u32 = 0x0000_0004;
 pub const IN_MOVED_TO: u32 = 0x0000_0080;
@@ -657,14 +658,27 @@ pub fn read_root_file_string(path: &Path, max_bytes: u64, require_gid0: bool) ->
     String::from_utf8(bytes).ok()
 }
 
-/// Symlink-safe bounded regular file reader (used for VM-owned `booted.json`).
-pub fn read_bounded_file(path: &Path, max_bytes: usize, nofollow: bool) -> Option<Vec<u8>> {
-    let cap = max_bytes.min(4 * 1024 * 1024);
-    let mut flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
-    if nofollow {
-        flags |= sys::O_NOFOLLOW;
+/// Open a single path component relative to `dirfd` (rejects empty, `.`, `..`, `/`, or NUL).
+pub fn openat_component(dirfd: RawFd, comp: &str, flags: c_int) -> Result<OwnedFd, c_int> {
+    if comp.is_empty() || comp == "." || comp == ".." || comp.contains('/') || comp.contains('\0') {
+        return Err(EINVAL);
     }
-    let fd = sys::open_fd(path, flags, 0).ok()?;
+    let c = CString::new(comp).map_err(|_| EINVAL)?;
+    loop {
+        let fd = unsafe { openat(dirfd, c.as_ptr(), flags, 0 as c_uint) };
+        if fd >= 0 {
+            return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
+        let err = sys::last_errno();
+        if err == EINTR {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+fn read_bounded_from_owned_fd(fd: OwnedFd, max_bytes: usize) -> Option<Vec<u8>> {
+    let cap = max_bytes.min(4 * 1024 * 1024);
     let mut file = File::from(fd);
     let meta = file.metadata().ok()?;
     if !meta.file_type().is_file() || meta.len() > cap as u64 {
@@ -688,6 +702,35 @@ pub fn read_bounded_file(path: &Path, max_bytes: usize, nofollow: bool) -> Optio
     Some(out)
 }
 
+/// Read a bounded regular file strictly beneath `dirfd`, opening every intermediate
+/// directory component with `O_DIRECTORY | O_NOFOLLOW` so symlinks can never escape.
+pub fn read_bounded_file_at(
+    dirfd: RawFd,
+    rel_dirs: &[&str],
+    file_name: &str,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let mut held: Option<OwnedFd> = None;
+    for comp in rel_dirs {
+        let cur = held.as_ref().map(|f| f.as_raw_fd()).unwrap_or(dirfd);
+        let next = openat_component(cur, comp, O_RDONLY | O_DIRECTORY | sys::O_NOFOLLOW | O_CLOEXEC).ok()?;
+        held = Some(next);
+    }
+    let parent = held.as_ref().map(|f| f.as_raw_fd()).unwrap_or(dirfd);
+    let fd = openat_component(parent, file_name, O_RDONLY | sys::O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC).ok()?;
+    read_bounded_from_owned_fd(fd, max_bytes)
+}
+
+/// Symlink-safe bounded regular file reader (used for VM-owned `booted.json`).
+pub fn read_bounded_file(path: &Path, max_bytes: usize, nofollow: bool) -> Option<Vec<u8>> {
+    let mut flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
+    if nofollow {
+        flags |= sys::O_NOFOLLOW;
+    }
+    let fd = sys::open_fd(path, flags, 0).ok()?;
+    read_bounded_from_owned_fd(fd, max_bytes)
+}
+
 pub fn set_blocking(fd: RawFd) -> Result<(), c_int> {
     let fl = unsafe { sys::fcntl(fd, F_GETFL, 0 as c_ulong) };
     if fl < 0 {
@@ -699,13 +742,13 @@ pub fn set_blocking(fd: RawFd) -> Result<(), c_int> {
     Ok(())
 }
 
-/// Connect to an `AF_UNIX` stream socket with monotonic timeout and `EAGAIN` backlog retry,
-/// restoring blocking mode on success.
-pub fn connect_unix_timeout(path: &str, timeout_ms: i32) -> Result<OwnedFd, c_int> {
+/// Connect to an `AF_UNIX` socket of `sock_type` (`SOCK_STREAM` or `SOCK_SEQPACKET`)
+/// with monotonic timeout and `EAGAIN` backlog retry, restoring blocking mode on success.
+pub fn connect_unix_type_timeout(path: &str, sock_type: c_int, timeout_ms: i32) -> Result<OwnedFd, c_int> {
     let addr = sys::make_sockaddr_un(path)?;
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
     loop {
-        let raw = unsafe { sys::socket(sys::AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) };
+        let raw = unsafe { sys::socket(sys::AF_UNIX, sock_type | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) };
         if raw < 0 {
             return Err(sys::last_errno());
         }
@@ -775,6 +818,11 @@ pub fn connect_unix_timeout(path: &str, timeout_ms: i32) -> Result<OwnedFd, c_in
         }
         return Err(err);
     }
+}
+
+/// Connect to an `AF_UNIX` stream socket with monotonic timeout and `EAGAIN` backlog retry.
+pub fn connect_unix_timeout(path: &str, timeout_ms: i32) -> Result<OwnedFd, c_int> {
+    connect_unix_type_timeout(path, SOCK_STREAM, timeout_ms)
 }
 
 /// Connect to `AF_VSOCK` with timeout and restore blocking mode on success.
@@ -869,7 +917,7 @@ pub fn wait_path_inotify(
         if now >= deadline {
             return check_wait_path(path, kind, old_dev_ino);
         }
-        let rem_ms = deadline.duration_since(now).as_millis().min(250) as c_int;
+        let rem_ms = deadline.duration_since(now).as_millis().min(250).max(1) as c_int;
 
         if raw_ifd >= 0 && (wd >= 0 || self_wd >= 0) {
             let mut pfd = PollFd { fd: raw_ifd, events: POLLIN, revents: 0 };
@@ -1207,15 +1255,21 @@ pub fn sd_notify_to(sock_spec: &str, msg: &str) -> Result<bool, c_int> {
         return Err(sys::last_errno());
     }
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let sent = unsafe {
-        sys::sendto(
-            fd.as_raw_fd(),
-            msg.as_ptr() as *const c_void,
-            msg.len(),
-            sys::MSG_NOSIGNAL,
-            &addr as *const sys::SockaddrUn as *const c_void,
-            addrlen,
-        )
+    let sent = loop {
+        let r = unsafe {
+            sys::sendto(
+                fd.as_raw_fd(),
+                msg.as_ptr() as *const c_void,
+                msg.len(),
+                sys::MSG_NOSIGNAL,
+                &addr as *const sys::SockaddrUn as *const c_void,
+                addrlen,
+            )
+        };
+        if r < 0 && sys::last_errno() == EINTR {
+            continue;
+        }
+        break r;
     };
     if sent < 0 {
         Err(sys::last_errno())
@@ -1229,6 +1283,17 @@ pub fn sd_notify_ready() -> Result<bool, c_int> {
         return Ok(false);
     };
     sd_notify_to(&sock_spec, "READY=1\n")
+}
+
+/// Set TTY dimensions (`TIOCSWINSZ`) on an open console/PTY descriptor.
+pub fn set_tty_size(fd: RawFd, rows: u16, cols: u16) -> bool {
+    let ws = WinSize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    unsafe { sys::ioctl(fd, TIOCSWINSZ, &ws as *const WinSize) == 0 }
 }
 
 #[cfg(test)]

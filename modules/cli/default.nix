@@ -44,6 +44,7 @@ let
     totalVmCount
     hostEnableGuiForwarding
     privCmd
+    mkRenderedDotfilesDir
     kikkoVirtiofsSupervisor;
 
   inherit (config.kikko.guest)
@@ -59,6 +60,7 @@ let
       privCmd
       defaultHostTheme
       hostEnableGuiForwarding
+      mkRenderedDotfilesDir
       storagePlan
       vmIds
       totalVmCount
@@ -91,6 +93,11 @@ let
     disableIpv6 = kikkoVars.disableIpv6 or true;
     isolateVmUids = kikkoVars.isolateVmUids or true;
     winVmUser = kikkoVars.winVmUser or "kikko-win";
+    ldPreloadSource =
+      if (config.environment.etc or {}) ? "ld-nix.so.preload" then
+        config.environment.etc."ld-nix.so.preload".source
+      else
+        null;
     inherit kikkoVirtiofsSupervisor;
     inherit (adminClis) kikkoCtlCli;
   };
@@ -180,8 +187,9 @@ in
       kikkoHydrateCli;
   };
 
-  environment.etc  = vmSlotEtcEntries;
-  systemd.services = vmRuntime.systemdServices;
+  environment.etc    = vmSlotEtcEntries;
+  systemd.services   = vmRuntime.systemdServices;
+  systemd.generators = vmRuntime.systemdGenerators;
 
   environment.systemPackages =
     [

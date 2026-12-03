@@ -1,6 +1,6 @@
 # modules/host/default.nix
 # =============================================================================
-# Kikko Host Hypervisor, Hardened Networking, bcachefs Quotas & Hyprland Desktop
+# Kikko Host Hypervisor, Hardened Networking, Storage Quotas & Hyprland Desktop
 # =============================================================================
 /**
   Kikko Host hypervisor orchestrator composing `./gomplate.nix`, `./docs.nix`,
@@ -368,6 +368,7 @@ let
     prepareVmClosureStore
     prepareVfsClosureStore
     kikkoVirtiofsSupervisor
+    teardownVmHw
     gcVmClosureStoresScript
     syncAndMirrorBootMetaScript;
 in
@@ -399,6 +400,7 @@ in
       prepareVmClosureStore
       prepareVfsClosureStore
       kikkoVirtiofsSupervisor
+      teardownVmHw
       kikkoNftSyncCmd
       dnscryptBaseToml
       commonUserXdgTmpfilesRules
@@ -443,6 +445,21 @@ in
         && (u.group or "") != "proc"
         && !(builtins.elem devUser procMembers);
       message = "Security invariant violated: unprivileged devUser ('${devUser}') must never belong to the 'proc' group (which bypasses /proc hidepid=2 and exposes root/cross-VM process tables).";
+    }
+    {
+      assertion =
+        let
+          devU = config.users.users.${devUser} or {};
+          admU = config.users.users.${adminUser} or {};
+          inputMembers = (config.users.groups.input or {}).members or [];
+        in
+        !(builtins.elem "input" (devU.extraGroups or []))
+        && (devU.group or "") != "input"
+        && !(builtins.elem devUser inputMembers)
+        && !(builtins.elem "input" (admU.extraGroups or []))
+        && (admU.group or "") != "input"
+        && !(builtins.elem adminUser inputMembers);
+      message = "Security invariant violated: Host users ('${devUser}'/'${adminUser}') must never belong to the 'input' group (seatd + 'seat' mediates compositor input; direct /dev/input/event* access enables cross-VT / hyprlock keylogging).";
     }
     {
       assertion =
@@ -1471,12 +1488,14 @@ in
           } // lib.optionalAttrs (storagePlan.filesystem == "zfs") {
             zfs        = "${pkgs.zfs}/bin/zfs";
             zpool      = "${pkgs.zfs}/bin/zpool";
-          } // lib.optionalAttrs storagePlan.lvm.enable {
-            lvcreate   = "${pkgs.lvm2}/bin/lvcreate";
-            lvremove   = "${pkgs.lvm2}/bin/lvremove";
-            lvs        = "${pkgs.lvm2}/bin/lvs";
-            lvconvert  = "${pkgs.lvm2}/bin/lvconvert";
-          } // lib.optionalAttrs (storagePlan.filesystem != "zfs" && storagePlan.filesystem != "btrfs") {
+          } // lib.optionalAttrs storagePlan.lvm.enable (
+            let lvmPkg = (config.services.lvm or {}).package or pkgs.lvm2; in {
+              lvcreate   = "${lvmPkg}/bin/lvcreate";
+              lvremove   = "${lvmPkg}/bin/lvremove";
+              lvs        = "${lvmPkg}/bin/lvs";
+              lvconvert  = "${lvmPkg}/bin/lvconvert";
+            }
+          ) // lib.optionalAttrs (storagePlan.filesystem != "zfs" && storagePlan.filesystem != "btrfs") {
             quotaon    = "${pkgs.linuxquota}/bin/quotaon";
           } // lib.optionalAttrs (
             lib.any (v: (v.hypervisor or "qemu-kvm") == "crosvm") normalizedAppVms
@@ -1616,7 +1635,7 @@ in
         description = "System Administrator";
         extraGroups =
           [ "wheel" "kvm" "vmconsole" "fido" "proc" ]
-          ++ lib.optionals (!hostMinimal) [ "seat" "video" "audio" "input" "render" ]
+          ++ lib.optionals (!hostMinimal) [ "seat" "video" "audio" "render" ]
           ++ lib.optionals (hostMinimal && enableHostGraphics) [ "video" "render" ]
           ++ lib.optional effectiveEnableWifi "wpa_supplicant"
           ++ lib.optionals isolateVmUids (
@@ -1635,7 +1654,7 @@ in
         description = "Unprivileged Developer Account";
         extraGroups =
           [ "vmconsole" "fido" ]
-          ++ lib.optionals (!hostMinimal) [ "seat" "video" "audio" "input" "render" ]
+          ++ lib.optionals (!hostMinimal) [ "seat" "video" "audio" "render" ]
           ++ lib.optional (!hostMinimal && effectiveEnableWifi) "wpa_supplicant"
           ++ lib.optionals (hostMinimal && enableHostGraphics) [ "video" "render" ]
           ++ lib.optionals isolateVmUids (
@@ -1709,7 +1728,6 @@ in
       "d %h/.local/state/kikko/current 0700 - - -"
       "d %h/.local/state/kikko/workspace-layouts 0700 - - -"
       "d %h/.cache/kikko 0700 - - -"
-      "d %h/.cache/kikko/wallpapers 0700 - - -"
       "d %h/Downloads 0750 - - -"
       "d %h/Documents 0750 - - -"
       "d %h/Pictures 0750 - - -"
@@ -1753,9 +1771,9 @@ in
         ];
       }
     ] ++ lib.optional (!hostMinimal) {
-      # Allow desktop `devUser` session power controls and tightly enumerated start/stop/restart
-      # strictly for declared Sandbox & App VM systemd units (zero wildcards, zero `wheel`/`proc`).
-      users = [ devUser ];
+      # Allow desktop `devUser` and `adminUser` session power controls and tightly enumerated
+      # start/stop/restart strictly for declared Sandbox & App VM systemd units (zero wildcards).
+      users = [ devUser adminUser ];
       commands = [
         { command = "/run/current-system/sw/bin/reboot"; options = [ "NOPASSWD" ]; }
         { command = "/run/current-system/sw/bin/shutdown"; options = [ "NOPASSWD" ]; }
@@ -1775,9 +1793,9 @@ in
         unit:
         lib.concatMap (
           verb: [
-            { users = [ devUser ]; runAs = "root"; noPass = true; cmd = "${pkgs.systemd}/bin/systemctl"; args = [ verb unit ]; }
-            { users = [ devUser ]; runAs = "root"; noPass = true; cmd = "/run/current-system/sw/bin/systemctl"; args = [ verb unit ]; }
-            { users = [ devUser ]; runAs = "root"; noPass = true; cmd = "systemctl"; args = [ verb unit ]; }
+            { users = [ devUser adminUser ]; runAs = "root"; noPass = true; cmd = "${pkgs.systemd}/bin/systemctl"; args = [ verb unit ]; }
+            { users = [ devUser adminUser ]; runAs = "root"; noPass = true; cmd = "/run/current-system/sw/bin/systemctl"; args = [ verb unit ]; }
+            { users = [ devUser adminUser ]; runAs = "root"; noPass = true; cmd = "systemctl"; args = [ verb unit ]; }
           ]
         ) [ "start" "stop" "restart" ]
       ) declaredVmUnits;
@@ -1913,6 +1931,8 @@ in
     "f /etc/wpa_supplicant/imperative.conf 0660 wpa_supplicant wpa_supplicant -"
     "z /etc/wpa_supplicant 0750 wpa_supplicant wpa_supplicant -"
     "z /etc/wpa_supplicant/imperative.conf 0660 wpa_supplicant wpa_supplicant -"
+    "a+ /home/${devUser} - - - - u:${adminUser}:x"
+    "a+ ${devWorkspacesDir} - - - - u:${adminUser}:rx"
   ]
   ++ lib.optionals isolateVmUids [
     "a+ /home/${devUser} - - - - g:${vmWsGroup}:x"
@@ -2000,7 +2020,6 @@ in
     ++ lib.optional hasAnyVm pkgs.qemu_kvm
     ++ lib.optionals (!hostMinimal) (with pkgs; [
       acpi
-      bootiso
       brightnessctl
       cliphist
       dosfstools
@@ -2034,7 +2053,6 @@ in
       wl-clipboard
       wlr-randr
       wob
-      zathura
     ])
     ++ lib.optional (!hostMinimal && (isBalancedHostKernel || isStockHostKernel)) pkgs.powertop
     ++ lib.optional (!airgapHost) pkgs.dhcpcd
@@ -2043,7 +2061,6 @@ in
     ++ lib.optional (storagePlan.filesystem == "bcachefs") pkgs.bcachefs-tools
     ++ lib.optional (storagePlan.filesystem == "xfs") pkgs.xfsprogs
     ++ lib.optional (storagePlan.filesystem == "zfs") pkgs.zfs
-    ++ lib.optional storagePlan.lvm.enable pkgs.lvm2
     ++ lib.optional (storagePlan.lvm.enable && storagePlan.lvm.thinPool) pkgs.thin-provisioning-tools
     ++ lib.optional storagePlan.boot.isLimine pkgs.limine
     ++ lib.optional (storagePlan.boot.isLimine && storagePlan.boot.limine.secureBoot) pkgs.sbctl

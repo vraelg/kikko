@@ -161,7 +161,7 @@ let
         ruby       = "ruby-lsp";
       } // (lsp.providers or {});
       effectiveGitPager   = if vmGitPager != null then vmGitPager else (kikkoVars.gitPager or "delta");
-      needsCBuildChain    = languages.c || languages.cpp || languages.objc || languages.carp;
+      needsCBuildChain    = languages.c || languages.cpp || languages.objc || languages.carp || languages.ruby;
       gmakeCompatPkg      = pkgs.runCommand "kikko-gmake-compat" {} ''
         mkdir -p "$out/bin"
         ln -s "${pkgs.gnumake}/bin/make" "$out/bin/gmake"
@@ -196,6 +196,7 @@ let
           [ (pkgs.python3.withPackages (ps: map (a: ps.${a}) pythonLibAttrs)) ];
 
       allowPrebuiltBinaries  = kikkoVars.allowPrebuiltBinaries or false;
+      allowUnfree            = kikkoVars.allowUnfree or false;
       fallbackBinaryFriendly = (kikkoVars.bootstrap or {}).fallbackBinaryFriendly or false;
 
       guestDevPackages =
@@ -607,57 +608,61 @@ let
           wireguard-tools
           wireshark
         ])
-        ++ lib.optionals (domains.pentest or false) (with pkgs; [
-          aflplusplus
-          aircrack-ng
-          bettercap
-          binwalk
-          bloodhound-ce
-          bloodhound-py
-          burpsuite
-          caido-cli
-          caido-desktop
-          checksec
-          cyberchef
-          feroxbuster
-          ffuf
-          flashrom
-          fq
-          frida-tools
-          gdb
-          gef
-          ghidra
-          gobuster
-          hackrf
-          hashcat
-          httpx
-          iaito
-          imhex
-          john
-          kismet
-          masscan
-          metasploit
-          mitmproxy
-          netexec
-          nmap
-          nuclei
-          one_gadget
-          pwru
-          radare2
-          responder
-          rizin
-          ropgadget
-          rtl-sdr
-          rustscan
-          sqlmap
-          subfinder
-          tcpdump
-          thc-hydra
-          urh
-          wireshark-cli
-          yara
-          zap
-        ])
+        ++ lib.optionals (domains.pentest or false) (
+          (with pkgs; [
+            aflplusplus
+            aircrack-ng
+            bettercap
+            binwalk
+            bloodhound-ce
+            bloodhound-py
+            checksec
+            cyberchef
+            feroxbuster
+            ffuf
+            flashrom
+            fq
+            frida-tools
+            gdb
+            gef
+            ghidra
+            gobuster
+            hackrf
+            hashcat
+            httpx
+            iaito
+            imhex
+            john
+            kismet
+            masscan
+            metasploit
+            mitmproxy
+            netexec
+            nmap
+            nuclei
+            one_gadget
+            pwru
+            radare2
+            responder
+            rizin
+            ropgadget
+            rtl-sdr
+            rustscan
+            sqlmap
+            subfinder
+            tcpdump
+            thc-hydra
+            urh
+            wireshark-cli
+            yara
+            zap
+          ])
+          ++ lib.optionals allowUnfree (with pkgs; [
+            burpsuite
+            caido-cli
+            caido-desktop
+          ])
+        )
         ++ lib.optionals (domains.streaming or false) [
           (pkgs.wrapOBS {
             plugins = with pkgs.obs-studio-plugins; [

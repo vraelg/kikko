@@ -746,9 +746,11 @@ let
             if [ -s "${stagedDestTree}/.kikko-chown-manifest" ]; then
               ${pkgs.bash}/bin/bash "${stagedDestTree}/.kikko-chown-manifest"
             fi
-            if [ -d "${stagedDestTree}/usr/local/share/fonts" ] || [ -d "${stagedDestTree}/usr/share/fonts" ] || [ -d "${stagedDestTree}/home/${devUser}/.local/share/fonts" ]; then
-              ${pkgs.fontconfig}/bin/fc-cache -f >/dev/null 2>&1 || true
-            fi
+            ${lib.optionalString (!((kikkoVars.host or {}).minimal or false)) ''
+              if [ -d "${stagedDestTree}/usr/local/share/fonts" ] || [ -d "${stagedDestTree}/usr/share/fonts" ] || [ -d "${stagedDestTree}/home/${devUser}/.local/share/fonts" ]; then
+                ${pkgs.fontconfig}/bin/fc-cache -f >/dev/null 2>&1 || true
+              fi
+            ''}
           fi
 
           if [ -d "''${BACKUP_ROOT}" ]; then
@@ -854,10 +856,13 @@ let
     # Type
 
     ```nix
-    { pkgsSet ? AttrSet, vmLanguages :: AttrSet } -> [Package]
+    { pkgsSet ? AttrSet, vmLanguages :: AttrSet, vmGitPager ? String | null } -> [Package]
     ```
   */
-  mkGuestDevPackages = { pkgsSet ? pkgs, vmLanguages }:
+  mkGuestDevPackages = { pkgsSet ? pkgs, vmLanguages, vmGitPager ? null }:
+    let
+      effectiveGitPager = if vmGitPager != null then vmGitPager else (kikkoVars.gitPager or "delta");
+    in
     (with pkgsSet; [
       alacritty.terminfo
       aria2
@@ -976,9 +981,9 @@ let
       rakudo zef
     ])
     ++ lib.optionals (useDoas && enableDoasSudoShim) [ pkgsSet.doas-sudo-shim ]
-    ++ lib.optional ((pkgsSet ? comview) && (builtins.tryEval pkgsSet.comview).success) pkgsSet.comview
-    ++ lib.optional ((kikkoVars.gitPager or "delta") == "difftastic" && (pkgsSet ? difftastic) && (builtins.tryEval pkgsSet.difftastic).success) pkgsSet.difftastic
-    ++ lib.optional ((kikkoVars.gitPager or "delta") == "diff-so-fancy" && (pkgsSet ? diff-so-fancy) && (builtins.tryEval pkgsSet.diff-so-fancy).success) pkgsSet.diff-so-fancy;
+    ++ lib.optional (effectiveGitPager == "comview" && (pkgsSet ? comview) && (builtins.tryEval pkgsSet.comview).success) pkgsSet.comview
+    ++ lib.optional (effectiveGitPager == "difftastic" && (pkgsSet ? difftastic) && (builtins.tryEval pkgsSet.difftastic).success) pkgsSet.difftastic
+    ++ lib.optional (effectiveGitPager == "diff-so-fancy" && (pkgsSet ? diff-so-fancy) && (builtins.tryEval pkgsSet.diff-so-fancy).success) pkgsSet.diff-so-fancy;
 
   hostExtraShells = hostConfig.extraShells or [];
 
@@ -999,7 +1004,6 @@ let
   */
   mkCommonPackages = pkgsSet:
     (with pkgsSet; [
-      alacritty.terminfo
       aria2
       bat
       bc
@@ -1041,22 +1045,18 @@ let
       gptfdisk
       gzip
       htop
-      icdiff
       iproute2
       iputils
       jq
       just
       kbd
       (mkKikkoDocsCli { pkgsSet = pkgsSet; allowChawan = false; })
-      kitty.terminfo
       kmod
       ldns
       less
       linuxquota
       lsof
       lz4
-      man-pages
-      man-pages-posix
       moreutils
       multipath-tools
       ncurses
@@ -1069,7 +1069,6 @@ let
       p7zip
       patch
       pciutils
-      peru
       pinentry-tty
       prek
       procps
@@ -1091,7 +1090,6 @@ let
       usbutils
       util-linux
       vim
-      wezterm.terminfo
       wget
       which
       whois
@@ -1105,7 +1103,7 @@ let
     ++ lib.optional (builtins.elem "nushell" hostExtraShells) pkgsSet.nushell
     ++ lib.optional (builtins.elem "elvish" hostExtraShells) pkgsSet.elvish
     ++ lib.optionals (useDoas && enableDoasSudoShim) [ pkgsSet.doas-sudo-shim ]
-    ++ lib.optional ((pkgsSet ? comview) && (builtins.tryEval pkgsSet.comview).success) pkgsSet.comview
+    ++ lib.optional ((kikkoVars.gitPager or "delta") == "comview" && (pkgsSet ? comview) && (builtins.tryEval pkgsSet.comview).success) pkgsSet.comview
     ++ lib.optional ((kikkoVars.gitPager or "delta") == "difftastic" && (pkgsSet ? difftastic) && (builtins.tryEval pkgsSet.difftastic).success) pkgsSet.difftastic
     ++ lib.optional ((kikkoVars.gitPager or "delta") == "diff-so-fancy" && (pkgsSet ? diff-so-fancy) && (builtins.tryEval pkgsSet.diff-so-fancy).success) pkgsSet.diff-so-fancy;
 

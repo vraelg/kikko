@@ -107,6 +107,21 @@ let
   '';
 
   /**
+    Stop-time root `ExecStopPost` helper (`kikko-teardown-vm-hw`) deleting a VM's
+    ephemeral Host L2 `tap` interface and revoking its per-UID `/dev/vfio/<group>`
+    ACL when `ai-vm@` or `kikko-app-vm@` stops.
+
+    # Type
+
+    ```nix
+    Derivation
+    ```
+  */
+  teardownVmHw = pkgs.runCommand "kikko-teardown-vm-hw" {} ''
+    ln -s "${pkgs.kikko-ipc-helpers}/bin/kikko-vm-cli" "$out"
+  '';
+
+  /**
     Graceful ACPI shutdown helper (`ExecStop`) sending `system_powerdown` over a
     Sandbox VM's QMP socket (`/run/ai-vm-<id>/qmp.sock`) directly via `AF_UNIX`
     in static-PIE `kikko-vm-cli` (zero `socat`, zero Bash) and waiting up to 25s
@@ -195,8 +210,7 @@ let
         RequiresMountsFor = [ vmBaseStateDir devWorkspacesDir ];
       };
       path =
-        (with pkgs; [ coreutils e2fsprogs linuxquota ])
-        ++ lib.optional isolateVmUids pkgs.acl
+        (with pkgs; [ coreutils e2fsprogs linuxquota acl ])
         ++ lib.optional (storagePlan.filesystem == "btrfs") pkgs.btrfs-progs
         ++ lib.optional (storagePlan.filesystem == "bcachefs") pkgs.bcachefs-tools
         ++ lib.optional (storagePlan.filesystem == "xfs") pkgs.xfsprogs
@@ -255,6 +269,10 @@ let
           fi
           setfacl -m g:${vmWsGroup}:x "${devWorkspacesDir}" || true
         ''}
+        if [ -d "/home/${devUser}" ] && [ ! -L "/home/${devUser}" ]; then
+          setfacl -m u:${adminUser}:x "/home/${devUser}" || true
+        fi
+        setfacl -m u:${adminUser}:rx "${devWorkspacesDir}" || true
         ${lib.optionalString (storagePlan.enableWorkspaceQuota && storagePlan.filesystem == "ext4") ''
           quotaon -P ${lib.escapeShellArg storagePlan.capabilities.workspaceQuotaMount} 2>/dev/null || true
         ''}
@@ -311,10 +329,11 @@ let
             ${if isolateVmUids then ''
               chown -h ${devUser}:${vm.vmUser} "$work_dir"
               chmod 2770 "$work_dir"
-              setfacl -m "u:${vm.vmUser}:rwX,d:u:${vm.vmUser}:rwX,u:${devUser}:rwX,d:u:${devUser}:rwX" "$work_dir" || true
+              setfacl -m "u:${vm.vmUser}:rwX,d:u:${vm.vmUser}:rwX,u:${devUser}:rwX,d:u:${devUser}:rwX,u:${adminUser}:rwX,d:u:${adminUser}:rwX" "$work_dir" || true
             '' else ''
               chown -h ${devUser}:users "$work_dir"
               chmod 0750 "$work_dir"
+              setfacl -m "u:${devUser}:rwX,d:u:${devUser}:rwX,u:${adminUser}:rwX,d:u:${adminUser}:rwX" "$work_dir" || true
             ''}
 
             ${lib.optionalString storagePlan.enableWorkspaceQuota (
@@ -362,7 +381,10 @@ let
         TimeoutStopSec = 35;
         KillMode      = "mixed";
         ExecStartPost = "-+${pkgs.procps}/bin/pkill -x -RTMIN+8 waybar";
-        ExecStopPost  = "-+${pkgs.procps}/bin/pkill -x -RTMIN+8 waybar";
+        ExecStopPost  = [
+          "-+${teardownVmHw} /etc/kikko/vms/%i.json"
+          "-+${pkgs.procps}/bin/pkill -x -RTMIN+8 waybar"
+        ];
         Restart       = "on-failure";
         # Exceed `supervise_helpers_teardown`'s 1500 ms SIGTERM->SIGKILL bound so
         # `kikko-virtiofs-vm@%i` finishes tearing down single-accept `virtiofsd`
@@ -383,6 +405,7 @@ let
 
         NoNewPrivileges = true;
         PrivateTmp = true;
+        PrivatePIDs = true;
         ProtectSystem = "strict";
         ProtectHome = "tmpfs";
         # Isolate `/run` into a private tmpfs with strictly this VM's runtime directory
@@ -417,6 +440,9 @@ let
           "~@raw-io"
           "~@reboot"
           "~@swap"
+          "~io_uring_setup"
+          "~io_uring_enter"
+          "~io_uring_register"
         ];
         BindPaths = [
           "/run/ai-vm-%i"
@@ -434,6 +460,7 @@ let
       after = [ "kikko-storage-init.service" ];
       requires = [ "kikko-storage-init.service" ];
       partOf = [ "ai-vm@%i.service" ];
+      onFailure = [ "kikko-virtiofs-fail-vm@%i.service" ];
       unitConfig.StopWhenUnneeded = true;
       restartIfChanged = false;
 
@@ -456,6 +483,7 @@ let
 
         NoNewPrivileges = true;
         PrivateTmp = true;
+        PrivatePIDs = true;
         PrivateNetwork = true;
         ProtectSystem = "strict";
         ProtectHome = "tmpfs";
@@ -484,11 +512,25 @@ let
           "~@raw-io"
           "~@reboot"
           "~@swap"
+          "~io_uring_setup"
+          "~io_uring_enter"
+          "~io_uring_register"
         ];
         BindPaths = [
           "/run/kikko-vfs-vm-%i"
           "-/run/systemd/notify"
         ];
+      };
+    };
+
+    # Fires ONLY on unexpected non-zero crash (`SIGSYS`/`SIGSEGV`) of `kikko-virtiofs-vm@%i`
+    # (never on clean `0` vhost-user EOF disconnect), recovering a wedged VMM cleanly without
+    # `BindsTo=` cancelling `ai-vm@%i`'s `Restart=on-failure` timer.
+    "kikko-virtiofs-fail-vm@" = {
+      description = "Recover Sandbox VM (%i) After Unexpected VirtIO-FS Daemon Crash";
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${pkgs.systemd}/bin/systemctl try-restart ai-vm@%i.service";
       };
     };
   } // {
@@ -524,6 +566,7 @@ in
     prepareVmClosureStore
     prepareVfsClosureStore
     kikkoVirtiofsSupervisor
+    teardownVmHw
     gcVmClosureStoresScript
     syncAndMirrorBootMetaScript
     systemdSlices

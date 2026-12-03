@@ -310,10 +310,25 @@ fn cleanup_app_sidecars(ak: &str, rt: &RuntimeConfig) {
 // 1. `vmshell`
 // =============================================================================
 
+fn send_guest_tty_resize(guest_cid: u32, clip_port: u32, rows: u16, cols: u16) -> bool {
+    if guest_cid <= 2 || clip_port == 0 {
+        return false;
+    }
+    let Ok(fd) = sys::vsock_connect_blocking(guest_cid, clip_port, 750) else {
+        return false;
+    };
+    let req = format!("RESIZE {} {}\n", rows, cols);
+    if !fd_write_all(fd.as_raw_fd(), req.as_bytes(), true) {
+        return false;
+    }
+    fd_read_line(fd.as_raw_fd(), 32, 750).as_deref() == Some("OK")
+}
+
 pub fn handle_vmshell(args: &[String]) -> i32 {
     let mut use_admin = false;
-    let mut do_resize = false;
-    let mut auto_start = false;
+    let mut do_resize = true;
+    let mut explicit_resize = false;
+    let mut auto_start = true;
     let mut nth = String::new();
     let mut raw_id = String::new();
 
@@ -321,13 +336,16 @@ pub fn handle_vmshell(args: &[String]) -> i32 {
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                println!("Usage: vmshell [vm] [-a|--admin] [-r|--resize] [-s|--auto-start] [-n|--nth <N>]");
+                println!("Usage: vmshell [vm] [-a|--admin] [--no-start] [--no-resize] [-n|--nth <N>]");
                 println!("Attach directly to a Sandbox VM virtio-console over AF_UNIX (Ctrl+] to detach).");
+                println!("Auto-starts stopped VMs and syncs TTY size over AF_VSOCK (SIGWINCH) by default.");
                 return 0;
             }
             "-a" | "--admin" => { use_admin = true; i += 1; }
-            "-r" | "--resize" => { do_resize = true; i += 1; }
+            "-r" | "--resize" => { do_resize = true; explicit_resize = true; i += 1; }
+            "--no-resize" => { do_resize = false; explicit_resize = false; i += 1; }
             "-s" | "--auto-start" | "--start" => { auto_start = true; i += 1; }
+            "--no-start" => { auto_start = false; i += 1; }
             "-n" | "--nth" => {
                 if i + 1 >= args.len() {
                     eprintln!("vmshell: {} requires a position index", args[i]);
@@ -380,7 +398,7 @@ pub fn handle_vmshell(args: &[String]) -> i32 {
     }
     if !socket_exists(Path::new(&sock)) {
         eprintln!(
-            "vmshell: console socket {} not found (start with 'ai-vm-ctl start {}' or pass --auto-start).",
+            "vmshell: console socket {} not found (start with 'ai-vm-ctl start {}' or omit --no-start).",
             sock, id
         );
         return 1;
@@ -391,8 +409,12 @@ pub fn handle_vmshell(args: &[String]) -> i32 {
     }
 
     let (rows, cols) = sys::tty_size().unwrap_or((40, 120));
-    let init_bytes = if do_resize {
-        Some(format!("stty rows {} cols {}; export TERM=xterm-256color\n", rows, cols).into_bytes())
+    // Never inject raw `stty` keystrokes into `dev` console (which would corrupt an open Neovim
+    // buffer on reattach) — sync `/dev/hvc0` out-of-band via `AF_VSOCK` `TIOCSWINSZ` + `SIGWINCH`.
+    // For `--admin` (`/dev/hvc1`), keep raw `stty` strictly opt-in via explicit `-r` so `devUser`'s
+    // Guest IPC daemon never touches `admin`'s tty.
+    let init_bytes = if use_admin && explicit_resize {
+        Some(format!("stty rows {} cols {}\n", rows, cols).into_bytes())
     } else {
         None
     };
@@ -401,7 +423,16 @@ pub fn handle_vmshell(args: &[String]) -> i32 {
         "Attached to VM {} [{}] as {} ({}x{}) -- Workspace: {}/{} (Ctrl+] to detach)",
         id, vm.role, user_lbl, cols, rows, rt.dev_workspaces_dir, id
     );
-    unix_tty_attach(&sock, init_bytes.as_deref(), 0x1d)
+    if !use_admin && do_resize {
+        let guest_cid = vm.guest_cid;
+        let clip_port = vm.clip_port;
+        let mut resize_cb = move |r: u16, c: u16| {
+            let _ = send_guest_tty_resize(guest_cid, clip_port, r, c);
+        };
+        unix_tty_attach(&sock, None, 0x1d, Some(&mut resize_cb))
+    } else {
+        unix_tty_attach(&sock, init_bytes.as_deref(), 0x1d, None)
+    }
 }
 
 // =============================================================================
@@ -931,7 +962,16 @@ pub fn handle_kikko_app(args: &[String]) -> i32 {
                 return 1;
             }
             println!("Attached to App VM {} console (Ctrl+] to detach)", ak);
-            unix_tty_attach(&sock, None, 0x1d)
+            if let Ok(vm) = load_app_manifest(&ak) {
+                let guest_cid = vm.guest_cid;
+                let clip_port = vm.clip_port;
+                let mut resize_cb = move |r: u16, c: u16| {
+                    let _ = send_guest_tty_resize(guest_cid, clip_port, r, c);
+                };
+                unix_tty_attach(&sock, None, 0x1d, Some(&mut resize_cb))
+            } else {
+                unix_tty_attach(&sock, None, 0x1d, None)
+            }
         }
 
         "stop" | "--stop" => {
@@ -995,20 +1035,20 @@ pub fn handle_kikko_app(args: &[String]) -> i32 {
                 println!("All active App VMs are already running their latest configuration.");
                 return 0;
             }
-            let mut restart_units = vec!["restart".to_string()];
+            // Loop per-unit so tightly enumerated single-unit NOPASSWD sudo/doas rules match
+            // when restarting 2+ updated App VMs cleanly for both `devUser` and `adminUser`.
+            let mut rc = 0i32;
             for (ak, vm) in &to_restart {
                 cleanup_app_sidecars(ak, &rt);
                 if vm.hypervisor != "cloud-hypervisor" && !start_vm_sidecar_unit(&rt, ak) {
                     ensure_crosvm_wayland_relay(&rt, vm, ak, None);
                 }
-                restart_units.push(format!("kikko-app-vm@{}.service", ak));
-            }
-            let rc = run_priv_systemctl(&rt, &restart_units);
-            if rc == 0 {
-                for (ak, vm) in &to_restart {
-                    if vm.hypervisor == "cloud-hypervisor" {
-                        let _ = start_vm_sidecar_unit(&rt, ak);
-                    }
+                let unit = format!("kikko-app-vm@{}.service", ak);
+                let urc = run_priv_systemctl(&rt, &["restart".into(), unit]);
+                if urc != 0 {
+                    rc = urc;
+                } else if vm.hypervisor == "cloud-hypervisor" {
+                    let _ = start_vm_sidecar_unit(&rt, ak);
                 }
             }
             rc
@@ -1235,44 +1275,94 @@ pub fn handle_kikko_app(args: &[String]) -> i32 {
 // 4. `vmfind` (`vmf`)
 // =============================================================================
 
-fn detect_git_tag(rt: &RuntimeConfig, ws_dir: &Path) -> String {
-    let git_bin = bin_of(rt, "git", "git").to_string();
-    let probe = |dir: &Path, name: &str| -> Option<String> {
-        if !dir.join(".git").exists() {
+/// Parse a repository's current branch/HEAD strictly in pure Rust via `openat(..., O_NOFOLLOW)`
+/// at every directory and file hop (zero `git` subprocess, zero `.git/config` execution, zero
+/// symlink escape out of Guest workspaces, and zero `CVE-2022-24765` ownership noise).
+fn read_git_head_branch_at(repo_fd: i32) -> Option<String> {
+    let head_bytes = if let Some(bytes) = sys::read_bounded_file_at(repo_fd, &[".git"], "HEAD", 4096) {
+        bytes
+    } else {
+        // Git worktree / submodule `.git` file: `gitdir: <rel-path>`
+        let raw = sys::read_bounded_file_at(repo_fd, &[], ".git", 4096)?;
+        let line = std::str::from_utf8(&raw).ok()?.lines().next()?.trim();
+        let gdir = line.strip_prefix("gitdir:")?.trim();
+        if gdir.is_empty() || gdir.contains('\0') {
             return None;
         }
-        let branch = run_capture(
-            &[
-                git_bin.clone(),
-                "-C".into(),
-                dir.to_string_lossy().to_string(),
-                "rev-parse".into(),
-                "--abbrev-ref".into(),
-                "HEAD".into(),
-            ],
-            None,
-        )
-        .filter(|o| o.exit_code == 0)
-        .map(|o| o.stdout.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "detached".into());
-        Some(format!("git:{}@{}", name, branch))
+        let gpath = Path::new(gdir);
+        if gpath.is_absolute() {
+            return None;
+        }
+        let mut rel_comps: Vec<&str> = Vec::new();
+        for comp in gpath.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(s) => rel_comps.push(s.to_str()?),
+                _ => return None,
+            }
+        }
+        if rel_comps.is_empty() {
+            return None;
+        }
+        sys::read_bounded_file_at(repo_fd, &rel_comps, "HEAD", 4096)?
     };
+    let head_line = std::str::from_utf8(&head_bytes).ok()?.lines().next()?.trim();
+    if let Some(ref_target) = head_line.strip_prefix("ref:") {
+        let r = ref_target.trim();
+        let branch = r
+            .strip_prefix("refs/heads/")
+            .or_else(|| r.strip_prefix("refs/tags/"))
+            .unwrap_or(r);
+        if !branch.is_empty() && branch.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+            return Some(branch.to_string());
+        }
+        return Some("detached".into());
+    }
+    if head_line.len() >= 7 && head_line.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(head_line[..7].to_string());
+    }
+    Some("detached".into())
+}
 
-    if let Some(tag) = probe(ws_dir, ws_dir.file_name().and_then(|s| s.to_str()).unwrap_or("ws")) {
-        return tag;
+fn list_workspace_git_repos(ws_dir: &Path) -> Vec<(String, String)> {
+    use std::os::fd::AsRawFd;
+    let mut repos = Vec::new();
+    let ws_fd = match sys::open_fd(ws_dir, sys::O_RDONLY | sys::O_DIRECTORY | sys::O_NOFOLLOW | sys::O_CLOEXEC, 0) {
+        Ok(fd) => fd,
+        Err(_) => return repos,
+    };
+    let ws_name = ws_dir.file_name().and_then(|s| s.to_str()).unwrap_or("ws");
+    if let Some(br) = read_git_head_branch_at(ws_fd.as_raw_fd()) {
+        repos.push((ws_name.to_string(), br));
     }
     if let Ok(rd) = fs::read_dir(ws_dir) {
-        let mut subdirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-        subdirs.sort();
-        for sub in subdirs {
-            let name = sub.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
-            if let Some(tag) = probe(&sub, name) {
-                return tag;
+        let mut names: Vec<String> = rd
+            .flatten()
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        for name in names {
+            if let Ok(sub_fd) = sys::openat_component(
+                ws_fd.as_raw_fd(),
+                &name,
+                sys::O_RDONLY | sys::O_DIRECTORY | sys::O_NOFOLLOW | sys::O_CLOEXEC,
+            ) {
+                if let Some(br) = read_git_head_branch_at(sub_fd.as_raw_fd()) {
+                    repos.push((name, br));
+                }
             }
         }
     }
-    "git:none".to_string()
+    repos
+}
+
+fn detect_git_tag(_rt: &RuntimeConfig, ws_dir: &Path) -> String {
+    if let Some((name, branch)) = list_workspace_git_repos(ws_dir).into_iter().next() {
+        format!("git:{}@{}", name, branch)
+    } else {
+        "git:none".to_string()
+    }
 }
 
 fn emit_vmfind_rows(rt: &RuntimeConfig) -> String {
@@ -1330,13 +1420,11 @@ fn print_vmfind_preview(rt: &RuntimeConfig, id: &str) -> i32 {
     println!("Languages   : {}", vm.langs_str);
     println!("LSP Servers : {}", vm.lsps_str);
     println!("Workspace   : {}", ws_dir.display());
-    if ws_dir.join(".git").exists() {
-        let git_bin = bin_of(rt, "git", "git").to_string();
-        if let Some(o) = run_capture(&[git_bin, "-C".into(), ws_dir.to_string_lossy().to_string(), "status".into(), "-sb".into()], None) {
-            println!("\nGit Status:");
-            for ln in o.stdout.lines().take(8) {
-                println!("  {}", ln);
-            }
+    let repos = list_workspace_git_repos(&ws_dir);
+    if !repos.is_empty() {
+        println!("\nGit Repositories (read-only HEAD inspection):");
+        for (name, branch) in repos.iter().take(8) {
+            println!("  {} @ {}", name, branch);
         }
     }
     println!("\nHotkeys: Ctrl-A Admin | Ctrl-D Dev | Ctrl-G GUI | Ctrl-X Stop | Ctrl-R Restart | Ctrl-S Checkpoint");
@@ -1366,13 +1454,13 @@ fn run_vmfind_action(rt: &RuntimeConfig, id: &str, action: &str, gui_mode: bool)
             rt,
             gui_mode,
             &format!("vm-{}-admin", id),
-            &[vm_cli, "--multicall=vmshell".into(), id.into(), "--admin".into(), "--auto-start".into(), "-r".into()],
+            &[vm_cli, "--multicall=vmshell".into(), id.into(), "--admin".into()],
         ),
         "B" | "dev" | "ctrl-d" => exec_or_foot(
             rt,
             gui_mode,
             &format!("vm-{}-dev", id),
-            &[vm_cli, "--multicall=vmshell".into(), id.into(), "--auto-start".into(), "-r".into()],
+            &[vm_cli, "--multicall=vmshell".into(), id.into()],
         ),
         "C" | "gui" | "ctrl-g" => exec_or_foot(
             rt,
@@ -1432,12 +1520,32 @@ fn run_vmfind_action(rt: &RuntimeConfig, id: &str, action: &str, gui_mode: bool)
         }
         "G" | "snapshot" | "ctrl-s" => {
             let ts = sys::format_timestamp_compact(true);
-            exec_or_foot(
-                rt,
-                gui_mode,
-                &format!("checkpoint-{}", id),
-                &[sys_cli, "--multicall=ai-vm-ctl".into(), "checkpoint".into(), id.into(), ts],
-            )
+            if gui_mode {
+                let res = run_capture(
+                    &[sys_cli, "--multicall=ai-vm-ctl".into(), "checkpoint".into(), id.into(), ts.clone()],
+                    None,
+                );
+                let ok = res.as_ref().map(|o| o.exit_code == 0).unwrap_or(false);
+                if ok {
+                    notify_tools(rt, &format!("Checkpoint Created ({})", id), &format!("Label: {}", ts));
+                    0
+                } else {
+                    let msg = res
+                        .as_ref()
+                        .map(|o| {
+                            let s = o.stderr.trim();
+                            if s.is_empty() { o.stdout.trim() } else { s }
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("checkpoint failed");
+                    notify_tools(rt, &format!("Checkpoint Failed ({})", id), msg);
+                    1
+                }
+            } else {
+                let argv = vec![sys_cli.clone(), "--multicall=ai-vm-ctl".into(), "checkpoint".into(), id.into(), ts];
+                let _ = sys::execv_with_env(&sys_cli, &argv, None, None);
+                127
+            }
         }
         "H" | "reset" => {
             // Explicit confirmation guardrail before wiping `root.ext4.img` (Windows-7-style destructive safety)
@@ -1564,9 +1672,12 @@ fn run_vmfind_action(rt: &RuntimeConfig, id: &str, action: &str, gui_mode: bool)
                     }
                 }
             }
-            if Path::new(&ws_dir).join(".git").exists() {
-                let git_bin = bin_of(rt, "git", "git").to_string();
-                let _ = run_interactive(&[git_bin, "-C".into(), ws_dir, "status".into(), "-sb".into()]);
+            let repos = list_workspace_git_repos(Path::new(&ws_dir));
+            if !repos.is_empty() {
+                println!("\nWorkspace Git Repositories (read-only HEAD inspection):");
+                for (name, branch) in &repos {
+                    println!("  {} @ {}", name, branch);
+                }
             }
             0
         }
@@ -2092,6 +2203,28 @@ pub fn run_tools_self_test() -> Result<(), String> {
     let _ = fs::remove_dir_all(&tmp);
     if denied.is_some() || allowed_mic.is_none() {
         return Err("resolve_pulse_target fail-closed guard broken".into());
+    }
+    // Pure-Rust `.git/HEAD` inspection (zero Host `git` subprocess, zero symlink escape)
+    let gtmp = PathBuf::from(format!("/tmp/kikko-githead-test-{}", unsafe { sys::getpid() }));
+    let decoy = PathBuf::from(format!("/tmp/kikko-githead-decoy-{}", unsafe { sys::getpid() }));
+    let _ = fs::remove_dir_all(&gtmp);
+    let _ = fs::remove_dir_all(&decoy);
+    fs::create_dir_all(decoy.join(".git")).map_err(|e| e.to_string())?;
+    fs::write(decoy.join(".git/HEAD"), b"ref: refs/heads/host-secret\n").map_err(|e| e.to_string())?;
+    fs::create_dir_all(gtmp.join("app/.git")).map_err(|e| e.to_string())?;
+    fs::write(gtmp.join("app/.git/HEAD"), b"ref: refs/heads/feat/wave5i\n").map_err(|e| e.to_string())?;
+    fs::create_dir_all(gtmp.join("det/.git")).map_err(|e| e.to_string())?;
+    fs::write(gtmp.join("det/.git/HEAD"), b"0123456789abcdef0123456789abcdef01234567\n").map_err(|e| e.to_string())?;
+    // Symlink escape attempts: symlinked repo dir + symlinked intermediate `gitdir:` hop
+    let _ = std::os::unix::fs::symlink(&decoy, gtmp.join("evil-dir"));
+    fs::create_dir_all(gtmp.join("evil-wt")).map_err(|e| e.to_string())?;
+    let _ = std::os::unix::fs::symlink(decoy.join(".git"), gtmp.join("evil-wt/link"));
+    fs::write(gtmp.join("evil-wt/.git"), b"gitdir: link\n").map_err(|e| e.to_string())?;
+    let repos = list_workspace_git_repos(&gtmp);
+    let _ = fs::remove_dir_all(&gtmp);
+    let _ = fs::remove_dir_all(&decoy);
+    if repos != vec![("app".into(), "feat/wave5i".into()), ("det".into(), "0123456".into())] {
+        return Err(format!("list_workspace_git_repos mismatch: {:?}", repos));
     }
     Ok(())
 }

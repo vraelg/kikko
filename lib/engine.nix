@@ -438,9 +438,9 @@ let
       }
     );
 
-  # Full 50-key `languages` dictionary with all keys set to `false` (or `true`)
+  # Full 48-key `languages` dictionary with all keys set to `false` (or `true`)
   /**
-    Full 50-key `languages` attribute set with every language key initialized to `false`.
+    Full 48-key `languages` attribute set with every language key initialized to `false`.
 
     # Type
 
@@ -451,7 +451,7 @@ let
   mkAllFalseLangs = lib.genAttrs allLanguageKeys (_: false);
 
   /**
-    Full 50-key `languages` attribute set with every language key initialized to `true`.
+    Full 48-key `languages` attribute set with every language key initialized to `true`.
 
     # Type
 
@@ -541,9 +541,9 @@ let
   enableLangs = keys:
     lib.genAttrs keys (_: true);
 
-  # Full 50-key `languages` dictionary with only `enabledList` (+ Host-shared Lua/Fennel/Janet/Perl) set to `true`
+  # Full 48-key `languages` dictionary with only `enabledList` (+ lean default Lua/Fennel) set to `true`
   /**
-    Builds a complete `languages` attribute set resetting unmentioned languages to `false` and enabling `enabledList` plus Host-shared `"lua"`, `"fennel"`, `"janet"`, and `"perl"`.
+    Builds a complete 48-key `languages` attribute set resetting unmentioned languages to `false` and enabling `enabledList` plus the lean Guest default `"lua"` and `"fennel"`.
 
     # Type
 
@@ -554,7 +554,7 @@ let
     # Inputs
 
     `enabledList`
-    : List of language keys to enable alongside `"lua"`, `"fennel"`, `"janet"`, and `"perl"`.
+    : List of language keys to enable alongside `"lua"` and `"fennel"`.
 
     # Examples
 
@@ -2108,7 +2108,7 @@ let
       standardPatches = map (s: s.patch) (builtins.filter (s: s.strip == 1 && s.flags == []) specs);
       customPatches   = builtins.filter (s: s.strip != 1 || s.flags != []) specs;
       customPostPatch = lib.concatMapStringsSep "\n" (s:
-        "patch --batch --forward -p${toString s.strip} ${lib.escapeShellArgs s.flags} < ${s.patch}"
+        "patch --batch --forward -p${toString s.strip} ${lib.escapeShellArgs s.flags} < \"${s.patch}\""
       ) customPatches;
     in
     if specs == [] then
@@ -2286,22 +2286,39 @@ let
           in
           acc // { ${topKey} = (acc.${topKey} or []) ++ [ entry ]; }
         ) {} (builtins.attrNames activePatchMap);
-        pythonPkgsEntries = builtins.filter (e: e.subKey != "" && builtins.length e.parts == 2) (groupedByTop.python3Packages or []);
+        pythonDirectEntries = builtins.filter (e: e.subKey == "") (groupedByTop.python3 or []);
+        pythonPkgsEntries   = builtins.filter (e: e.subKey != "" && builtins.length e.parts == 2) (groupedByTop.python3Packages or []);
         pythonOverride =
-          lib.optionalAttrs (pythonPkgsEntries != [] && (prev ? python3) && (prev.python3 ? override)) {
-            python3 = prev.python3.override {
-              packageOverrides = _pyFinal: pyPrev:
+          lib.optionalAttrs (pythonPkgsEntries != [] && (prev ? python3) && (prev.python3 ? override)) (
+            let
+              basePython =
+                builtins.foldl' (cur: e: applyPatchesToPkg cur e.patches) prev.python3 pythonDirectEntries;
+              kikkoPyOverrides = _pyFinal: pyPrev:
                 builtins.listToAttrs (map (e: {
                   name  = e.subKey;
                   value = applyPatchesToPkg
                     (pyPrev.${e.subKey} or (throw "Kikko packagePatches: Package '${e.fullKey}' not found in pkgs.python3Packages."))
                     e.patches;
                 }) pythonPkgsEntries);
-            };
-            python3Packages = final.python3.pkgs;
-          };
+            in
+            {
+              python3 = basePython.override (old: {
+                packageOverrides =
+                  let
+                    prevOv = old.packageOverrides or (prev.python3.packageOverrides or (_: _: {}));
+                  in
+                  if lib ? composeExtensions then
+                    lib.composeExtensions prevOv kikkoPyOverrides
+                  else
+                    (pyFinal: pyPrev:
+                      let a = prevOv pyFinal pyPrev; in
+                      a // kikkoPyOverrides pyFinal (pyPrev // a));
+              });
+              python3Packages = final.python3.pkgs;
+            }
+          );
         otherGroups =
-          if pythonOverride != {} then removeAttrs groupedByTop [ "python3Packages" ] else groupedByTop;
+          if pythonOverride != {} then removeAttrs groupedByTop [ "python3Packages" "python3" ] else groupedByTop;
       in
       pythonOverride
       // lib.mapAttrs (topKey: entries:
@@ -3763,9 +3780,10 @@ in
     if phase == "phase1" then
       (stripVms userConfig) // {
         host = rawHost // {
-          minimal        = true;
-          kernel         = "6.18";
-          kernelPatches  = [];
+          minimal         = true;
+          kernel          = "6.18";
+          kernelToolchain = "gcc";
+          kernelPatches   = [];
           windowsKvm     = false;
           packagePatches = {};
           extraPackages  = [];
@@ -3787,8 +3805,9 @@ in
     else if phase == "stage2a-host" then
       (stripVms userConfig) // {
         host = rawHost // {
-          kernel         = "6.18";
-          kernelPatches  = [];
+          kernel          = "6.18";
+          kernelToolchain = "gcc";
+          kernelPatches   = [];
           windowsKvm     = false;
           packagePatches = {};
         };

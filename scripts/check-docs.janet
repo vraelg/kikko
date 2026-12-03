@@ -199,23 +199,25 @@
 
 (defn- check-language-and-guest-sync
   [repo-root errors]
-  # 1. Verify lib/engine.nix <-> guests/sandbox/default.nix <-> docs/languages-and-editor.md
+  # 1. Verify lib/engine.nix <-> (optional explicit languages block in guests/sandbox/default.nix) <-> docs/languages-and-editor.md
   (def engine-langs (parse-nix-lang-block (common/path-join repo-root "lib/engine.nix")))
-  (def sandbox-langs (parse-nix-lang-block (common/path-join repo-root "guests/sandbox/default.nix")))
-
-  (each k (sort (keys engine-langs))
-    (if (nil? (get sandbox-langs k))
-      (array/push errors
-        (string "guests/sandbox/default.nix: missing language key `" k "` from lib/engine.nix"))
-      (when (not= (get engine-langs k) (get sandbox-langs k))
+  (def sandbox-path (common/path-join repo-root "guests/sandbox/default.nix"))
+  (def sandbox-src (slurp sandbox-path))
+  (when (string/find "languages = {" sandbox-src)
+    (def sandbox-langs (parse-nix-lang-block sandbox-path))
+    (each k (sort (keys engine-langs))
+      (if (nil? (get sandbox-langs k))
         (array/push errors
-          (string "guests/sandbox/default.nix: default mismatch for `" k
-                  "` (engine=" (get engine-langs k) ", sandbox=" (get sandbox-langs k) ")")))))
+          (string "guests/sandbox/default.nix: missing language key `" k "` from lib/engine.nix"))
+        (when (not= (get engine-langs k) (get sandbox-langs k))
+          (array/push errors
+            (string "guests/sandbox/default.nix: default mismatch for `" k
+                    "` (engine=" (get engine-langs k) ", sandbox=" (get sandbox-langs k) ")")))))
 
-  (each k (sort (keys sandbox-langs))
-    (when (nil? (get engine-langs k))
-      (array/push errors
-        (string "guests/sandbox/default.nix: extra language key `" k "` not present in lib/engine.nix"))))
+    (each k (sort (keys sandbox-langs))
+      (when (nil? (get engine-langs k))
+        (array/push errors
+          (string "guests/sandbox/default.nix: extra language key `" k "` not present in lib/engine.nix")))))
 
   (def lang-doc-path (common/path-join repo-root "docs/languages-and-editor.md"))
   (def lang-doc (slurp lang-doc-path))

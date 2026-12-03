@@ -85,10 +85,12 @@ let
 
   # Build `kikkoVars` matching `flake.nix` to smoke-evaluate NixOS modules
   kikkoVars = {
-    adminUser             = userConfig.system.adminUser;
-    devUser               = userConfig.system.devUser;
-    sftpUser              = userConfig.system.sftpUser;
-    grubUser              = userConfig.system.grubUser;
+    adminUser             = userConfig.system.adminUser or "admin";
+    devUser               = userConfig.system.devUser or "dev";
+    sftpUser              = userConfig.system.sftpUser or "sftp";
+    grubUser              = userConfig.system.grubUser or "grub";
+    winVmUser             = userConfig.system.winVmUser or "kikko-win";
+    vmUserPrefix          = userConfig.system.vmUserPrefix or "kikko-vm-";
     inherit vmLib guests;
     storage               = userConfig.storage;
     storagePlan           = defaultStoragePlan;
@@ -105,43 +107,72 @@ let
     avoidDoublePassword   = defaultStoragePlan.avoidDoublePassword;
     tmpNoexec             = defaultStoragePlan.tmpNoexec;
     enableWorkspaceQuota  = defaultStoragePlan.enableWorkspaceQuota;
-    bootstrap             = userConfig.bootstrap;
-    hostName              = userConfig.system.hostName;
-    cpuVendor             = userConfig.system.cpuVendor;
-    grubPasswordHash      = userConfig.system.grubPasswordHash;
-    adminPasswordHash     = userConfig.system.adminPasswordHash;
-    devPasswordHash       = userConfig.system.devPasswordHash;
-    sftpPasswordHash      = userConfig.system.sftpPasswordHash;
-    rootPasswordHash      = userConfig.system.rootPasswordHash;
-    sshAuthorizedKeys     = userConfig.system.sshAuthorizedKeys;
-    pam                   = userConfig.pam;
-    serialConsole         = userConfig.serialConsole;
-    i18n                  = userConfig.i18n;
-    timeZone              = userConfig.system.timeZone;
-    locale                = userConfig.system.locale;
-    gitPager              = userConfig.system.gitPager;
-    consoleKeyMap         = userConfig.system.consoleKeyMap;
-    xkbLayout             = userConfig.system.xkbLayout;
-    xkbVariant            = userConfig.system.xkbVariant;
-    xkbOptions            = userConfig.system.xkbOptions;
-    inetInterface         = userConfig.system.inetInterface;
-    allowPrebuiltBinaries = userConfig.system.allowPrebuiltBinaries;
-    allowUnfree           = userConfig.system.allowUnfree;
-    sshPort               = userConfig.system.sshPort;
-    sshAutoStart          = userConfig.system.sshAutoStart;
-    sshPasswordAuth       = userConfig.system.sshPasswordAuth;
-    useDoas               = userConfig.system.useDoas;
-    enableDoasSudoShim    = userConfig.system.enableDoasSudoShim;
-    disableIpv6           = userConfig.system.disableIpv6;
-    disableThunderbolt    = userConfig.system.disableThunderbolt;
-    disableBluetooth      = userConfig.system.disableBluetooth;
-    winVmUid              = userConfig.system.winVmUid;
-    enableClassicIfnames  = userConfig.system.enableClassicIfnames;
-    enableNftIncludes     = userConfig.system.enableNftIncludes;
-    strictOvercommit      = userConfig.system.strictOvercommit;
-    fileMax               = userConfig.system.fileMax;
-    sysrqMask             = userConfig.system.sysrqMask;
-    swappiness            = userConfig.system.swappiness;
+    bootstrap = {
+      mode                       = "two-phase";
+      phase                      = "full";
+      maxRetries                 = 8;
+      retryInitialDelaySec       = 3;
+      retryMaxDelaySec           = 60;
+      netProbeTimeoutSec         = 90;
+      netProbeUrl                = "https://cache.nixos.org/nix-cache-info";
+      fileTransferRetries        = 6;
+      stalledDownloadTimeout     = 20;
+      connectTimeout             = 5;
+      flakyNet                   = false;
+      extraSubstituters          = [];
+      extraTrustedPublicKeys     = [];
+      ignoreUpstreamSubstituters = false;
+      persistSubstitutersToHost  = true;
+      allowUnsignedSubstituters  = false;
+      augment                    = false;
+      disableWifiPowerSave       = true;
+      pauseOnExhaustion          = true;
+      bakeIsoPhase1Store         = false;
+      bakeIsoWorkstationStore    = false;
+      fallbackStockKernels       = false;
+      fallbackBinaryFriendly     = false;
+    } // (userConfig.bootstrap or {});
+    hostName              = userConfig.system.hostName or "kikko";
+    cpuVendor             = userConfig.system.cpuVendor or "intel";
+    grubPasswordHash      = userConfig.system.grubPasswordHash or "";
+    adminPasswordHash     = userConfig.system.adminPasswordHash or null;
+    devPasswordHash       = userConfig.system.devPasswordHash or null;
+    sftpPasswordHash      = userConfig.system.sftpPasswordHash or null;
+    rootPasswordHash      = userConfig.system.rootPasswordHash or null;
+    sshAuthorizedKeys     = userConfig.system.sshAuthorizedKeys or { admin = []; sftp = []; };
+    pam                   = vmLib.defaultPamDict // (userConfig.pam or {});
+    serialConsole         = vmLib.defaultSerialConsoleDict // (userConfig.serialConsole or {});
+    i18n                  = vmLib.defaultI18nDict // (userConfig.i18n or {});
+    timeZone              = userConfig.system.timeZone or "America/New_York";
+    locale                = userConfig.system.locale or "en_US.UTF-8";
+    gitPager              = userConfig.system.gitPager or "delta";
+    consoleKeyMap         = userConfig.system.consoleKeyMap or null;
+    xkbLayout             = userConfig.system.xkbLayout or "us";
+    xkbVariant            = userConfig.system.xkbVariant or "";
+    xkbOptions            = userConfig.system.xkbOptions or "caps:backspace";
+    inetInterface         = userConfig.system.inetInterface or "wlan0";
+    enableWifi            = userConfig.system.enableWifi or true;
+    airgap                = userConfig.system.airgap or false;
+    allowPrebuiltBinaries = userConfig.system.allowPrebuiltBinaries or false;
+    allowUnfree           = userConfig.system.allowUnfree or false;
+    sshPort               = userConfig.system.sshPort or 22;
+    sshAutoStart          = userConfig.system.sshAutoStart or false;
+    sshPasswordAuth       = userConfig.system.sshPasswordAuth or false;
+    useDoas               = userConfig.system.useDoas or false;
+    enableDoasSudoShim    = userConfig.system.enableDoasSudoShim or true;
+    disableIpv6           = userConfig.system.disableIpv6 or true;
+    disableThunderbolt    = userConfig.system.disableThunderbolt or false;
+    disableBluetooth      = userConfig.system.disableBluetooth or true;
+    randomizeMac          = userConfig.system.randomizeMac or true;
+    blockVmLanEgress      = userConfig.system.blockVmLanEgress or true;
+    winVmUid              = userConfig.system.winVmUid or 20999;
+    enableClassicIfnames  = userConfig.system.enableClassicIfnames or true;
+    enableNftIncludes     = userConfig.system.enableNftIncludes or false;
+    strictOvercommit      = userConfig.system.strictOvercommit or false;
+    isolateVmUids         = userConfig.system.isolateVmUids or true;
+    fileMax               = userConfig.system.fileMax or 2097152;
+    sysrqMask             = userConfig.system.sysrqMask or 0;
+    swappiness            = userConfig.system.swappiness or 100;
     vmBaseStateDir        = "/var/lib/ai-vms";
     devWorkspacesDir      = "/home/dev/workspaces";
     sftpChrootDir         = "/var/lib/sftp";
@@ -154,7 +185,7 @@ let
     vmSliceMemoryMax      = "80%";
     host                  = userConfig.host;
     rootfs                = userConfig.rootfs;
-    vmTemplate            = userConfig.vmTemplate;
+    vmTemplate            = userConfig.vmTemplate or {};
     defaultVm             = userConfig.defaultVm;
     appVms                = userConfig.appVms;
     vms                   = userConfig.vms;
@@ -1270,7 +1301,9 @@ let
             && (hostAdminHjem.systemd.sockets ? wob)
             && (hostAdminHjem.systemd.services ? kikko-theme-init)
             && lib.all (s: hostAdminHjem.systemd.services ? ${s}) requiredUserServices
-            && (hostAdminHjem.xdg.mime-apps.default-applications ? "application/pdf")
+            && (hostAdminHjem.xdg.mime-apps.default-applications ? "image/png")
+            && !(hostAdminHjem.xdg.mime-apps.default-applications ? "application/pdf")
+            && !(hostAdminHjem.xdg.config.files ? "zathura/zathurarc")
             && (hostAdminHjem.xdg.config.files ? "hypr/hyprland.lua")
             && !(hostAdminHjem.xdg.config.files ? "hypr/hyprland.conf")
             && !(hostRootHjem ? systemd)
@@ -1593,8 +1626,11 @@ let
             pentestSpec.domains.pentest
             && pentestSpec.gui.clipboard == "explicit"
             && lib.all (pkg: builtins.elem pkg pentestPkgs) [
-              "metasploit" "burpsuite" "zap" "caido-cli" "caido-desktop" "bloodhound-ce" "ghidra" "rizin" "nuclei" "ffuf" "sqlmap" "hashcat"
+              "metasploit" "zap" "bloodhound-ce" "ghidra" "rizin" "nuclei" "ffuf" "sqlmap" "hashcat"
             ]
+            && !(builtins.elem "burpsuite" pentestPkgs)
+            && !(builtins.elem "caido-cli" pentestPkgs)
+            && !(builtins.elem "caido-desktop" pentestPkgs)
             && remoteSpec.domains.remote.tailscale
             && remoteSpec.domains.remote.syncthing
             && remoteSpec.domains.remote.localsend
@@ -2384,9 +2420,11 @@ let
             && builtins.elem "/run/kikko-boot-hdr/kikko-root-luks.hdr" detachedDualDisk.dCfg.disko.devices.disk.main.content.extraFormatArgs
             && builtins.elem "--header" detachedDualDisk.dCfg.disko.devices.disk.main.content.extraOpenArgs
             && detachedDualDisk.dCfg.disko.devices.disk.main.content.settings.header == "/run/kikko-boot-hdr/kikko-root-luks.hdr"
-            && (detachedDualDisk.kCfg.boot.initrd.luks.devices."crypted-root".header.content or detachedDualDisk.kCfg.boot.initrd.luks.devices."crypted-root".header) == "/boot/kikko-root-luks.hdr"
-            && builtins.length detachedDualDisk.kCfg.boot.initrd.systemd.mounts == 1
-            && (builtins.head detachedDualDisk.kCfg.boot.initrd.systemd.mounts).where == "/boot"
+            && (detachedDualDisk.kCfg.boot.initrd.luks.devices."crypted-root".header.content or detachedDualDisk.kCfg.boot.initrd.luks.devices."crypted-root".header) == "/kikko-root-luks.hdr:/dev/mapper/crypted-boot"
+            && (detachedDualDisk.kCfg.boot.initrd.systemd.mounts or []) == []
+            && (detachedDualDisk.kCfg.boot.initrd.systemd.services ? "systemd-cryptsetup@crypted\\x2droot")
+            && detachedDualDisk.kCfg.boot.initrd.systemd.services."systemd-cryptsetup@crypted\\x2droot".overrideStrategy == "asDropin"
+            && builtins.elem "systemd-cryptsetup@crypted\\x2dboot.service" detachedDualDisk.kCfg.boot.initrd.systemd.services."systemd-cryptsetup@crypted\\x2droot".after
             && builtins.elem "uas" detachedDualDisk.kCfg.boot.initrd.availableKernelModules;
 
           limineBootloaderAndFat32ResilienceMitigations =
@@ -2425,8 +2463,8 @@ let
             && builtins.elem mockPkgs.limine limineDetachedSecBoot.hCfg.environment.systemPackages
             && builtins.elem mockPkgs.sbctl limineDetachedSecBoot.hCfg.environment.systemPackages
             && !(limineDetachedSecBoot.dCfg.disko.devices.disk.boot.content.partitions ? boot)
-            && (builtins.head limineDetachedSecBoot.kCfg.boot.initrd.systemd.mounts).what == "/dev/disk/by-partlabel/disk-boot-esp"
-            && (builtins.head limineDetachedSecBoot.kCfg.boot.initrd.systemd.mounts).type == "vfat"
+            && (limineDetachedSecBoot.kCfg.boot.initrd.luks.devices."crypted-root".header.content or limineDetachedSecBoot.kCfg.boot.initrd.luks.devices."crypted-root".header) == "/kikko-root-luks.hdr:/dev/disk/by-partlabel/disk-boot-esp"
+            && (limineDetachedSecBoot.kCfg.boot.initrd.systemd.mounts or []) == []
             && builtins.elem "vfat" limineDetachedSecBoot.kCfg.boot.initrd.supportedFilesystems
             && limineEditorPlan.errors == []
             && limineEditorPlan.boot.limine.enrollConfig == false
@@ -3303,9 +3341,10 @@ let
           gitPagerSelectionAndComview =
             kikkoVars.gitPager == "delta"
             && builtins.elem "delta" hostPkgs
-            && builtins.elem "comview" hostPkgs
+            && !(builtins.elem "comview" hostPkgs)
+            && builtins.elem "comview" (pkgNamesOf comviewHostMod)
             && builtins.elem "delta" sandboxPkgs
-            && builtins.elem "comview" sandboxPkgs
+            && !(builtins.elem "comview" sandboxPkgs)
             && (comviewHostMod.kikko.host.mkDotfilesGomplateContext { isHost = true; }).gitPager == "comview"
             && (hostMod.kikko.host.mkDotfilesGomplateContext { isHost = false; vmGitPager = "comview"; }).gitPager == "comview"
             && comviewVmSpec.profileKey != defaultSandboxSpec.profileKey
@@ -4922,7 +4961,7 @@ let
           storageTrimTpm2AndNoXtraceSecretLeak =
             defaultStoragePlan.allowDiscards == false
             && defaultStoragePlan.suspendLock == false
-            && defaultStoragePlan.unlock.cryptenroll.tpm2Pcrs == "0+4+7+11"
+            && defaultStoragePlan.unlock.cryptenroll.tpm2Pcrs == "0+7"
             && trimPlan.allowDiscards == true
             && trimPlan.suspendLock == true
             && trimDisko.disko.devices.disk.main.content.partitions.luks_root.content.settings.allowDiscards == true
@@ -5180,7 +5219,8 @@ let
             && hasSubstr "\"fish.fish\"" themeJanet
             && hasSubstr "\"theme.yml\"" themeJanet
             && hasSubstr "sync_toggles_lua" kikkoCli.kikkoHyprCli.text
-            && hasSubstr "hdsp(\"movefocus\"" kikkoCli.kikkoKeybindingsCli.text;
+            && !(hasSubstr "lua5_5" kikkoCli.kikkoKeybindingsCli.text)
+            && hasSubstr "ENVIRON[\"SEL\"]" kikkoCli.kikkoKeybindingsCli.text;
 
           zeroSocatMimeClipSidecarAndDevPreview =
             !(hasSubstr "pkgs.socat" brokersNix)
@@ -5634,7 +5674,7 @@ let
             && ugSlirpHostMod.services.usbguard.content.dbus.enable == false
             && builtins.any (w: hasSubstr "network.mode = \"slirp\"" w) ugSlirpHostMod.warnings
             && hasSubstr "meta skuid { 10000-20699, <% .winVmUid %> } ip daddr { 10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 } counter drop" nftTmplSrc
-            && hasSubstr "ip6 daddr { fc00::/7, fe80::/10 } counter drop" nftTmplSrc
+            && hasSubstr "ip6 daddr { fc00::/7, fe80::/10, ff00::/8 } counter drop" nftTmplSrc
             && hasSubstr "renderGomplateTree" gomplateNix
             && kikkoHost.etcGomplateContext.blockVmLanEgress == true
             && kikkoHost.etcGomplateContext.isolateVmUids == true
@@ -5887,6 +5927,12 @@ let
             pkgs      = mockPkgs;
             kikkoVars = thinLvmVars // { storagePlan = thinLvmPlan; };
           };
+          thinLvmHostMod = import ../modules/host {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = thinLvmVars // { storagePlan = thinLvmPlan; };
+          };
           thinLvmKernel = import ../modules/kernel {
             config    = evalConfig;
             pkgs      = mockPkgs;
@@ -6044,9 +6090,9 @@ let
             && thinVgLvs.home.lvm_type == "thinlv"
             && (linLvmDisko.disko.devices.lvm_vg.vg0.lvs.home.priority or 0) == 1500
             && !(linLvmDisko.disko.devices.lvm_vg.vg0.lvs.nix ? priority)
-            && thinLvmKernel.services.lvm.condition == true
-            && thinLvmKernel.services.lvm.content.dmeventd.enable == true
-            && thinLvmKernel.services.lvm.content.boot.thin.enable == true
+            && (!(thinLvmKernel ? services) || !(thinLvmKernel.services ? lvm))
+            && thinLvmHostMod.services.lvm.dmeventd.enable == true
+            && thinLvmHostMod.services.lvm.boot.thin.enable == true
             && hasSubstr "thin_pool_autoextend_threshold = 80" thinLvmKernel.environment.etc."lvm/lvm.conf".content.text;
 
           virtiofsDefaultAndNinepOptIn =
@@ -6087,7 +6133,11 @@ let
             && !(builtins.elem "~@mount" (chSlirpDropin.SystemCallFilter or []))
             && builtins.elem "~@mount" (chOfflineDropin.SystemCallFilter or [])
             && !(builtins.elem "-/home/dev/workspaces/%i" hostMod.systemd.services."ai-vm@".serviceConfig.BindPaths)
-            && builtins.elem "kikko-virtiofs-vm@sandbox.service" (sbDropinUnit.bindsTo or [])
+            && !(sbDropinUnit ? bindsTo)
+            && builtins.elem "kikko-virtiofs-vm@sandbox.service" (sbDropinUnit.requires or [])
+            && builtins.elem "kikko-virtiofs-vm@sandbox.service" (sbDropinUnit.after or [])
+            && builtins.elem "kikko-virtiofs-fail-vm@%i.service" (vfsVmBase.onFailure or [])
+            && builtins.elem "kikko-virtiofs-fail-app@%i.service" (vfsAppBase.onFailure or [])
             && builtins.elem "/run/kikko-vfs-vm-sandbox" (sbDropinUnit.serviceConfig.BindPaths or [])
             && !(builtins.elem "-/home/dev/workspaces/sandbox" (sbDropinUnit.serviceConfig.BindPaths or []))
             && builtins.elem "-/home/dev/workspaces/sandbox" (sbVfsDropin.BindPaths or [])
@@ -6103,6 +6153,195 @@ let
         btrfsDefaultEarlyLockdownSubvolsAndSquota    = true;
         fiveLvThinLvmPoolReserveDmeventdAndSnapshots = true;
         virtiofsDefaultAndNinepOptIn                 = true;
+      };
+    };
+
+    # 36. Wave 5I: Round-3 5-Critic Closure (Input-Group Ban, Admin Hyprland Parity, PrivatePIDs + io_uring Block,
+    #     Offline VMM Network Cage, Stock-6.18 Lockdown Gate, VFIO Stripping, Pentest allowUnfree Gate,
+    #     Host Package Diet, Build-Time Keybindings TSV, Pure-Rust vmfind .git/HEAD, Live Out-of-Band vmshell Resize)
+    wave5IRound3FoundationsAndSecurityClosure = {
+      expr =
+        let
+          hasSubstr    = needle: hay: builtins.isString hay && lib.hasInfix needle hay;
+          hostPkgNames = map (p: p.pname or p.name or "") hostMod.environment.systemPackages;
+          devGroups    = hostMod.users.users.${kikkoVars.devUser}.extraGroups or [];
+          adminGroups  = hostMod.users.users.${kikkoVars.adminUser}.extraGroups or [];
+          inputAssert  = lib.findFirst (a: hasSubstr "input" (a.message or "")) null (hostMod.assertions or []);
+
+          stockKernelMod = import ../modules/kernel {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // {
+              host = kikkoVars.host // { kernel = "6.18"; };
+            };
+          };
+          badStockCfiKernelMod = import ../modules/kernel {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // {
+              host = kikkoVars.host // { kernel = "6.18"; kernelToolchain = "clang-cfi"; };
+            };
+          };
+          stockCfiAssert = lib.findFirst (a: hasSubstr "only applies to Kikko's whittled kernels" (a.message or "")) null (badStockCfiKernelMod.assertions or []);
+          noVfioKcfg     = kconfig.mkHostHardenedKconfig { hasVfioPassthrough = false; };
+          reHwKcfg       = kconfig.mkGuestReHardwareKconfig;
+
+          unfreeGuestMod = import ../modules/guest {
+            config      = evalConfig;
+            pkgs        = mockPkgs;
+            modulesPath = "/mock-nixpkgs/nixos/modules";
+            hjem        = mockHjem;
+            inherit lib;
+            kikkoVars   = kikkoVars // { allowUnfree = true; };
+          };
+          pentestSpecUnfree = builtins.head (vmLib.normalizeFleet {
+            vmsInput = { sec = guests.pentest; };
+          });
+          pentestUnfreePkgs = map (p: p.pname or p.name or "")
+            (unfreeGuestMod.kikko.guest.mkGuestVmProfile pentestSpecUnfree).guestConfig.environment.systemPackages;
+
+          rubySpec = builtins.head (vmLib.normalizeFleet {
+            vmsInput = { rails = guests.sandbox { languages.ruby = true; }; };
+          });
+          rubyGuestPkgs = map (p: p.pname or p.name or "")
+            (guestMod.kikko.guest.mkGuestVmProfile rubySpec).guestConfig.environment.systemPackages;
+
+          winCliMod = import ../modules/cli {
+            config    = evalConfig // {
+              environment.etc."ld-nix.so.preload".source = "/mock-store/kikko-ld-preload";
+            };
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // {
+              host = kikkoVars.host // { windowsKvm = true; };
+            };
+          };
+
+          offlineVmSpec = builtins.head (vmLib.normalizeFleet {
+            vmsInput = { air = guests.sandbox [ vmLib.mixins.offline ]; };
+          });
+          offlineVars = kikkoVars // { normalizedVms = [ offlineVmSpec ]; };
+          offlineGuestMod = import ../modules/guest {
+            config      = evalConfig // { kikko = evalConfig.kikko // { host = evalConfig.kikko.host // { normalizedVms = [ offlineVmSpec ]; }; }; };
+            pkgs        = mockPkgs;
+            modulesPath = "/mock-nixpkgs/nixos/modules";
+            hjem        = mockHjem;
+            inherit lib;
+            kikkoVars   = offlineVars;
+          };
+          offlineCliMod = import ../modules/cli {
+            config    = evalConfig // {
+              kikko = evalConfig.kikko // {
+                host  = evalConfig.kikko.host // { normalizedVms = [ offlineVmSpec ]; };
+                guest = offlineGuestMod.kikko.guest;
+              };
+            };
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = offlineVars;
+          };
+          offlineVmSc  = offlineCliMod.systemd.services."ai-vm@air".serviceConfig;
+          offlineAppSc = microvmMod.systemd.services."kikko-app-vm@app-libreoffice".serviceConfig;
+          aiVmBaseSc   = hostMod.systemd.services."ai-vm@".serviceConfig;
+          vfsVmBaseSc  = hostMod.systemd.services."kikko-virtiofs-vm@".serviceConfig;
+          appBaseSc    = microvmMod.systemd.services."kikko-app-vm@".content.serviceConfig;
+          vfsAppBaseSc = microvmMod.systemd.services."kikko-virtiofs-app@".content.serviceConfig;
+          winVmBaseSc  = winCliMod.systemd.services."kikko-win-vm@".content.serviceConfig;
+
+          toolsRs    = builtins.readFile ../rust/bins/kikko-vm-cli/src/tools.rs;
+          vsockRs    = builtins.readFile ../rust/bins/kikko-vm-cli/src/vsock.rs;
+          fidoRs     = builtins.readFile ../rust/bins/kikko-fido2-broker/src/main.rs;
+          guestIpcRs = builtins.readFile ../rust/bins/kikko-guest-ipc/src/main.rs;
+          gitTmpl    = builtins.readFile ../resources/dotfiles/git/config.tmpl;
+          hostSudoRule = lib.findFirst (r: builtins.elem kikkoVars.devUser (r.users or [])) null hostMod.security.sudo.extraRules;
+          doasHostMod  = import ../modules/host {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // { useDoas = true; };
+          };
+        in
+        {
+          inputGroupBannedAndAdminHyprlandParity =
+            !(builtins.elem "input" devGroups)
+            && !(builtins.elem "input" adminGroups)
+            && inputAssert != null
+            && inputAssert.assertion == true
+            && hostSudoRule != null
+            && builtins.elem kikkoVars.adminUser (hostSudoRule.users or [])
+            && builtins.any (r: builtins.elem kikkoVars.adminUser (r.users or []) && (r.args or []) == [ "start" "ai-vm@sandbox.service" ])
+              doasHostMod.security.doas.extraRules
+            && hasSubstr "u:${kikkoVars.adminUser}:rwX,d:u:${kikkoVars.adminUser}:rwX" hostMod.systemd.services.kikko-storage-init.script
+            && hasSubstr "u:${kikkoVars.adminUser}:rwX,d:u:${kikkoVars.adminUser}:rwX" microvmMod.systemd.services.kikko-app-vm-storage.content.script
+            && hasSubstr "u:${kikkoVars.adminUser}:rwx" microvmMod.systemd.services.kikko-app-vm-storage.content.script;
+
+          vmmPrivatePidsIoUringBlockOfflineCageAndHwTeardown =
+            aiVmBaseSc.PrivatePIDs == true
+            && vfsVmBaseSc.PrivatePIDs == true
+            && appBaseSc.PrivatePIDs == true
+            && vfsAppBaseSc.PrivatePIDs == true
+            && winVmBaseSc.PrivatePIDs == true
+            && builtins.elem "~io_uring_setup" (aiVmBaseSc.SystemCallFilter or [])
+            && builtins.elem "~io_uring_setup" (vfsVmBaseSc.SystemCallFilter or [])
+            && builtins.elem "~io_uring_setup" (appBaseSc.SystemCallFilter or [])
+            && builtins.elem "~io_uring_setup" (vfsAppBaseSc.SystemCallFilter or [])
+            && builtins.elem "~io_uring_setup" (winVmBaseSc.SystemCallFilter or [])
+            && offlineVmSc.IPAddressDeny == "any"
+            && offlineVmSc.RestrictAddressFamilies == [ "AF_UNIX" "AF_VSOCK" ]
+            && offlineAppSc.IPAddressDeny == "any"
+            && offlineAppSc.RestrictAddressFamilies == [ "AF_UNIX" "AF_VSOCK" ]
+            && builtins.any (hasSubstr "kikko-teardown-vm-hw") (aiVmBaseSc.ExecStopPost or [])
+            && builtins.any (hasSubstr "kikko-teardown-vm-hw") (appBaseSc.ExecStopPost or [])
+            && (winCliMod.systemd.generators ? kikko-win-vm-offline)
+            && hasSubstr "/etc/kikko/win-vm-offline" winCliMod.systemd.generators.kikko-win-vm-offline.text
+            && hasSubstr "SOCK_SEQPACKET" (builtins.readFile ../rust/bins/kikko-vm-cli/src/launch.rs)
+            && hasSubstr "ld-nix.so.preload" (builtins.readFile ../rust/bins/kikko-vm-cli/src/launch.rs);
+
+          kernelLockdownStockGateVfioIoUringAndRubyToolchain =
+            (kernelMod.systemd.services ? kikko-kernel-lockdown)
+            && !(stockKernelMod.systemd.services ? kikko-kernel-lockdown)
+            && !(builtins.elem "lockdown=confidentiality" stockKernelMod.boot.kernelParams)
+            && stockCfiAssert != null
+            && stockCfiAssert.assertion == false
+            && (kernelMod.boot.kernel.sysctl."-kernel.io_uring_disabled".content or kernelMod.boot.kernel.sysctl."-kernel.io_uring_disabled") == 2
+            && kconfig.hostHardenedKconfig.MODULE_SIG_ALL == lib.kernel.yes
+            && kconfig.hostHardenedKconfig.MODULE_SIG_SHA512 == lib.kernel.yes
+            && noVfioKcfg.VFIO_NOIOMMU == lib.mkForce (lib.kernel.option lib.kernel.no)
+            && noVfioKcfg.VFIO == lib.mkForce lib.kernel.no
+            && reHwKcfg.UPROBES == lib.mkForce (lib.kernel.option lib.kernel.yes)
+            && reHwKcfg.KALLSYMS_ALL == lib.mkForce lib.kernel.yes
+            && builtins.elem "burpsuite" pentestUnfreePkgs
+            && builtins.elem "caido-cli" pentestUnfreePkgs
+            && builtins.elem "caido-desktop" pentestUnfreePkgs
+            && builtins.elem "gcc" rubyGuestPkgs
+            && builtins.elem "pkg-config" rubyGuestPkgs;
+
+          hostDietZeroGitSafeDirPureRustVmfindAndOobResize =
+            !(builtins.elem "zathura" hostPkgNames)
+            && !(builtins.elem "bootiso" hostPkgNames)
+            && !(builtins.elem "icdiff" hostPkgNames)
+            && !(builtins.elem "peru" hostPkgNames)
+            && !(builtins.elem "man-pages" hostPkgNames)
+            && !(builtins.elem "man-pages-posix" hostPkgNames)
+            && !(builtins.elem "d %h/.config/nvim-local 0700 - - -" hostMod.systemd.user.tmpfiles.rules)
+            && builtins.elem "d %h/.config/nvim-local 0700 - - -" sampleGuestCfg.systemd.user.tmpfiles.rules
+            && !(hasSubstr "[safe]" gitTmpl)
+            && !(hasSubstr "safe.directory" toolsRs)
+            && hasSubstr "fn read_git_head_branch_at" toolsRs
+            && hasSubstr "read_bounded_file_at" toolsRs
+            && hasSubstr "send_guest_tty_resize(" toolsRs
+            && hasSubstr "cmd.strip_prefix(\"RESIZE \")" guestIpcRs
+            && hasSubstr "KIKKO_FIDO2_ALLOW_U2F" fidoRs
+            && hasSubstr "format_broker_url_display" vsockRs
+            && !(hasSubstr "lua5_5" cliMod.kikko.cli.kikkoKeybindingsCli.text);
+        };
+      expected = {
+        inputGroupBannedAndAdminHyprlandParity             = true;
+        vmmPrivatePidsIoUringBlockOfflineCageAndHwTeardown = true;
+        kernelLockdownStockGateVfioIoUringAndRubyToolchain = true;
+        hostDietZeroGitSafeDirPureRustVmfindAndOobResize   = true;
       };
     };
   };

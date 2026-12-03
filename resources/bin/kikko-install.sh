@@ -742,10 +742,10 @@ run_preflight_eval() {
         allVms        = sandboxVms ++ (kv.normalizedAppVms or []);
         hasSandboxVms = sandboxVms != [];
         hostMinimal   = (kv.host or {}).minimal or false;
-        anyHelix      = builtins.any (v: ((v.helix or {}).enable or true)) sandboxVms;
+        anyHelix      = builtins.any (v: ((v.helix or {}).enable or false)) sandboxVms;
         fbBin         = ((kv.bootstrap or {}).fallbackBinaryFriendly or false) == true;
         fbStock       = ((kv.bootstrap or {}).fallbackStockKernels or false) == true;
-        allowPre      = kv.allowPrebuiltBinaries or true;
+        allowPre      = kv.allowPrebuiltBinaries or false;
         optProbe = label: cat: pkgSet: attr:
           let v = resolveAttrPath pkgSet attr; in
           if v != null && builtins.isAttrs v && (v ? drvPath) then
@@ -780,18 +780,16 @@ run_preflight_eval() {
              else [])
           ++ (if !allowPre && !fbBin then
                (if hasSandboxVms then optProbe "kwt (Go)" "source-overlay-bundle" p "kwt" else [])
-               ++ (if hasSandboxVms || !hostMinimal then optProbe "comview (Go)" "source-overlay-bundle" p "comview" else [])
+               ++ (if (kv.gitPager or "delta") == "comview" || builtins.any (v: (v.gitPager or null) == "comview") sandboxVms then optProbe "comview (Go)" "source-overlay-bundle" p "comview" else [])
                ++ (if builtins.any (v: (v.languages or {}).zig or false) sandboxVms then optProbe "zigdoc (Zig)" "source-overlay-bundle" p "zigdoc" else [])
                ++ (if builtins.any (v:
                     ((v.lsp or {}).enable or true)
                     && ((((v.lsp or {}).providers or {}).clojure or "clj-pulse") == "clj-pulse")
-                    && (((v.languages or {}).clojure or false) || ((v.languages or {}).clojurescript or false) || ((v.languages or {}).letgo or false) || ((v.languages or {}).carp or false) || ((v.languages or {}).clojuredart or false) || ((v.languages or {}).jank or false) || ((v.languages or {}).jolt or false))
+                    && (((v.languages or {}).clojure or false) || ((v.languages or {}).clojurescript or false) || ((v.languages or {}).letgo or false) || ((v.languages or {}).carp or false) || ((v.languages or {}).clojuredart or false))
                   ) sandboxVms then optProbe "clj-pulse (Rust)" "source-overlay-bundle" p "clj-pulse" else [])
                ++ (if builtins.any (v: (v.languages or {}).letgo or false) sandboxVms then optProbe "let-go (Go)" "source-overlay-bundle" p "let-go" else [])
              else [])
           ++ (if !fbBin && builtins.any (v: (v.languages or {}).carp or false) sandboxVms then optProbe "carp (Haskell)" "carp-source" p "carp" else [])
-          ++ (if !fbBin && builtins.any (v: (v.languages or {}).jank or false) sandboxVms then optProbe "jank (C++/LLVM)" "jank-source" p "jank" else [])
-          ++ (if !fbBin && builtins.any (v: (v.languages or {}).jolt or false) sandboxVms then optProbe "jolt (Scheme/C)" "jolt-source" p "jolt" else [])
           ++ hostPatchedProbes
           ++ guestPatchedProbes
         );
@@ -1533,7 +1531,7 @@ chmod 0600 "$AUDIT_FILE"
 log_msg "==> [6/9] Copying Kikko flake to /mnt/etc/nixos & preserving Wi-Fi credentials..."
 mkdir -p /mnt/etc/nixos
 if [ "$(realpath -m "$FLAKE_DIR")" != "/mnt/etc/nixos" ]; then
-  tar -C "$FLAKE_DIR" --exclude='./result' --exclude='./result-*' -cf - . | tar -C /mnt/etc/nixos --overwrite -xf -
+  tar -C "$FLAKE_DIR" --exclude='./result' --exclude='./result-*' --exclude='./rust/target' --exclude='./.direnv' -cf - . | tar -C /mnt/etc/nixos --overwrite -xf -
 fi
 for untracked_gen in kikko-bootstrap.json hardware-probed.nix hardware-facter.json; do
   if [ -f "/mnt/etc/nixos/$untracked_gen" ] && [ -e /mnt/etc/nixos/.git ]; then

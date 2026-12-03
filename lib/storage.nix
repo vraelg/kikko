@@ -368,7 +368,7 @@ let
       policy      = "two-prompts";        # "none" | "two-prompts" | "single-prompt" | "cryptenroll"
       cryptenroll = {
         method   = "tpm2+pin";            # "tpm2" | "tpm2+pin" | "fido2"
-        tpm2Pcrs = "0+4+7+11";            # Firmware + EFI boot + Secure Boot + UKI/kernel measurements (use custom-only Secure Boot keys!)
+        tpm2Pcrs = "0+7";                 # Firmware + Secure Boot state (non-UKI GRUB2/Limine do not extend PCR 11; opt-in PCR 4 post-first-NVMe-boot)
       };
     };
 

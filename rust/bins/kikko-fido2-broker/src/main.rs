@@ -459,6 +459,33 @@ fn extract_ctap2_rp_id(ctap_cmd: u8, cbor: &[u8]) -> Option<String> {
             let (rp, after_val) = cbor_read_text(cbor, val_p)?;
             found_rp = Some(sanitize_rp_id(rp)?);
             p = after_val;
+        } else if ctap_cmd == 0x02 && k == 0x05 {
+            // Inspect GetAssertion `options` map: reject silent credential-presence probes
+            // (`"up": false`, CBOR simple value 0xF4) and duplicate option keys.
+            let (opt_pairs, mut opt_p) = cbor_read_map_len(cbor, val_p)?;
+            if opt_pairs > 16 {
+                return None;
+            }
+            let mut seen_opt_keys: Vec<&str> = Vec::with_capacity(opt_pairs);
+            for _ in 0..opt_pairs {
+                let (ok, oval_p) = cbor_read_text(cbor, opt_p)?;
+                if seen_opt_keys.contains(&ok) {
+                    return None;
+                }
+                seen_opt_keys.push(ok);
+                if ok == "up" {
+                    if oval_p >= cbor.len() || cbor[oval_p] == 0xF4 {
+                        return None;
+                    }
+                    if cbor[oval_p] != 0xF5 {
+                        return None;
+                    }
+                    opt_p = oval_p + 1;
+                } else {
+                    opt_p = cbor_skip_item(cbor, oval_p, 1)?;
+                }
+            }
+            p = opt_p;
         } else if ctap_cmd == 0x01 && k == 0x02 {
             let (rp_pairs, mut rp_p) = cbor_read_map_len(cbor, val_p)?;
             if rp_pairs == 0 || rp_pairs > 32 {
@@ -495,7 +522,15 @@ fn extract_ctap2_rp_id(ctap_cmd: u8, cbor: &[u8]) -> Option<String> {
 
 fn format_ceremony_desc(base: &str, rp_id: Option<&str>) -> String {
     match rp_id {
-        Some(rp) if !rp.is_empty() => format!("{} ({})", base, rp),
+        Some(rp) if !rp.is_empty() => {
+            // Always preserve the trailing registrable-domain suffix so long subdomains
+            // cannot push the real eTLD+1 off the right edge of the Fuzzel prompt.
+            if rp.len() > 48 {
+                format!("{} (...{})", base, &rp[rp.len() - 45..])
+            } else {
+                format!("{} ({})", base, rp)
+            }
+        }
         _ => base.to_string(),
     }
 }
@@ -574,7 +609,7 @@ fn is_allowed_ctaphid_cmd(cmd: u8) -> bool {
     )
 }
 
-fn classify_ctaphid_packet(pkt: &[u8; CTAPHID_PACKET_LEN]) -> PacketClass {
+fn classify_ctaphid_packet_with_policy(pkt: &[u8; CTAPHID_PACKET_LEN], allow_u2f: bool) -> PacketClass {
     let b4 = pkt[4];
     if (b4 & 0x80) == 0 {
         return PacketClass::Cont;
@@ -584,7 +619,11 @@ fn classify_ctaphid_packet(pkt: &[u8; CTAPHID_PACKET_LEN]) -> PacketClass {
         return PacketClass::DenyCmd;
     }
     if cmd == CTAPHID_MSG {
-        return PacketClass::Ceremony("U2F / FIDO1 Authenticate-Register".to_string());
+        return if allow_u2f {
+            PacketClass::Ceremony("U2F / FIDO1 Authenticate-Register".to_string())
+        } else {
+            PacketClass::DenyCmd
+        };
     }
     if cmd == CTAPHID_CBOR {
         let bcnt = u16::from_be_bytes([pkt[5], pkt[6]]) as usize;
@@ -644,6 +683,10 @@ fn classify_ctaphid_packet(pkt: &[u8; CTAPHID_PACKET_LEN]) -> PacketClass {
     PacketClass::Allow
 }
 
+fn classify_ctaphid_packet(pkt: &[u8; CTAPHID_PACKET_LEN]) -> PacketClass {
+    classify_ctaphid_packet_with_policy(pkt, false)
+}
+
 fn build_ctaphid_error(cid4: [u8; 4], err_code: u8) -> [u8; CTAPHID_PACKET_LEN] {
     let mut out = [0u8; CTAPHID_PACKET_LEN];
     out[..4].copy_from_slice(&cid4);
@@ -693,6 +736,11 @@ impl CidState {
 
     fn owns_cid(&self, cid: &[u8; 4]) -> bool {
         self.owned_cids.iter().any(|c| c == cid)
+    }
+
+    fn reset(&mut self) {
+        self.owned_cids.clear();
+        self.pending_nonces.clear();
     }
 
     fn guest_tx_allowed(&self, active_tx_cid: Option<[u8; 4]>, pkt: &[u8; CTAPHID_PACKET_LEN]) -> bool {
@@ -1367,14 +1415,15 @@ fn prompt_ceremony_approval(vm_label: &str, ceremony_desc: &str, cid4: Option<[u
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "notify-send".to_string());
+    // Default line 1 to Deny so focus-stealing popups during typing never accidentally approve a touch.
     let menu = format!(
-        "Allow FIDO2 Touch  │ [{}] {}\nDeny Request       │ Block security-key access from {}\n",
-        vm_label, ceremony_desc, vm_label
+        "Deny Request       │ Block security-key access from {}\nAllow FIDO2 Touch  │ [{}] {}\n",
+        vm_label, vm_label, ceremony_desc
     );
     let argv = vec![
         fuzzel_bin,
         "--dmenu".into(),
-        "--width=78".into(),
+        "--width=84".into(),
         "--lines=2".into(),
         format!("--prompt=FIDO2 [{}] // ", vm_label),
     ];
@@ -1427,6 +1476,7 @@ fn run_broker() -> i32 {
     }
 
     let vm_label = sanitize_label(std::env::var("KIKKO_VM_LABEL").ok().as_deref());
+    let allow_u2f = std::env::var("KIKKO_FIDO2_ALLOW_U2F").ok().as_deref() == Some("1");
     let mut cid_state = CidState::new();
     let mut hid: Option<OpenHid> = None;
     let mut hid_lock: Option<OwnedFd> = None;
@@ -1505,7 +1555,7 @@ fn run_broker() -> i32 {
                 break;
             };
             let cid4: [u8; 4] = [pkt[0], pkt[1], pkt[2], pkt[3]];
-            let kind = classify_ctaphid_packet(&pkt);
+            let kind = classify_ctaphid_packet_with_policy(&pkt, allow_u2f);
 
             if pending_cbor.is_some() && kind != PacketClass::Cont {
                 pending_cbor = None;
@@ -1583,6 +1633,9 @@ fn run_broker() -> i32 {
                                 hid = None;
                                 hid_lock = None;
                                 tx_deadline = None;
+                                rx_remaining = 0;
+                                pending_cbor = None;
+                                cid_state.reset();
                                 if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_OTHER)) {
                                     break;
                                 }
@@ -1613,6 +1666,9 @@ fn run_broker() -> i32 {
                                 hid = None;
                                 hid_lock = None;
                                 tx_deadline = None;
+                                rx_remaining = 0;
+                                pending_cbor = None;
+                                cid_state.reset();
                                 if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_OTHER)) {
                                     break;
                                 }
@@ -1718,6 +1774,9 @@ fn run_broker() -> i32 {
                                                     hid = None;
                                                     hid_lock = None;
                                                     tx_deadline = None;
+                                                    rx_remaining = 0;
+                                                    pending_cbor = None;
+                                                    cid_state.reset();
                                                     if !write_stdout_all(&build_ctaphid_error(
                                                         cid4,
                                                         CTAPHID_ERR_OTHER,
@@ -1742,6 +1801,9 @@ fn run_broker() -> i32 {
                                 hid = None;
                                 hid_lock = None;
                                 tx_deadline = None;
+                                rx_remaining = 0;
+                                pending_cbor = None;
+                                cid_state.reset();
                                 if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_OTHER)) {
                                     break;
                                 }
@@ -1770,6 +1832,8 @@ fn run_broker() -> i32 {
                         hid_lock = None;
                         tx_deadline = None;
                         rx_remaining = 0;
+                        pending_cbor = None;
+                        cid_state.reset();
                         break;
                     }
                     HidRead::Packet(hpkt) => {
@@ -1816,6 +1880,8 @@ fn run_broker() -> i32 {
                 hid_lock = None;
                 tx_deadline = None;
                 rx_remaining = 0;
+                pending_cbor = None;
+                cid_state.reset();
             }
             if stdout_closed {
                 break;
@@ -1951,6 +2017,27 @@ fn run_self_test() -> Result<(), String> {
     if sanitize_rp_id(&long_rp).as_deref() != Some(long_rp.as_str()) {
         return Err("valid 150-byte rpId must not be truncated".into());
     }
+    let long_desc = format_ceremony_desc("GetAssertion", Some(&long_rp));
+    if !long_desc.ends_with(".evil.test)") || !long_desc.contains("...") {
+        return Err("long rpId ceremony display must preserve trailing domain suffix".into());
+    }
+    // Silent GetAssertion probe ({1: "github.com", 5: {"up": false}}) must fail closed
+    let ga_up_false = b"\xa2\x01\x6agithub.com\x05\xa1\x62up\xf4";
+    if extract_ctap2_rp_id(0x02, ga_up_false).is_some() {
+        return Err("silent GetAssertion (up: false) probe must fail closed".into());
+    }
+    let ga_up_true = b"\xa2\x01\x6agithub.com\x05\xa1\x62up\xf5";
+    if extract_ctap2_rp_id(0x02, ga_up_true).as_deref() != Some("github.com") {
+        return Err("GetAssertion (up: true) must pass".into());
+    }
+    // Legacy U2F CTAPHID_MSG denied by default, allowed only when opt-in allow_u2f = true
+    let u2f_pkt = pad_pkt64(b"\x12\x34\x56\x78\x83\x00\x04\x00\x02\x03\x00");
+    if classify_ctaphid_packet_with_policy(&u2f_pkt, false) != PacketClass::DenyCmd {
+        return Err("legacy U2F CTAPHID_MSG must deny by default".into());
+    }
+    if !matches!(classify_ctaphid_packet_with_policy(&u2f_pkt, true), PacketClass::Ceremony(_)) {
+        return Err("legacy U2F CTAPHID_MSG must prompt when allow_u2f = true".into());
+    }
     if classify_ctaphid_packet(&mc_multi_pkt) != PacketClass::ReassembleCbor(PendingKind::MakeCredential, 0x60) {
         return Err("multi-packet MakeCredential must reassemble".into());
     }
@@ -1993,6 +2080,10 @@ fn run_self_test() -> Result<(), String> {
     if !st.guest_tx_allowed(Some([0x12, 0x34, 0x56, 0x78]), &cont_pkt) { return Err("owned active continuation rejected".into()); }
     if st.filter_hid_rx(&pad_pkt64(b"\xca\xfe\xba\xbe\x90\x00\x01\x00")) { return Err("leaked foreign CID frame".into()); }
     if !st.filter_hid_rx(&pad_pkt64(b"\x12\x34\x56\x78\x90\x00\x01\x00")) { return Err("dropped owned CID frame".into()); }
+    st.reset();
+    if st.owns_cid(&[0x12, 0x34, 0x56, 0x78]) || st.filter_hid_rx(&pad_pkt64(b"\x12\x34\x56\x78\x90\x00\x01\x00")) {
+        return Err("CidState::reset failed to clear stale owned CID across USB replug".into());
+    }
 
     let err_frame = build_ctaphid_error([0xDE, 0xAD, 0xBE, 0xEF], CTAPHID_ERR_INVALID_CMD);
     if err_frame[4] != 0xBF || err_frame[7] != CTAPHID_ERR_INVALID_CMD {

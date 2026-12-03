@@ -473,7 +473,7 @@ let
         providers = (lsp.providers or {}) // (vmLsp.providers or {});
       };
       helix = {
-        enable  = if isHost then false else (vmHelix.enable or true);
+        enable  = if isHost then false else (vmHelix.enable or false);
         vimMode = if isHost then false else (vmHelix.vimMode or false);
       };
     };
