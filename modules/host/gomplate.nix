@@ -521,7 +521,7 @@ let
         if isHost then
           [ "ante" "helix" "herdr" "kwt" "nvim" ]
         else
-          [ "fnott" "foot" "fuzzel" "hypr" "imv" "satty" "waybar" "wob" "zathura" ];
+          [ "fnott" "foot" "fuzzel" "hypr" "imv" "satty" "waybar" "wob" ];
       filteredSrc =
         if lib ? cleanSourceWith then
           lib.cleanSourceWith {

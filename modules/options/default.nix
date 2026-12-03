@@ -126,7 +126,7 @@ let
                     type = types.submodule {
                       options = {
                         method   = mkOption { type = types.enum [ "tpm2" "tpm2+pin" "fido2" ]; default = "tpm2+pin"; };
-                        tpm2Pcrs = mkOption { type = types.str; default = "0+4+7+11"; };
+                        tpm2Pcrs = mkOption { type = types.str; default = "0+7"; };
                       };
                     };
                   };

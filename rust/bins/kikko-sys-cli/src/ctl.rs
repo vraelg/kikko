@@ -743,9 +743,9 @@ fn handle_app_sub(cfg: &CtlConfig, args: &[String]) -> i32 {
                 run_interactive(&[kikko_app, "list".into()])
             }
         }
-        "launch" => {
+        "launch" | "start" => {
             let Some(a) = args.get(1) else {
-                eprintln!("Usage: kikko-ctl app launch <alias>");
+                eprintln!("Usage: kikko-ctl app {} <alias>", sub);
                 return 2;
             };
             run_interactive(&[kikko_app, a.clone()])
@@ -1079,7 +1079,7 @@ fn handle_app_sub(cfg: &CtlConfig, args: &[String]) -> i32 {
             0
         }
         "-h" | "--help" | "help" => {
-            println!("Usage: kikko-ctl app {{list|start|stop|restart|restart-updated|status|checkpoint|rollback|checkpoint-rm|checkpoints}} [alias] [label]");
+            println!("Usage: kikko-ctl app {{list|launch|start|shell|stop|restart|restart-updated|status|checkpoint|rollback|checkpoint-rm|checkpoints}} [alias] [label]");
             0
         }
         other => {

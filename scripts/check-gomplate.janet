@@ -145,7 +145,7 @@ Returns `{:ok bool :files {rel -> text} :error str?}`."
     (array/push errors (string rel ": unexpected `.in`/`.nix` template wrapper (use canonical `.tmpl` for `gomplate`)")))
 
   (def host-excluded-dotfiles ["ante" "helix" "herdr" "kwt" "nvim"])
-  (def guest-excluded-dotfiles ["fnott" "foot" "fuzzel" "hypr" "imv" "satty" "waybar" "wob" "zathura"])
+  (def guest-excluded-dotfiles ["fnott" "foot" "fuzzel" "hypr" "imv" "satty" "waybar" "wob"])
 
   (def render-jobs
     @[["etc"          "resources/etc"      etc-ctx           nil]

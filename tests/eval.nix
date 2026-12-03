@@ -5174,7 +5174,6 @@ let
           footIni     = builtins.readFile ../resources/dotfiles/foot/foot.ini;
           gitCfg      = builtins.readFile ../resources/dotfiles/git/config.tmpl;
           vimrcTmpl   = builtins.readFile ../resources/dotfiles/vim/vimrc.tmpl;
-          zathuraTmpl = builtins.readFile ../resources/dotfiles/zathura/zathurarc.tmpl;
           sattyToml   = builtins.readFile ../resources/dotfiles/satty/config.toml;
           helixCfg    = builtins.readFile ../resources/dotfiles/helix/config.toml;
           nvimOpts    = builtins.readFile ../resources/dotfiles/nvim/fnl/core/options.fnl;
@@ -5212,8 +5211,7 @@ let
             && builtins.elem "f %h/.gitconfig 0600 - - -" hostMod.systemd.user.tmpfiles.rules
             && !(hasSubstr "KikkoWaylandClipboard" vimrcTmpl)
             && !(hasSubstr "nnoremap m d" vimrcTmpl)
-            && hasSubstr "set recolor false" zathuraTmpl
-            && hasSubstr "set recolor-keephue true" zathuraTmpl
+            && !(builtins.pathExists ../resources/dotfiles/zathura)
             && hasSubstr "#ff5555" sattyToml
             && hasSubstr "\"shell.sh\"" themeJanet
             && hasSubstr "\"fish.fish\"" themeJanet
@@ -6260,8 +6258,12 @@ let
             config    = evalConfig;
             pkgs      = mockPkgs;
             inherit lib;
-            kikkoVars = kikkoVars // { useDoas = true; };
+            kikkoVars = kikkoVars // { useDoas = true; enableWifi = false; };
           };
+          ctlRs      = builtins.readFile ../rust/bins/kikko-sys-cli/src/ctl.rs;
+          vmRtNix    = builtins.readFile ../modules/cli/vm-runtime.nix;
+          optsNix    = builtins.readFile ../modules/options/default.nix;
+          kikkoMan   = builtins.readFile ../resources/docs/man/kikko.7.scd.tmpl;
         in
         {
           inputGroupBannedAndAdminHyprlandParity =
@@ -6273,6 +6275,8 @@ let
             && builtins.elem kikkoVars.adminUser (hostSudoRule.users or [])
             && builtins.any (r: builtins.elem kikkoVars.adminUser (r.users or []) && (r.args or []) == [ "start" "ai-vm@sandbox.service" ])
               doasHostMod.security.doas.extraRules
+            && builtins.elem "a+ /home/${kikkoVars.devUser} - - - - u:${kikkoVars.adminUser}:x" doasHostMod.systemd.tmpfiles.rules
+            && builtins.elem "a+ ${kikkoVars.devWorkspacesDir} - - - - u:${kikkoVars.adminUser}:rx" doasHostMod.systemd.tmpfiles.rules
             && hasSubstr "u:${kikkoVars.adminUser}:rwX,d:u:${kikkoVars.adminUser}:rwX" hostMod.systemd.services.kikko-storage-init.script
             && hasSubstr "u:${kikkoVars.adminUser}:rwX,d:u:${kikkoVars.adminUser}:rwX" microvmMod.systemd.services.kikko-app-vm-storage.content.script
             && hasSubstr "u:${kikkoVars.adminUser}:rwx" microvmMod.systemd.services.kikko-app-vm-storage.content.script;
@@ -6335,6 +6339,11 @@ let
             && hasSubstr "cmd.strip_prefix(\"RESIZE \")" guestIpcRs
             && hasSubstr "KIKKO_FIDO2_ALLOW_U2F" fidoRs
             && hasSubstr "format_broker_url_display" vsockRs
+            && hasSubstr "\"launch\" | \"start\"" ctlRs
+            && !(hasSubstr "WIN_VNC_PORT" vmRtNix)
+            && !(hasSubstr "--vnc-port" vmRtNix)
+            && hasSubstr "tpm2Pcrs = mkOption { type = types.str; default = \"0+7\"; };" optsNix
+            && hasSubstr "kikko-docs --browser" kikkoMan
             && !(hasSubstr "lua5_5" cliMod.kikko.cli.kikkoKeybindingsCli.text);
         };
       expected = {

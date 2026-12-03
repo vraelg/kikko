@@ -1924,6 +1924,8 @@ in
     "d ${vmBaseStateDir} ${if isolateVmUids then "0711" else "0751"} root kvm -"
     "z ${vmBaseStateDir} ${if isolateVmUids then "0711" else "0751"} root kvm -"
     "d ${devWorkspacesDir} 0750 ${devUser} users -"
+    "a+ /home/${devUser} - - - - u:${adminUser}:x"
+    "a+ ${devWorkspacesDir} - - - - u:${adminUser}:rx"
     "L+ /usr/share/doc/kikko - - - - /run/current-system/sw/share/doc/kikko"
   ]
   ++ lib.optionals effectiveEnableWifi [
@@ -1931,8 +1933,6 @@ in
     "f /etc/wpa_supplicant/imperative.conf 0660 wpa_supplicant wpa_supplicant -"
     "z /etc/wpa_supplicant 0750 wpa_supplicant wpa_supplicant -"
     "z /etc/wpa_supplicant/imperative.conf 0660 wpa_supplicant wpa_supplicant -"
-    "a+ /home/${devUser} - - - - u:${adminUser}:x"
-    "a+ ${devWorkspacesDir} - - - - u:${adminUser}:rx"
   ]
   ++ lib.optionals isolateVmUids [
     "a+ /home/${devUser} - - - - g:${vmWsGroup}:x"

@@ -244,7 +244,7 @@ _kikko_win_vm_complete() {
   if [ "$COMP_CWORD" -eq 1 ]; then
     COMPREPLY=($(compgen -W "init install eject-iso rdp console offline online checkpoint start stop restart status list --help" -- "$cur"))
   else
-    COMPREPLY=($(compgen -W "ux --disk --rdp-port --vnc-port --user --no-clipboard" -- "$cur"))
+    COMPREPLY=($(compgen -W "ux --disk --rdp-port --user --no-clipboard" -- "$cur"))
   fi
 }
 complete -F _kikko_win_vm_complete kikko-win-vm

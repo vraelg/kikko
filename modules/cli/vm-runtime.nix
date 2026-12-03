@@ -281,7 +281,6 @@ let
         WIN_MAX_CPU_PCT="$(read_uint_kv WIN_MAX_CPU_PCT 75 10 100)"
         WIN_MAX_RAM_PCT="$(read_uint_kv WIN_MAX_RAM_PCT 50 10 95)"
         WIN_RDP_PORT="$(read_uint_kv WIN_RDP_PORT 13389 1024 65535)"
-        WIN_VNC_PORT="$(read_uint_kv WIN_VNC_PORT 15901 5900 65535)"
         WIN_VNC_ENABLE="$(read_uint_kv WIN_VNC_ENABLE 1 0 1)"
         WIN_NET_RESTRICT="$(read_uint_kv WIN_NET_RESTRICT 0 0 1)"
         WIN_INSTALL_ISO="$(read_uint_kv WIN_INSTALL_ISO 0 0 1)"
@@ -561,7 +560,6 @@ let
             shift 2 || shift || true
             DISK_GIB=96
             RDP_PORT=13389
-            VNC_PORT=15901
             while [ "$#" -gt 0 ]; do
               case "$1" in
                 --disk)
@@ -576,12 +574,6 @@ let
                   validate_uint_range "--rdp-port" "$RDP_PORT" 1024 65535
                   shift 2
                   ;;
-                --vnc-port)
-                  [ "$#" -ge 2 ] || { echo "kikko-win-vm init: --vnc-port requires a port (5900..65535)" >&2; exit 2; }
-                  VNC_PORT="$2"
-                  validate_uint_range "--vnc-port" "$VNC_PORT" 5900 65535
-                  shift 2
-                  ;;
                 *)
                   echo "kikko-win-vm init: unknown option '$1'" >&2
                   exit 2
@@ -589,7 +581,7 @@ let
               esac
             done
             if [ "$(id -u)" -ne 0 ]; then
-              exec "$PRIV_BIN" "$0" init "$NAME" --disk "$DISK_GIB" --rdp-port "$RDP_PORT" --vnc-port "$VNC_PORT"
+              exec "$PRIV_BIN" "$0" init "$NAME" --disk "$DISK_GIB" --rdp-port "$RDP_PORT"
             fi
 
             STATE_DIR="${vmBaseStateDir}/win-''${NAME}"
@@ -655,7 +647,6 @@ WIN_DISK_GIB=$(( 10#$DISK_GIB ))
 WIN_MAX_CPU_PCT=75
 WIN_MAX_RAM_PCT=50
 WIN_RDP_PORT=$(( 10#$RDP_PORT ))
-WIN_VNC_PORT=$(( 10#$VNC_PORT ))
 WIN_VNC_ENABLE=1
 WIN_NET_RESTRICT=0
 WIN_INSTALL_ISO=0
