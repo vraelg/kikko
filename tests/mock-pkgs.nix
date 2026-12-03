@@ -62,10 +62,10 @@ let
     self;
 
   topPkgNames = [
-    "SDL2" "acpi" "aflplusplus" "age" "aircrack-ng" "alacritty" "alire" "amiri" "ante" "antigravity" "aquamarine" "aria2" "asm-lsp" "ast-grep"
+    "SDL2" "acl" "acpi" "aflplusplus" "age" "aircrack-ng" "alacritty" "alire" "amiri" "ante" "antigravity" "aquamarine" "aria2" "asm-lsp" "ast-grep"
     "atlas" "audacity" "autoconf" "automake" "avrdude" "babashka" "bandwhich" "basedpyright" "bash" "bashInteractive" "bat" "bats" "bc"
     "bcachefs-tools" "bear" "bettercap" "binaryen" "binwalk" "biome" "bison" "blas" "blender" "bloodhound-ce" "bloodhound-py" "bootiso"
-    "boost" "borgbackup" "bottom" "brightnessctl" "bubblewrap" "bullet" "bundler" "burpsuite"
+    "boost" "borgbackup" "bottom" "brightnessctl" "btrfs-progs" "bubblewrap" "bullet" "bundler" "burpsuite"
     "bzip2" "cabal-install" "cacert" "caddy" "cage" "caido-cli" "caido-desktop" "cairo" "can-utils" "cargo" "cargo-xwin"
     "cargo-zigbuild" "carp" "catch2_3" "ccache" "ccls" "certbot" "chawan" "checksec" "chez" "chicken"
     "choose" "chrony" "clang" "clang-tools" "clickhouse" "cliphist" "clippy" "clj-kondo" "clj-pulse" "cljfmt" "clojure"

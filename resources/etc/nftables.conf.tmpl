@@ -155,32 +155,61 @@ table inet filter {
     <%- if .airgap %>
     type filter hook output priority 0; policy drop;
 
-    # Permanently air-gapped Host (`system.airgap = true`): loopback only
+    # Permanently air-gapped Host (`system.airgap = true`): loopback only (still isolating VM UIDs from Host localhost sockets)
+    <%- if .isolateVmUids %>
+    oifname "lo" ct state { established, related } accept
+    oifname "lo" meta skuid { 10000-20699, <% .winVmUid %> } counter drop
+    <%- end %>
     oifname "lo" accept
     counter comment "count dropped egress packets on air-gapped Host"
     <%- else %>
     type filter hook output priority 0; policy accept;
 
-    # unrestricted Host <-> Guest loopback
+    # Loopback (`lo`): allow established/related replies (Host->VM forwardPorts & Windows RDP),
+    # restrict isolated VM hypervisor UIDs (Sandbox, App, Windows KVM) strictly to local
+    # dnscrypt-proxy (127.0.0.1:53) for `passt --dns-forward`, and drop all other VM-initiated
+    # connections to Host 127.0.0.0/8 sockets.
+    <%- if .isolateVmUids %>
+    oifname "lo" ct state { established, related } accept
+    oifname "lo" meta skuid { 10000-20699, <% .winVmUid %> } ip daddr 127.0.0.1 meta l4proto { tcp, udp } th dport 53 accept
+    oifname "lo" meta skuid { 10000-20699, <% .winVmUid %> } counter drop
     oifname "lo" accept
+    <%- else %>
+    oifname "lo" accept
+    <%- end %>
 
     # enforce Host DNS routing through local `dnscrypt-proxy` (UID <% .dnscryptUid %>):
     # block direct outbound plaintext TCP/UDP port 53 bypasses from Host processes & VMs
     oifname != "lo" meta l4proto { tcp, udp } th dport 53 meta skuid != <% .dnscryptUid %> counter drop
 
     # symmetric egress allow for LAN app ports explicitly opened via `kikko-lan`
+    # scoped strictly to Host processes (non-VM UIDs) + declared LAN-port VM UIDs
+    <%- if .isolateVmUids %>
+    meta skuid != { 10000-20699, <% .winVmUid %> } tcp dport @app_tcp_allowed_ports accept
+    meta skuid != { 10000-20699, <% .winVmUid %> } udp dport @app_udp_allowed_ports accept
+    meta skuid != { 10000-20699, <% .winVmUid %> } ct direction reply tcp sport @app_tcp_allowed_ports accept
+    meta skuid != { 10000-20699, <% .winVmUid %> } ct direction reply udp sport @app_udp_allowed_ports accept
+    <%- if .hasLanAppVmUids %>
+    meta skuid { <% .lanAppVmUidsCsv %> } tcp dport @app_tcp_allowed_ports accept
+    meta skuid { <% .lanAppVmUidsCsv %> } udp dport @app_udp_allowed_ports accept
+    meta skuid { <% .lanAppVmUidsCsv %> } ct direction reply tcp sport @app_tcp_allowed_ports accept
+    meta skuid { <% .lanAppVmUidsCsv %> } ct direction reply udp sport @app_udp_allowed_ports accept
+    <%- end %>
+    <%- else %>
     tcp dport @app_tcp_allowed_ports accept
     udp dport @app_udp_allowed_ports accept
     ct direction reply tcp sport @app_tcp_allowed_ports accept
     ct direction reply udp sport @app_udp_allowed_ports accept
+    <%- end %>
     <%- if and .isolateVmUids .blockVmLanEgress %>
 
-    # block Sandbox & App VM hypervisor UIDs (10000..20699) from pivoting to Host physical LAN / RFC1918 / link-local
-    # (loopback `lo`, local `dnscrypt-proxy`, and explicit `kikko-lan` ports are already accepted above;
+    # block Sandbox, App, and Windows KVM hypervisor UIDs (10000..20699 + winVmUid) from pivoting
+    # to Host physical LAN / RFC1918 / CGNAT (100.64/10) / link-local (169.254/16) / multicast / broadcast
+    # (loopback `dnscrypt-proxy` and explicitly scoped `kikko-lan` LAN-port VM UIDs are accepted above;
     #  opt out via `system.blockVmLanEgress = false` for corporate intranet VMs)
-    meta skuid 10000-20699 ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } counter drop
+    meta skuid { 10000-20699, <% .winVmUid %> } ip daddr { 10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 } counter drop
     <%- if not .disableIpv6 %>
-    meta skuid 10000-20699 ip6 daddr { fc00::/7, fe80::/10 } counter drop
+    meta skuid { 10000-20699, <% .winVmUid %> } ip6 daddr { fc00::/7, fe80::/10 } counter drop
     <%- end %>
     <%- end %>
 

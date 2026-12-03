@@ -49,12 +49,19 @@ let
   hostKernelSpecEarly = hostConfig.kernel or "hardened-lts";
   hostKernelToolchain = hostConfig.kernelToolchain or "gcc";
   hostMemoryAllocator = hostConfig.memoryAllocator or "graphene-hardened-light";
-  hostEnableWebcam    = hostConfig.enableWebcam or false;
-  hostEnableIntelMei  = hostConfig.enableIntelMei or false;
-  hostSysrqMask       = kikkoVars.sysrqMask or 0;
+  hostEnableWebcam     = hostConfig.enableWebcam or false;
+  hostEnableIntelMei   = hostConfig.enableIntelMei or false;
+  hostEnableKernelRust = hostConfig.enableKernelRust or false;
+  hostSysrqMask        = kikkoVars.sysrqMask or 0;
   isBalancedHostKernel =
     hostKernelSpecEarly == "balanced"
     || hostKernelSpecEarly == "hardened-balanced";
+  isStockHostKernel =
+    builtins.isString hostKernelSpecEarly
+    && builtins.elem hostKernelSpecEarly [ "6.18" "lts" "6.12" "latest" "mainline" "zen" "xanmod" "rt" ];
+  hasVfioPassthrough = lib.any
+    (v: ((v.hardware or {}).vfioPci or []) != [])
+    ((kikkoVars.normalizedVms or []) ++ (kikkoVars.normalizedAppVms or []));
   airgapHost          = kikkoVars.airgap or false;
   effectiveEnableWifi = (kikkoVars.enableWifi or true) && !airgapHost;
   hostDisableSmt     = hostConfig.disableSmt or false;
@@ -82,10 +89,12 @@ let
     || builtins.elem ((hostConfig.gpu or {}).driver or "auto") [ "nvidia" "nvidia-open" ];
   hostKconfigInput = storagePlan // {
     disableBluetooth   = kikkoVars.disableBluetooth or true;
-    disableThunderbolt = kikkoVars.disableThunderbolt or true;
+    disableThunderbolt = kikkoVars.disableThunderbolt or false;
     enableWifi         = effectiveEnableWifi;
     enableWebcam       = hostEnableWebcam;
     enableIntelMei     = hostEnableIntelMei;
+    enableKernelRust   = hostEnableKernelRust;
+    hasVfioPassthrough = hasVfioPassthrough;
     sysrqMask          = hostSysrqMask;
     hasOutOfTreeKmods  = hostHasOutOfTreeKmods;
   };
@@ -102,10 +111,12 @@ let
   modprobeConfText = lib.concatStringsSep "\n\n" (
     [
       "# disable automatic conntrack ALG helpers & FireWire physical DMA\noptions nf_conntrack nf_conntrack_helper=0\noptions ohci1394 phys_dma=0"
-      ("# disable x86 MSR device exposure"
-        + lib.optionalString (!(isBalancedHostKernel || hostEnableWebcam)) " & USB webcam driver by default"
-        + "\n"
-        + mkBlacklistBlock ([ "msr" ] ++ lib.optional (!(isBalancedHostKernel || hostEnableWebcam)) "uvcvideo"))
+    ]
+    ++ lib.optional (!(isBalancedHostKernel || isStockHostKernel))
+      ("# disable x86 MSR device exposure on strict-hardened Host\n" + mkBlacklistBlock [ "msr" ])
+    ++ lib.optional (!(isBalancedHostKernel || hostEnableWebcam))
+      ("# disable USB webcam driver by default\n" + mkBlacklistBlock [ "uvcvideo" ])
+    ++ [
       ("# disable floppy drives\n" + mkBlacklistBlock [ "floppy" ])
       ("# disable beeping speakers\n" + mkBlacklistBlock [ "pcspkr" "snd_pcsp" ])
       ("# disable iTCO hardware watchdog"
@@ -120,7 +131,7 @@ let
         "firewire-sbp2" "firewire_sbp2" "ohci1394" "sbp2" "dv1394" "raw1394" "video1394"
       ])
     ]
-    ++ lib.optional (kikkoVars.disableThunderbolt or true)
+    ++ lib.optional (kikkoVars.disableThunderbolt or false)
       ("# disable thunderbolt (DMA attack vector)\n" + mkBlacklistBlock [ "thunderbolt" ])
     ++ lib.optional (kikkoVars.disableBluetooth or true)
       ("# disable bluetooth\n" + mkBlacklistBlock [
@@ -704,6 +715,14 @@ in
       assertion = !((kikkoVars.strictOvercommit or false) && lib.hasPrefix "graphene-hardened" hostMemoryAllocator);
       message = "system.strictOvercommit = true (vm.overcommit_memory = 2) is incompatible with host.memoryAllocator = \"${hostMemoryAllocator}\" (GrapheneOS hardened_malloc reserves large PROT_NONE guard arenas). Set host.memoryAllocator = \"scudo\" or \"libc\", or set system.strictOvercommit = false.";
     }
+    {
+      assertion = !(hostKernelToolchain == "clang-cfi" && hostHasOutOfTreeKmods);
+      message = "host.kernelToolchain = \"clang-cfi\" (Clang ThinLTO + CONFIG_CFI KCFI) is incompatible with out-of-tree Host kernel modules (filesystem = \"${storagePlan.filesystem}\", gpu.driver = \"${(hostConfig.gpu or {}).driver or "auto"}\") due to Clang LTO/KCFI ABI mismatches. Pair \"clang-cfi\" with an in-tree filesystem (\"btrfs\", \"ext4\", or \"xfs\") and open-source GPU drivers, or use host.kernelToolchain = \"gcc\".";
+    }
+    {
+      assertion = !(hostKernelToolchain == "clang-cfi" && hostEnableKernelRust);
+      message = "host.enableKernelRust = true conflicts with host.kernelToolchain = \"clang-cfi\" (Linux 6.18 CONFIG_RUST requires !LTO when DEBUG_INFO_BTF=y is enabled in Nixpkgs common-config.nix). Choose either host.enableKernelRust = true with host.kernelToolchain = \"gcc\", or host.kernelToolchain = \"clang-cfi\" with host.enableKernelRust = false.";
+    }
   ];
 
   #############################################################################
@@ -887,6 +906,21 @@ in
   boot.zfs = lib.optionalAttrs (storagePlan.filesystem == "zfs") {
     forceImportRoot = false;
   };
+  services.btrfs.autoScrub = lib.mkIf (storagePlan.filesystem == "btrfs") {
+    enable      = true;
+    interval    = "monthly";
+    fileSystems = [ "/" ];
+  };
+  services.lvm = lib.mkIf (storagePlan.lvm.enable && storagePlan.lvm.thinPool) {
+    dmeventd.enable  = true;
+    boot.thin.enable = true;
+  };
+  environment.etc."lvm/lvm.conf" = lib.mkIf (storagePlan.lvm.enable && storagePlan.lvm.thinPool) {
+    text = ''
+      activation/thin_pool_autoextend_threshold = 80
+      activation/thin_pool_autoextend_percent = 20
+    '';
+  };
 
   boot.kernelPackages           = pinnedKernelPackages;
   boot.kernelPatches            = kikkoVars.vmLib.normalizeKernelPatches (hostConfig.kernelPatches or []);
@@ -903,6 +937,7 @@ in
       "rtsx_pci_sdmmc" "mmc_block"
       "virtio_pci" "virtio_blk" "virtio_scsi" "vmd"
     ]
+    ++ lib.optionals (storagePlan.filesystem == "btrfs") [ "btrfs" "crc32c" "xxhash_generic" "zstd_compress" "zstd_decompress" ]
     ++ lib.optionals storagePlan.lvm.enable [ "dm-mod" ]
     ++ lib.optionals (storagePlan.lvm.enable && storagePlan.lvm.thinPool) [ "dm-snapshot" "dm-thin-pool" ]
     ++ lib.optionals storagePlan.usesSeparateBootDisk [ "uas" "usb_storage" "sd_mod" ]
@@ -1011,6 +1046,9 @@ in
           if grep -q '\[${targetLockdown}\]' /sys/kernel/security/lockdown; then
             exit 0
           fi
+          # Wait (bounded) for async udevd workers to finish loading PCI/USB/out-of-tree drivers
+          # before latching Lockdown LSM, without depending on deprecated systemd-udev-settle.service.
+          ${pkgs.systemd}/bin/udevadm settle --timeout=15 || true
           printf '%s\n' "${targetLockdown}" > /sys/kernel/security/lockdown
           grep -q '\[${targetLockdown}\]' /sys/kernel/security/lockdown
         '';

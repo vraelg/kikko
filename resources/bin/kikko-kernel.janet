@@ -620,7 +620,7 @@
         (print-diff "strict-hardened (Host)" "kernel-guest (VirtIO Guest)" d2 16 "strict-hardened" "guest"))
 
       (print "\n--- Next Steps ---")
-      (print "  Inspect full Kconfig diff   : kikko-kernel diff host-bcachefs guest")
+      (print "  Inspect full Kconfig diff   : kikko-kernel diff host-btrfs guest")
       (print "  Pre-build kernels & sources : kikko-kernel build --include-sources --cache /mnt/usb-cache")
       (print "  Pre-build sources only      : kikko-kernel build-sources --cache /mnt/usb-cache")
       (print "  Publish CI kernel matrix    : kikko-kernel publish-matrix --cache attic://cache.example.org/kikko"))))
@@ -915,10 +915,12 @@ Commands:
 
   diff <profile-a> <profile-b> [--flake <dir>] [--json]
       Algorithmically diff two Kconfig profiles (+ / - / ~) with per-option pitches.
-      Profiles: strict-hardened, balanced, active-host, host-bcachefs,
+      Profiles: strict-hardened, balanced, active-host, host-btrfs,
+      host-btrfs-nowifi, host-balanced-btrfs, host-bcachefs,
       host-bcachefs-nowifi, host-ext4, host-ext4-lvm, host-xfs, host-xfs-lvm,
-      host-zfs, host-balanced-bcachefs, guest, guest-can, guest-gpu, guest-wine,
-      guest-can-wine, guest-can-gpu, guest-gpu-wine, guest-can-gpu-wine.
+      host-zfs, host-balanced-bcachefs, guest, guest-dev-fast, guest-re-hardware,
+      guest-can, guest-gpu, guest-wine, guest-can-wine, guest-can-gpu,
+      guest-gpu-wine, guest-can-gpu-wine.
 
   list [--flake <dir>] [--json]
       List all lazy packages.x86_64-linux.kernel-* binary-cache matrix targets.

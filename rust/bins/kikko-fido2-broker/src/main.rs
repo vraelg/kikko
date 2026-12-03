@@ -44,8 +44,10 @@ const CTAPHID_KEEPALIVE_UPNEEDED: u8 = 0x02;
 
 const CTAPHID_ERR_INVALID_CMD: u8 = 0x01;
 const CTAPHID_ERR_INVALID_LEN: u8 = 0x03;
+const CTAPHID_ERR_INVALID_SEQ: u8 = 0x04;
 const CTAPHID_ERR_INVALID_CHANNEL: u8 = 0x0B;
 const CTAPHID_ERR_OTHER: u8 = 0x7F;
+const CTAP2_ERR_INVALID_CBOR: u8 = 0x12;
 const CTAP2_ERR_OP_DENIED: u8 = 0x2D;
 
 const MAX_PENDING_NONCES: usize = 32;
@@ -282,16 +284,19 @@ fn cbor_skip_item(buf: &[u8], pos: usize, depth: usize) -> Option<usize> {
     } else if ai == 24 {
         if p + 1 > buf.len() { return None; }
         let v = buf[p] as usize;
+        if v < 24 { return None; } // Reject non-canonical encoding
         p += 1;
         v
     } else if ai == 25 {
         if p + 2 > buf.len() { return None; }
         let v = u16::from_be_bytes([buf[p], buf[p + 1]]) as usize;
+        if v < 256 { return None; } // Reject non-canonical encoding
         p += 2;
         v
     } else if ai == 26 {
         if p + 4 > buf.len() { return None; }
         let v = u32::from_be_bytes([buf[p], buf[p + 1], buf[p + 2], buf[p + 3]]) as usize;
+        if v < 65536 { return None; } // Reject non-canonical encoding
         p += 4;
         v
     } else {
@@ -335,10 +340,14 @@ fn cbor_read_uint(buf: &[u8], pos: usize) -> Option<(u64, usize)> {
         Some((ai as u64, p))
     } else if ai == 24 {
         if p + 1 > buf.len() { return None; }
-        Some((buf[p] as u64, p + 1))
+        let v = buf[p] as u64;
+        if v < 24 { return None; }
+        Some((v, p + 1))
     } else if ai == 25 {
         if p + 2 > buf.len() { return None; }
-        Some((u16::from_be_bytes([buf[p], buf[p + 1]]) as u64, p + 2))
+        let v = u16::from_be_bytes([buf[p], buf[p + 1]]) as u64;
+        if v < 256 { return None; }
+        Some((v, p + 2))
     } else {
         None
     }
@@ -358,10 +367,14 @@ fn cbor_read_map_len(buf: &[u8], pos: usize) -> Option<(usize, usize)> {
         Some((ai as usize, p))
     } else if ai == 24 {
         if p + 1 > buf.len() { return None; }
-        Some((buf[p] as usize, p + 1))
+        let v = buf[p] as usize;
+        if v < 24 { return None; }
+        Some((v, p + 1))
     } else if ai == 25 {
         if p + 2 > buf.len() { return None; }
-        Some((u16::from_be_bytes([buf[p], buf[p + 1]]) as usize, p + 2))
+        let v = u16::from_be_bytes([buf[p], buf[p + 1]]) as usize;
+        if v < 256 { return None; }
+        Some((v, p + 2))
     } else {
         None
     }
@@ -382,11 +395,13 @@ fn cbor_read_text<'a>(buf: &'a [u8], pos: usize) -> Option<(&'a str, usize)> {
     } else if ai == 24 {
         if p + 1 > buf.len() { return None; }
         let v = buf[p] as usize;
+        if v < 24 { return None; }
         p += 1;
         v
     } else if ai == 25 {
         if p + 2 > buf.len() { return None; }
         let v = u16::from_be_bytes([buf[p], buf[p + 1]]) as usize;
+        if v < 256 { return None; }
         p += 2;
         v
     } else {
@@ -399,53 +414,83 @@ fn cbor_read_text<'a>(buf: &'a [u8], pos: usize) -> Option<(&'a str, usize)> {
     Some((s, p + len))
 }
 
-/// Sanitize a CTAP2 Relying Party ID for safe display in Fuzzel/notify-send
-/// (strips control chars, whitespace, and newlines to prevent dmenu line injection).
+/// Validate a CTAP2 Relying Party ID (printable ASCII DNS/domain label up to
+/// RFC 1035 255 bytes; rejects control chars, whitespace, newlines, or truncation
+/// that could hide a trailing registrable domain in Fuzzel/notify-send prompts).
 fn sanitize_rp_id(raw: &str) -> Option<String> {
-    let out: String = raw
-        .bytes()
-        .filter(|&b| (0x21..=0x7E).contains(&b))
-        .take(128)
-        .map(|b| b as char)
-        .collect();
-    if out.is_empty() { None } else { Some(out) }
+    if raw.is_empty() || raw.len() > 255 {
+        return None;
+    }
+    if !raw.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        return None;
+    }
+    Some(raw.to_string())
 }
 
-/// Best-effort CTAP2 `rpId` extractor for `MakeCredential` (0x01, map key 2 -> {"id": tstr})
-/// and `GetAssertion` (0x02, map key 1 -> tstr).
+/// Strict canonical CTAP2 `rpId` validator & extractor for `MakeCredential` (0x01,
+/// map key 2 -> `{"id": tstr}`) and `GetAssertion` (0x02, map key 1 -> `tstr`).
+///
+/// Parses the ENTIRE top-level CBOR map (and nested `rp` map) end-to-end:
+///   - Rejects indefinite-length items and non-canonical integer encodings.
+///   - Rejects duplicate top-level integer keys (defeating first-match vs last-match
+///     CBOR rpId smuggling against hardware authenticators).
+///   - Rejects duplicate string keys or non-text keys inside `MakeCredential`'s `rp` map.
+///   - Rejects any trailing bytes past the end of the top-level CBOR map.
+///   - Fails closed (`None`) whenever `rpId` is absent or empty.
 fn extract_ctap2_rp_id(ctap_cmd: u8, cbor: &[u8]) -> Option<String> {
+    if cbor.is_empty() || cbor.len() > MAX_CEREMONY_CBOR_LEN {
+        return None;
+    }
     let (n_pairs, mut p) = cbor_read_map_len(cbor, 0)?;
     if n_pairs == 0 || n_pairs > 64 {
         return None;
     }
+    let mut seen_keys: Vec<u64> = Vec::with_capacity(n_pairs);
+    let mut found_rp: Option<String> = None;
+
     for _ in 0..n_pairs {
         let (k, val_p) = cbor_read_uint(cbor, p)?;
-        if ctap_cmd == 0x02 && k == 0x01 {
-            let (rp, _) = cbor_read_text(cbor, val_p)?;
-            return sanitize_rp_id(rp);
-        }
-        if ctap_cmd == 0x01 && k == 0x02 {
-            let (rp_pairs, mut rp_p) = cbor_read_map_len(cbor, val_p)?;
-            if rp_pairs > 32 {
-                return None;
-            }
-            for _ in 0..rp_pairs {
-                if let Some((rk, rval_p)) = cbor_read_text(cbor, rp_p) {
-                    if rk == "id" {
-                        let (id_str, _) = cbor_read_text(cbor, rval_p)?;
-                        return sanitize_rp_id(id_str);
-                    }
-                    rp_p = cbor_skip_item(cbor, rval_p, 1)?;
-                } else {
-                    let after_k = cbor_skip_item(cbor, rp_p, 1)?;
-                    rp_p = cbor_skip_item(cbor, after_k, 1)?;
-                }
-            }
+        if seen_keys.contains(&k) {
             return None;
         }
-        p = cbor_skip_item(cbor, val_p, 0)?;
+        seen_keys.push(k);
+
+        if ctap_cmd == 0x02 && k == 0x01 {
+            let (rp, after_val) = cbor_read_text(cbor, val_p)?;
+            found_rp = Some(sanitize_rp_id(rp)?);
+            p = after_val;
+        } else if ctap_cmd == 0x01 && k == 0x02 {
+            let (rp_pairs, mut rp_p) = cbor_read_map_len(cbor, val_p)?;
+            if rp_pairs == 0 || rp_pairs > 32 {
+                return None;
+            }
+            let mut seen_rp_keys: Vec<&str> = Vec::with_capacity(rp_pairs);
+            let mut nested_id: Option<String> = None;
+            for _ in 0..rp_pairs {
+                let (rk, rval_p) = cbor_read_text(cbor, rp_p)?;
+                if seen_rp_keys.contains(&rk) {
+                    return None;
+                }
+                seen_rp_keys.push(rk);
+                if rk == "id" {
+                    let (id_str, after_id) = cbor_read_text(cbor, rval_p)?;
+                    nested_id = Some(sanitize_rp_id(id_str)?);
+                    rp_p = after_id;
+                } else {
+                    rp_p = cbor_skip_item(cbor, rval_p, 1)?;
+                }
+            }
+            found_rp = Some(nested_id?);
+            p = rp_p;
+        } else {
+            p = cbor_skip_item(cbor, val_p, 0)?;
+        }
     }
-    None
+
+    if p != cbor.len() {
+        return None;
+    }
+    found_rp
 }
 
 fn format_ceremony_desc(base: &str, rp_id: Option<&str>) -> String {
@@ -519,6 +564,7 @@ enum PacketClass {
     ReassembleCbor(PendingKind, usize),
     DenyCmd,
     DenyCbor,
+    DenyInvalidCbor,
 }
 
 fn is_allowed_ctaphid_cmd(cmd: u8) -> bool {
@@ -547,23 +593,33 @@ fn classify_ctaphid_packet(pkt: &[u8; CTAPHID_PACKET_LEN]) -> PacketClass {
         }
         return match pkt[7] {
             0x01 => {
-                if bcnt > 1 + MAX_CEREMONY_CBOR_LEN {
-                    PacketClass::DenyCbor
+                if bcnt < 2 || bcnt > MAX_CEREMONY_CBOR_LEN {
+                    PacketClass::DenyInvalidCbor
                 } else if bcnt > 57 {
                     PacketClass::ReassembleCbor(PendingKind::MakeCredential, bcnt)
                 } else {
-                    let rp = if bcnt > 1 { extract_ctap2_rp_id(0x01, &pkt[8..7 + bcnt]) } else { None };
-                    PacketClass::Ceremony(format_ceremony_desc("MakeCredential (Register Passkey)", rp.as_deref()))
+                    match extract_ctap2_rp_id(0x01, &pkt[8..7 + bcnt]) {
+                        Some(rp) => PacketClass::Ceremony(format_ceremony_desc(
+                            "MakeCredential (Register Passkey)",
+                            Some(&rp),
+                        )),
+                        None => PacketClass::DenyInvalidCbor,
+                    }
                 }
             }
             0x02 => {
-                if bcnt > 1 + MAX_CEREMONY_CBOR_LEN {
-                    PacketClass::DenyCbor
+                if bcnt < 2 || bcnt > MAX_CEREMONY_CBOR_LEN {
+                    PacketClass::DenyInvalidCbor
                 } else if bcnt > 57 {
                     PacketClass::ReassembleCbor(PendingKind::GetAssertion, bcnt)
                 } else {
-                    let rp = if bcnt > 1 { extract_ctap2_rp_id(0x02, &pkt[8..7 + bcnt]) } else { None };
-                    PacketClass::Ceremony(format_ceremony_desc("GetAssertion (Sign In with Passkey)", rp.as_deref()))
+                    match extract_ctap2_rp_id(0x02, &pkt[8..7 + bcnt]) {
+                        Some(rp) => PacketClass::Ceremony(format_ceremony_desc(
+                            "GetAssertion (Sign In with Passkey)",
+                            Some(&rp),
+                        )),
+                        None => PacketClass::DenyInvalidCbor,
+                    }
                 }
             }
             0x04 => PacketClass::Allow,
@@ -1406,14 +1462,16 @@ fn run_broker() -> i32 {
                 *tx_deadline = Some(Instant::now() + Duration::from_secs(35));
                 true
             }
-            LockResult::Unavailable => true,
-            LockResult::Busy => false,
+            // Fail closed if the Host lock directory/file is unavailable so two VMs
+            // can never race or interleave CTAPHID transactions on a shared token.
+            LockResult::Unavailable | LockResult::Busy => false,
         }
     };
 
     loop {
         if let Some(dl) = tx_deadline {
             if Instant::now() >= dl {
+                active_tx_cid = None;
                 hid_lock = None;
                 tx_deadline = None;
                 rx_remaining = 0;
@@ -1471,6 +1529,12 @@ fn run_broker() -> i32 {
                     PacketClass::DenyCbor => {
                         active_tx_cid = None;
                         if !write_stdout_all(&build_ctaphid_cbor_status(cid4, CTAP2_ERR_OP_DENIED)) {
+                            break;
+                        }
+                    }
+                    PacketClass::DenyInvalidCbor => {
+                        active_tx_cid = None;
+                        if !write_stdout_all(&build_ctaphid_cbor_status(cid4, CTAP2_ERR_INVALID_CBOR)) {
                             break;
                         }
                     }
@@ -1571,31 +1635,38 @@ fn run_broker() -> i32 {
                                 pend.seq = pend.seq.wrapping_add(1);
                                 if pend.buf.len() >= pend.need {
                                     let cbor = &pend.buf[..pend.need];
-                                    let ceremony_desc: Option<String> = match pend.kind {
-                                        PendingKind::ClientPin => inspect_client_pin_cbor(cbor)
-                                            .and_then(allowed_client_pin_label)
-                                            .map(String::from),
-                                        PendingKind::MakeCredential => {
-                                            let rp = extract_ctap2_rp_id(0x01, cbor);
-                                            Some(format_ceremony_desc(
-                                                "MakeCredential (Register Passkey)",
-                                                rp.as_deref(),
-                                            ))
-                                        }
-                                        PendingKind::GetAssertion => {
-                                            let rp = extract_ctap2_rp_id(0x02, cbor);
-                                            Some(format_ceremony_desc(
-                                                "GetAssertion (Sign In with Passkey)",
-                                                rp.as_deref(),
-                                            ))
-                                        }
+                                    let (ceremony_desc, deny_status): (Option<String>, u8) = match pend.kind {
+                                        PendingKind::ClientPin => (
+                                            inspect_client_pin_cbor(cbor)
+                                                .and_then(allowed_client_pin_label)
+                                                .map(String::from),
+                                            CTAP2_ERR_OP_DENIED,
+                                        ),
+                                        PendingKind::MakeCredential => (
+                                            extract_ctap2_rp_id(0x01, cbor).map(|rp| {
+                                                format_ceremony_desc(
+                                                    "MakeCredential (Register Passkey)",
+                                                    Some(&rp),
+                                                )
+                                            }),
+                                            CTAP2_ERR_INVALID_CBOR,
+                                        ),
+                                        PendingKind::GetAssertion => (
+                                            extract_ctap2_rp_id(0x02, cbor).map(|rp| {
+                                                format_ceremony_desc(
+                                                    "GetAssertion (Sign In with Passkey)",
+                                                    Some(&rp),
+                                                )
+                                            }),
+                                            CTAP2_ERR_INVALID_CBOR,
+                                        ),
                                     };
                                     match ceremony_desc {
                                         None => {
                                             active_tx_cid = None;
                                             if !write_stdout_all(&build_ctaphid_cbor_status(
                                                 cid4,
-                                                CTAP2_ERR_OP_DENIED,
+                                                deny_status,
                                             )) {
                                                 break;
                                             }
@@ -1661,7 +1732,7 @@ fn run_broker() -> i32 {
                                     pending_cbor = Some(pend);
                                 }
                             }
-                        } else {
+                        } else if hid_lock.is_some() {
                             let ok = hid
                                 .as_ref()
                                 .map(|h| write_hid_pkt(h.fd.as_raw_fd(), &pkt, h.report_id))
@@ -1674,6 +1745,12 @@ fn run_broker() -> i32 {
                                 if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_OTHER)) {
                                     break;
                                 }
+                            }
+                        } else {
+                            // Never forward orphan CONT frames without an active cross-VM `hid_lock`
+                            active_tx_cid = None;
+                            if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_INVALID_SEQ)) {
+                                break;
                             }
                         }
                     }
@@ -1688,6 +1765,7 @@ fn run_broker() -> i32 {
                     HidRead::Again => break,
                     HidRead::Ignore => continue,
                     HidRead::Err => {
+                        active_tx_cid = None;
                         hid = None;
                         hid_lock = None;
                         tx_deadline = None;
@@ -1710,6 +1788,7 @@ fn run_broker() -> i32 {
                                     let bcnt = u16::from_be_bytes([hpkt[5], hpkt[6]]) as usize;
                                     if bcnt <= 57 {
                                         rx_remaining = 0;
+                                        active_tx_cid = None;
                                         hid_lock = None;
                                         tx_deadline = None;
                                     } else {
@@ -1722,6 +1801,7 @@ fn run_broker() -> i32 {
                             } else if rx_remaining > 0 {
                                 rx_remaining = rx_remaining.saturating_sub(59);
                                 if rx_remaining == 0 {
+                                    active_tx_cid = None;
                                     hid_lock = None;
                                     tx_deadline = None;
                                 }
@@ -1731,6 +1811,7 @@ fn run_broker() -> i32 {
                 }
             }
             if ev_hid_err {
+                active_tx_cid = None;
                 hid = None;
                 hid_lock = None;
                 tx_deadline = None;
@@ -1825,9 +1906,9 @@ fn run_self_test() -> Result<(), String> {
     if classify_ctaphid_packet(&init_pkt) != PacketClass::Allow { return Err("INIT must allow".into()); }
     if classify_ctaphid_packet(&info_pkt) != PacketClass::Allow { return Err("GetInfo must allow".into()); }
     if classify_ctaphid_packet(&lock_pkt) != PacketClass::DenyCmd { return Err("CTAPHID_LOCK must deny".into()); }
-    match classify_ctaphid_packet(&assert_pkt) {
-        PacketClass::Ceremony(s) if s.contains("GetAssertion") => {}
-        _ => return Err("GetAssertion ceremony mismatch".into()),
+    // Missing/empty CBOR payload for GetAssertion must fail closed (CTAP2_ERR_INVALID_CBOR)
+    if classify_ctaphid_packet(&assert_pkt) != PacketClass::DenyInvalidCbor {
+        return Err("empty GetAssertion CBOR must fail closed".into());
     }
     match classify_ctaphid_packet(&assert_rp_pkt) {
         PacketClass::Ceremony(s) if s.contains("github.com") => {}
@@ -1836,9 +1917,39 @@ fn run_self_test() -> Result<(), String> {
     if extract_ctap2_rp_id(0x01, mc_cbor).as_deref() != Some("example.org") {
         return Err("MakeCredential rpId extraction failed".into());
     }
-    // Control-char / newline injection in rpId must be stripped
-    if sanitize_rp_id("evil.com\nAllow FIDO2 Touch").as_deref() != Some("evil.comAllowFIDO2Touch") {
-        return Err("rpId sanitization failed".into());
+    // Duplicate top-level key 1 CBOR smuggling: {1: "github.com", 1: "bank.example"}
+    let ga_dup_cbor = b"\xa2\x01\x6agithub.com\x01\x6cbank.example";
+    if extract_ctap2_rp_id(0x02, ga_dup_cbor).is_some() {
+        return Err("duplicate top-level GetAssertion rpId key must fail closed".into());
+    }
+    // Duplicate nested "id" key CBOR smuggling in MakeCredential rp map: {2: {"id": "github.com", "id": "bank.example"}}
+    let mc_dup_id_cbor = b"\xa1\x02\xa2\x62id\x6agithub.com\x62id\x6cbank.example";
+    if extract_ctap2_rp_id(0x01, mc_dup_id_cbor).is_some() {
+        return Err("duplicate nested MakeCredential rp.id key must fail closed".into());
+    }
+    // Trailing garbage byte after valid top-level map
+    let ga_trailing_cbor = b"\xa1\x01\x6agithub.com\x00";
+    if extract_ctap2_rp_id(0x02, ga_trailing_cbor).is_some() {
+        return Err("trailing bytes in GetAssertion CBOR must fail closed".into());
+    }
+    // Indefinite-length map (0xBF ... 0xFF)
+    let ga_indef_cbor = b"\xbf\x01\x6agithub.com\xff";
+    if extract_ctap2_rp_id(0x02, ga_indef_cbor).is_some() {
+        return Err("indefinite-length CBOR map must fail closed".into());
+    }
+    // Non-canonical uint encoding (0x18 0x01 instead of 0x01)
+    let ga_noncanon_cbor = b"\xa1\x18\x01\x6agithub.com";
+    if extract_ctap2_rp_id(0x02, ga_noncanon_cbor).is_some() {
+        return Err("non-canonical CBOR uint must fail closed".into());
+    }
+    // Control-char / newline injection in rpId must fail closed (rejected, not silently mutated),
+    // and valid >128-byte RFC 1035 rpIds (up to 255 bytes) must not truncate the trailing domain.
+    if sanitize_rp_id("evil.com\nAllow FIDO2 Touch").is_some() {
+        return Err("control/newline rpId must fail closed".into());
+    }
+    let long_rp = format!("github.com.{}.evil.test", "a".repeat(130));
+    if sanitize_rp_id(&long_rp).as_deref() != Some(long_rp.as_str()) {
+        return Err("valid 150-byte rpId must not be truncated".into());
     }
     if classify_ctaphid_packet(&mc_multi_pkt) != PacketClass::ReassembleCbor(PendingKind::MakeCredential, 0x60) {
         return Err("multi-packet MakeCredential must reassemble".into());

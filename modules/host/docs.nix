@@ -208,7 +208,7 @@ let
   '';
 
   /**
-    Construct the JSON-serializable `gomplate` context for `./resources/docs`
+    Construct the JSON-serializable `gomplate` template context for `./resources/docs`
     (`mkKikkoDocsBundle`), parameterized on `isHost`, `profileTag`, and `guestProfile`.
 
     # Type
@@ -249,6 +249,7 @@ let
       hasNativeEncryption        = storagePlan.encryption.hasNativeEncryption;
       zfsPoolName                = storagePlan.zfs.poolName;
       lvmVgName                  = storagePlan.lvm.vgName;
+      lvmThinPoolName            = storagePlan.lvm.thinPoolName;
       luksBootMapperName         = storagePlan.luksBoot.mapperName or "crypted-boot";
       luksRootMapperName         = storagePlan.luksRoot.mapperName or "crypted-root";
       bootPassphrasePrompts      = storagePlan.promptCount;
@@ -486,6 +487,7 @@ let
       isCfgAttr        = builtins.isAttrs arg && (arg ? pkgsSet);
       pkgsSet          = if isCfgAttr then arg.pkgsSet else arg;
       minimal          = if isCfgAttr then (arg.minimal or false) else false;
+      allowChawan      = if isCfgAttr then (arg.allowChawan or false) else false;
       devUser          = kikkoVars.devUser or "dev";
       devWorkspacesDir = kikkoVars.devWorkspacesDir or "/home/dev/workspaces";
     in
@@ -532,15 +534,34 @@ let
 
       open_html_tui() {
         local html_target="$1"
-        ${if minimal then ''
+        ${if (!allowChawan || minimal) then ''
           if command -v cha >/dev/null 2>&1; then
             exec cha "$html_target"
           fi
-          echo "kikko-docs: HTML TUI viewer (chawan) is not installed on minimal Host; view Markdown with 'kikko-docs <query>'." >&2
+          echo "kikko-docs: terminal browser (chawan) is Guest-only on Kikko; view Markdown with 'kikko-docs <query>' or open HTML with 'kikko-docs --browser'." >&2
           exit 1
         '' else ''
           exec "${pkgsSet.chawan}/bin/cha" "$html_target"
         ''}
+      }
+
+      open_browser() {
+        local html_target="$1"
+        local rel_html="''${html_target#"$DOC_ROOT/html/"}"
+        if [ "$rel_html" = "$html_target" ] || [ -z "$rel_html" ]; then
+          rel_html="index.html"
+        fi
+        if command -v kikko-app >/dev/null 2>&1 && [ -r /etc/kikko/app-vms/app-firefox.json ] && [ -d "$DOC_ROOT/html" ]; then
+          # Stage a copy of Host HTML docs into app-firefox's mounted workspace so isolated
+          # Firefox can render offline docs without reading Host `/usr/share`.
+          local ff_ws="${devWorkspacesDir}/app-firefox"
+          if [ -d "$ff_ws" ] && [ -w "$ff_ws" ]; then
+            mkdir -p "$ff_ws/.kikko-docs-html"
+            ${pkgsSet.coreutils}/bin/cp -rL --no-preserve=mode "$DOC_ROOT/html/." "$ff_ws/.kikko-docs-html/" 2>/dev/null || true
+            exec kikko-app firefox "file:///home/${devUser}/workspace/.kikko-docs-html/$rel_html"
+          fi
+        fi
+        open_html_tui "$html_target"
       }
 
       list_docs() {
@@ -573,17 +594,7 @@ let
           open_html_tui "$DOC_ROOT/html/index.html"
           ;;
         --browser)
-          if command -v kikko-app >/dev/null 2>&1 && [ -r /etc/kikko/app-vms/app-firefox.json ] && [ -d "$DOC_ROOT/html" ]; then
-            # Stage a copy of Host HTML docs into app-firefox's mounted workspace so isolated
-            # Firefox can render offline docs without reading Host `/usr/share`.
-            FF_WS="${devWorkspacesDir}/app-firefox"
-            if [ -d "$FF_WS" ] && [ -w "$FF_WS" ]; then
-              mkdir -p "$FF_WS/.kikko-docs-html"
-              ${pkgsSet.coreutils}/bin/cp -rL --no-preserve=mode "$DOC_ROOT/html/." "$FF_WS/.kikko-docs-html/" 2>/dev/null || true
-              exec kikko-app firefox "file:///home/${devUser}/workspace/.kikko-docs-html/index.html"
-            fi
-          fi
-          open_html_tui "$DOC_ROOT/html/index.html"
+          open_browser "$DOC_ROOT/html/index.html"
           ;;
       esac
 
@@ -617,7 +628,7 @@ let
           list_docs | "${pkgsSet.fzf}/bin/fzf" \
             --prompt="KIKKO DOCS // " \
             --query="$QUERY" \
-            --header="Enter: read manual  |  Ctrl-H: open HTML in cha" \
+            --header="${if allowChawan then "Enter: read manual  |  Ctrl-H: open HTML in cha" else "Enter: read manual  |  Ctrl-H: open HTML in browser"}" \
             --expect="ctrl-h" \
             --preview="if [ -r \"$GLOW_STYLE\" ]; then ${pkgsSet.glow}/bin/glow -s \"$GLOW_STYLE\" \"$DOC_ROOT/{}\" 2>/dev/null; else ${pkgsSet.glow}/bin/glow -s dark \"$DOC_ROOT/{}\" 2>/dev/null; fi || ${pkgsSet.bat}/bin/bat --color=always --style=plain \"$DOC_ROOT/{}\"" \
             --preview-window="right:65%:wrap"
@@ -628,9 +639,9 @@ let
         if [ "$KEY" = "ctrl-h" ]; then
           HTML_REL="''${REL%.md}.html"
           if [ -f "$DOC_ROOT/html/$HTML_REL" ]; then
-            exec "${pkgsSet.chawan}/bin/cha" "$DOC_ROOT/html/$HTML_REL"
+            ${if allowChawan then "open_html_tui" else "open_browser"} "$DOC_ROOT/html/$HTML_REL"
           fi
-          exec "${pkgsSet.chawan}/bin/cha" "$DOC_ROOT/html/index.html"
+          ${if allowChawan then "open_html_tui" else "open_browser"} "$DOC_ROOT/html/index.html"
         fi
         [ -n "$REL" ] || exit 0
         open_md "$DOC_ROOT/$REL"

@@ -70,7 +70,7 @@ let
             enableWorkspaceQuota = mkOption { type = types.bool; default = true; };
             allowDiscards        = mkOption { type = types.bool; default = false; };
             suspendLock          = mkOption { type = types.bool; default = false; };
-            filesystem           = mkOption { type = types.enum [ "bcachefs" "zfs" "xfs" "ext4" ]; default = "bcachefs"; };
+            filesystem           = mkOption { type = types.enum [ "btrfs" "bcachefs" "zfs" "xfs" "ext4" ]; default = "btrfs"; };
             detachedHeader       = mkOption { type = types.bool; default = false; };
             lvm = mkOption {
               default = {};
@@ -250,7 +250,7 @@ let
             useDoas               = mkOption { type = types.bool; default = false; };
             enableDoasSudoShim    = mkOption { type = types.bool; default = true; };
             disableIpv6           = mkOption { type = types.bool; default = true; };
-            disableThunderbolt    = mkOption { type = types.bool; default = true; };
+            disableThunderbolt    = mkOption { type = types.bool; default = false; };
             disableBluetooth      = mkOption { type = types.bool; default = true; };
             randomizeMac          = mkOption { type = types.bool; default = true; };
             blockVmLanEgress      = mkOption { type = types.bool; default = true; };
@@ -337,6 +337,7 @@ let
             disableSmt        = mkOption { type = types.bool; default = false; };
             enableWebcam      = mkOption { type = types.bool; default = false; };
             enableIntelMei    = mkOption { type = types.bool; default = false; };
+            enableKernelRust  = mkOption { type = types.bool; default = false; };
             usbGuard = mkOption {
               default = {};
               type = types.submodule {
@@ -517,11 +518,11 @@ in
       gomplateBaseContext = mkReadOnlyOpt (types.lazyAttrsOf types.raw)
         "JSON-sanitized `gomplate` context derived from `kikkoVars`.";
       etcGomplateContext = mkReadOnlyOpt (types.lazyAttrsOf types.raw)
-        "Complete `gomplate` JSON context passed to `./resources/etc` (`renderedEtcDir`).";
+        "Complete `gomplate` context passed to `./resources/etc` (`renderedEtcDir`).";
       mkDotfilesGomplateContext = mkReadOnlyOpt types.raw
-        "Constructor returning the complete `gomplate` JSON context for `./resources/dotfiles`.";
+        "Constructor returning the complete `gomplate` context for `./resources/dotfiles`.";
       mkDocsGomplateContext = mkReadOnlyOpt types.raw
-        "Constructor returning the complete `gomplate` JSON context for `./resources/docs`.";
+        "Constructor returning the complete `gomplate` context for `./resources/docs`.";
       syncAndMirrorBootMetaScript = mkReadOnlyOpt types.package
         "Idempotent Host `/boot` + `/boot/efi` VFS sync and `/var/backups/kikko-boot-meta` metadata mirror script.";
       mkRenderedDotfilesDir = mkReadOnlyOpt types.raw
@@ -539,7 +540,11 @@ in
       mkHjemUserConfig = mkReadOnlyOpt types.raw
         "Role-separated Hjem `xdg` and `systemd --user` configuration constructor.";
       prepareVmClosureStore = mkReadOnlyOpt types.package
-        "Idempotent `bcachefs` CoW/hardlink isolated store closure staging helper (`kikko-prepare-vm-closure`).";
+        "Idempotent isolated VMM & Guest `/nix/store` closure staging helper (`kikko-prepare-vm-closure-store`).";
+      prepareVfsClosureStore = mkReadOnlyOpt types.package
+        "Idempotent minimal `virtiofsd`-only store staging helper (`kikko-prepare-vfs-store`) for `kikko-virtiofs-{vm,app}@`.";
+      kikkoVirtiofsSupervisor = mkReadOnlyOpt types.package
+        "Dedicated `--sandbox=namespace` `virtiofsd` supervisor (`kikko-virtiofs-supervisor`) for `kikko-virtiofs-{vm,app}@`.";
       kikkoNftSyncCmd = mkReadOnlyOpt types.str
         "Stateless `kikko-sys-cli --mode=nft-sync` Netlink firewall set synchronization command.";
       dnscryptBaseToml = mkReadOnlyOpt types.package

@@ -97,8 +97,8 @@ No compartmentalized desktop App VMs are currently enabled in `kikko.nix`.
 - [`./kikko.nix` & `./modules/` — Host, Guest, Kernel, CLI & MicroVM Modules](./api/modules.md)
 
 ### On-Disk Bootstrap Provenance & Recovery Artifacts (Host `root` Only)
-- `/root/RECOVERY.md` (`0600`): Tailored LUKS + `bcachefs` LiveUSB emergency unlock, `fsck`, snapshot rollback, and `nixos-enter` runbook.
+- `/root/RECOVERY.md` (`0600`): Tailored LUKS + `<% .storageSummary.filesystem %>` LiveUSB emergency unlock, repair, snapshot rollback, and `nixos-enter` runbook.
 - `/var/log/kikko-install/latest.log` (`0600`): Sanitized verbose log of the initial LiveUSB bootstrap & `nixos-install`.
-- `/var/log/kikko-install/install-manifest.json` (`0600`): Hardware, kernel, `bcachefs` module provenance, Git SHA, and initial system store closure.
-- `/var/log/kikko-install/storage-audit.txt` (`0600`): Pre-first-boot 4096-byte partition/LUKS/`bcachefs` superblock audit.
+- `/var/log/kikko-install/install-manifest.json` (`0600`): Hardware, kernel, `<% .storageSummary.filesystem %>` driver provenance, Git SHA, and initial system store closure.
+- `/var/log/kikko-install/storage-audit.txt` (`0600`): Pre-first-boot 4096-byte partition/LUKS/`<% .storageSummary.filesystem %>` superblock audit.
 - `/.snapshots/install-baseline` & `/var/backups/etc-nixos-install-baseline` (`0700`): Factory-fresh root snapshot and baseline `/etc/nixos` copy captured immediately after installation.

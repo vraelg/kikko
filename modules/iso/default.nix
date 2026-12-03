@@ -195,6 +195,8 @@ let
     pkgs.kmod
     pkgs.jq
     pkgs.janet
+    pkgs.gomplate
+    pkgs.findutils
     pkgs.limine
     pkgs.microcode-intel
     pkgs.microcode-amd
@@ -292,6 +294,7 @@ in
   # Pin LiveISO kernel to Linux 6.18 LTS (supports both out-of-tree bcachefs and OpenZFS 2.4)
   boot.kernelPackages = pkgs.linuxPackages_6_18 or pkgs.linuxPackages_6_12;
   boot.supportedFilesystems = {
+    btrfs    = true;
     bcachefs = true;
     xfs      = true;
     vfat     = true;
@@ -299,7 +302,7 @@ in
     zfs      = lib.mkForce true;
   };
   boot.zfs.forceImportRoot = false;
-  boot.kernelModules = [ "bcachefs" ];
+  boot.kernelModules = [ "btrfs" "bcachefs" ];
 
   # Enable flakes & nix-command natively on the LiveISO
   nix.settings.experimental-features = [ "nix-command" "flakes" ];
@@ -324,6 +327,7 @@ in
   environment.systemPackages = with pkgs; [
     kikkoInstaller
     diskoPkg
+    btrfs-progs
     bcachefs-tools
     grub2
     limine

@@ -307,6 +307,7 @@ pub struct InotifyEventHdr {
 
 extern "C" {
     pub fn geteuid() -> u32;
+    pub fn getegid() -> u32;
     pub fn access(pathname: *const c_char, mode: c_int) -> c_int;
     pub fn statfs(path: *const c_char, buf: *mut StatFs) -> c_int;
     pub fn statvfs(path: *const c_char, buf: *mut StatVfs) -> c_int;
@@ -366,6 +367,10 @@ extern "C" {
 
 pub fn current_euid() -> u32 {
     unsafe { geteuid() }
+}
+
+pub fn current_egid() -> u32 {
+    unsafe { getegid() }
 }
 
 /// Resolve current effective username by parsing `/etc/passwd`, falling back to decimal UID.
@@ -1178,9 +1183,82 @@ impl Osc52Filter {
     }
 }
 
+/// Send a systemd `sd_notify(3)` datagram (`READY=1`, `STOPPING=1`, etc.) to `NOTIFY_SOCKET`
+/// (supports both filesystem paths like `/run/systemd/notify` and `@abstract` Linux Unix sockets).
+/// Returns `Ok(false)` when `NOTIFY_SOCKET` is unset, `Ok(true)` when delivered.
+pub fn sd_notify_to(sock_spec: &str, msg: &str) -> Result<bool, c_int> {
+    if sock_spec.is_empty() || msg.is_empty() {
+        return Ok(false);
+    }
+    let bytes = sock_spec.as_bytes();
+    let is_abstract = bytes[0] == b'@';
+    if (!is_abstract && bytes[0] != b'/') || bytes.len() >= 108 || bytes.contains(&0) {
+        return Err(EINVAL);
+    }
+    let mut addr: sys::SockaddrUn = unsafe { zeroed() };
+    addr.sun_family = sys::AF_UNIX as u16;
+    addr.sun_path[..bytes.len()].copy_from_slice(bytes);
+    if is_abstract {
+        addr.sun_path[0] = 0;
+    }
+    let addrlen = (size_of::<u16>() + bytes.len() + if is_abstract { 0 } else { 1 }) as u32;
+    let raw = unsafe { sys::socket(sys::AF_UNIX, sys::SOCK_DGRAM | sys::SOCK_CLOEXEC, 0) };
+    if raw < 0 {
+        return Err(sys::last_errno());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let sent = unsafe {
+        sys::sendto(
+            fd.as_raw_fd(),
+            msg.as_ptr() as *const c_void,
+            msg.len(),
+            sys::MSG_NOSIGNAL,
+            &addr as *const sys::SockaddrUn as *const c_void,
+            addrlen,
+        )
+    };
+    if sent < 0 {
+        Err(sys::last_errno())
+    } else {
+        Ok(true)
+    }
+}
+
+pub fn sd_notify_ready() -> Result<bool, c_int> {
+    let Ok(sock_spec) = std::env::var("NOTIFY_SOCKET") else {
+        return Ok(false);
+    };
+    sd_notify_to(&sock_spec, "READY=1\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sd_notify_unix_dgram_roundtrip() {
+        let sock_path = std::env::temp_dir().join(format!("kikko-sdn-{}.sock", unsafe { sys::getpid() }));
+        let _ = fs::remove_file(&sock_path);
+        let raw = unsafe { sys::socket(sys::AF_UNIX, sys::SOCK_DGRAM | sys::SOCK_CLOEXEC, 0) };
+        assert!(raw >= 0);
+        let srv = unsafe { OwnedFd::from_raw_fd(raw) };
+        let path_str = sock_path.to_string_lossy().to_string();
+        let addr = sys::make_sockaddr_un(&path_str).expect("sockaddr");
+        let rc = unsafe {
+            sys::bind(
+                srv.as_raw_fd(),
+                &addr as *const sys::SockaddrUn as *const c_void,
+                size_of::<sys::SockaddrUn>() as u32,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(sd_notify_to(&path_str, "READY=1\n"), Ok(true));
+        let mut buf = [0u8; 32];
+        let n = unsafe { sys::recv(srv.as_raw_fd(), buf.as_mut_ptr() as *mut c_void, buf.len(), 0) };
+        let _ = fs::remove_file(&sock_path);
+        assert_eq!(n, 8);
+        assert_eq!(&buf[..8], b"READY=1\n");
+    }
 
     #[test]
     fn osc52_filter_strips_bel_st_and_split_chunks() {

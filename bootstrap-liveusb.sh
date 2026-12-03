@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # bootstrap-liveusb.sh
-# Prepares the selected filesystem kernel module/tools (`bcachefs`, `zfs`, `xfs`, `ext4`)
+# Prepares the selected filesystem kernel module/tools (`btrfs`, `bcachefs`, `zfs`, `xfs`, `ext4`)
 # on a NixOS LiveUSB and generates `/tmp/luks.key` when initrd keyfile chaining is active.
 
 set -euo pipefail
 
 TARGET_DISK="${1:-/dev/nvme0n1}"
-FILESYSTEM="${2:-bcachefs}"
+FILESYSTEM="${2:-btrfs}"
 NEEDS_KEYFILE="${3:-1}"
 ZFS_HOST_ID="${4:-8425e349}"
 
@@ -122,7 +122,7 @@ EOF
     fi
     ;;
 
-  xfs|ext4)
+  btrfs|xfs|ext4)
     FS_MOD_SOURCE="in-tree"
     run_root modprobe "$FILESYSTEM" 2>/dev/null || true
     run_root modprobe dm-mod 2>/dev/null || true
@@ -133,7 +133,7 @@ EOF
     ;;
 
   *)
-    echo "ERROR: Unsupported filesystem '${FILESYSTEM}' (expected bcachefs, zfs, xfs, or ext4)." >&2
+    echo "ERROR: Unsupported filesystem '${FILESYSTEM}' (expected btrfs, bcachefs, zfs, xfs, or ext4)." >&2
     exit 1
     ;;
 esac

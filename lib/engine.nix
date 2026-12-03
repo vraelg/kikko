@@ -596,7 +596,7 @@ let
     description       = "Kikko Sandbox Guest VM";
     hypervisor        = "qemu-kvm"; # VMM backend: "qemu-kvm" (default), "microvm" (QEMU x86 microvm), "cloud-hypervisor" (Rust VMM + virtiofsd), or "crosvm" (Rust VMM + virtio-gpu cross-domain)
     storeBackend      = "squashfs"; # Isolated Guest `/nix/.ro-store` backend: "squashfs" (default virtio-blk), "erofs" (fast LZ4HC virtio-blk), or "hardlink-virtiofs" (closure-scoped reflink/hardlink dir via virtiofsd; NEVER shares Host `/nix/store`)
-    workspaceBackend  = "9p";       # Host<->Guest workspace & `extraShares` transport: "9p" (default in-process QEMU virtio-9p; zero `virtiofsd` / `memfd` / `@mount` overhead) or "virtiofs" (opt-in `virtiofsd` FUSE-DAX; auto-selected for `cloud-hypervisor`/`crosvm`)
+    workspaceBackend  = "virtiofs"; # Host<->Guest workspace & `extraShares` transport: "virtiofs" (default sandboxed `virtiofsd --sandbox=namespace --seccomp=kill` + `memfd` DAX) or "9p" (opt-in legacy in-process QEMU `virtio-9p` via `vmLib.mixins.ninepWorkspace`)
     diskSizeGiB       = 64;
     swapFileGiB       = 16;
     workspaceQuotaGiB = 64;
@@ -802,6 +802,7 @@ let
     disableSmt        = false;   # Opt-in SMT/Hyper-Threading disable (`nosmt=force`, `mds=full,nosmt`, `tsx_async_abort=full,nosmt`, `l1tf=full,force`)
     enableWebcam      = false;   # Opt-in Host USB UVC webcam (`MEDIA_SUPPORT`/`uvcvideo`) on `strict-hardened` without switching to `"balanced"`
     enableIntelMei    = false;   # Opt-in Intel Management Engine Interface (`INTEL_MEI`/`INTEL_MEI_ME`) for `fwupd` CSME updates & Intel 11th-15th gen S0ix residency
+    enableKernelRust  = false;   # Opt-in Rust-in-kernel (`CONFIG_RUST=y`, unblocking `DRM_PANIC_SCREEN_QR_CODE` / `DRM_NOVA` / `NOVA_CORE`); disabled by default to avoid pulling rustc/bindgen into kernel builds
     usbGuard = {
       enable               = false;   # Opt-in Polkit-free USBGuard Host USB authorization daemon (`services.usbguard`, `dbus.enable = false`)
       presentDevicePolicy  = "allow"; # Boot-time policy for already-attached USB devices: "allow" | "block" | "reject" | "keep" | "apply-policy"
@@ -1260,8 +1261,8 @@ let
       "system.cpuVendor ('${toString cpuVendorVal}') must be \"intel\", \"amd\", or \"auto\"."
     ++ lib.optional (!validMachineId)
       "system.machineId ('${toString machineIdVal}') must be null, \"whonix\", or a non-zero 32-character lowercase hexadecimal string."
-    ++ lib.optional (!(builtins.isBool hostDisableSmt) || !(builtins.isBool hostMinimal) || !(builtins.isBool hostEnableXway) || !(builtins.isBool (hostCfg.enableWebcam or false)) || !(builtins.isBool (hostCfg.enableIntelMei or false)) || !(builtins.isBool (hostCfg.dnscryptCache or false)) || !(builtins.isBool (hostCfg.dnscryptForceTcp or true)))
-      "host.{disableSmt,minimal,enableXwayland,enableWebcam,enableIntelMei,dnscryptCache,dnscryptForceTcp} must be booleans."
+    ++ lib.optional (!(builtins.isBool hostDisableSmt) || !(builtins.isBool hostMinimal) || !(builtins.isBool hostEnableXway) || !(builtins.isBool (hostCfg.enableWebcam or false)) || !(builtins.isBool (hostCfg.enableIntelMei or false)) || !(builtins.isBool (hostCfg.enableKernelRust or false)) || !(builtins.isBool (hostCfg.dnscryptCache or false)) || !(builtins.isBool (hostCfg.dnscryptForceTcp or true)))
+      "host.{disableSmt,minimal,enableXwayland,enableWebcam,enableIntelMei,enableKernelRust,dnscryptCache,dnscryptForceTcp} must be booleans."
     ++ lib.optional (badUgKeys != [])
       "host.usbGuard contains unknown option(s): ${lib.concatStringsSep ", " badUgKeys}."
     ++ lib.optional (!(builtins.isBool (hostUsbGuard.enable or false)))
@@ -3204,7 +3205,7 @@ let
           guiAccel         = merged.gui.accel or "waypipe";
           guiClipboard     = merged.gui.clipboard or "shared";
           storeBackend     = merged.storeBackend or "squashfs";
-          rawWorkspaceBack = merged.workspaceBackend or "9p";
+          rawWorkspaceBack = merged.workspaceBackend or "virtiofs";
 
           _checkGuiAccel =
             if builtins.elem guiAccel [ "waypipe" "crosvm-gpu" ] then
@@ -3825,21 +3826,21 @@ in
     ```
   */
   goldenHostTopologies = {
-    bcachefs-luks2-grub = {
+    btrfs-luks2-grub = {
       tier        = "tier1";
-      description = "Default 4K LUKS2 bcachefs root + encrypted GRUB LUKS1 /boot (two-prompts, CoW VM snapshots)";
+      description = "Default 100% in-tree 4K LUKS2 Btrfs root (subvolumes + simple quotas) + encrypted GRUB LUKS1 /boot (two-prompts, early-boot lockdown)";
       storage = {
-        filesystem      = "bcachefs";
+        filesystem      = "btrfs";
         encryption.mode = "luks";
         boot            = { loader = "grub"; layout = "split"; encryption = "grub-luks1"; };
         unlock.policy   = "two-prompts";
       };
     };
-    bcachefs-luks2-limine = {
+    btrfs-luks2-limine = {
       tier        = "tier1";
-      description = "4K LUKS2 bcachefs root + Limine Secure Boot FAT32 /boot ESP (single-prompt or TPM2+PIN)";
+      description = "4K LUKS2 Btrfs root + Limine Secure Boot FAT32 /boot ESP (single-prompt or TPM2+PIN)";
       storage = {
-        filesystem      = "bcachefs";
+        filesystem      = "btrfs";
         encryption.mode = "luks";
         boot            = { loader = "limine"; layout = "split"; encryption = "none"; limine.secureBoot = true; };
         unlock.policy   = "single-prompt";
@@ -3847,7 +3848,7 @@ in
     };
     xfs-thinlvm-cryptenroll = {
       tier        = "tier1";
-      description = "4K LUKS2 XFS + dm-thin LVM Softpanorama volumes + Limine + TPM2+PIN cryptenroll";
+      description = "4K LUKS2 XFS + 5-LV 90%FREE dm-thin LVM (`dmeventd` + `lvcreate -s`) + Limine + TPM2+PIN cryptenroll";
       storage = {
         filesystem      = "xfs";
         lvm             = { enable = true; vgName = "vg0"; thinPool = true; };

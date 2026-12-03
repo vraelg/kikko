@@ -312,11 +312,10 @@ rec {
   fastStore = hardlinkVirtiofsStore;
 
   /**
-    Opts a QEMU/KVM Guest VM into sandboxed `virtiofs` (`virtiofsd --sandbox=namespace
+    Explicitly selects sandboxed `virtiofs` (`virtiofsd --sandbox=namespace
     --seccomp=kill` + `memory-backend-memfd,share=on`) for `/home/dev/workspace` and
-    `extraShares` (`workspaceBackend = "virtiofs"`). Default QEMU VMs use in-process
-    `virtio-9p-pci` (`workspaceBackend = "9p"`) to avoid extra FUSE daemons and mount
-    namespaces by default.
+    `extraShares` (`workspaceBackend = "virtiofs"`, the default across all Sandboxes
+    and App VMs for POSIX correctness, symlink/xattr fidelity, and high I/O throughput).
 
     # Type
 
@@ -329,8 +328,10 @@ rec {
   };
 
   /**
-    Explicitly selects in-process QEMU `virtio-9p-pci` (`9p2000.L`) for Guest workspaces
-    and shares (`workspaceBackend = "9p"`, the default on QEMU Sandboxes and App VMs).
+    Opts a QEMU/KVM Guest VM into legacy in-process `virtio-9p-pci` (`9p2000.L`)
+    for `/home/dev/workspace` and shares (`workspaceBackend = "9p"`). Useful for
+    ultra-minimal offline VMs that want to drop `@mount` syscalls (`~@mount`) and
+    avoid spawning a per-share `virtiofsd` helper process.
 
     # Type
 
@@ -1127,7 +1128,9 @@ rec {
   # Kernel & Network isolation mixins:
 
   /**
-    Selects Kikko's whittled `"hardened-lts"` Guest kernel with explicit slab/allocator/stack hardening and `lockdown=confidentiality` kernel parameters.
+    Selects Kikko's strict whittled `"hardened-lts"` Guest kernel (`strictGuestKernel = true`)
+    with explicit slab/allocator/stack hardening (`init_on_free=1` single-pass zeroing and
+    single `lockdown=confidentiality` emitted by `modules/guest/default.nix`).
 
     # Type
 
@@ -1137,15 +1140,7 @@ rec {
   */
   hardenedKernel = {
     kernel = "hardened-lts";
-    extraKernelParams = [
-      "lockdown=confidentiality"
-      "slab_nomerge"
-      "init_on_alloc=1"
-      "init_on_free=1"
-      "page_alloc.shuffle=1"
-      "pti=on"
-      "randomize_kstack_offset=on"
-    ];
+    strictGuestKernel = true;
   };
 
   /**

@@ -906,7 +906,7 @@ let
       jq
       just
       kbd
-      (mkKikkoDocsCli pkgsSet)
+      (mkKikkoDocsCli { pkgsSet = pkgsSet; allowChawan = true; })
       kitty.terminfo
       less
       lsof
@@ -983,9 +983,10 @@ let
   hostExtraShells = hostConfig.extraShells or [];
 
   /**
-    Construct the Desktop Host core CLI and lean Host scripting pair
-    (`lua`, `lua5_5`, `luajit`, `fennel`) plus opt-in `host.extraShells`
-    (`nushell`, `elvish`) — strictly decoupled from any Guest VM's `languages`.
+    Construct the Desktop Host core CLI package set (`bash` + `fish` + opt-in
+    `host.extraShells` `nushell`/`elvish`) — strictly decoupled from Guest VM
+    languages, compilers, terminal browsers (`chawan`), and dev debuggers (`strace`,
+    `ast-grep`, `shellcheck`, `sqlite-interactive`, `socat`, `bubblewrap`).
 
     Note: eBPF kprobe tracers (`pwru`) are intentionally omitted here because the
     Host kernel enforces `KPROBES = no`; `pwru` lives in Guest `domains.netadmin`/`pentest`.
@@ -1000,15 +1001,12 @@ let
     (with pkgsSet; [
       alacritty.terminfo
       aria2
-      ast-grep
       bat
       bc
       borgbackup
       bottom
-      bubblewrap
       bzip2
       cacert
-      chawan
       choose
       chrony
       coreutils
@@ -1041,7 +1039,6 @@ let
       gnused
       gnutar
       gptfdisk
-      groff
       gzip
       htop
       icdiff
@@ -1050,7 +1047,7 @@ let
       jq
       just
       kbd
-      (mkKikkoDocsCli pkgsSet)
+      (mkKikkoDocsCli { pkgsSet = pkgsSet; allowChawan = false; })
       kitty.terminfo
       kmod
       ldns
@@ -1078,22 +1075,15 @@ let
       procps
       procs
       prose
-      proxychains-ng
       psmisc
       pv
       pwgen
       ripgrep
       rlwrap
       rsync
-      scdoc
       sd
-      shellcheck
-      socat
       spleen
-      sqlite-interactive
-      strace
       tealdeer
-      texinfo
       tmux
       tree
       units
@@ -1101,7 +1091,6 @@ let
       usbutils
       util-linux
       vim
-      watchexec
       wezterm.terminfo
       wget
       which

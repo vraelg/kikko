@@ -1544,6 +1544,16 @@ fn run_vmfind_action(rt: &RuntimeConfig, id: &str, action: &str, gui_mode: bool)
                 .map(|o| o.stdout.trim().to_string())
                 .unwrap_or_else(|| format!("{}/home", rt.zfs_pool_name));
                 let _ = run_interactive(&[zfs, "projectspace".into(), ds]);
+            } else if rt.filesystem == "btrfs" {
+                let btrfs = bin_of(rt, "btrfs", "btrfs").to_string();
+                match run_capture(&[btrfs, "qgroup".into(), "show".into(), "-re".into(), rt.workspace_quota_mount.clone()], None) {
+                    Some(o) if o.exit_code == 0 && !o.stdout.trim().is_empty() => {
+                        print!("{}", o.stdout);
+                    }
+                    _ => {
+                        println!("Btrfs simple quota inspection requires root: run `{} btrfs qgroup show -re {}`", rt.priv_cmd, rt.workspace_quota_mount);
+                    }
+                }
             } else {
                 let repq = bin_of(rt, "repquota", "repquota").to_string();
                 if let Some(o) = run_capture(&[repq, "-P".into(), rt.workspace_quota_mount.clone()], None) {

@@ -23,7 +23,7 @@ kikko-docs [--html|--list|query]
 
 # DESCRIPTION
 
-This environment is a privilege-separated Kikko QEMU/KVM Guest VM synthesized from SquashFS profile *<% .guestProfile.profileKey %>* (role *<% .guestProfile.roleName %>*). Your read-only */nix/store* is backed by a deduplicated Host SquashFS image over *virtio-blk*, while *~/workspace* (*/home/<% .devUser %>/workspace*) is shared with the Host over high-throughput *virtio-9p* and bounded by a Host *bcachefs* project quota.
+This environment is a privilege-separated Kikko QEMU/KVM Guest VM synthesized from SquashFS profile *<% .guestProfile.profileKey %>* (role *<% .guestProfile.roleName %>*). Your read-only */nix/store* is backed by a deduplicated Host SquashFS image over *virtio-blk*, while *~/workspace* (*/home/<% .devUser %>/workspace*) is shared with the Host over *virtiofs* (or opt-in *virtio-9p*) and bounded by a Host workspace quota.
 
 To detach from an interactive *vmshell*(1) serial console without stopping the VM, press *Ctrl+]*.
 
@@ -64,7 +64,7 @@ To detach from an interactive *vmshell*(1) serial console without stopping the V
 - <% . %>
 <% end -%>
 <% else -%>
-(only default /home/<% .devUser %>/workspace 9p share)
+(only default /home/<% .devUser %>/workspace share)
 <% end -%>
 ```
 
@@ -76,7 +76,7 @@ To detach from an interactive *vmshell*(1) serial console without stopping the V
 
 # FILES
 
-- */home/<% .devUser %>/workspace*: Host-shared project directory (*virtio-9p*)
+- */home/<% .devUser %>/workspace*: Host-shared project directory (*virtiofs* default / opt-in *virtio-9p*)
 - *~/.config/nvim/*: AOT-compiled *nfnl* Fennel Neovim configuration tailored to this profile's enabled LSPs
 - *~/.config/helix/*: Steel-enabled Helix (*hx*) configuration, 15 pre-installed Steel plugins, and monochrome *preto* theme
 - *$XDG\_STATE\_HOME/zellij-send-keys/*: Per-session sticky target pane state (*0700*) for *zellij-send-keys*(1)

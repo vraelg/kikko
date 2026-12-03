@@ -389,10 +389,10 @@ EOF
 
       isCloudHypervisor   = (vmSpec.hypervisor or "qemu-kvm") == "cloud-hypervisor";
       isCrosvm            = (vmSpec.hypervisor or "qemu-kvm") == "crosvm";
-      # Default QEMU/KVM Guest VMs use in-process `virtio-9p` (`workspaceBackend = "9p"`) so
-      # the Host avoids spawning `virtiofsd` / `memfd` / `@mount` namespace attack surface;
-      # opt into `virtiofs` via `vmLib.mixins.virtiofsWorkspace` (auto-selected on CH/crosvm).
-      isVirtioFsGuest     = (vmSpec.workspaceBackend or "9p") == "virtiofs" || isCloudHypervisor || isCrosvm;
+      # Default Guest VMs use sandboxed `virtiofs` (`workspaceBackend = "virtiofs"`) for
+      # high-throughput POSIX workspace sharing; QEMU VMs may opt into legacy in-process
+      # `virtio-9p` via `vmLib.mixins.ninepWorkspace` (CH/crosvm always require `virtiofs`).
+      isVirtioFsGuest     = (vmSpec.workspaceBackend or "virtiofs") == "virtiofs" || isCloudHypervisor || isCrosvm;
       needsVirtioFsInitrd = isVirtioFsGuest || storeBackend == "hardlink-virtiofs";
 
       guestNixos = pkgs.nixos ({ config, lib, pkgs, ... }: {
@@ -454,6 +454,9 @@ EOF
 
         boot.kernelPackages = guestKernelPackages;
         boot.kernelPatches  = guestKernelPatches;
+        # Ship redistributable hardware firmware blobs inside opt-in `re-hardware` pentest/RE VMs
+        # so passed-through USB Wi-Fi/SDR/NIC hardware brings up cleanly inside the isolated Guest.
+        hardware.enableRedistributableFirmware = lib.mkIf isReHardwareGuest (lib.mkForce true);
         boot.kernelParams =
           (lib.optionals (isHardenedGuestKernel && isStrictGuest) [
             "slab_nomerge"
@@ -464,10 +467,11 @@ EOF
             "vsyscall=none"
             "lockdown=confidentiality"
           ])
-          ++ (lib.optionals ((isHardenedGuestKernel && !isStrictGuest) || isReHardwareGuest) [
+          ++ (lib.optionals (isHardenedGuestKernel && !isStrictGuest) [
             "vsyscall=none"
             "lockdown=integrity"
           ])
+          ++ (lib.optional isReHardwareGuest "vsyscall=none")
           ++ lib.optional (kikkoVars.disableIpv6 or true) "ipv6.disable=1"
           ++ (vmSpec.extraKernelParams or []);
         boot.kernel.sysctl =

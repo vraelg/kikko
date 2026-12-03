@@ -199,6 +199,10 @@ fn main() {
         "start-app-vm".into()
     } else if prog_base.ends_with("kikko-prepare-vm-closure-store") {
         "prepare-closure-store".into()
+    } else if prog_base.ends_with("kikko-prepare-vfs-store") {
+        "prepare-vfs-store".into()
+    } else if prog_base.ends_with("kikko-virtiofs-supervisor") {
+        "virtiofs-supervisor".into()
     } else if prog_base.ends_with("kikko-gc-vm-closure-stores") {
         "gc-closure-stores".into()
     } else if prog_base.ends_with("kikko-acpi-stop") {
@@ -254,6 +258,9 @@ fn main() {
         "start-ai-vm" => launch::handle_start_ai_vm(clean),
         "start-app-vm" => launch::handle_start_app_vm(clean),
         "prepare-closure-store" => launch::handle_prepare_closure_store(clean),
+        "prepare-vfs-store" => launch::handle_prepare_vfs_store(clean),
+        "virtiofs-supervisor" => launch::handle_virtiofs_supervisor(clean),
+        "prepare-win-vmm-store" => launch::handle_prepare_win_vmm_store(clean),
         "gc-closure-stores" => launch::handle_gc_closure_stores(),
         "acpi-stop" => launch::handle_acpi_stop(clean),
         "unix-bridge" => vsock::handle_unix_bridge(clean),

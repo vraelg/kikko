@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use kikko_sys::{
     self as sys, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, BLKALIGNOFF, BLKIOOPT, BLKPBSZGET, BLKSSZGET,
-    EAGAIN, ECHO, EEXIST, EINTR, EINVAL, EIO, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, EOPNOTSUPP,
+    EAGAIN, ECHO, EEXIST, EINTR, EINVAL, EIO, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, ENOTTY, EOPNOTSUPP,
     EPROTO, EXDEV, EWOULDBLOCK, F_GETFL, F_SETFL, FICLONE, LOCK_EX, LOCK_UN, MS_BIND, MS_NOATIME,
     MS_NODEV, MS_NODIRATIME, MS_NOEXEC, MS_NOSUID, MS_RDONLY, MS_RELATIME, MS_REMOUNT,
     MSG_DONTWAIT, MSG_NOSIGNAL, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK,
@@ -25,12 +25,31 @@ use kikko_sys::{
     SIGINT, SIGQUIT, SIGTERM, STDERR_FILENO, STDIN_FILENO, TCSANOW, Termios,
 };
 
+static BTRFS_BIN: OnceLock<String> = OnceLock::new();
 static BCACHEFS_BIN: OnceLock<String> = OnceLock::new();
+
+pub fn set_btrfs_bin(path: &str) {
+    if !path.is_empty() {
+        let _ = BTRFS_BIN.set(path.to_string());
+    }
+}
 
 pub fn set_bcachefs_bin(path: &str) {
     if !path.is_empty() {
         let _ = BCACHEFS_BIN.set(path.to_string());
     }
+}
+
+fn btrfs_bin() -> String {
+    if let Some(p) = BTRFS_BIN.get() {
+        return p.clone();
+    }
+    if let Ok(p) = std::env::var("KIKKO_BTRFS_BIN") {
+        if !p.is_empty() {
+            return p;
+        }
+    }
+    "btrfs".to_string()
 }
 
 fn bcachefs_bin() -> String {
@@ -45,7 +64,7 @@ fn bcachefs_bin() -> String {
     "bcachefs".to_string()
 }
 
-fn build_bcachefs_subvol_create_args(
+fn build_subvol_create_args(
     src_path: Option<&str>,
     dst_path: &str,
     read_only: bool,
@@ -68,7 +87,7 @@ fn build_bcachefs_subvol_create_args(
     }
 }
 
-fn build_bcachefs_subvol_delete_args(dst_path: &str) -> Vec<String> {
+fn build_subvol_delete_args(dst_path: &str) -> Vec<String> {
     vec![
         "subvolume".to_string(),
         "delete".to_string(),
@@ -76,9 +95,40 @@ fn build_bcachefs_subvol_delete_args(dst_path: &str) -> Vec<String> {
     ]
 }
 
-fn run_bcachefs_cli(args: &[String]) -> Result<(), OpErr> {
-    let bin = bcachefs_bin();
-    let out = Command::new(&bin)
+pub fn build_lvm_thin_snap_create_args(vg: &str, lv: &str, snap_name: &str) -> Vec<String> {
+    vec![
+        "-s".to_string(),
+        "-kn".to_string(),
+        "-n".to_string(),
+        snap_name.to_string(),
+        format!("{}/{}", vg, lv),
+    ]
+}
+
+pub fn build_lvm_thin_snap_remove_args(vg: &str, snap_name: &str) -> Vec<String> {
+    vec!["-f".to_string(), format!("{}/{}", vg, snap_name)]
+}
+
+pub fn classify_subvol_cli_errno(stderr: &str) -> c_int {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("not a btrfs")
+        || lower.contains("not on a btrfs")
+        || lower.contains("not on a bcachefs")
+        || lower.contains("inappropriate ioctl")
+        || lower.contains("operation not supported")
+        || lower.contains("not supported")
+        || lower.contains("invalid argument")
+    {
+        ENOTTY
+    } else if lower.contains("file exists") || lower.contains("already exists") {
+        EEXIST
+    } else {
+        EIO
+    }
+}
+
+fn run_subvol_cli(label: &str, bin: &str, args: &[String]) -> Result<(), OpErr> {
+    let out = Command::new(bin)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -87,12 +137,13 @@ fn run_bcachefs_cli(args: &[String]) -> Result<(), OpErr> {
         .map_err(|e| OpErr::new(e.raw_os_error().unwrap_or(EIO), format!("exec {}: {}", bin, e)))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let errno = classify_subvol_cli_errno(&stderr);
         let detail = if stderr.is_empty() {
             format!("exit status {}", out.status.code().unwrap_or(1))
         } else {
             stderr
         };
-        return Err(OpErr::new(EIO, format!("bcachefs {}: {}", args.join(" "), detail)));
+        return Err(OpErr::new(errno, format!("{} {}: {}", label, args.join(" "), detail)));
     }
     Ok(())
 }
@@ -235,8 +286,19 @@ fn fsync_dir_regular_files(dirfd: RawFd, root_dev: (u32, u32)) {
     let _ = unsafe { sys::fsync(dirfd) };
 }
 
+/// Open `path` without following symlinks and `fsync(2)` every regular file directly
+/// inside it (used by `crosvm` live checkpoints after `crosvm suspend`).
+pub fn fsync_dir_path(path: &Path) {
+    if let Ok(fd) = sys::open_fd(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) {
+        if let Ok(st) = sys::statx_fd(fd.as_raw_fd()) {
+            fsync_dir_regular_files(fd.as_raw_fd(), st.dev_id());
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SnapshotBackend {
+    BtrfsSubvol,
     BcachefsSubvol,
     FicloneReflink,
     CopyFallback,
@@ -245,14 +307,16 @@ pub enum SnapshotBackend {
 impl SnapshotBackend {
     pub fn from_str(s: &str) -> Self {
         match s {
+            "bcachefs-subvol" => Self::BcachefsSubvol,
             "ficlone-reflink" => Self::FicloneReflink,
             "copy-fallback" => Self::CopyFallback,
-            _ => Self::BcachefsSubvol,
+            _ => Self::BtrfsSubvol,
         }
     }
 
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::BtrfsSubvol => "btrfs-subvol",
             Self::BcachefsSubvol => "bcachefs-subvol",
             Self::FicloneReflink => "ficlone-reflink",
             Self::CopyFallback => "copy-fallback",
@@ -584,13 +648,18 @@ fn execute_snapshot_backend_at(
     backend: SnapshotBackend,
 ) -> Result<(), OpErr> {
     match backend {
-        SnapshotBackend::BcachefsSubvol => {
-            // Delegate to version-matched `bcachefs-tools` CLI instead of hand-rolled
-            // out-of-tree `BCH_IOCTL_SUBVOLUME_*` UAPI structs.
+        SnapshotBackend::BtrfsSubvol | SnapshotBackend::BcachefsSubvol => {
+            // Delegate to version-matched `btrfs-progs` / `bcachefs-tools` CLI instead of
+            // hand-rolled filesystem-private ioctl structs.
             let leaf = dst_name.to_str().map_err(|_| OpErr::new(EINVAL, "non-utf8 subvol leaf"))?;
             let dst_full = format!("{}/{}", parent_dir.trim_end_matches('/'), leaf);
-            let argv = build_bcachefs_subvol_create_args(src_path, &dst_full, read_only);
-            run_bcachefs_cli(&argv)?;
+            let argv = build_subvol_create_args(src_path, &dst_full, read_only);
+            let (label, bin) = if backend == SnapshotBackend::BtrfsSubvol {
+                ("btrfs", btrfs_bin())
+            } else {
+                ("bcachefs", bcachefs_bin())
+            };
+            run_subvol_cli(label, &bin, &argv)?;
             if !read_only {
                 let raw = unsafe {
                     sys::openat(dirfd, dst_name.as_ptr(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0)
@@ -641,7 +710,9 @@ pub fn bch_subvol_create(
         if !sst.is_dir() {
             return Err(OpErr::new(ENOTDIR, "snapshot source is not a directory"));
         }
-        if sst.dev_id() != dir_st.dev_id() {
+        // On Btrfs each subvolume gets a distinct anonymous `st_dev` (major 0); the kernel
+        // BTRFS_IOC_SNAP_CREATE_V2 ioctl enforces same-filesystem identity itself.
+        if backend != SnapshotBackend::BtrfsSubvol && sst.dev_id() != dir_st.dev_id() {
             return Err(OpErr::new(EXDEV, "snapshot source and destination are on different filesystems"));
         }
         Some(fd)
@@ -675,11 +746,16 @@ fn destroy_subvol_at(
         return Err(OpErr::new(ENOTDIR, "target is not a directory/subvolume"));
     }
     match backend {
-        SnapshotBackend::BcachefsSubvol => {
+        SnapshotBackend::BtrfsSubvol | SnapshotBackend::BcachefsSubvol => {
             let leaf = cdst.to_str().map_err(|_| OpErr::new(EINVAL, "non-utf8 subvol leaf"))?;
             let dst_full = format!("{}/{}", parent_dir.trim_end_matches('/'), leaf);
-            let argv = build_bcachefs_subvol_delete_args(&dst_full);
-            run_bcachefs_cli(&argv)
+            let argv = build_subvol_delete_args(&dst_full);
+            let (label, bin) = if backend == SnapshotBackend::BtrfsSubvol {
+                ("btrfs", btrfs_bin())
+            } else {
+                ("bcachefs", bcachefs_bin())
+            };
+            run_subvol_cli(label, &bin, &argv)
         }
         SnapshotBackend::FicloneReflink | SnapshotBackend::CopyFallback => {
             remove_dir_tree_at(dirfd, cdst, root_dev, 0)
@@ -744,7 +820,7 @@ pub fn bch_subvol_rollback(
     }
     let ckpt_fd = unsafe { OwnedFd::from_raw_fd(ckpt_raw) };
     let ckpt_st = sys::statx_fd(ckpt_fd.as_raw_fd()).map_err(|e| OpErr::from_errno("statx ckpt", e))?;
-    if !ckpt_st.is_dir() || ckpt_st.dev_id() != base_st.dev_id() {
+    if !ckpt_st.is_dir() || (backend != SnapshotBackend::BtrfsSubvol && ckpt_st.dev_id() != base_st.dev_id()) {
         return Err(OpErr::new(EXDEV, "invalid checkpoint directory"));
     }
 
@@ -754,7 +830,7 @@ pub fn bch_subvol_rollback(
                 if !tst.is_dir() {
                     return Err(OpErr::new(ENOTDIR, "existing rollback target is not a directory"));
                 }
-                if tst.dev_id() != base_st.dev_id() {
+                if backend != SnapshotBackend::BtrfsSubvol && tst.dev_id() != base_st.dev_id() {
                     return Err(OpErr::new(EXDEV, "existing target on different mount"));
                 }
                 (true, tst.stx_uid, tst.stx_gid, (tst.stx_mode as u32) & 0o777)
@@ -815,6 +891,7 @@ pub fn bch_subvol_rollback(
         return Err(OpErr::from_errno("fchmod staged rollback dir", e));
     }
 
+    let stage_st = sys::statx_fd(stage_fd.as_raw_fd()).map_err(|e| OpErr::from_errno("statx staged rollback dir", e))?;
     let img_c = unsafe { CStr::from_bytes_with_nul_unchecked(b"root.ext4.img\0") };
     let img_raw = unsafe {
         sys::openat(stage_fd.as_raw_fd(), img_c.as_ptr(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0)
@@ -822,7 +899,7 @@ pub fn bch_subvol_rollback(
     if img_raw >= 0 {
         let img_fd = unsafe { OwnedFd::from_raw_fd(img_raw) };
         if let Ok(ist) = sys::statx_fd(img_fd.as_raw_fd()) {
-            if ist.is_reg() && ist.dev_id() == base_st.dev_id() {
+            if ist.is_reg() && ist.dev_id() == stage_st.dev_id() {
                 if sys::current_euid() == 0 {
                     let _ = unsafe { sys::fchown(img_fd.as_raw_fd(), orig_uid, orig_gid) };
                 }
@@ -1082,7 +1159,7 @@ pub fn qmp_live_bch_snapshot(
     if backend == SnapshotBackend::CopyFallback && !allow_live_copy {
         return Err(OpErr::new(
             EOPNOTSUPP,
-            "live zero-copy VM checkpoints require bcachefs, XFS (reflink=1), or unencrypted/LUKS-backed ZFS (stop VM first for cold Ext4 or native-encrypted ZFS checkpoint)",
+            "live zero-copy VM checkpoints require Btrfs, bcachefs, XFS (reflink=1), or unencrypted/LUKS-backed ZFS (stop VM first for cold Ext4 or native-encrypted ZFS checkpoint)",
         ));
     }
     if !valid_subvol_leaf(dst_name) || mode > 0o7777 {
@@ -1098,7 +1175,7 @@ pub fn qmp_live_bch_snapshot(
     let src_fd = sys::open_fd(Path::new(src_path), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0)
         .map_err(|e| OpErr::from_errno("open src", e))?;
     let src_st = sys::statx_fd(src_fd.as_raw_fd()).map_err(|e| OpErr::from_errno("statx src", e))?;
-    if !src_st.is_dir() || src_st.dev_id() != dir_st.dev_id() {
+    if !src_st.is_dir() || (backend != SnapshotBackend::BtrfsSubvol && src_st.dev_id() != dir_st.dev_id()) {
         return Err(OpErr::new(EXDEV, "invalid or cross-mount snapshot source"));
     }
 
@@ -1288,7 +1365,7 @@ pub fn ch_live_bch_snapshot(
     if backend == SnapshotBackend::CopyFallback && !allow_live_copy {
         return Err(OpErr::new(
             EOPNOTSUPP,
-            "live zero-copy VM checkpoints require bcachefs, XFS (reflink=1), or unencrypted/LUKS-backed ZFS (stop VM first for cold Ext4 or native-encrypted ZFS checkpoint)",
+            "live zero-copy VM checkpoints require Btrfs, bcachefs, XFS (reflink=1), or unencrypted/LUKS-backed ZFS (stop VM first for cold Ext4 or native-encrypted ZFS checkpoint)",
         ));
     }
     if !valid_subvol_leaf(dst_name) || mode > 0o7777 {
@@ -1304,7 +1381,7 @@ pub fn ch_live_bch_snapshot(
     let src_fd = sys::open_fd(Path::new(src_path), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0)
         .map_err(|e| OpErr::from_errno("open src", e))?;
     let src_st = sys::statx_fd(src_fd.as_raw_fd()).map_err(|e| OpErr::from_errno("statx src", e))?;
-    if !src_st.is_dir() || src_st.dev_id() != dir_st.dev_id() {
+    if !src_st.is_dir() || (backend != SnapshotBackend::BtrfsSubvol && src_st.dev_id() != dir_st.dev_id()) {
         return Err(OpErr::new(EXDEV, "invalid or cross-mount snapshot source"));
     }
 
@@ -1746,20 +1823,43 @@ pub fn run_storage_ops_self_test() -> Result<(), String> {
     if !cres.was_running || !cres.resumed {
         return Err("mock CH did not pause/resume".into());
     }
-    if build_bcachefs_subvol_create_args(None, "/var/lib/ai-vms/vm1", false)
+    if build_subvol_create_args(None, "/var/lib/ai-vms/vm1", false)
         != vec!["subvolume", "create", "/var/lib/ai-vms/vm1"]
     {
-        return Err("bcachefs create argv mismatch".into());
+        return Err("subvol create argv mismatch".into());
     }
-    if build_bcachefs_subvol_create_args(Some("/"), "/.snapshots/s1", true)
+    if build_subvol_create_args(Some("/"), "/.snapshots/s1", true)
         != vec!["subvolume", "snapshot", "-r", "/", "/.snapshots/s1"]
     {
-        return Err("bcachefs ro snapshot argv mismatch".into());
+        return Err("subvol ro snapshot argv mismatch".into());
     }
-    if build_bcachefs_subvol_delete_args("/.snapshots/s1")
+    if build_subvol_delete_args("/.snapshots/s1")
         != vec!["subvolume", "delete", "/.snapshots/s1"]
     {
-        return Err("bcachefs delete argv mismatch".into());
+        return Err("subvol delete argv mismatch".into());
+    }
+    if SnapshotBackend::from_str("btrfs-subvol") != SnapshotBackend::BtrfsSubvol
+        || SnapshotBackend::from_str("bcachefs-subvol") != SnapshotBackend::BcachefsSubvol
+        || SnapshotBackend::BtrfsSubvol.as_str() != "btrfs-subvol"
+    {
+        return Err("SnapshotBackend BtrfsSubvol mapping mismatch".into());
+    }
+    if build_lvm_thin_snap_create_args("vg0", "root", "root-pre-upgrade")
+        != vec!["-s", "-kn", "-n", "root-pre-upgrade", "vg0/root"]
+    {
+        return Err("lvm thin snap create argv mismatch".into());
+    }
+    if build_lvm_thin_snap_remove_args("vg0", "root-pre-upgrade")
+        != vec!["-f", "vg0/root-pre-upgrade"]
+    {
+        return Err("lvm thin snap remove argv mismatch".into());
+    }
+    if classify_subvol_cli_errno("ERROR: not a btrfs filesystem: /tmp") != ENOTTY
+        || classify_subvol_cli_errno("Inappropriate ioctl for device") != ENOTTY
+        || classify_subvol_cli_errno("ERROR: File exists") != EEXIST
+        || classify_subvol_cli_errno("permission denied") != EIO
+    {
+        return Err("classify_subvol_cli_errno mismatch".into());
     }
     Ok(())
 }

@@ -154,7 +154,10 @@ let
     INTEL_MEI_ME                    = "Strips Intel MEI PCI transport driver from Host.";
 
     # Filesystems & Block Encryption
-    BCACHEFS_FS                     = "Kikko default copy-on-write checksummed root filesystem (option yes for in-tree <6.17 or out-of-tree kmod on 6.18+).";
+    BTRFS_FS                        = "Kikko default 100% in-tree Linux 6.18 copy-on-write checksummed root filesystem (subvolumes, simple quotas, early-boot Confidentiality Lockdown & Clang-KCFI ready).";
+    BTRFS_FS_POSIX_ACL              = "Enables POSIX ACLs on Btrfs workspaces (required for per-VM UID isolation).";
+    CRYPTO_XXHASH                   = "64-bit hardware-accelerated xxhash checksums for Btrfs data & metadata.";
+    BCACHEFS_FS                     = "Optional copy-on-write checksummed root filesystem (option yes for in-tree <6.17 or out-of-tree kmod on 6.18+).";
     MD                              = "Enables kernel MD/closures support required by out-of-tree bcachefs.ko on Linux 6.18+.";
     BCACHE                          = "Selects promptless CONFIG_CLOSURES library symbols required by out-of-tree bcachefs.ko.";
     BLK_DEV_INTEGRITY               = "Selects CONFIG_CRC64 library symbols required by out-of-tree bcachefs.ko.";
@@ -387,7 +390,7 @@ let
       hostKernelValue = "balanced";
       title          = "Balanced Hardened (KSPP + Integrity Lockdown + Tracing/Profiling & USB Webcams)";
       summary        = "Keeps all KSPP memory/stack/KASLR protections, integrity lockdown, and legacy protocol/FS/DMA stripping while retaining debugfs, ftrace, kprobes, perf profiling, Magic SysRq, and UVC webcams.";
-      cacheNote      = "Custom compiled once (select `host.kernel = \"balanced\"` in `kikko.nix` or pre-build `packages.x86_64-linux.kernel-host-balanced-bcachefs`).";
+      cacheNote      = "Custom compiled once (select `host.kernel = \"balanced\"` in `kikko.nix` or pre-build `packages.x86_64-linux.kernel-host-balanced-btrfs`).";
       kconfig        = serializeKconfig kconfig.balancedHostKconfig;
     };
     stock-6-18 = {
@@ -412,13 +415,52 @@ let
     ```
   */
   kernelMatrixSpecs = {
+    kernel-host-btrfs = {
+      role        = "host";
+      tier        = "strict-hardened";
+      filesystem  = "btrfs";
+      lvm         = false;
+      enableWifi  = true;
+      description = "Host strict-hardened LTS kernel for default in-tree Btrfs + 4K LUKS2 + Wi-Fi workstations (early-boot Confidentiality Lockdown)";
+      kconfigAttr = kconfig.mkHostHardenedKconfig {
+        filesystem = "btrfs";
+        enableWifi = true;
+      };
+      extraKmods  = [];
+    };
+    kernel-host-btrfs-nowifi = {
+      role        = "host";
+      tier        = "strict-hardened";
+      filesystem  = "btrfs";
+      lvm         = false;
+      enableWifi  = false;
+      description = "Host strict-hardened LTS kernel for wired-only / air-gapped Btrfs (Wi-Fi radio stack compiled out)";
+      kconfigAttr = kconfig.mkHostHardenedKconfig {
+        filesystem = "btrfs";
+        enableWifi = false;
+      };
+      extraKmods  = [];
+    };
+    kernel-host-balanced-btrfs = {
+      role        = "host";
+      tier        = "balanced";
+      filesystem  = "btrfs";
+      lvm         = false;
+      enableWifi  = true;
+      description = "Host balanced KSPP LTS kernel for default in-tree Btrfs (retains debugfs/ftrace/kprobes/perf/webcams)";
+      kconfigAttr = kconfig.mkHostBalancedKconfig {
+        filesystem = "btrfs";
+        enableWifi = true;
+      };
+      extraKmods  = [];
+    };
     kernel-host-bcachefs = {
       role        = "host";
       tier        = "strict-hardened";
       filesystem  = "bcachefs";
       lvm         = false;
       enableWifi  = true;
-      description = "Host strict-hardened LTS kernel for default bcachefs + 4K LUKS2 + Wi-Fi workstations";
+      description = "Host strict-hardened LTS kernel for opt-in bcachefs + 4K LUKS2 + Wi-Fi workstations";
       kconfigAttr = kconfig.mkHostHardenedKconfig {
         filesystem = "bcachefs";
         enableWifi = true;
@@ -620,7 +662,7 @@ let
       lvm            = false;
       enableWifi     = false;
       defaultPublish = false;
-      description    = "Opt-in Guest VM hardware hacking & RE kernel (USB xHCI/serial, mac80211, CAN, kprobes, ftrace, debugfs, userfaultfd, integrity lockdown)";
+      description    = "Opt-in Guest VM hardware hacking & RE kernel (USB xHCI/serial, Ethernet, mac80211, CAN, kprobes, ftrace, debugfs, userfaultfd, lockdown=none)";
       kconfigAttr    = kconfig.guestReHardwareKconfig;
       extraKmods     = [];
     };
@@ -757,7 +799,7 @@ let
   recommendForConfig = kikkoVars:
     let
       sp             = kikkoVars.storagePlan or {};
-      fs             = sp.filesystem or (kikkoVars.filesystem or "bcachefs");
+      fs             = sp.filesystem or (kikkoVars.filesystem or "btrfs");
       lvmEnable      = (sp.lvm or {}).enable or false;
       lvmThin        = (sp.lvm or {}).thinPool or false;
       hasLuks        = (sp.encryption or {}).hasLuks or true;
@@ -768,10 +810,23 @@ let
       airgap         = kikkoVars.airgap or false;
       enableWifi     = (kikkoVars.enableWifi or true) && !airgap;
       disableBt      = kikkoVars.disableBluetooth or true;
-      disableTb      = kikkoVars.disableThunderbolt or true;
+      disableTb      = kikkoVars.disableThunderbolt or false;
       hostCfg        = kikkoVars.host or {};
       hostKernelSpec = hostCfg.kernel or "hardened-lts";
       hostPatches    = hostCfg.kernelPatches or [];
+      enableWebcam   = hostCfg.enableWebcam or false;
+      enableIntelMei = hostCfg.enableIntelMei or false;
+      enableKernelRust = hostCfg.enableKernelRust or false;
+      sysrqMask      = kikkoVars.sysrqMask or 0;
+      hostHasNvidiaOutOfTree =
+        builtins.elem ((hostCfg.gpu or {}).driver or "auto") [ "nvidia" "nvidia-open" ];
+      hasOutOfTreeKmods =
+        fs == "bcachefs"
+        || fs == "zfs"
+        || hostHasNvidiaOutOfTree;
+      hasVfioPassthrough = lib.any
+        (v: ((v.hardware or {}).vfioPci or []) != [])
+        ((kikkoVars.normalizedVms or []) ++ (kikkoVars.normalizedAppVms or []));
 
       isBalancedSpec = hostKernelSpec == "balanced" || hostKernelSpec == "hardened-balanced";
       isStrictSpec   = hostKernelSpec == null || hostKernelSpec == "hardened-lts" || hostKernelSpec == "hardened-lts-host" || hostKernelSpec == "default";
@@ -780,9 +835,13 @@ let
       # Determine whether Host Kconfig matches one of the canonical matrix targets 1:1
       hasCustomHostFlags =
         (!disableBt)
-        || (!disableTb)
-        || (hostCfg.enableWebcam or false)
-        || ((kikkoVars.sysrqMask or 0) != 0)
+        || disableTb
+        || enableWebcam
+        || enableIntelMei
+        || enableKernelRust
+        || hasVfioPassthrough
+        || (hostHasNvidiaOutOfTree && fs != "bcachefs" && fs != "zfs")
+        || (sysrqMask != 0)
         || ((hostCfg.kernelToolchain or "gcc") != "gcc")
         || usesCryptenroll
         || (hostPatches != [])
@@ -795,10 +854,16 @@ let
       matchedHostMatrixTarget =
         if isStockSpec || hasCustomHostFlags then
           null
+        else if isBalancedSpec && fs == "btrfs" && enableWifi then
+          "kernel-host-balanced-btrfs"
         else if isBalancedSpec && fs == "bcachefs" && enableWifi then
           "kernel-host-balanced-bcachefs"
         else if !isStrictSpec then
           null
+        else if fs == "btrfs" && enableWifi then
+          "kernel-host-btrfs"
+        else if fs == "btrfs" && !enableWifi then
+          "kernel-host-btrfs-nowifi"
         else if fs == "bcachefs" && enableWifi then
           "kernel-host-bcachefs"
         else if fs == "bcachefs" && !enableWifi then
@@ -819,11 +884,19 @@ let
       hostKconfigInput = (sp // {
         disableBluetooth   = disableBt;
         disableThunderbolt = disableTb;
-        inherit enableWifi;
+        inherit
+          enableWifi
+          enableWebcam
+          enableIntelMei
+          enableKernelRust
+          hasVfioPassthrough
+          sysrqMask
+          hasOutOfTreeKmods;
       });
       activeHostKconfig =
-        if isBalancedSpec then kconfig.mkHostBalancedKconfig hostKconfigInput
-        else kconfig.mkHostHardenedKconfig hostKconfigInput;
+        (if isBalancedSpec then kconfig.mkHostBalancedKconfig hostKconfigInput
+         else kconfig.mkHostHardenedKconfig hostKconfigInput)
+        // lib.optionalAttrs ((hostCfg.kernelToolchain or "gcc") == "clang-cfi") kconfig.clangCfiKconfig;
 
       sandboxVms = kikkoVars.normalizedVms or [];
       appVmsList = kikkoVars.normalizedAppVms or [];

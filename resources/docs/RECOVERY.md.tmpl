@@ -72,9 +72,21 @@ cryptsetup open /dev/disk/by-partlabel/disk-main-luks_root <% .luksRootMapperNam
 <% end -%>
 <% end -%>
 
-# 3. Mount root / LVM / ZFS hierarchy at /mnt
+# 3. Mount root / Btrfs subvolumes / LVM / ZFS hierarchy at /mnt
 mkdir -p /mnt
-<% if eq .storageSummary.filesystem "zfs" -%>
+<% if eq .storageSummary.filesystem "btrfs" -%>
+ROOT_DEV="<% if .hasLuks %>/dev/mapper/<% .luksRootMapperName %><% else %>/dev/disk/by-partlabel/disk-main-root<% end %>"
+mount -t btrfs -o subvol=/@,compress=zstd:3,noatime "$ROOT_DEV" /mnt
+for spec in \
+  /@nix:/nix /@home:/home /@var:/var /@var-log:/var/log /@srv:/srv \
+  /@opt:/opt /@root:/root /@ai-vms:<% .vmBaseStateDir %> /@snapshots:/.snapshots
+do
+  sv="${spec%%:*}"
+  mp="${spec#*:}"
+  mkdir -p "/mnt${mp}"
+  mount -t btrfs -o "subvol=${sv},noatime" "$ROOT_DEV" "/mnt${mp}"
+done
+<% else if eq .storageSummary.filesystem "zfs" -%>
 zpool import -N -R /mnt <% .zfsPoolName %>
 <% if .hasNativeEncryption -%>
 zfs load-key -a
@@ -87,9 +99,7 @@ done
 vgchange -ay <% .lvmVgName %>
 mount /dev/<% .lvmVgName %>/root /mnt
 for spec in \
-  nix:/nix opt:/opt srv:/srv var:/var var-log:/var/log var-opt:/var/opt \
-  var-spool:/var/spool var-tmp:/var/tmp var-sftp:<% .sftpChrootDir %> \
-  ai-vms:<% .vmBaseStateDir %> home:/home
+  nix:/nix var:/var ai-vms:<% .vmBaseStateDir %> home:/home
 do
   lv="${spec%%:*}"
   mp="${spec#*:}"
@@ -156,7 +166,7 @@ cd /tmp/kikko
 sudo nix --experimental-features "nix-command flakes" run .#install -- --resume
 ```
 
-`--resume` still runs Step `[0/9]` preflight Nix evaluation, skips Steps `[1–3/9]` (preserving your formatted LUKS volumes, `bcachefs` subvolumes, and `/mnt/etc/secrets/initrd/luks.key`), syncs missing `/mnt/nix/store` paths in Step `[7a/9]` under the link-aware retry supervisor, and runs `nixos-install --option substitute false --system` 100% offline in Step `[7b/9]`.
+`--resume` still runs Step `[0/9]` preflight Nix evaluation, skips Steps `[1–3/9]` (preserving your formatted LUKS volumes, `<% .storageSummary.filesystem %>` layout, and `/mnt/etc/secrets/initrd/luks.key`), syncs missing `/mnt/nix/store` paths in Step `[7a/9]` under the link-aware retry supervisor, and runs `nixos-install --option substitute false --system` 100% offline in Step `[7b/9]`.
 
 ---
 
@@ -166,7 +176,10 @@ Run offline filesystem checks **only while `/mnt` is unmounted**:
 
 ```bash
 umount -R /mnt
-<% if eq .storageSummary.filesystem "bcachefs" -%>
+<% if eq .storageSummary.filesystem "btrfs" -%>
+btrfs check --readonly <% if .hasLuks %>/dev/mapper/<% .luksRootMapperName %><% else %>/dev/disk/by-partlabel/disk-main-root<% end %>
+# Online checksum scrub (run while mounted at /mnt): btrfs scrub start -B /mnt
+<% else if eq .storageSummary.filesystem "bcachefs" -%>
 bcachefs fsck -y <% if .hasLuks %>/dev/mapper/<% .luksRootMapperName %><% else %>/dev/disk/by-partlabel/disk-main-root<% end %>
 bcachefs show-super <% if .hasLuks %>/dev/mapper/<% .luksRootMapperName %><% else %>/dev/disk/by-partlabel/disk-main-root<% end %>
 <% else if eq .storageSummary.filesystem "zfs" -%>
@@ -192,10 +205,14 @@ e2fsck -fy <% if .hasLuks %>/dev/mapper/<% .luksRootMapperName %><% else %>/dev/
 
 ### Factory Baseline Snapshots & Install Provenance
 
-<% if eq .storageSummary.filesystem "bcachefs" -%>
+<% if eq .storageSummary.filesystem "btrfs" -%>
+- **`/.snapshots/install-baseline`**: Factory-fresh read-only Btrfs snapshot of `/@` captured immediately after `nixos-install` (managed via `kikko-ctl snapshot {list|create|delete}`).
+<% else if eq .storageSummary.filesystem "bcachefs" -%>
 - **`/.snapshots/install-baseline`**: Factory-fresh `bcachefs` snapshot captured immediately after `nixos-install`.
 <% else if eq .storageSummary.filesystem "zfs" -%>
 - **`<% .zfsPoolName %>/root@install-baseline`**: Factory-fresh ZFS snapshot captured immediately after `nixos-install`.
+<% else if and .storageSummary.lvm .storageSummary.thinPool -%>
+- **`<% .lvmVgName %>/root-install-baseline`**: Factory-fresh LVM dm-thin snapshot captured via `lvcreate -s -kn` immediately after `nixos-install` (inspect with `lvs <% .lvmVgName %>` or `kikko-ctl snapshot list`).
 <% end -%>
 - **`/var/backups/etc-nixos-install-baseline`**: Exact copy of `/etc/nixos` from initial bootstrap. Diff current config against factory state with:
   ```bash

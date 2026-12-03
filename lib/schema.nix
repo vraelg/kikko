@@ -322,7 +322,7 @@ let
   */
   allowedHostKeys = [
     "kernel" "kernelToolchain" "memoryAllocator" "theme" "minimal" "extraShells" "enableXwayland"
-    "windowsKvm" "disableSmt" "enableWebcam" "enableIntelMei" "usbGuard"
+    "windowsKvm" "disableSmt" "enableWebcam" "enableIntelMei" "enableKernelRust" "usbGuard"
     "dnscryptCache" "dnscryptForceTcp" "gpu"
     "kernelPatches" "extraKernelParams" "extraSysctl" "extraPackages"
     "packagePatches" "provision" "env" "shellAliases" "bootScript" "userInitScript"

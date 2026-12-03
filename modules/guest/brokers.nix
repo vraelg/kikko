@@ -553,6 +553,7 @@ EOF
             RuntimeDirectoryMode = "0700";
             RuntimeDirectoryPreserve = "yes";
             NoNewPrivileges = true;
+            LimitMEMLOCK = "64M";
             ExecStart = "${pkgs.kikko-ipc-helpers}/bin/kikko-guest-ipc --mode=clip-daemon";
             Restart = "always";
             RestartSec = 1;

@@ -260,9 +260,9 @@ Kikko exposes composable 5-axis storage options compiled through the [`lib/stora
 
 | Topology ID | Filesystem / LVM | Encryption & Bootloader | Unlock Policy |
 | :--- | :--- | :--- | :--- |
-| **`bcachefs-luks2-grub`** *(default)* | 4K `bcachefs` (subvolumes + CoW VM snapshots) | LUKS2 `/` + encrypted GRUB LUKS1 `/boot` | `two-prompts` |
-| **`bcachefs-luks2-limine`** | 4K `bcachefs` | LUKS2 `/` + Limine Secure Boot FAT32 `/boot` ESP | `single-prompt` (or `cryptenroll`) |
-| **`xfs-thinlvm-cryptenroll`** | 4K `xfs` + dm-thin LVM Softpanorama LVs | LUKS2 `/` + Limine split `/boot` | `cryptenroll` (`tpm2+pin`, PCR `0+7`) |
+| **`btrfs-luks2-grub`** *(default)* | 4K in-tree `btrfs` (10 Softpanorama subvolumes, `chattr +C`, `squota`, early-boot Confidentiality Lockdown & Clang-KCFI ready) | LUKS2 `/` + encrypted GRUB LUKS1 `/boot` | `two-prompts` |
+| **`btrfs-luks2-limine`** | 4K in-tree `btrfs` | LUKS2 `/` + Limine Secure Boot FAT32 `/boot` ESP | `single-prompt` (or `cryptenroll`) |
+| **`xfs-thinlvm-cryptenroll`** | 4K `xfs` + 5-LV dm-thin LVM (`root`, `nix`, `var`, `ai-vms`, `home`; `90%FREE` pool + `dmeventd` + `lvcreate -s`) | LUKS2 `/` + Limine split `/boot` | `cryptenroll` (`tpm2+pin`, PCR `0+7`) |
 | **`zfs-native-limine`** | OpenZFS 2.4 (`ashift=12`, out-of-tree `zfs_2_4`) | ZFS native AES-256-GCM + Limine split `/boot` | `single-prompt` |
 
-All other valid `storagePlan` permutations (such as `ext4`, thick LVM, unified GRUB `/boot`, detached LUKS headers on a second `bootDisk`, and `storage.portable = true`) remain supported and statically validated through `lib/storage.nix`, [`tests/eval.nix`](../tests/eval.nix), and [`tests/flake-matrix.nix`](../tests/flake-matrix.nix).
+All other valid `storagePlan` permutations (such as `bcachefs`, `ext4`, thick 5-LV LVM, unified GRUB `/boot`, detached LUKS headers on a second `bootDisk`, and `storage.portable = true`) remain supported and statically validated through `lib/storage.nix`, [`tests/eval.nix`](../tests/eval.nix), and [`tests/flake-matrix.nix`](../tests/flake-matrix.nix).

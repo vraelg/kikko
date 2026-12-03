@@ -7,10 +7,11 @@
 (require :core.options)
 (require :core.preto)
 (require :core.keymaps)
-(require :plugins.init)
 
-;; Mutable per-user local escape hatch (`~/.config/nvim-local/init.lua` & `lua/local.lua`)
-;; Allows live Neovim customization without rebuilding the immutable Nix Guest image.
+;; Mutable per-user local escape hatch (`~/.config/nvim-local/init.lua` & `lua/local.lua`):
+;; Load `init.lua` BEFORE `(require :plugins.init)` so user feature globals such as
+;; `vim.g.kikko_enable_cutlass = true` take effect during plugin setup, then re-append
+;; `local-dir` to `runtimepath` (since `lazy.setup` resets `rtp`) before loading `lua/local.lua`.
 (let [xdg-cfg (or vim.env.XDG_CONFIG_HOME (.. (or vim.env.HOME "") "/.config"))
       local-dir (.. xdg-cfg "/nvim-local")
       local-init (.. local-dir "/init.lua")]
@@ -18,4 +19,7 @@
     (vim.opt.rtp:append local-dir))
   (when (= (vim.fn.filereadable local-init) 1)
     (pcall dofile local-init))
+  (require :plugins.init)
+  (when (= (vim.fn.isdirectory local-dir) 1)
+    (vim.opt.rtp:append local-dir))
   (pcall require :local))

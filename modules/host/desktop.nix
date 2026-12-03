@@ -33,9 +33,9 @@
 
 let
   /**
-    Build-time orthodox `vim-preto` monochrome geometric grain wallpaper (`640x400`,
-    16:10 scaled cleanly by `swaybg -m fill`), synthesized directly via pure-Janet
-    RFC 2083 PNG generation with zero `imagemagick` dependency.
+    Minimal `swaybg` launcher supporting user-supplied theme wallpapers
+    (`~/.local/state/kikko/current/background`) with a clean zero-codec solid-color
+    fallback (`swaybg -c <hex>`) — zero ImageMagick and zero bespoke PNG encoder.
 
     # Type
 
@@ -43,11 +43,16 @@ let
     Derivation
     ```
   */
-  pretoWallpaper = pkgs.runCommand "preto-wallpaper.png" {
-    nativeBuildInputs = [ pkgs.janet ];
-  } ''
-    janet "${repoRoot + "/resources/bin/kikko-theme.janet"}" \
-      --gen-wallpaper "$out" "${palette.gray01}" "${palette.gray03}" "${palette.gray04}"
+  swaybgLauncher = pkgs.writeShellScript "kikko-swaybg" ''
+    bg="$HOME/.local/state/kikko/current/background"
+    if [ -r "$bg" ]; then
+      exec ${pkgs.swaybg}/bin/swaybg -i "$bg" -m fill
+    fi
+    col="${palette.gray01}"
+    if [ -r "$HOME/.local/state/kikko/current/theme/bg-color" ]; then
+      read -r col < "$HOME/.local/state/kikko/current/theme/bg-color" || true
+    fi
+    exec ${pkgs.swaybg}/bin/swaybg -c "''${col:-${palette.gray01}}"
   '';
 
   /**
@@ -166,12 +171,12 @@ let
 
       swaybg = {
         unitConfig = {
-          Description = "Kikko Theme-Synced Geometric Wallpaper Daemon (swaybg)";
+          Description = "Kikko Theme-Synced Wallpaper / Solid-Color Backdrop Daemon (swaybg)";
           PartOf      = [ "kikko-hyprland-session.target" ];
           After       = [ "kikko-hyprland-session.target" "kikko-theme-init.service" ];
         };
         serviceConfig = {
-          ExecStart  = "${pkgs.swaybg}/bin/swaybg -i %h/.local/state/kikko/current/background -m fill";
+          ExecStart  = "${swaybgLauncher}";
           Restart    = "on-failure";
           RestartSec = 1;
         };
@@ -432,7 +437,6 @@ let
             "hypr/hypridle.conf".source   = "${renderedDotfiles}/hypr/hypridle.conf";
             "hypr/hyprsunset.conf".source = "${renderedDotfiles}/hypr/hyprsunset.conf";
             "hypr/xdph.conf".source       = "${renderedDotfiles}/hypr/xdph.conf";
-            "hypr/wallpaper.png".source   = pretoWallpaper;
             "waybar/config.jsonc".source  = "${renderedDotfiles}/waybar/config.jsonc";
             "waybar/style.css".source     = "${renderedDotfiles}/waybar/style.css";
             "fnott/fnott.ini".source      = "${renderedDotfiles}/fnott/fnott.ini";
@@ -480,7 +484,7 @@ let
 in
 {
   inherit
-    pretoWallpaper
+    swaybgLauncher
     commonMonochromeCliEnv
     commonUserXdgTmpfilesRules
     hostDesktopUserSystemd

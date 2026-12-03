@@ -1,11 +1,10 @@
 #!/usr/bin/env janet
 # scripts/check-nvim.janet
-# Fast lexical Fennel + Gomplate schema verifier (and optional headless Neovim smoke test)
+# Fast lexical Fennel + pure-Nix template schema verifier (and optional headless Neovim smoke test)
 # for Kikko's Guest VM Neovim configuration (`resources/dotfiles/nvim/**`).
 # Complements Nix build-time AOT `nfnl` + headless `nvim` check (`checks.x86_64-linux.nvim-config`).
 
 (import ./lib/common)
-(import ./render-tmpl :as tmpl)
 
 (defn- extract-nix-string-list
   "Extract string literals inside `<bindingName> = [ ... ];` from a Nix source file."
@@ -33,37 +32,9 @@
             (set pos (+ q2 1)))))))
   set-out)
 
-(defn- strip-gomplate-tags
-  "Replace `<% ... %>` spans with spaces (preserving newlines) so Fennel delimiters can be lexed."
-  [src]
-  (def out @"")
-  (def n (length src))
-  (var i 0)
-  (while (< i n)
-    (if (and (< (+ i 1) n)
-             (= (get src i) (chr "<"))
-             (= (get src (+ i 1)) (chr "%")))
-      (do
-        (def close (string/find "%>" src (+ i 2)))
-        (if (nil? close)
-          (do
-            (buffer/push-byte out (chr " "))
-            (++ i))
-          (do
-            (for k i (+ close 2)
-              (if (= (get src k) (chr "\n"))
-                (buffer/push-byte out (chr "\n"))
-                (buffer/push-byte out (chr " "))))
-            (set i (+ close 2)))))
-      (do
-        (buffer/push-byte out (get src i))
-        (++ i))))
-  (string out))
-
 (defn- check-fennel-balance
   "Verify balanced (), [], {}, and strings across a Fennel source string."
-  [rel-path raw-src errors]
-  (def src (strip-gomplate-tags raw-src))
+  [rel-path src errors]
   (def n (length src))
   (def stack @[])
   (var i 0)
@@ -197,9 +168,29 @@
       (array/push errors
         (string rel-path ": unknown `.lsp.providers." k "` (not in `lib/engine.nix` `defaultLspProviders`)")))))
 
+(defn- strip-gomplate-directives
+  "Strip `<% ... %>` Gomplate directives for standalone lexical balance checks when `:rendered` is not passed."
+  [src]
+  (def out @"")
+  (var pos 0)
+  (def n (length src))
+  (while (< pos n)
+    (def open (string/find "<%" src pos))
+    (if (nil? open)
+      (do
+        (buffer/push-string out (string/slice src pos))
+        (set pos n))
+      (do
+        (buffer/push-string out (string/slice src pos open))
+        (def close (string/find "%>" src (+ open 2)))
+        (if (nil? close)
+          (set pos n)
+          (set pos (+ close 2))))))
+  (string out))
+
 (defn check-repo-nvim
-  "Validate all Fennel modules and template language/LSP keys under `resources/dotfiles/nvim` (rendering `.fnl.tmpl` live when `:context` is supplied, and compiling with `fennel --compile` when installed)."
-  [repo-root &named context]
+  "Validate all Fennel modules and Gomplate template language/LSP keys under `resources/dotfiles/nvim` (verifying `gomplate`-rendered `.fnl.tmpl` outputs when `:rendered` is supplied, and compiling with `fennel --compile` when installed)."
+  [repo-root &named rendered]
   (def errors @[])
   (def engine-src (slurp (common/path-join repo-root "lib/engine.nix")))
   (def lang-keys (extract-nix-string-list engine-src "allLanguageKeys"))
@@ -220,25 +211,30 @@
 
   (each rel fnl-files
     (def raw-src (slurp (common/path-join repo-root rel)))
-    (var effective-src raw-src)
-    (when (string/has-suffix? ".tmpl" rel)
-      (check-template-keys rel raw-src lang-keys lsp-keys provider-keys errors)
-      (when context
-        (try
+    (def is-tmpl? (string/has-suffix? ".fnl.tmpl" rel))
+    (when is-tmpl?
+      (check-template-keys rel raw-src lang-keys lsp-keys provider-keys errors))
+    (def rendered-key
+      (let [sub (string/slice rel (length "resources/dotfiles/"))]
+        (if is-tmpl?
+          (string/slice sub 0 (- (length sub) 5))
+          sub)))
+    (def effective-src
+      (if is-tmpl?
+        (if-let [rtxt (and rendered (get rendered rendered-key))]
+          (do (++ rendered-count) rtxt)
+          (strip-gomplate-directives raw-src))
+        raw-src))
+    (when effective-src
+      (check-fennel-balance rel effective-src errors)
+      (when (and fennel-bin (or (not is-tmpl?) (and rendered (get rendered rendered-key))))
+        (def fres (common/run-proc [fennel-bin "--compile" "-"] :stdin-str effective-src :cwd repo-root))
+        (if (= (get fres :exit-code) 0)
           (do
-            (set effective-src (tmpl/render-template raw-src context rel))
-            (++ rendered-count))
-          ([err]
-            (array/push errors (string rel ": template render failed: " err))))))
-    (check-fennel-balance rel effective-src errors)
-    (when (and fennel-bin (or (not (string/has-suffix? ".tmpl" rel)) context))
-      (def fres (common/run-proc [fennel-bin "--compile" "-"] :stdin-str effective-src :cwd repo-root))
-      (if (= (get fres :exit-code) 0)
-        (do
-          (++ compiled-count)
-          (put rendered-lua rel (get fres :stdout)))
-        (array/push errors
-          (string rel ": `fennel --compile` failed:\n" (string/trim (get fres :stderr)))))))
+            (++ compiled-count)
+            (put rendered-lua rel (get fres :stdout)))
+          (array/push errors
+            (string rel ": `fennel --compile` failed:\n" (string/trim (get fres :stderr))))))))
 
   (def nvim-bin (common/which "nvim"))
   (when nvim-bin
@@ -248,7 +244,7 @@
         (let [tmp-dir (string "/tmp/kikko-nvim-check-" (common/unique-tmp-tag))]
           (os/mkdir tmp-dir)
           (var idx 0)
-          (eachp [rel lsrc] rendered-lua
+          (eachp [_rel lsrc] rendered-lua
             (++ idx)
             (spit (string tmp-dir "/m" idx ".lua") lsrc))
           tmp-dir)
@@ -292,7 +288,7 @@
   (def res (check-repo-nvim repo-root))
   (if (get res :ok)
     (do
-      (print (string "[PASS] nvim: verified " (get res :fnl-count) " Fennel/Gomplate Neovim files"
+      (print (string "[PASS] nvim: verified " (get res :fnl-count) " Fennel/Nix Neovim files"
                      (if (get res :nvim-headless) " (+ headless nvim)." ".")))
       (os/exit 0))
     (do

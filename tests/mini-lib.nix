@@ -50,6 +50,9 @@ rec {
   boolToString = b: if b then "true" else "false";
 
   concatMap = builtins.concatMap;
+  concatMapAttrs = f: v:
+    builtins.foldl' (acc: k: acc // (f k v.${k})) {} (builtins.attrNames v);
+  concatStrings = builtins.concatStringsSep "";
   concatStringsSep = builtins.concatStringsSep;
   concatMapStringsSep = sep: fn: list:
     builtins.concatStringsSep sep (map fn list);

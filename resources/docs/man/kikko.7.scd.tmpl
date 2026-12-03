@@ -78,11 +78,11 @@ Polyglot compilers, language servers, cross-compilers, *nvim*(1), opt-in Steel-e
 
 - */etc/nixos/kikko.nix*: Single source of truth for storage, Host, App VMs, and Guest VM fleet
 - */usr/share/doc/kikko/*: Tailored offline Markdown guides, RFC 145 Nix API docs, static HTML handbook, and *tldr* cache
-- */root/RECOVERY.md*: Tailored LUKS/*bcachefs* disaster-recovery runbook (*0600 root:root*)
+- */root/RECOVERY.md*: Tailored LUKS/*<% .storageSummary.filesystem %>* disaster-recovery runbook (*0600 root:root*)
 - */var/log/kikko-install/*: Initial LiveUSB bootstrap log, provenance manifest, and 4K storage audit (*0700 root:root*)
-- */.snapshots/*: *bcachefs* subvolume snapshots including *install-baseline* (*0700 root:root*)
-- *<% .vmBaseStateDir %>/<id>/*: Per-VM *bcachefs* state subvolume (copy-on-write root disk image)
-- *<% .devWorkspacesDir %>/<id>/*: Per-VM Host-shared workspace directory with project quota enforcement
+- */.snapshots/*: Root snapshots including *install-baseline* (*0700 root:root*)
+- *<% .vmBaseStateDir %>/<id>/*: Per-VM state subvolume/directory (copy-on-write root disk image)
+- *<% .devWorkspacesDir %>/<id>/*: Per-VM Host-shared workspace directory with quota enforcement
 
 # SEE ALSO
 

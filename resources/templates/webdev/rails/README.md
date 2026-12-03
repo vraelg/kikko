@@ -22,6 +22,7 @@ bundle exec bin/rails server -b 0.0.0.0 -p 3000
 
 ## Optional Localhost Browser Preview
 
-Attach `vmLib.mixins.devPreviewPorts [ 3000 ]` to your Sandbox VM in `kikko.nix`
-to expose `http://127.0.0.1:3000` over kernel-authenticated `AF_VSOCK` while
-keeping `app-firefox` network-isolated.
+Expose port `3000` on your Rails Sandbox VM via `forwardPorts` and attach
+`vmLib.mixins.devPreviewPorts [ 3000 ]` to `app-firefox` in `kikko.nix`
+so `http://localhost:3000` works natively over kernel-authenticated `AF_VSOCK`
+while keeping `app-firefox` network-isolated from Host loopback.

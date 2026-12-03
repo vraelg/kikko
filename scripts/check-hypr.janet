@@ -234,17 +234,20 @@
   ```)
 
 (defn check-repo-hypr
-  [repo-root]
+  [repo-root &named rendered]
   (def errors @[])
   (def hypr-rel "resources/dotfiles/hypr/hyprland.lua.tmpl")
   (def hypr-path (common/path-join repo-root hypr-rel))
   (if (not (common/file-exists? hypr-path))
     (array/push errors (string "missing `" hypr-rel "`"))
     (do
-      (def rendered (render-hypr-lua-sample (slurp hypr-path)))
-      (when (truthy? (string/find "<%" rendered))
-        (array/push errors (string hypr-rel ": unrendered `<% ... %>` Gomplate tag in sample")))
-      (when (truthy? (string/find "ws:get_windows" rendered))
+      (def rendered-lua
+        (or (and rendered (get rendered "hypr/hyprland.lua"))
+            (render-hypr-lua-sample (slurp hypr-path))))
+      (when (or (truthy? (string/find "<%" rendered-lua))
+                (truthy? (string/find "@@" rendered-lua)))
+        (array/push errors (string hypr-rel ": unrendered placeholder in sample")))
+      (when (truthy? (string/find "ws:get_windows" rendered-lua))
         (array/push errors (string hypr-rel ": uses nonexistent `ws:get_windows()` instead of `hl.get_windows({ workspace = ws })`")))
       (def lua-bin (or (common/which "lua5.5") (common/which "lua") (common/which "luajit")))
       (if (not lua-bin)
@@ -257,7 +260,7 @@
           (defer (do
                    (try (os/rm cfg-tmp) ([_] nil))
                    (try (os/rm run-tmp) ([_] nil)))
-            (spit cfg-tmp rendered)
+            (spit cfg-tmp rendered-lua)
             (spit run-tmp mock-hl-harness)
             (def res (common/run-proc [lua-bin run-tmp cfg-tmp] :cwd repo-root))
             (when (not= (get res :exit-code) 0)

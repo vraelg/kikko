@@ -801,6 +801,7 @@
         (strip-hex (get pal :selection_foreground)) (strip-hex (get pal :selection_foreground)) fg)))
 
   {"colors.toml"   (string colors-toml "\n")
+   "bg-color"      (string (get pal :background) "\n")
    "hyprland.lua"  (string hyprland-lua "\n")
    "hyprlock.conf" (string hyprlock-conf "\n")
    "waybar.css"    (string waybar-css "\n")
@@ -899,178 +900,6 @@
         (when (and (file-exists? full) (image-ext? entry))
           (array/push bgs full)))))
   bgs)
-
-(def- png-crc32-poly -306674912) # signed int32 bit-pattern of 0xEDB88320
-
-(def- png-crc32-table
-  (let [tbl (array/new-filled 256 0)]
-    (for i 0 256
-      (var c i)
-      (for _ 0 8
-        (def u (if (< c 0) (+ c 4294967296) c))
-        (if (= (band c 1) 1)
-          (set c (bxor (brushift u 1) png-crc32-poly))
-          (set c (brushift u 1))))
-      (put tbl i c))
-    tbl))
-
-(defn- png-crc32
-  [& parts]
-  (var c -1) # 0xFFFFFFFF
-  (each p parts
-    (def n (length p))
-    (for i 0 n
-      (def idx (band (bxor c (get p i)) 0xFF))
-      (def u (if (< c 0) (+ c 4294967296) c))
-      (set c (bxor (brushift u 8) (get png-crc32-table idx)))))
-  (bxor c -1))
-
-(defn- png-adler32-pair
-  [data]
-  (var s1 1)
-  (var s2 0)
-  (def n (length data))
-  (var i 0)
-  (while (< i n)
-    (def chunk-end (min n (+ i 5552)))
-    (while (< i chunk-end)
-      (set s1 (+ s1 (get data i)))
-      (set s2 (+ s2 s1))
-      (++ i))
-    (set s1 (% s1 65521))
-    (set s2 (% s2 65521)))
-  [s2 s1])
-
-(defn- push-u32-be
-  [buf v]
-  (def u (if (< v 0) (+ v 4294967296) v))
-  (buffer/push-byte buf
-    (band (brushift u 24) 0xFF)
-    (band (brushift u 16) 0xFF)
-    (band (brushift u 8) 0xFF)
-    (band v 0xFF)))
-
-(defn- push-png-chunk
-  [out chunk-type payload]
-  (push-u32-be out (length payload))
-  (buffer/push-string out chunk-type)
-  (buffer/push out payload)
-  (push-u32-be out (png-crc32 chunk-type payload)))
-
-(defn- clamp-u8
-  [v]
-  (cond (< v 0) 0 (> v 255) 255 v))
-
-(defn- hex->rgb-tuple
-  [hex-str fallback]
-  (def norm (or (normalize-hex-color hex-str) fallback))
-  (def h (strip-hex norm))
-  [(hex-byte h 0) (hex-byte h 2) (hex-byte h 4)])
-
-(defn- render-theme-wallpaper-png
-  "Synthesize a standards-compliant 8-bit indexed RFC 2083 PNG geometric grain
-   wallpaper (640x400 16:10, scaled cleanly by `swaybg -m fill`) with zero
-   external ImageMagick dependency."
-  [bg-hex line-hex rect-hex &opt w h]
-  (default w 640)
-  (default h 400)
-  (def [br bg bb] (hex->rgb-tuple bg-hex "#080808"))
-  (def [lr lg lb] (hex->rgb-tuple line-hex "#1c1c1c"))
-  (def [rr rg rb] (hex->rgb-tuple rect-hex "#262626"))
-
-  # 11-entry palette: 0..8 = subtle +/-4 grain shades around bg, 9 = crosshair, 10 = frame
-  (def plte (buffer/new 33))
-  (each delta [-4 -3 -2 -1 0 1 2 3 4]
-    (buffer/push-byte plte (clamp-u8 (+ br delta)) (clamp-u8 (+ bg delta)) (clamp-u8 (+ bb delta))))
-  (buffer/push-byte plte lr lg lb rr rg rb)
-
-  # Raw filtered scanlines: each row is filter byte 0x00 + `w` palette indices
-  (def stride (+ w 1))
-  (def raw (buffer/new-filled (* h stride) 4))
-  (def half-w (div w 2))
-  (def half-h (div h 2))
-  (def rect-rx (max 12 (div w 16)))
-  (def rect-ry (max 12 (div h 10)))
-  (def rx0 (- half-w rect-rx))
-  (def rx1 (+ half-w rect-rx))
-  (def ry0 (- half-h rect-ry))
-  (def ry1 (+ half-h rect-ry))
-
-  (var seed 1337)
-  (for y 0 h
-    (def row-off (* y stride))
-    (put raw row-off 0)
-    (def is-hcross (= y half-h))
-    (def is-rtop-bot (or (= y ry0) (= y ry1)))
-    (def in-ry (and (>= y ry0) (<= y ry1)))
-    (for x 0 w
-      (set seed (% (* seed 48271) 2147483647))
-      (def idx
-        (cond
-          (and is-rtop-bot (>= x rx0) (<= x rx1)) 10
-          (and in-ry (or (= x rx0) (= x rx1)))    10
-          (or is-hcross (= x half-w))              9
-          (% seed 9)))
-      (put raw (+ row-off 1 x) idx)))
-
-  # Wrap raw scanlines in RFC 1950 zlib stored (uncompressed DEFLATE) blocks
-  (def raw-len (length raw))
-  (def zbuf (buffer/new (+ raw-len 64)))
-  (buffer/push-byte zbuf 0x78 0x01)
-  (var off 0)
-  (while (< off raw-len)
-    (def blk (min 65535 (- raw-len off)))
-    (def final-flag (if (>= (+ off blk) raw-len) 0x01 0x00))
-    (def nblk (bxor blk 0xFFFF))
-    (buffer/push-byte zbuf
-      final-flag
-      (band blk 0xFF) (band (brushift blk 8) 0xFF)
-      (band nblk 0xFF) (band (brushift nblk 8) 0xFF))
-    (buffer/blit zbuf raw (length zbuf) off (+ off blk))
-    (+= off blk))
-  (def [a-hi a-lo] (png-adler32-pair raw))
-  (buffer/push-byte zbuf
-    (band (brushift a-hi 8) 0xFF) (band a-hi 0xFF)
-    (band (brushift a-lo 8) 0xFF) (band a-lo 0xFF))
-
-  (def ihdr (buffer/new 13))
-  (push-u32-be ihdr w)
-  (push-u32-be ihdr h)
-  (buffer/push-byte ihdr 8 3 0 0 0)
-
-  (def png (buffer/new (+ (length zbuf) 128)))
-  (buffer/push-byte png 0x89 0x50 0x4E 0x47 0x0D 0x0A 0x1A 0x0A)
-  (push-png-chunk png "IHDR" ihdr)
-  (push-png-chunk png "PLTE" plte)
-  (push-png-chunk png "IDAT" zbuf)
-  (push-png-chunk png "IEND" @"")
-  png)
-
-(defn- ensure-generated-wallpaper
-  [slug pal]
-  (def home (getenv-nonempty "HOME" "/tmp"))
-  (def fallback-preto (path-join home ".config/hypr/wallpaper.png"))
-  (when (and (= slug "preto") (file-exists? fallback-preto))
-    (break fallback-preto))
-  (def wp-dir (cache-wallpapers-dir))
-  (ensure-dir wp-dir)
-  (def out-png (path-join wp-dir (string slug ".png")))
-  (when (file-exists? out-png)
-    (break out-png))
-  (def ok
-    (try
-      (do
-        (def png-bytes
-          (render-theme-wallpaper-png
-            (get pal :background)
-            (get pal :lighter_background)
-            (get pal :muted)))
-        (spit out-png png-bytes)
-        true)
-      ([_] false)))
-  (if (and ok (file-exists? out-png))
-    out-png
-    (if (file-exists? fallback-preto) fallback-preto "")))
 
 (defn- unique-tmp-tag
   []
@@ -1236,14 +1065,13 @@
       (when (or (nil? clst) (= (get clst :mode) :link))
         (write-symlink-atomic cur-root compat-cur))))
 
-  # Resolve wallpaper (`backgrounds/` first, generated geometric grain fallback)
+  # Resolve wallpaper (`backgrounds/` if user supplied images; otherwise remove stale
+  # symlink so `swaybg` uses solid-color `-c <theme/bg-color>` and `hyprlock` uses `$bg_color`)
   (def bgs (collect-theme-backgrounds slug))
-  (def chosen-bg
-    (if (> (length bgs) 0)
-      (first bgs)
-      (ensure-generated-wallpaper slug pal)))
-  (when (not= chosen-bg "")
-    (write-symlink-atomic chosen-bg (path-join cur-root "background")))
+  (def bg-link (path-join cur-root "background"))
+  (if (> (length bgs) 0)
+    (write-symlink-atomic (first bgs) bg-link)
+    (try (os/rm bg-link) ([_] nil)))
 
   (when (not headless?)
     (push-osc-to-running-ttys (render-osc-sequences pal))
@@ -1253,8 +1081,7 @@
       (run-capture ["systemctl" "--user" "reload-or-restart" "waybar.service"])
       (run-capture ["systemctl" "--user" "restart" "fnott.service"])
       (run-capture ["systemctl" "--user" "stop" "wob.service"])
-      (when (not= chosen-bg "")
-        (run-capture ["systemctl" "--user" "restart" "swaybg.service"]))
+      (run-capture ["systemctl" "--user" "restart" "swaybg.service"])
       (run-capture [(getenv-nonempty "KIKKO_NOTIFY_BIN" "notify-send")
                     "-h" "string:x-canonical-private-synchronous:kikko-theme"
                     "-t" "1800"
@@ -1368,12 +1195,7 @@
   (def osc (render-osc-sequences pal))
   (assert (truthy? (string/find "\x1b]11;#1a1b26\x07" osc)) "OSC 11 background missing")
   (assert (truthy? (string/find "\x1b]4;0;#1a1b26\x07" osc)) "OSC 4;0 missing")
-  (def test-png (render-theme-wallpaper-png "#080808" "#1c1c1c" "#262626" 32 20))
-  (assert (string/has-prefix? "\x89PNG\r\n\x1a\n" test-png) "PNG signature missing")
-  (assert (truthy? (string/find "IHDR" test-png)) "PNG IHDR chunk missing")
-  (assert (truthy? (string/find "PLTE" test-png)) "PNG PLTE chunk missing")
-  (assert (truthy? (string/find "IDAT" test-png)) "PNG IDAT chunk missing")
-  (assert (truthy? (string/find "IEND" test-png)) "PNG IEND chunk missing")
+  (assert (= (string/trim (or (get bundle "bg-color") "")) "#1a1b26") "bg-color missing")
   (print "kikko-theme self-test ok")
   0)
 
@@ -1382,17 +1204,6 @@
   (def sub (or (get args 1) "switcher"))
   (case sub
     "--self-test" (os/exit (self-test))
-
-    "--gen-wallpaper"
-    (do
-      (def out-png (get args 2))
-      (def bg-hex  (or (get args 3) "#080808"))
-      (def ln-hex  (or (get args 4) "#1c1c1c"))
-      (def rc-hex  (or (get args 5) "#262626"))
-      (when (or (nil? out-png) (= out-png ""))
-        (eprint "Usage: kikko-theme --gen-wallpaper <out.png> <bg-hex> <line-hex> <rect-hex>")
-        (os/exit 2))
-      (spit out-png (render-theme-wallpaper-png bg-hex ln-hex rc-hex)))
 
     "--render-dir"
     (do
@@ -1409,12 +1220,10 @@
 
     "init"
     (let [cur-dir (path-join (state-current-dir) "theme")
-          bg-link (path-join (state-current-dir) "background")
-          req-files ["foot.ini" "fuzzel.ini" "fnott.ini" "wob.ini" "waybar.css"
+          req-files ["bg-color" "foot.ini" "fuzzel.ini" "fnott.ini" "wob.ini" "waybar.css"
                      "hyprland.lua" "hyprlock.conf" "tmux.conf" "vim.vim"
                      "theme.yml" "shell.sh" "fish.fish"]
-          missing? (or (nil? (os/stat bg-link))
-                       (truthy? (some |(not (file-exists? (path-join cur-dir $))) req-files)))]
+          missing? (truthy? (some |(not (file-exists? (path-join cur-dir $))) req-files))]
       (when missing?
         (def slug (current-theme-slug))
         (apply-theme! slug true)

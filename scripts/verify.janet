@@ -1,12 +1,13 @@
 #!/usr/bin/env janet
 # scripts/verify.janet
-# Unified fast verification runner for Kikko (< 300 ms offline / sandboxed).
+# Unified fast verification runner for Kikko (< 400 ms offline / sandboxed).
 # Runs:
 #   1. Janet compile check (`janet -k`) on all `.janet` files + standalone CLI `--self-test`s
 #   2. Shell syntax (`bash -n` + `shellcheck`) & zero-crate Rust workspace (`cargo test`, musl check, 9 binary `--self-test`s)
 #   3. Nix AST parse (`nix-instantiate --parse`) on all `.nix` files
 #   4. RFC 145 `nixdoc` docstring & attachment check (`check-nixdoc.janet`)
-#   5. Pure-Nix + mock-module evaluation suite (`tests/eval.nix`), Rust JSON manifest validators & doc-sync (`check-docs.janet`)
+#   5. Pure-Nix + mock-module evaluation suite (`tests/eval.nix`), real upstream `gomplate`
+#      rendering (`check-gomplate.janet`), Rust JSON manifest validators & doc-sync (`check-docs.janet`)
 #      (+ optional `--flake` for real-Nixpkgs `.drvPath` matrix when `flake.lock` is present)
 #
 # Writes a cryptographic working-tree verification stamp on 100% pass so
@@ -16,10 +17,10 @@
 (import ./lib/json)
 (import ./check-nixdoc :as nixdoc)
 (import ./check-docs :as docs)
+(import ./check-gomplate :as gomplate-check)
 (import ./check-nvim :as nvim-check)
 (import ./check-helix :as helix-check)
 (import ./check-hypr :as hypr-check)
-(import ./check-gomplate :as gomplate-check)
 (import ./gen-api-docs :as api-docs)
 
 (defn- scrub-nix-interpolations
@@ -166,7 +167,6 @@
                 "resources/bin/kikko-kernel.janet"
                 "resources/bin/kikko-sync-bundle.janet"
                 "resources/bin/kikko-hydrate.janet"
-                "scripts/render-tmpl.janet"
                 "scripts/check-gomplate.janet"
                 ".agents/hooks/pre-tool-gate.janet"]
     (when (common/file-exists? (common/path-join repo-root st-rel))
@@ -207,8 +207,8 @@
   # Extract & syntax-check inline Nix `writeShellScriptBin` / `writeShellScript` blocks
   (var inline-sh-count 0)
   (each nix-rel ["modules/cli/desktop.nix" "modules/cli/admin.nix" "modules/cli/vm-runtime.nix"
-                 "modules/cli/vm-tools.nix" "modules/host/vms.nix" "modules/microvm/default.nix"
-                 "modules/guest/brokers.nix"]
+                 "modules/cli/vm-tools.nix" "modules/host/vms.nix" "modules/host/desktop.nix"
+                 "modules/microvm/default.nix" "modules/guest/brokers.nix"]
     (def abs (common/path-join repo-root nix-rel))
     (when (common/file-exists? abs)
       (each [sname body] (extract-inline-nix-shell-scripts (slurp abs))
@@ -400,7 +400,7 @@
       (eprint "[FAIL] [4/5] nixdoc check failed.")))
 
   # ---------------------------------------------------------------------------
-  # [5/5] Pure-Nix & mock-module evaluation (`tests/eval.nix`) + doc-sync
+  # [5/5] Pure-Nix & mock-module evaluation (`tests/eval.nix`) + gomplate + doc-sync
   # ---------------------------------------------------------------------------
   (def eval-expr (string "import " (common/path-join repo-root "tests/eval.nix") " {}"))
   (def eval-argv
@@ -463,31 +463,39 @@
                     (json/encode (get f "expected")) ", got "
                     (json/encode (get f "result"))))))))
 
-  (def docs-res (docs/check-repo-docs repo-root))
+  (def gomplate-res
+    (if eval-gomplate-ctxs
+      (gomplate-check/check-repo-gomplate repo-root :contexts eval-gomplate-ctxs)
+      {:ok false :tmpl-count 0 :rendered-count 0 :rendered @{}
+       :errors @["tests/eval.nix did not export gomplateContexts"]}))
+  (when (not (get gomplate-res :ok))
+    (each err (get gomplate-res :errors)
+      (array/push failures (string "gomplate: " err))))
+
+  (def gomplate-rendered (get gomplate-res :rendered))
+  (def rendered-docs (and gomplate-rendered (get gomplate-rendered "docs")))
+  (def rendered-dotfiles (and gomplate-rendered (get gomplate-rendered "dotfiles")))
+  (def rendered-dotfiles-host (and gomplate-rendered (get gomplate-rendered "dotfilesHost")))
+
+  (def docs-res (docs/check-repo-docs repo-root :rendered-docs rendered-docs))
   (when (not (get docs-res :ok))
     (each err (get docs-res :errors)
       (array/push failures (string "docs: " err))))
 
-  (def dotfiles-ctx (and eval-gomplate-ctxs (get eval-gomplate-ctxs "dotfiles")))
-  (def nvim-res (nvim-check/check-repo-nvim repo-root :context dotfiles-ctx))
+  (def nvim-res (nvim-check/check-repo-nvim repo-root :rendered rendered-dotfiles))
   (when (not (get nvim-res :ok))
     (each err (get nvim-res :errors)
       (array/push failures (string "nvim: " err))))
 
-  (def helix-res (helix-check/check-repo-helix repo-root :context dotfiles-ctx))
+  (def helix-res (helix-check/check-repo-helix repo-root :rendered rendered-dotfiles))
   (when (not (get helix-res :ok))
     (each err (get helix-res :errors)
       (array/push failures (string "helix: " err))))
 
-  (def hypr-res (hypr-check/check-repo-hypr repo-root))
+  (def hypr-res (hypr-check/check-repo-hypr repo-root :rendered rendered-dotfiles-host))
   (when (not (get hypr-res :ok))
     (each err (get hypr-res :errors)
       (array/push failures (string "hypr: " err))))
-
-  (def gomplate-res (gomplate-check/check-repo-gomplate repo-root :contexts eval-gomplate-ctxs))
-  (when (not (get gomplate-res :ok))
-    (each err (get gomplate-res :errors)
-      (array/push failures (string "gomplate: " err))))
 
   # Optional full Nixpkgs 6-topology + packages/checks `.drvPath` matrix when `--flake` is requested
   (when (and run-flake? (common/file-exists? (common/path-join repo-root "flake.lock")))
@@ -508,13 +516,14 @@
       (do
         (def mparsed (json/decode (get matrix-res :stdout)))
         (def expected-drv-keys
-          ["bcachefsGrub" "limineSecBoot" "zfsNative" "xfsThinLvmCryptenroll"
+          ["btrfsGrub" "bcachefsGrub" "limineSecBoot" "zfsNative" "xfsThinLvmCryptenroll"
            "detachedHeaderDualDisk" "omniRoboticsAndCrosvmGpu"
            "ext4LvmDoasPamWindowsKvm" "lanAppVms" "airgapCustomCacheAndMapper"
            "minimalHostNoVms" "minimalHostHypervisor"
            "sourceOnlyWorkstation" "sourceOverlayBundle"
            "guestSourceBundle" "fastBootstrapFallback"
            "portableAutoCpuNvidiaOpenBalanced" "kernelMatrixCacheHitParity"
+           "kernelHostBalancedBtrfs" "kernelHostBtrfsBundle" "kernelHostBtrfsNoWifi"
            "kernelHostBalancedBcachefs" "kernelHostBcachefsBundle"
            "kernelHostBcachefsNoWifi" "kernelHostXfsLvm"
            "kernelGuestCan" "kernelGuestGpu"
@@ -525,7 +534,9 @@
            "installIso" "installIsoPhase1" "installIsoOffline" "kikkoInstaller" "disko"
            "nvimConfigCheck" "helixConfigCheck"
            "devToolsX86" "verifyToolsX86" "devToolsAarch64" "verifyToolsAarch64"
-           "devShellX86" "verifyShellX86" "devShellAarch64" "verifyShellAarch64"])
+           "devShellX86" "verifyShellX86" "devShellAarch64" "verifyShellAarch64"
+           "clangCfiHost" "ephemeralDispVmAndMachineId" "antigravityAppVmUnfree"
+           "pentestHwReHardware" "wave5FUsbGuardIntelMeiAndVirtiofsOptIn"])
         (var matrix-ok true)
         (each k expected-drv-keys
           (def v (get mparsed k))
@@ -544,14 +555,15 @@
           (log (string "[PASS] [flake] tests/flake-matrix.nix verified "
                        (length expected-drv-keys) " real-Nixpkgs .drvPath closures + workstation guard."))))))
 
-  (if (and eval-ok (get docs-res :ok) (get nvim-res :ok) (get helix-res :ok) (get hypr-res :ok) (get gomplate-res :ok))
-    (log (string "[PASS] [5/5] eval, docs, gomplate, nvim, helix & hypr: " eval-passed-count "/" eval-passed-count
-                 " Nix assertions + " (get gomplate-res :tmpl-count) " .tmpl + "
+  (if (and eval-ok (get gomplate-res :ok) (get docs-res :ok) (get nvim-res :ok) (get helix-res :ok) (get hypr-res :ok))
+    (log (string "[PASS] [5/5] eval, gomplate, docs, nvim, helix & hypr: " eval-passed-count "/" eval-passed-count
+                 " Nix assertions + " (get gomplate-res :tmpl-count) " gomplate .tmpl ("
+                 (get gomplate-res :rendered-count) " outputs) + "
                  (get docs-res :md-count) " Markdown docs + "
                  (get nvim-res :fnl-count) " Neovim Fennel + "
                  (get helix-res :file-count) " Helix/Steel + "
                  (get hypr-res :theme-count) " themes verified."))
-    (eprint "[FAIL] [5/5] eval, docs, gomplate, nvim, helix & hypr check failed."))
+    (eprint "[FAIL] [5/5] eval, gomplate, docs, nvim, helix & hypr check failed."))
 
   # ---------------------------------------------------------------------------
   # Final verdict & verification stamp

@@ -1,6 +1,6 @@
 # Custom Linux Kernels, Source-Built Software & Binary-Cache Pipeline
 
-Kikko treats custom Linux kernel compilation and heavy source-built software (`helix-steel`, `herdr`, native Clojure dialects, `system.allowPrebuiltBinaries = false` overlays, and patched packages) as a **pre-build & signed Nix binary-cache workflow** decoupled from LiveUSB bare-metal installation. By default, [`kikko.nix`](../kikko.nix) builds open-source overlays from source (`system.allowPrebuiltBinaries = false`), compiles custom Host kernels with `"gcc"` (for out-of-tree `bcachefs`/`zfs`/`nvidia` kmod compatibility, with opt-in `host.kernelToolchain = "clang-cfi"` for Clang ThinLTO + KCFI), and leaves `helix.enable = false` (opt-in via `vmLib.mixins.helix`) so first-time builds stay fast.
+Kikko treats custom Linux kernel compilation and heavy source-built software (`helix-steel`, `herdr`, native Clojure dialects, `system.allowPrebuiltBinaries = false` overlays, and patched packages) as a **pre-build & signed Nix binary-cache workflow** decoupled from LiveUSB bare-metal installation. By default, [`kikko.nix`](../kikko.nix) uses 100% in-tree `storage.filesystem = "btrfs"` (enabling early-boot `LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY` and direct `host.kernelToolchain = "clang-cfi"` opt-in), builds open-source overlays from source (`system.allowPrebuiltBinaries = false`), compiles custom Host kernels with `"gcc"` (preserving seamless compatibility with opt-in out-of-tree `bcachefs`/`zfs`/`nvidia` kmods, with opt-in `host.kernelToolchain = "clang-cfi"` for Clang ThinLTO + KCFI on default `btrfs` / `xfs` / `ext4`), and leaves `helix.enable = false` (opt-in via `vmLib.mixins.helix`) so first-time builds stay fast.
 
 In the normal workflow, you pre-compile once on a workstation or CI builder using [`kikko-kernel`](../resources/bin/kikko-kernel.janet), publish the signed derivations to a USB drive (`file:///...`), LAN/cloud Attic (`attic://...`), Cachix (`cachix://...`), or S3 (`s3://...`) binary cache, and let [`kikko-install`](../resources/bin/kikko-install.sh) substitute them in seconds during bootstrap. If any custom kernel or heavy source-compiled package is **not** cached when you run `nix run .#install`, Step `[0b/9]` catches it **before touching any disks** and asks how to proceed.
 
@@ -14,9 +14,9 @@ Kikko's kernel catalog is defined purely in [`lib/kernels.nix`](../lib/kernels.n
 
 | Selector | Tier | Kconfig Posture | Cache Behavior |
 | :--- | :--- | :--- | :--- |
-| `"hardened-lts"` *(default; `host.kernelToolchain = "gcc"` default, opt-in `"clang-cfi"`)* | `strict-hardened` | Linux 6.18 LTS + PlagueOS/KSPP hardening (retains `IOSCHED_BFQ` for rotational HDD/SD udev rules, gates `l1tf=full,force` strictly on `host.disableSmt`, and supports optional Clang ThinLTO + `CONFIG_CFI` KCFI via `"clang-cfi"`); compiles out `debugfs`, `kprobes`, `ftrace`, `kexec`, hibernation, `/dev/mem`, FireWire/Thunderbolt, Intel MEI (opt-in via `host.enableIntelMei = true`), UVC webcams (opt-in via `host.enableWebcam = true`), and optional Wi-Fi (`system.enableWifi = false` / `system.airgap = true`). | Matches lazy `packages.x86_64-linux.kernel-host-*` (+ `-bundle` for out-of-tree `bcachefs`/`zfs` kmods) with byte-identical `.drvPath` hashes. |
-| `"balanced"` | `balanced` | Retains KSPP memory/DMA/lockdown hardening while re-enabling `debugfs`, `ftrace`, `kprobes`, `perf`, and UVC webcams (`MEDIA_SUPPORT` / `USB_VIDEO_CLASS`). | Matches `packages.x86_64-linux.kernel-host-balanced-bcachefs` (or exact `workstation` build on other filesystems). |
-| `"6.18"` / `"lts"` | `stock-6.18` | Unmodified upstream NixOS 6.18 LTS kernel (with NixOS out-of-tree `linuxPackages_6_18.bcachefs` and `linuxPackages_6_18.zfs_2_4` kmods attached automatically). | Substitutes directly from `https://cache.nixos.org` (**zero compilation**; also used automatically by Phase-1 bootstrap `workstation-phase1`—see [docs/bootstrap.md](./bootstrap.md)). |
+| `"hardened-lts"` *(default; `host.kernelToolchain = "gcc"` default, opt-in `"clang-cfi"`)* | `strict-hardened` | Linux 6.18 LTS + PlagueOS/KSPP hardening (retains `IOSCHED_BFQ` for rotational HDD/SD udev rules, gates `l1tf=full,force` strictly on `host.disableSmt`, enables early-boot `LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY` on default in-tree `btrfs`, and supports optional Clang ThinLTO + strict `CONFIG_CFI` KCFI via `"clang-cfi"` on in-tree filesystems); compiles out `debugfs`, `kprobes`, `ftrace`, `kexec`, hibernation, `/dev/mem`, FireWire, Intel MEI (opt-in via `host.enableIntelMei = true`), Rust kernel drivers (opt-in via `host.enableKernelRust = true`), UVC webcams (opt-in via `host.enableWebcam = true`), optional Thunderbolt (`system.disableThunderbolt = false` default, opt-out), and optional Wi-Fi (`system.enableWifi = false` / `system.airgap = true`). | Matches lazy `packages.x86_64-linux.kernel-host-*` (`kernel-host-btrfs` by default; `+ -bundle` for opt-in out-of-tree `bcachefs`/`zfs` kmods) with byte-identical `.drvPath` hashes. |
+| `"balanced"` | `balanced` | Retains KSPP memory/DMA/lockdown hardening while re-enabling `debugfs`, `ftrace`, `kprobes`, `perf`, and UVC webcams (`MEDIA_SUPPORT` / `USB_VIDEO_CLASS`). | Matches `packages.x86_64-linux.kernel-host-balanced-btrfs` (or `kernel-host-balanced-bcachefs` / exact `workstation` build on other filesystems). |
+| `"6.18"` / `"lts"` | `stock-6.18` | Unmodified upstream NixOS 6.18 LTS kernel (with in-tree `btrfs` built-in and NixOS out-of-tree `linuxPackages_6_18.bcachefs` / `linuxPackages_6_18.zfs_2_4` kmods attached when selected). | Substitutes directly from `https://cache.nixos.org` (**zero compilation**; also used automatically by Phase-1 bootstrap `workstation-phase1`—see [docs/bootstrap.md](./bootstrap.md)). |
 
 ### Guest VM Kernels (`kernel` & `strictGuestKernel` on Sandbox & App VMs)
 
@@ -29,7 +29,7 @@ Guest VMs split into three specialized VirtIO-only kernel tiers (`modules/kernel
   - `enableWineLdt`: `gui.windows.enable = true` (`MODIFY_LDT_SYSCALL` for legacy 16/32-bit Wine bottles)
 - **`re-hardware` (`kernel = "re-hardware"` / `vmLib.mixins.reHardwareKernel` / `guests.pentest-hw`)**: Opt-in hardware-hacking & reverse-engineering Guest kernel re-enabling VirtIO + USB xHCI/CDC-ACM/FTDI/CP210x/CH341/PL2303/HIDRAW, `AF_PACKET`/`BPF`/`DEBUGFS`/`FTRACE`/`KPROBES`/`PERF_EVENTS`, and relaxed debugging sysctls (`kptr_restrict=0`, `yama.ptrace_scope=0`, `perf_event_paranoid=1`, `unprivileged_userfaultfd=1`) strictly inside isolated hardware-lab Guests (`packages.x86_64-linux.kernel-guest-re-hardware`).
 
-All 10 Guest targets (`dev-fast` + $2^3 = 8$ strict combinations + `re-hardware`, out of 18 total Host+Guest matrix outputs) are exported lazily from [`flake.nix`](../flake.nix) so **every** VM capability combination hits an exact top-level matrix target without evaluating the full workstation closure:
+All 10 Guest targets (`dev-fast` + $2^3 = 8$ strict combinations + `re-hardware`, out of 21 total Host+Guest matrix outputs: 11 Host + 10 Guest) are exported lazily from [`flake.nix`](../flake.nix) so **every** VM capability combination hits an exact top-level matrix target without evaluating the full workstation closure:
 
 | Lazy Flake Output (`packages.x86_64-linux.*`) | Tier / Capability Bits (`can` / `gpu` / `wine`) | `publish-matrix` Default |
 | :--- | :---: | :---: |
@@ -74,9 +74,9 @@ nix --experimental-features "nix-command flakes" run .#kikko-kernel -- recommend
 
 # 2. Inspect full Kconfig diffs between any two tiers or matrix profiles:
 nix --experimental-features "nix-command flakes" run .#kikko-kernel -- diff strict-hardened balanced
-nix --experimental-features "nix-command flakes" run .#kikko-kernel -- diff host-bcachefs guest
+nix --experimental-features "nix-command flakes" run .#kikko-kernel -- diff host-btrfs guest
 
-# 3. List all 18 lazy `packages.x86_64-linux.kernel-*` matrix outputs:
+# 3. List all 21 lazy `packages.x86_64-linux.kernel-*` matrix outputs:
 nix --experimental-features "nix-command flakes" run .#kikko-kernel -- list
 
 # 4. Pre-build & push ONLY the kernels + heavy source bundles required by your kikko.nix:
@@ -94,7 +94,7 @@ nix --experimental-features "nix-command flakes" run .#kikko-kernel -- \
   --cache attic://cache.corp.internal/kikko \
   --public-key "kikko-1:..."
 
-# 5. CI / project-hosted matrix publisher (default: 13 core targets; `--targets all`: all 18):
+# 5. CI / project-hosted matrix publisher (default: 16 core targets; `--targets all`: all 21):
 nix --experimental-features "nix-command flakes" run .#kikko-kernel -- \
   publish-matrix --cache attic://cache.corp.internal/kikko --targets default
 ```

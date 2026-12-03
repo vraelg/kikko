@@ -7,11 +7,11 @@
 #                                   or partitionless raw ciphertext (`detachedHeader = true`)
 #   2. Boot Topology              : `split` (GRUB `/boot` plain `ext4`, `grub-luks1`, `grub-luks2`,
 #                                   or Limine `2G` FAT32 ESP mounted directly at `/boot`)
-#                                   vs. `unified` (`/boot` inside root LUKS on `ext4`/`xfs` [+LVM])
+#                                   vs. `unified` (`/boot` inside root LUKS on `btrfs`/`ext4`/`xfs` [+linear LVM])
 #   3. Encryption Layer           : `none`, `luks` (`luks1` / `luks2`), `native` (`bcachefs` / `zfs`),
 #                                   or `luks+native`
-#   4. Volume & Filesystem Layer  : `bcachefs`, `zfs` (`zpool` + datasets), `xfs`, `ext4`,
-#                                   `xfs+lvm`, or `ext4+lvm` (linear or `dm-thin` pool)
+#   4. Volume & Filesystem Layer  : `btrfs` (default), `bcachefs`, `zfs` (`zpool` + datasets), `xfs`,
+#                                   `ext4`, `xfs+lvm`, or `ext4+lvm` (5-LV linear or 90%FREE `dm-thin` pool)
 # =============================================================================
 /**
   Composable Disko device-graph NixOS module driven by `lib/storage.nix` (`compileStoragePlan`).
@@ -120,10 +120,123 @@ let
   '';
 
   # ---------------------------------------------------------------------------
-  # Layer 1: Single-Filesystem Root Content (`bcachefs` | `xfs` | `ext4`)
+  # Layer 1: Single-Filesystem Root Content (`btrfs` | `bcachefs` | `xfs` | `ext4`)
   # ---------------------------------------------------------------------------
   mkSingleFsRootContent =
-    if storagePlan.filesystem == "bcachefs" then {
+    if storagePlan.filesystem == "btrfs" then {
+      type      = "btrfs";
+      extraArgs = [
+        "-f"
+        "-L" "kikko-root"
+        # Verified empirically with pinned GRUB 2.12 (`grub-fstest`): GRUB's Btrfs driver
+        # skips checksum validation and reads `--csum xxhash` `/@` subvolumes byte-for-byte.
+        "--csum" "xxhash"
+        "--sectorsize" "4096"
+      ];
+      subvolumes = {
+        "/@" = {
+          mountpoint   = "/";
+          mountOptions = [ "compress=zstd:3" "noatime" ];
+        };
+        "/@nix" = {
+          mountpoint   = "/nix";
+          mountOptions = [ "compress=zstd:3" "noatime" "nodev" "nosuid" ];
+        };
+        "/@home" = {
+          mountpoint   = "/home";
+          mountOptions = [ "compress=zstd:3" "noatime" "nodev" "nosuid" ];
+        };
+        "/@var" = {
+          mountpoint   = "/var";
+          mountOptions = [ "compress=zstd:3" "noatime" "nodev" "nosuid" "noexec" ];
+        };
+        "/@var-log" = {
+          mountpoint   = "/var/log";
+          mountOptions = [ "compress=zstd:3" "noatime" "nodev" "nosuid" "noexec" ];
+        };
+        "/@srv" = {
+          mountpoint   = "/srv";
+          mountOptions = [ "compress=zstd:3" "noatime" "nodev" "nosuid" "noexec" ];
+        };
+        "/@opt" = {
+          mountpoint   = "/opt";
+          mountOptions = [ "compress=zstd:3" "noatime" "nodev" "nosuid" ];
+        };
+        "/@root" = {
+          mountpoint   = "/root";
+          mountOptions = [ "compress=zstd:3" "noatime" "nodev" "nosuid" ];
+        };
+        "/@ai-vms" = {
+          mountpoint   = vmBaseStateDir;
+          mountOptions = [ "noatime" "nodev" "nosuid" "noexec" ];
+        };
+        "/@snapshots" = {
+          mountpoint   = "/.snapshots";
+          mountOptions = [ "compress=zstd:3" "noatime" "nodev" "nosuid" "noexec" ];
+        };
+      };
+      # Disko invokes `postMountHook` after each subvolume mount; guard every action
+      # with `findmnt -M` so subvolumes and directories are created strictly inside
+      # their mounted target subvolume and remain idempotent across re-runs.
+      postMountHook = ''
+        export PATH="${lib.makeBinPath [ pkgs.btrfs-progs pkgs.coreutils pkgs.e2fsprogs pkgs.util-linux ]}:$PATH"
+
+        if findmnt -M "/mnt/.snapshots" >/dev/null 2>&1; then
+          chown root:root "/mnt/.snapshots"
+          chmod 0700 "/mnt/.snapshots"
+        fi
+        if findmnt -M "/mnt/root" >/dev/null 2>&1; then
+          chown root:root "/mnt/root"
+          chmod 0700 "/mnt/root"
+        fi
+        if findmnt -M "/mnt" >/dev/null 2>&1; then
+          install -d -m 0755 -o root -g root "/mnt/mnt"
+          ${lib.optionalString storagePlan.boot.isUnified ''
+            install -d -m 0755 -o root -g root "/mnt/boot"
+          ''}
+        fi
+        if findmnt -M "/mnt/var" >/dev/null 2>&1; then
+          install -d -m 0755 -o root -g root "/mnt/var/opt" "/mnt/var/spool" "/mnt/var/tmp"
+          mkdir -p "/mnt/${relSftpChrootDir}"
+        fi
+
+        # Per-VM state subvolumes under `/@ai-vms` with `chattr +C` (nodatacow) to eliminate
+        # CoW write amplification on raw `root.ext4.img` disks while keeping atomic snapshots.
+        if findmnt -M "/mnt/${relVmBaseStateDir}" >/dev/null 2>&1; then
+          for id in ${lib.escapeShellArgs allVmDiskIds}; do
+            sv="/mnt/${relVmBaseStateDir}/$id"
+            if ! btrfs subvolume show "$sv" >/dev/null 2>&1; then
+              rm -rf "$sv" 2>/dev/null || true
+              btrfs subvolume create "$sv"
+            fi
+            chattr +C "$sv" || true
+          done
+        fi
+
+        # Per-VM workspace subvolumes under `/@home` with Linux 6.7+ Btrfs simple quotas (`squota`).
+        if findmnt -M "/mnt/home" >/dev/null 2>&1; then
+          mkdir -p "/mnt/${relDevWorkspacesDir}"
+          ${lib.optionalString storagePlan.enableWorkspaceQuota ''
+            btrfs quota enable --simple "/mnt/home" || true
+          ''}
+          ${lib.concatMapStringsSep "\n" (v:
+            let
+              slotQuotaGiB = toString (v.workspaceQuotaGiB or vmWorkspaceQuotaGiB);
+            in ''
+              work_dir="/mnt/${relDevWorkspacesDir}/${v.id}"
+              if ! btrfs subvolume show "$work_dir" >/dev/null 2>&1; then
+                rm -rf "$work_dir" 2>/dev/null || true
+                btrfs subvolume create "$work_dir"
+              fi
+              ${lib.optionalString storagePlan.enableWorkspaceQuota ''
+                btrfs qgroup limit "${slotQuotaGiB}G" "$work_dir" || true
+              ''}
+            ''
+          ) allQuotaWorkspaces}
+        fi
+      '';
+    }
+    else if storagePlan.filesystem == "bcachefs" then {
       type       = "filesystem";
       format     = "bcachefs";
       mountpoint = "/";
@@ -258,7 +371,7 @@ let
 
   mkLvmLvEntry = lv:
     let
-      isThinAiVms = storagePlan.lvm.thinPool && lv.name == "ai-vms";
+      isThinLv = storagePlan.lvm.thinPool;
       fsExtraArgs =
         if storagePlan.filesystem == "xfs" then
           [
@@ -281,10 +394,14 @@ let
       postHook =
         if lv.name == "root" then ''
           ${pkgs.coreutils}/bin/install -d -m 0700 -o root -g root "/mnt/.snapshots" "/mnt/root"
-          ${pkgs.coreutils}/bin/install -d -m 0755 -o root -g root "/mnt/mnt"
+          ${pkgs.coreutils}/bin/install -d -m 0755 -o root -g root "/mnt/mnt" "/mnt/srv" "/mnt/opt"
           ${lib.optionalString storagePlan.boot.isUnified ''
             ${pkgs.coreutils}/bin/install -d -m 0755 -o root -g root "/mnt/boot"
           ''}
+        ''
+        else if lv.name == "var" then ''
+          ${pkgs.coreutils}/bin/install -d -m 0755 -o root -g root "/mnt/var/log" "/mnt/var/opt" "/mnt/var/spool" "/mnt/var/tmp"
+          ${pkgs.coreutils}/bin/mkdir -p "/mnt/${relSftpChrootDir}"
         ''
         else if lv.name == "ai-vms" then ''
           for id in ${lib.escapeShellArgs allVmDiskIds}; do
@@ -308,21 +425,26 @@ let
       } // lib.optionalAttrs (postHook != "") {
         postMountHook = postHook;
       };
-    } // lib.optionalAttrs isThinAiVms {
+    } // lib.optionalAttrs isThinLv {
       lvm_type = "thinlv";
       pool     = thinPoolName;
+    } // lib.optionalAttrs (!isThinLv && lib.hasInfix "%" lv.size) {
+      # Pinned Disko only bumps LV creation priority for `"100%"` sizes; explicitly
+      # defer any relative `%FREE` linear LV (e.g. `home = "85%FREE"`) past fixed LVs.
+      priority = 1500;
     };
 
   lvmVgDevices = lib.optionalAttrs storagePlan.lvm.enable (
     let
-      aiVmsLv = lib.findFirst (lv: lv.name == "ai-vms") { size = "128G"; } storagePlan.lvm.resolvedVolumes;
       baseLvs = builtins.listToAttrs (map (lv: {
         name  = lv.name;
         value = mkLvmLvEntry lv;
       }) storagePlan.lvm.resolvedVolumes);
       thinPoolEntry = lib.optionalAttrs storagePlan.lvm.thinPool {
         ${thinPoolName} = {
-          size     = aiVmsLv.size;
+          # Claim 90%FREE, leaving a 10% VG reserve for dm-thin metadata growth
+          # and `dmeventd` automatic pool extension (`thin_pool_autoextend_threshold = 80`).
+          size     = "90%FREE";
           lvm_type = "thin-pool";
         };
       };

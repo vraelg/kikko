@@ -39,7 +39,7 @@ let
     supportedFilesystems :: [String]
     ```
   */
-  supportedFilesystems = [ "bcachefs" "zfs" "xfs" "ext4" ];
+  supportedFilesystems = [ "btrfs" "bcachefs" "zfs" "xfs" "ext4" ];
 
   /**
     Supported disk encryption modes selectable via `storage.encryption.mode`.
@@ -151,8 +151,8 @@ let
   };
 
   /**
-    Parses a Disko / LVM size token (`"550M"`, `"80G"`, `"1T"`, `"100%FREE"`, `"100%"`)
-    into `{ kind = "fixed" | "extents"; mib = Int; }` or `null` when malformed.
+    Parses a Disko / LVM size token (`"550M"`, `"80G"`, `"1T"`, `"85%FREE"`, `"100%FREE"`, `"100%"`)
+    into `{ kind = "fixed" | "pct-vg" | "pct-disk"; mib = Int; }` or `null` when malformed.
 
     # Type
 
@@ -163,72 +163,81 @@ let
     # Inputs
 
     `raw`
-    : Size string such as `"512M"`, `"80G"`, `"100%FREE"`, or `"100%"`.
+    : Size string such as `"512M"`, `"80G"`, `"85%FREE"`, `"100%FREE"`, or `"100%"`.
   */
   parseSizeSpec = raw:
     if !(builtins.isString raw) then
       null
     else if raw == "100%" then
       { kind = "pct-disk"; mib = 0; }
-    else if raw == "100%FREE" then
-      { kind = "pct-vg"; mib = 0; }
     else
       let
-        m = builtins.match "^([1-9][0-9]*)([MGTP])$" raw;
+        mPct = builtins.match "^([1-9][0-9]?|100)%FREE$" raw;
       in
-      if m == null then
-        null
+      if mPct != null then
+        { kind = "pct-vg"; mib = 0; pct = lib.toIntBase10 (builtins.elemAt mPct 0); }
       else
         let
-          n    = lib.toIntBase10 (builtins.elemAt m 0);
-          unit = builtins.elemAt m 1;
-          mult =
-            if unit == "M" then 1
-            else if unit == "G" then 1024
-            else if unit == "T" then 1048576
-            else 1073741824;
+          m = builtins.match "^([1-9][0-9]*)([MGTP])$" raw;
         in
-        { kind = "fixed"; mib = n * mult; };
+        if m == null then
+          null
+        else
+          let
+            n    = lib.toIntBase10 (builtins.elemAt m 0);
+            unit = builtins.elemAt m 1;
+            mult =
+              if unit == "M" then 1
+              else if unit == "G" then 1024
+              else if unit == "T" then 1048576
+              else 1073741824;
+          in
+          { kind = "fixed"; mib = n * mult; };
 
   /**
-    NixOS-adapted Voidvault LVM Logical Volume layout (`ext4+lvm` / `xfs+lvm`),
-    accounting for `/nix` (`80G` store + Guest VM closures) and `/var/lib/ai-vms`
-    (`128G` sparse Guest/App VM raw disk images) alongside Softpanorama mount flags.
+    Clean 5-LV LVM Logical Volume layout (`ext4+lvm` / `xfs+lvm`), replacing fragmented
+    micro-LVs with five pragmatic volumes (`root`, `nix`, `var`, `ai-vms`, `home`) plus
+    headroom for snapshots (`85%FREE` linear `/home` leaving 15% VG reserve, or virtual
+    thin sizes inside a `90%FREE` dm-thin pool leaving 10% VG reserve for `dmeventd`
+    autoextend and metadata).
 
     # Type
 
     ```nix
-    mkDefaultLvmVolumeList :: { sftpChrootDir ? String, vmBaseStateDir ? String } -> [AttrSet]
+    mkDefaultLvmVolumeList :: { sftpChrootDir ? String, vmBaseStateDir ? String, thinPool ? Bool } -> [AttrSet]
     ```
 
     # Inputs
 
     `args`
-    : Optional `sftpChrootDir` and `vmBaseStateDir` path overrides.
+    : Optional `sftpChrootDir`, `vmBaseStateDir`, and `thinPool` overrides.
   */
   mkDefaultLvmVolumeList =
     { sftpChrootDir ? "/var/lib/sftp"
     , vmBaseStateDir ? "/var/lib/ai-vms"
+    , thinPool ? false
     }:
-    [
-      { name = "root";      mountPoint = "/";            size = "4G";       mountFlags = [];                            enablePrjQuota = false; }
-      { name = "nix";       mountPoint = "/nix";         size = "80G";      mountFlags = [ "nodev" "nosuid" ];          enablePrjQuota = false; }
-      { name = "opt";       mountPoint = "/opt";         size = "512M";     mountFlags = [ "nodev" "nosuid" ];          enablePrjQuota = false; }
-      { name = "srv";       mountPoint = "/srv";         size = "512M";     mountFlags = [ "nodev" "nosuid" "noexec" ]; enablePrjQuota = false; }
-      { name = "var";       mountPoint = "/var";         size = "4G";       mountFlags = [ "nodev" "nosuid" "noexec" ]; enablePrjQuota = false; }
-      { name = "var-log";   mountPoint = "/var/log";     size = "2G";       mountFlags = [ "nodev" "nosuid" "noexec" ]; enablePrjQuota = false; }
-      { name = "var-opt";   mountPoint = "/var/opt";     size = "512M";     mountFlags = [ "nodev" "nosuid" "noexec" ]; enablePrjQuota = false; }
-      { name = "var-spool"; mountPoint = "/var/spool";   size = "512M";     mountFlags = [ "nodev" "nosuid" "noexec" ]; enablePrjQuota = false; }
-      { name = "var-tmp";   mountPoint = "/var/tmp";     size = "2G";       mountFlags = [ "nodev" "nosuid" "noexec" ]; enablePrjQuota = false; }
-      { name = "var-sftp";  mountPoint = sftpChrootDir;  size = "4G";       mountFlags = [ "nodev" "nosuid" "noexec" ]; enablePrjQuota = false; }
-      { name = "ai-vms";    mountPoint = vmBaseStateDir; size = "128G";     mountFlags = [ "nodev" "nosuid" "noexec" ]; enablePrjQuota = false; }
-      { name = "home";      mountPoint = "/home";        size = "100%FREE"; mountFlags = [ "nodev" "nosuid" ];          enablePrjQuota = true;  }
+    let
+      _ = sftpChrootDir;
+    in
+    if thinPool then [
+      { name = "root";   mountPoint = "/";            size = "64G";  mountFlags = [];                            enablePrjQuota = false; }
+      { name = "nix";    mountPoint = "/nix";         size = "256G"; mountFlags = [ "nodev" "nosuid" ];          enablePrjQuota = false; }
+      { name = "var";    mountPoint = "/var";         size = "64G";  mountFlags = [ "nodev" "nosuid" "noexec" ]; enablePrjQuota = false; }
+      { name = "ai-vms"; mountPoint = vmBaseStateDir; size = "512G"; mountFlags = [ "nodev" "nosuid" "noexec" ]; enablePrjQuota = false; }
+      { name = "home";   mountPoint = "/home";        size = "1T";   mountFlags = [ "nodev" "nosuid" ];          enablePrjQuota = true;  }
+    ] else [
+      { name = "root";   mountPoint = "/";            size = "16G";     mountFlags = [];                            enablePrjQuota = false; }
+      { name = "nix";    mountPoint = "/nix";         size = "80G";     mountFlags = [ "nodev" "nosuid" ];          enablePrjQuota = false; }
+      { name = "var";    mountPoint = "/var";         size = "8G";      mountFlags = [ "nodev" "nosuid" "noexec" ]; enablePrjQuota = false; }
+      { name = "ai-vms"; mountPoint = vmBaseStateDir; size = "128G";    mountFlags = [ "nodev" "nosuid" "noexec" ]; enablePrjQuota = false; }
+      { name = "home";   mountPoint = "/home";        size = "85%FREE"; mountFlags = [ "nodev" "nosuid" ];          enablePrjQuota = true;  }
     ];
 
   /**
     Canonical Softpanorama + NixOS protective mount specification table mapping each
     system hierarchy path to its `nodev`/`nosuid`/`noexec` flags and whether multi-volume
-    topologies (`+lvm` / `zfs`) already mount it as a dedicated volume/dataset.
+    topologies (`btrfs`, `zfs`, or 5-LV `+lvm`) already mount or cover it directly.
 
     # Type
 
@@ -246,25 +255,25 @@ let
     , vmBaseStateDir ? "/var/lib/ai-vms"
     }:
     [
-      { mountPoint = "/.snapshots";   flags = [ "nodev" "nosuid" "noexec" ]; dedicatedInMultiVol = false; bcachefsOnly = true; }
-      { mountPoint = "/srv";          flags = [ "nodev" "nosuid" "noexec" ]; dedicatedInMultiVol = true;  }
-      { mountPoint = "/var";          flags = [ "nodev" "nosuid" "noexec" ]; dedicatedInMultiVol = true;  }
-      { mountPoint = "/var/log";      flags = [ "nodev" "nosuid" "noexec" ]; dedicatedInMultiVol = true;  }
-      { mountPoint = "/var/opt";      flags = [ "nodev" "nosuid" "noexec" ]; dedicatedInMultiVol = true;  }
-      { mountPoint = "/var/spool";    flags = [ "nodev" "nosuid" "noexec" ]; dedicatedInMultiVol = true;  }
-      { mountPoint = "/var/tmp";      flags = [ "nodev" "nosuid" "noexec" ]; dedicatedInMultiVol = true;  }
-      { mountPoint = sftpChrootDir;   flags = [ "nodev" "nosuid" "noexec" ]; dedicatedInMultiVol = true;  }
-      { mountPoint = vmBaseStateDir;  flags = [ "nodev" "nosuid" "noexec" ]; dedicatedInMultiVol = true;  }
-      { mountPoint = "/home";         flags = [ "nodev" "nosuid" ];          dedicatedInMultiVol = true;  }
-      { mountPoint = "/nix";          flags = [ "nodev" "nosuid" ];          dedicatedInMultiVol = true;  }
-      { mountPoint = "/opt";          flags = [ "nodev" "nosuid" ];          dedicatedInMultiVol = true;  }
-      { mountPoint = "/root";         flags = [ "nodev" "nosuid" ];          dedicatedInMultiVol = false; }
+      { mountPoint = "/.snapshots";   flags = [ "nodev" "nosuid" "noexec" ]; dedicatedInZfs = false; coveredInLvm = true;                                        bcachefsOnly = true; }
+      { mountPoint = "/srv";          flags = [ "nodev" "nosuid" "noexec" ]; dedicatedInZfs = true;  coveredInLvm = false; }
+      { mountPoint = "/var";          flags = [ "nodev" "nosuid" "noexec" ]; dedicatedInZfs = true;  coveredInLvm = true;  }
+      { mountPoint = "/var/log";      flags = [ "nodev" "nosuid" "noexec" ]; dedicatedInZfs = true;  coveredInLvm = true;  }
+      { mountPoint = "/var/opt";      flags = [ "nodev" "nosuid" "noexec" ]; dedicatedInZfs = true;  coveredInLvm = true;  }
+      { mountPoint = "/var/spool";    flags = [ "nodev" "nosuid" "noexec" ]; dedicatedInZfs = true;  coveredInLvm = true;  }
+      { mountPoint = "/var/tmp";      flags = [ "nodev" "nosuid" "noexec" ]; dedicatedInZfs = true;  coveredInLvm = true;  }
+      { mountPoint = sftpChrootDir;   flags = [ "nodev" "nosuid" "noexec" ]; dedicatedInZfs = true;  coveredInLvm = lib.hasPrefix "/var/" sftpChrootDir; }
+      { mountPoint = vmBaseStateDir;  flags = [ "nodev" "nosuid" "noexec" ]; dedicatedInZfs = true;  coveredInLvm = true;  }
+      { mountPoint = "/home";         flags = [ "nodev" "nosuid" ];          dedicatedInZfs = true;  coveredInLvm = true;  }
+      { mountPoint = "/nix";          flags = [ "nodev" "nosuid" ];          dedicatedInZfs = true;  coveredInLvm = true;  }
+      { mountPoint = "/opt";          flags = [ "nodev" "nosuid" ];          dedicatedInZfs = true;  coveredInLvm = false; }
+      { mountPoint = "/root";         flags = [ "nodev" "nosuid" ];          dedicatedInZfs = false; coveredInLvm = false; }
     ];
 
   /**
     Generates the Host `fileSystems` self-bind-mount attribute set for `modules/host/default.nix`
-    from a compiled `storagePlan`, avoiding `fileSystems.<mnt>` collisions when Disko mounts
-    dedicated LVM logical volumes or ZFS datasets directly with those same protective flags.
+    from a compiled `storagePlan`, returning `{}` on Btrfs (where Disko mounts every subvolume
+    directly with Softpanorama flags) and avoiding collisions on 5-LV LVM and ZFS topologies.
 
     # Type
 
@@ -279,13 +288,22 @@ let
   */
   mkHostProtectiveFileSystems = storagePlan:
     let
+      fs    = storagePlan.filesystem or "btrfs";
+      isLvm = (storagePlan.lvm or {}).enable or false;
       table = mkProtectiveMountTable {
         inherit (storagePlan) sftpChrootDir vmBaseStateDir;
       };
-      activeEntries = builtins.filter (entry:
-        (storagePlan.usesSelfBindMounts || (!entry.dedicatedInMultiVol))
-        && (!(entry.bcachefsOnly or false) || (storagePlan.filesystem or "bcachefs") == "bcachefs")
-      ) table;
+      activeEntries =
+        if fs == "btrfs" then
+          []
+        else
+          builtins.filter (entry:
+            (if storagePlan.usesSelfBindMounts then true
+             else if fs == "zfs" then !(entry.dedicatedInZfs or false)
+             else if isLvm then !(entry.coveredInLvm or false)
+             else false)
+            && (!(entry.bcachefsOnly or false) || fs == "bcachefs")
+          ) table;
     in
     builtins.listToAttrs (map (entry: {
       name  = entry.mountPoint;
@@ -298,7 +316,7 @@ let
 
   /**
     Canonical 5-axis `storage` configuration dictionary (`defaultStorageSpec`) defining
-    Kikko's default `bcachefs` on 4K LUKS2 + split GRUB LUKS1 `/boot` topology.
+    Kikko's default in-tree `btrfs` on 4K LUKS2 + split GRUB LUKS1 `/boot` topology.
 
     # Type
 
@@ -318,11 +336,11 @@ let
     allowDiscards        = false;         # Opt-in NVMe TRIM on LUKS (`--allow-discards`; default `false`)
     suspendLock          = false;         # Opt-in anti-cold-boot sleep hardening (masks S3/s2idle sleep targets; forces S5 poweroff)
 
-    filesystem = "bcachefs";              # "bcachefs" | "zfs" | "xfs" | "ext4"
+    filesystem = "btrfs";                 # "btrfs" (default, 100% in-tree) | "bcachefs" | "zfs" | "xfs" | "ext4"
     lvm = {
-      enable       = false;               # Supported on "ext4" and "xfs"
+      enable       = false;               # Supported on "ext4" and "xfs" (clean 5-LV layout: root, nix, var, ai-vms, home)
       vgName       = "vg0";
-      thinPool     = false;               # Optional dm-thin pool for `ai-vms` thin provisioning & `lvcreate -s` pool snapshots (live per-VM checkpoints use XFS `FICLONE`)
+      thinPool     = false;               # Optional 90%FREE dm-thin pool (10% VG reserve + dmeventd autoextend) with thin LVs & `lvcreate -s` snapshots
       thinPoolName = "kikko_thinpool";    # Custom LVM dm-thin pool name inside `vgName`
       volumes      = {};                  # Per-LV size overrides (`{ nix = "120G"; ai-vms = "256G"; }`)
     };
@@ -330,12 +348,12 @@ let
     encryption = {
       mode                   = "luks";    # "none" | "luks" | "native" | "luks+native"
       luksVersion            = "luks2";   # "luks2" (default) | "luks1"
-      allowUnencryptedNative = false;     # Must be set `true` to acknowledge no-op when `mode = "native"` on `ext4`/`xfs`
+      allowUnencryptedNative = false;     # Must be set `true` to acknowledge no-op when `mode = "native"` on `btrfs`/`ext4`/`xfs`
     };
 
     boot = {
       loader         = "grub";              # "grub" (default) | "limine" (unencrypted FAT32 `/boot` ESP; `layout = "split"` & `encryption = "none"`)
-      layout         = "split";             # "split" | "unified" (`/boot` inside root LUKS; `ext4`/`xfs` [+lvm] with `"grub"` only)
+      layout         = "split";             # "split" | "unified" (`/boot` inside root LUKS; `btrfs`/`ext4`/`xfs` [+linear lvm] with `"grub"` only)
       encryption     = "grub-luks1";        # "none" | "grub-luks1" | "grub-luks2"
       maxGenerations = 10;                  # Bounded boot menu generations (`limine.maxGenerations` / `grub.configurationLimit`)
       limine = {
@@ -584,7 +602,10 @@ let
       promptCount     = grubPrompts + initrdLuksPrompts + nativeFsPrompts;
 
       # Resolved LVM Logical Volume table & minimum disk size sum:
-      baseLvs = mkDefaultLvmVolumeList { inherit sftpChrootDir vmBaseStateDir; };
+      baseLvs = mkDefaultLvmVolumeList {
+        inherit sftpChrootDir vmBaseStateDir;
+        thinPool = rawLvm.thinPool;
+      };
       userLvOverrides = if builtins.isAttrs (rawLvm.volumes or null) then rawLvm.volumes else {};
       resolvedVolumes = map (lv:
         let
@@ -613,13 +634,11 @@ let
         lv: lv.parsedSize == null || !(builtins.elem lv.parsedSize.kind [ "fixed" "pct-vg" ])
       ) resolvedVolumes;
 
-      thinAiVmsLv = lib.findFirst (lv: lv.name == "ai-vms") null resolvedVolumes;
-      thinAiVmsInvalidExtent =
-        rawLvm.enable
-        && rawLvm.thinPool
-        && thinAiVmsLv != null
-        && thinAiVmsLv.parsedSize != null
-        && thinAiVmsLv.parsedSize.kind != "fixed";
+      thinInvalidExtentLvs =
+        if rawLvm.enable && rawLvm.thinPool then
+          builtins.filter (lv: lv.parsedSize != null && lv.parsedSize.kind != "fixed") resolvedVolumes
+        else
+          [];
 
       fixedLvSumMiB = lib.foldl' (acc: lv:
         acc + (if lv.parsedSize != null && lv.parsedSize.kind == "fixed" then lv.parsedSize.mib else 0)
@@ -645,8 +664,10 @@ let
       bootMiB         = if isUnified || isLimine || usesSeparateBootDisk then 0 else rawBootPartMiB;
       luksOverheadMiB = (if hasLuks && !detachedHeader then 32 else 0) + (if !isUnified && hasGrubLuks && !usesSeparateBootDisk then 16 else 0);
       minRootPoolMiB =
-        if rawLvm.enable then
-          fixedLvSumMiB + (if isUnified then 2048 else 0) + 4096 # >= 4 GiB reserve for 100%FREE `/home`
+        if rawLvm.enable && rawLvm.thinPool then
+          32768 # >= 32 GiB physical floor for over-provisioned 90%FREE dm-thin pool
+        else if rawLvm.enable then
+          fixedLvSumMiB + (if isUnified then 2048 else 0) + 4096 # >= 4 GiB reserve for %FREE `/home`
         else
           16384; # >= 16 GiB sanity floor for non-LVM root
       minDiskMiB = (if detachedHeader then 0 else 2) + (if usesSeparateBootDisk then 0 else effectiveEspMiB) + bootMiB + luksOverheadMiB + minRootPoolMiB;
@@ -661,22 +682,27 @@ let
       # (`aes-256-gcm` binds object/block IDs into MAC/IV), so natively encrypted ZFS
       # falls back cleanly to sparse copy (`copy-fallback`).
       checkpointBackend =
-        if filesystem == "bcachefs" then "bcachefs-subvol"
+        if filesystem == "btrfs" then "btrfs-subvol"
+        else if filesystem == "bcachefs" then "bcachefs-subvol"
         else if filesystem == "zfs" && !hasNativeEncryption then "ficlone-reflink"
         else if filesystem == "xfs" then "ficlone-reflink"
         else "copy-fallback";
 
       quotaBackend =
-        if filesystem == "zfs" then "zfs-projectquota"
+        if filesystem == "btrfs" then "btrfs-squota"
+        else if filesystem == "zfs" then "zfs-projectquota"
         else "vfs-prjquota";
 
       workspaceQuotaMount =
-        if rawLvm.enable && lib.hasPrefix "/home/" devWorkspacesDir then "/home"
-        else if filesystem == "zfs" && lib.hasPrefix "/home/" devWorkspacesDir then "/home"
+        if (filesystem == "btrfs" || filesystem == "zfs" || rawLvm.enable) && lib.hasPrefix "/home/" devWorkspacesDir then "/home"
         else "/";
 
-      supportsRootSnapshots = filesystem == "bcachefs" || filesystem == "zfs";
-      usesSelfBindMounts    = (!rawLvm.enable) && filesystem != "zfs";
+      supportsRootSnapshots =
+        filesystem == "btrfs"
+        || filesystem == "bcachefs"
+        || filesystem == "zfs"
+        || (rawLvm.enable && rawLvm.thinPool);
+      usesSelfBindMounts = (!rawLvm.enable) && filesystem != "zfs" && filesystem != "btrfs";
 
       # Expected GPT partition layout on `targetDisk` and `bootDisk` for `alignment-validator` & `kikko-doctor`:
       expectedGptPartitions =
@@ -799,11 +825,11 @@ let
         ++ lib.optional (rawLvm.enable && unknownLvNames != [])
           "storage.lvm.volumes contains unknown logical volume key(s): ${lib.concatStringsSep ", " unknownLvNames}."
         ++ lib.optional (rawLvm.enable && invalidLvEntries != [])
-          "storage.lvm.volumes contains invalid size specification(s) (expected fixed size M/G/T/P or \"100%FREE\", never bare \"100%\"): ${lib.concatMapStringsSep ", " (lv: "${lv.name}='${toString lv.size}'") invalidLvEntries}."
-        ++ lib.optional thinAiVmsInvalidExtent
-          "storage.lvm.volumes.ai-vms ('${toString thinAiVmsLv.size}') must be a fixed virtual size (e.g. \"128G\"), not \"100%FREE\", when storage.lvm.thinPool = true."
+          "storage.lvm.volumes contains invalid size specification(s) (expected fixed size M/G/T/P or \"<N>%FREE\", never bare \"100%\"): ${lib.concatMapStringsSep ", " (lv: "${lv.name}='${toString lv.size}'") invalidLvEntries}."
+        ++ lib.optional (thinInvalidExtentLvs != [])
+          "storage.lvm.volumes (${lib.concatMapStringsSep ", " (lv: "${lv.name}='${toString lv.size}'") thinInvalidExtentLvs}) must use fixed virtual sizes (e.g. \"64G\", \"512G\", \"1T\"), not \"%FREE\", when storage.lvm.thinPool = true (the thin-pool itself claims \"90%FREE\")."
         ++ lib.optional (rawLvm.enable && extentsLvCount > 1)
-          "storage.lvm.volumes may assign \"100%FREE\" to at most one logical volume (found ${toString extentsLvCount})."
+          "storage.lvm.volumes may assign \"%FREE\" to at most one logical volume (found ${toString extentsLvCount})."
         ++ lib.optional (!(builtins.elem encMode supportedEncryptionModes))
           "storage.encryption.mode ('${toString encMode}') must be one of: ${lib.concatStringsSep ", " supportedEncryptionModes}."
         ++ lib.optional (!(builtins.elem luksVersion [ "luks1" "luks2" ]))
@@ -844,7 +870,7 @@ let
           "storage.boot.layout = \"unified\" requires LUKS root encryption (`encryption.mode = \"luks\"`) paired with GRUB cryptodisk (`boot.encryption = \"grub-luks1\"` or `\"grub-luks2\"`)."
         ++ lib.optional (isUnified && hasLuks && hasGrubLuks && grubLuksVersion != luksVersion)
           "storage.boot.layout = \"unified\" requires matching LUKS versions on boot and root (got boot.encryption = '${bootEnc}' vs encryption.luksVersion = '${luksVersion}')."
-        ++ lib.optional (isUnified && !(builtins.elem filesystem [ "ext4" "xfs" ]))
+        ++ lib.optional (isUnified && !(builtins.elem filesystem [ "btrfs" "ext4" "xfs" ]))
           "storage.boot.layout = \"unified\" is incompatible with storage.filesystem = '${toString filesystem}': GRUB2 cannot boot directly from '${toString filesystem}' inside a unified LUKS container (use boot.layout = \"split\")."
         ++ lib.optional (isUnified && rawLvm.thinPool)
           "storage.boot.layout = \"unified\" cannot place /boot inside an LVM dm-thin pool (GRUB2 lvm.mod only reads linear LVs; keep `root` linear or use boot.layout = \"split\")."
@@ -1105,6 +1131,7 @@ let
         luksRootPartIndex  = if luksRootPartIndex == null then 0 else luksRootPartIndex;
         luksBootMapperName = luksBoot.mapperName;
         luksRootMapperName = luksRoot.mapperName;
+        lvmVgName          = rawLvm.vgName;
         lvmThinPoolName    = rawLvm.thinPoolName or "kikko_thinpool";
         luksRootSectorSize = effectiveRootSectorSize;
         zfsRootDataset     = if filesystem == "zfs" then "${rawZfs.poolName or "rpool"}/root" else "";
@@ -1201,7 +1228,7 @@ let
     filesystems          = supportedFilesystems;
     lvmSupportedOn       = [ "ext4" "xfs" ];
     nativeEncryptionOn   = [ "bcachefs" "zfs" ];
-    unifiedBootAllowedOn = [ "ext4" "xfs" ];
+    unifiedBootAllowedOn = [ "btrfs" "ext4" "xfs" ];
     encryptionModes      = supportedEncryptionModes;
     luksVersions         = [ "luks2" "luks1" ];
     bootLoaders          = supportedBootLoaders;

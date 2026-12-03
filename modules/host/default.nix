@@ -213,6 +213,7 @@ let
       repoRoot
       kikkoVars
       storagePlan
+      normalizedAppVms
       pamCfg
       serialConsoleCfg
       privCmd
@@ -323,7 +324,8 @@ let
     gomplateBaseContext
     etcGomplateContext
     mkDotfilesGomplateContext
-    mkRenderedDotfilesDir;
+    mkRenderedDotfilesDir
+    hardwareReportSummary;
 
   inherit (docsLib)
     nixdocApiBundle
@@ -364,6 +366,8 @@ let
 
   inherit (vmsLib)
     prepareVmClosureStore
+    prepareVfsClosureStore
+    kikkoVirtiofsSupervisor
     gcVmClosureStoresScript
     syncAndMirrorBootMetaScript;
 in
@@ -393,6 +397,8 @@ in
       kikkoDocsCli
       mkHjemUserConfig
       prepareVmClosureStore
+      prepareVfsClosureStore
+      kikkoVirtiofsSupervisor
       kikkoNftSyncCmd
       dnscryptBaseToml
       commonUserXdgTmpfilesRules
@@ -593,7 +599,7 @@ in
   hardware.cpu.amd.updateMicrocode   = effectiveCpuVendor == "amd"   || effectiveCpuVendor == "auto";
   hardware.graphics =
     let
-      hwReport = gomplateLib.hardwareReportSummary;
+      hwReport = hardwareReportSummary;
       autoNeedsIntelVaapi =
         hostGpu.driver == "auto"
         && (
@@ -1033,12 +1039,34 @@ in
       ++ lib.optional (effectiveCpuVendor == "intel") "kvm-intel"
       ++ [ "vhost-vsock" ]
     )
+    ++ lib.optional (lib.any (v: ((v.hardware or {}).vfioPci or []) != []) (normalizedVms ++ normalizedAppVms)) "vfio_pci"
     ++ [ "tcp_bbr" "sch_fq" ];
-  services.udev.extraRules = ''
+  services.udev.extraRules =
+    let
+      hwPassthroughUdevRules =
+        lib.concatMapStrings (vm:
+          let
+            hw       = vm.hardware or { usb = []; serial = []; vfioPci = []; };
+            aclUser  = if isolateVmUids then vm.vmUser else devUser;
+            usbRules = lib.concatMapStrings (pair:
+              let parts = lib.splitString ":" (lib.toLower pair); in
+              if builtins.length parts == 2 then
+                "ACTION==\"add|change\", SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"${builtins.elemAt parts 0}\", ATTR{idProduct}==\"${builtins.elemAt parts 1}\", RUN+=\"${pkgs.acl}/bin/setfacl -m u:${aclUser}:rw $devnode\"\n"
+              else ""
+            ) (hw.usb or []);
+            serRules = lib.concatMapStrings (devPath:
+              let base = builtins.baseNameOf devPath; in
+              "ACTION==\"add|change\", SUBSYSTEM==\"tty\", KERNEL==\"${base}\", RUN+=\"${pkgs.acl}/bin/setfacl -m u:${aclUser}:rw $devnode\"\n"
+            ) (hw.serial or []);
+          in
+          usbRules + serRules
+        ) (normalizedVms ++ normalizedAppVms);
+    in
+    ''
     ACTION=="add|change", KERNEL=="vhost-vsock", GROUP="kvm", MODE="0660"
     ${lib.optionalString (!isPhase1) ''
     ACTION=="add|change", SUBSYSTEM=="hidraw", KERNEL=="hidraw*", PROGRAM="${pkgs.kikko-ipc-helpers}/bin/kikko-fido2-broker --match-hidraw-rd /sys%p/device/report_descriptor", GROUP="fido", MODE="0660"
-    ''}# Disable Linux framebuffer TTY cursor blinking (pairs with systemd.tmpfiles.rules for late-bound DRM drivers)
+    ''}${hwPassthroughUdevRules}# Disable Linux framebuffer TTY cursor blinking (pairs with systemd.tmpfiles.rules for late-bound DRM drivers)
     ACTION=="add|change", SUBSYSTEM=="graphics", KERNEL=="fbcon", ATTR{cursor_blink}="0"
     # Whole-disk block-device I/O schedulers (none for NVMe/SSD; bfq for rotational HDD & SD/MMC)
     ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="nvme[0-9]*n[0-9]*", ATTR{queue/scheduler}="none"
@@ -1436,12 +1464,19 @@ in
             dnscryptProxy = "${pkgs.dnscrypt-proxy}/bin/dnscrypt-proxy";
           } // lib.optionalAttrs effectiveEnableWifi {
             wpaCli     = "${pkgs.wpa_supplicant}/bin/wpa_cli";
+          } // lib.optionalAttrs (storagePlan.filesystem == "btrfs") {
+            btrfs      = "${pkgs.btrfs-progs}/bin/btrfs";
           } // lib.optionalAttrs (storagePlan.filesystem == "bcachefs") {
             bcachefs   = "${pkgs.bcachefs-tools}/bin/bcachefs";
           } // lib.optionalAttrs (storagePlan.filesystem == "zfs") {
             zfs        = "${pkgs.zfs}/bin/zfs";
             zpool      = "${pkgs.zfs}/bin/zpool";
-          } // lib.optionalAttrs (storagePlan.filesystem != "zfs") {
+          } // lib.optionalAttrs storagePlan.lvm.enable {
+            lvcreate   = "${pkgs.lvm2}/bin/lvcreate";
+            lvremove   = "${pkgs.lvm2}/bin/lvremove";
+            lvs        = "${pkgs.lvm2}/bin/lvs";
+            lvconvert  = "${pkgs.lvm2}/bin/lvconvert";
+          } // lib.optionalAttrs (storagePlan.filesystem != "zfs" && storagePlan.filesystem != "btrfs") {
             quotaon    = "${pkgs.linuxquota}/bin/quotaon";
           } // lib.optionalAttrs (
             lib.any (v: (v.hypervisor or "qemu-kvm") == "crosvm") normalizedAppVms
@@ -1458,8 +1493,8 @@ in
           allFleetVms = normalizedVms ++ normalizedAppVms;
           hasChVm     = lib.any (v: (v.hypervisor or "qemu-kvm") == "cloud-hypervisor") normalizedAppVms;
           hasCrosvmVm = lib.any (v: (v.hypervisor or "qemu-kvm") == "crosvm") normalizedAppVms;
-          hasVfsVm    = hasChVm || hasCrosvmVm || lib.any (v: (v.workspaceBackend or "9p") == "virtiofs" || (v.storeBackend or "squashfs") == "hardlink-virtiofs") allFleetVms;
-          hasPasstVm  = hasChVm || hasCrosvmVm || lib.any (v: (v.network.mode or "passt") == "passt") allFleetVms;
+          hasVfsVm    = hasChVm || hasCrosvmVm || lib.any (v: (v.workspaceBackend or "virtiofs") == "virtiofs" || (v.storeBackend or "squashfs") == "hardlink-virtiofs") allFleetVms;
+          hasPasstVm  = hasChVm || hasCrosvmVm || (hostConfig.windowsKvm or false) || lib.any (v: (v.network.mode or "passt") == "passt") allFleetVms;
           appAliasMap = builtins.listToAttrs (lib.concatMap (vm: [
             { name = vm.shortAlias; value = vm.appKey; }
             { name = vm.appKey;     value = vm.appKey; }
@@ -1505,6 +1540,8 @@ in
               truncate          = "${pkgs.coreutils}/bin/truncate";
               mkfsExt4          = "${pkgs.e2fsprogs}/bin/mkfs.ext4";
               debugfs           = "${pkgs.e2fsprogs}/bin/debugfs";
+              ip                = "${pkgs.iproute2}/bin/ip";
+              setfacl           = "${pkgs.acl}/bin/setfacl";
               cp                = "${pkgs.coreutils}/bin/cp";
               du                = "${pkgs.coreutils}/bin/du";
               systemctl         = "${pkgs.systemd}/bin/systemctl";
@@ -1515,7 +1552,8 @@ in
               notifySend        = if hostMinimal then "" else "${pkgs.libnotify}/bin/notify-send";
               wlCopy            = if hostMinimal then "" else "${pkgs.wl-clipboard}/bin/wl-copy";
               wlPaste           = if hostMinimal then "" else "${pkgs.wl-clipboard}/bin/wl-paste";
-              repquota          = if storagePlan.filesystem == "zfs" then "" else "${pkgs.linuxquota}/bin/repquota";
+              repquota          = if storagePlan.filesystem == "zfs" || storagePlan.filesystem == "btrfs" then "" else "${pkgs.linuxquota}/bin/repquota";
+              btrfs             = if storagePlan.filesystem == "btrfs" then "${pkgs.btrfs-progs}/bin/btrfs" else "";
               zfs               = if storagePlan.filesystem == "zfs" then "${pkgs.zfs}/bin/zfs" else "";
               bash              = "${pkgs.bashInteractive}/bin/bash";
             };
@@ -2001,6 +2039,7 @@ in
     ++ lib.optional (!hostMinimal && (isBalancedHostKernel || isStockHostKernel)) pkgs.powertop
     ++ lib.optional (!airgapHost) pkgs.dhcpcd
     ++ lib.optionals effectiveEnableWifi [ pkgs.iw pkgs.wpa_supplicant ]
+    ++ lib.optional (storagePlan.filesystem == "btrfs") pkgs.btrfs-progs
     ++ lib.optional (storagePlan.filesystem == "bcachefs") pkgs.bcachefs-tools
     ++ lib.optional (storagePlan.filesystem == "xfs") pkgs.xfsprogs
     ++ lib.optional (storagePlan.filesystem == "zfs") pkgs.zfs

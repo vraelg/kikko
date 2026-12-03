@@ -1,270 +1,103 @@
 #!/usr/bin/env janet
 # scripts/check-gomplate.janet
-# Fast offline Gomplate (`<% ... %>`) template & context-key parity verifier across:
+# Real upstream `gomplate` template renderer & verifier across:
 #   - `resources/etc/**/*.tmpl`      -> `kikko.host.etcGomplateContext`
-#   - `resources/dotfiles/**/*.tmpl` -> `kikko.host.mkDotfilesGomplateContext`
-#   - `resources/docs/**/*.tmpl`     -> `kikko.host.mkDocsGomplateContext`
+#   - `resources/dotfiles/**/*.tmpl` -> `kikko.host.mkDotfilesGomplateContext` (Guest & Host)
+#   - `resources/docs/**/*.tmpl`     -> `kikko.host.mkDocsGomplateContext` (Host & Guest)
 #
-# Verifies:
-#   1. Balanced `<% ... %>` delimiters (zero unclosed `<%` or stray `%>`)
-#   2. Balanced `if` / `else if` / `else` / `range` / `with` / `define` / `end` blocks
-#   3. Every `.field` / `.nested.field` / `$.field` reference resolves against the live
-#      Nix-evaluated `gomplate` context (`--missing-key error` parity without needing a Nix build)
-#   4. Optional live `gomplate` binary rendering of `resources/etc` & `resources/docs` when installed
+# Uses the real upstream `gomplate` CLI (`--left-delim '<%' --right-delim '%>' --missing-key error`)
+# with zero custom template parser, returning rendered text maps so downstream checks
+# (`check-docs`, `check-nvim`, `check-helix`, `check-hypr`) validate exact rendered output.
 
 (import ./lib/common)
 (import ./lib/json)
-(import ./render-tmpl :as tmpl)
 
-(def- missing-sentinel :__kikko_gomplate_missing__)
+(defn- rm-rf
+  "Recursively remove a temporary directory under `/tmp`."
+  [path]
+  (when (and path (string/has-prefix? "/tmp/" path))
+    (def st (os/stat path))
+    (when st
+      (if (= (get st :mode) :directory)
+        (do
+          (each entry (os/dir path)
+            (rm-rf (common/path-join path entry)))
+          (try (os/rmdir path) ([_] nil)))
+        (try (os/rm path) ([_] nil))))))
 
-(defn- map-like?
-  [v]
-  (or (table? v) (struct? v)))
+(defn- collect-files-map
+  "Read all regular files under `root-dir` into a `{rel-path -> content}` table."
+  [root-dir]
+  (def out @{})
+  (defn walk [dir prefix]
+    (each entry (sort (os/dir dir))
+      (def full (common/path-join dir entry))
+      (def rel (if (= prefix "") entry (string prefix "/" entry)))
+      (def st (os/lstat full))
+      (when st
+        (cond
+          (= (get st :mode) :directory) (walk full rel)
+          (= (get st :mode) :file)      (put out rel (slurp full))))))
+  (when (os/stat root-dir)
+    (walk root-dir ""))
+  out)
 
-(defn- strip-quoted-literals
-  "Replace double-quoted and backtick-quoted string literals with spaces so dots inside strings are ignored."
-  [expr]
-  (def out @"")
-  (def n (length expr))
-  (var i 0)
-  (while (< i n)
-    (def b (get expr i))
-    (cond
-      (= b (chr "\""))
-      (do
-        (buffer/push-byte out (chr " "))
-        (++ i)
-        (while (and (< i n) (not= (get expr i) (chr "\"")))
-          (when (and (= (get expr i) (chr "\\")) (< (+ i 1) n))
-            (buffer/push-byte out (chr " "))
-            (++ i))
-          (buffer/push-byte out (chr " "))
-          (++ i))
-        (when (< i n)
-          (buffer/push-byte out (chr " "))
-          (++ i)))
+(defn render-tree-with-gomplate
+  "Render all `*.tmpl` files under `src-dir` with upstream `gomplate` against `ctx`.
+Returns `{:ok bool :files {rel -> text} :error str?}`."
+  [gomplate-bin src-dir ctx &named exclude-top-dirs]
+  (def tag (common/unique-tmp-tag))
+  (def tmp-root (string "/tmp/kikko-gomplate-" tag))
+  (def ctx-file (string tmp-root "/context.json"))
+  (def out-dir (string tmp-root "/out"))
+  (os/mkdir tmp-root)
+  (os/mkdir out-dir)
+  (defer (rm-rf tmp-root)
+    (spit ctx-file (json/encode ctx))
+    (def argv
+      @[gomplate-bin
+        "--left-delim" "<%"
+        "--right-delim" "%>"
+        "--missing-key" "error"
+        "--context" (string ".=file://" ctx-file "?type=application/json")
+        "--input-dir" src-dir
+        "--include" "*.tmpl"
+        "--output-map" (string out-dir "/<% .in | strings.TrimSuffix \".tmpl\" %>")])
+    (when exclude-top-dirs
+      (each d exclude-top-dirs
+        (array/push argv "--exclude" (string d "/*"))
+        (array/push argv "--exclude" (string d "/**/*"))))
+    (def res (common/run-proc argv :cwd "/tmp"))
+    (if (= (get res :exit-code) 0)
+      {:ok true :files (collect-files-map out-dir)}
+      {:ok false
+       :files @{}
+       :error (string/trim (string (get res :stderr) (get res :stdout)))})))
 
-      (= b (chr "`"))
-      (do
-        (buffer/push-byte out (chr " "))
-        (++ i)
-        (while (and (< i n) (not= (get expr i) (chr "`")))
-          (buffer/push-byte out (chr " "))
-          (++ i))
-        (when (< i n)
-          (buffer/push-byte out (chr " "))
-          (++ i)))
+(defn render-single-with-gomplate
+  "Render a single `.tmpl` file with upstream `gomplate` against `ctx`."
+  [gomplate-bin tmpl-path ctx]
+  (def tag (common/unique-tmp-tag))
+  (def tmp-root (string "/tmp/kikko-gomplate-one-" tag))
+  (def ctx-file (string tmp-root "/context.json"))
+  (os/mkdir tmp-root)
+  (defer (rm-rf tmp-root)
+    (spit ctx-file (json/encode ctx))
+    (def res
+      (common/run-proc
+        [gomplate-bin
+         "--left-delim" "<%"
+         "--right-delim" "%>"
+         "--missing-key" "error"
+         "--context" (string ".=file://" ctx-file "?type=application/json")
+         "-f" tmpl-path]
+        :cwd "/tmp"))
+    (if (= (get res :exit-code) 0)
+      {:ok true :text (get res :stdout)}
+      {:ok false :error (string/trim (string (get res :stderr) (get res :stdout)))})))
 
-      (do
-        (buffer/push-byte out b)
-        (++ i))))
-  (string out))
-
-(defn- extract-dot-paths
-  "Extract `{:root? bool :segments [...] :raw str}` references from a Gomplate expression."
-  [raw-expr]
-  (def cleaned
-    (->> (strip-quoted-literals raw-expr)
-         (string/replace-all "\t" " ")
-         (string/replace-all "\n" " ")
-         (string/replace-all "\r" " ")
-         (string/replace-all "(" " ")
-         (string/replace-all ")" " ")
-         (string/replace-all "|" " ")))
-  (def refs @[])
-  (each tok (string/split " " cleaned)
-    (def t (string/trim tok))
-    (cond
-      (or (= t "") (= t ".") (= t "$"))
-      nil
-
-      (string/has-prefix? "$." t)
-      (let [rest (string/slice t 2)
-            segs (filter |(not= $ "") (string/split "." rest))]
-        (when (> (length segs) 0)
-          (array/push refs {:root? true :segments segs :raw t})))
-
-      (string/has-prefix? "." t)
-      (let [rest (string/slice t 1)
-            segs (filter |(not= $ "") (string/split "." rest))]
-        (when (> (length segs) 0)
-          (array/push refs {:root? false :segments segs :raw t})))))
-  refs)
-
-(defn- lookup-ctx-path
-  "Resolve `segments` inside `ctx`, returning `[:ok val]` or `[:err missing-seg]`."
-  [ctx segments]
-  (var cur ctx)
-  (var err-msg nil)
-  (each seg segments
-    (if (not (map-like? cur))
-      (do
-        (set err-msg (string "cannot index '" seg "' on non-map value"))
-        (break))
-      (let [v (get cur seg missing-sentinel)]
-        (if (= v missing-sentinel)
-          (do
-            (set err-msg (string "missing context key '" seg "'"))
-            (break))
-          (set cur v)))))
-  (if err-msg
-    [:err err-msg]
-    [:ok cur]))
-
-(defn- sample-range-element
-  [raw-path val]
-  (cond
-    (and (indexed? val) (> (length val) 0))
-    (get val 0)
-
-    (string/has-suffix? "extraShares" raw-path)
-    {"hostPath" "/data" "guestMountPoint" "/mnt/data" "readOnly" true}
-
-    (string/has-suffix? "appVms" raw-path)
-    {"shortAlias" "firefox" "appKey" "app-firefox" "description" "Firefox" "networkMode" "slirp"}
-
-    (string/has-suffix? "gpus" raw-path)
-    {"vendor" "Intel" "model" "UHD Graphics" "driver" "i915" "busId" "0000:00:02.0" "primeBusId" "PCI:0:2:0" "vendorClass" "intel"}
-
-    (string/has-suffix? "blockDevices" raw-path)
-    {"vendor" "NVMe" "model" "SSD" "driver" "nvme"}
-
-    (map-like? val)
-    val
-
-    {}))
-
-(defn- count-newlines
-  [s start end]
-  (var nl 0)
-  (for i start end
-    (when (= (get s i) (chr "\n"))
-      (++ nl)))
-  nl)
-
-(defn check-template-text
-  "Validate a single Gomplate `.tmpl` string against `root-ctx`, appending diagnostics to `errors`."
-  [rel src root-ctx errors]
-  (def n (length src))
-  (var pos 0)
-  (var line 1)
-  (def block-stack @[])
-
-  (defn cur-ctx []
-    (if (= (length block-stack) 0)
-      root-ctx
-      (get (array/peek block-stack) :ctx)))
-
-  (defn validate-expr [expr tag-line]
-    (each r (extract-dot-paths expr)
-      (def target-ctx (if (get r :root?) root-ctx (cur-ctx)))
-      (def [st detail] (lookup-ctx-path target-ctx (get r :segments)))
-      (when (= st :err)
-        (array/push errors
-          (string rel ":" tag-line ": `" (get r :raw) "` -> " detail)))))
-
-  (while (< pos n)
-    (def next-open (string/find "<%" src pos))
-    (def stray-close (string/find "%>" src pos))
-    (when (and stray-close (or (nil? next-open) (< stray-close next-open)))
-      (def err-line (+ line (count-newlines src pos stray-close)))
-      (array/push errors (string rel ":" err-line ": stray `%>` without matching `<%`"))
-      (break))
-    (when (nil? next-open)
-      (break))
-
-    (+= line (count-newlines src pos next-open))
-    (def tag-line line)
-    (def close-pos (string/find "%>" src (+ next-open 2)))
-    (when (nil? close-pos)
-      (array/push errors (string rel ":" tag-line ": unclosed `<%` delimiter"))
-      (break))
-
-    (var inner (string/slice src (+ next-open 2) close-pos))
-    (+= line (count-newlines src next-open (+ close-pos 2)))
-    (set pos (+ close-pos 2))
-
-    (when (string/has-prefix? "-" inner)
-      (set inner (string/slice inner 1)))
-    (when (string/has-suffix? "-" inner)
-      (set inner (string/slice inner 0 (- (length inner) 1))))
-    (set inner (string/trim inner))
-
-    (cond
-      (or (= inner "")
-          (and (string/has-prefix? "/*" inner) (string/has-suffix? "*/" inner)))
-      nil
-
-      (or (= inner "end") (string/has-prefix? "end " inner))
-      (if (= (length block-stack) 0)
-        (array/push errors (string rel ":" tag-line ": unmatched `<% end %>`"))
-        (array/pop block-stack))
-
-      (or (= inner "else") (string/has-prefix? "else " inner))
-      (if (= (length block-stack) 0)
-        (array/push errors (string rel ":" tag-line ": `<% " inner " %>` outside `if`/`range`/`with` block"))
-        (let [top (array/peek block-stack)
-              rest (string/trim (string/slice inner 4))]
-          (if (string/has-prefix? "if " rest)
-            (if (get top :in-else)
-              (array/push errors (string rel ":" tag-line ": `else if` cannot follow plain `else`"))
-              (do
-                (put top :ctx (get top :parent-ctx))
-                (validate-expr (string/slice rest 3) tag-line)))
-            (if (get top :in-else)
-              (array/push errors (string rel ":" tag-line ": duplicate `<% else %>` in block opened at line " (get top :line)))
-              (do
-                (put top :in-else true)
-                (put top :ctx (get top :parent-ctx)))))))
-
-      (string/has-prefix? "if " inner)
-      (let [pctx (cur-ctx)]
-        (validate-expr (string/slice inner 3) tag-line)
-        (array/push block-stack @{:kind :if :line tag-line :parent-ctx pctx :ctx pctx :in-else false}))
-
-      (string/has-prefix? "range " inner)
-      (let [pctx (cur-ctx)
-            rhs-raw (string/trim (string/slice inner 6))
-            assign-idx (string/find ":=" rhs-raw)
-            target-expr (if assign-idx (string/trim (string/slice rhs-raw (+ assign-idx 2))) rhs-raw)
-            refs (extract-dot-paths target-expr)]
-        (validate-expr target-expr tag-line)
-        (var elem-ctx pctx)
-        (when (> (length refs) 0)
-          (def r0 (get refs 0))
-          (def base (if (get r0 :root?) root-ctx pctx))
-          (def [st val] (lookup-ctx-path base (get r0 :segments)))
-          (when (= st :ok)
-            (set elem-ctx (sample-range-element (get r0 :raw) val))))
-        (array/push block-stack @{:kind :range :line tag-line :parent-ctx pctx :ctx elem-ctx :in-else false}))
-
-      (string/has-prefix? "with " inner)
-      (let [pctx (cur-ctx)
-            target-expr (string/trim (string/slice inner 5))
-            refs (extract-dot-paths target-expr)]
-        (validate-expr target-expr tag-line)
-        (var sub-ctx pctx)
-        (when (> (length refs) 0)
-          (def r0 (get refs 0))
-          (def base (if (get r0 :root?) root-ctx pctx))
-          (def [st val] (lookup-ctx-path base (get r0 :segments)))
-          (when (= st :ok)
-            (set sub-ctx val)))
-        (array/push block-stack @{:kind :with :line tag-line :parent-ctx pctx :ctx sub-ctx :in-else false}))
-
-      (or (string/has-prefix? "define " inner) (string/has-prefix? "block " inner))
-      (let [pctx (cur-ctx)]
-        (validate-expr inner tag-line)
-        (array/push block-stack @{:kind :define :line tag-line :parent-ctx pctx :ctx pctx :in-else false}))
-
-      (validate-expr inner tag-line)))
-
-  (each unclosed block-stack
-    (array/push errors
-      (string rel ":" (get unclosed :line) ": unclosed `<% " (get unclosed :kind) " %>` block (missing `<% end %>`)"))))
-
-(defn- eval-gomplate-contexts
+(defn eval-gomplate-contexts
+  "Evaluate `gomplateContexts` from `tests/eval.nix` via `nix-instantiate`."
   [repo-root]
   (def store-args (common/nix-store-args))
   (def expr (string "(import " (common/path-join repo-root "tests/eval.nix") " {}).gomplateContexts"))
@@ -275,8 +108,17 @@
   (json/decode (get res :stdout)))
 
 (defn check-repo-gomplate
+  "Render and verify every `.tmpl` template under `resources/{etc,dotfiles,docs}` using real upstream `gomplate`."
   [repo-root &named contexts]
   (def errors @[])
+  (def rendered @{})
+  (def gomplate-bin (common/which "gomplate"))
+  (when (nil? gomplate-bin)
+    (break {:ok false
+            :tmpl-count 0
+            :rendered rendered
+            :errors @["`gomplate` binary not found in PATH (enter `nix develop .#verify` or install `pkgs.gomplate`)"]}))
+
   (def ctxs (or contexts (eval-gomplate-contexts repo-root)))
   (def etc-ctx           (get ctxs "etc" {}))
   (def dotfiles-ctx      (get ctxs "dotfiles" {}))
@@ -290,71 +132,99 @@
         (and (string/has-prefix? "resources/" rel)
              (string/has-suffix? ".tmpl" rel)))))
 
-  (each rel tmpl-files
-    (def src (slurp (common/path-join repo-root rel)))
-    (def root-ctx
-      (cond
-        (string/has-prefix? "resources/etc/" rel)      etc-ctx
-        (string/has-prefix? "resources/dotfiles/" rel) dotfiles-ctx
-        (string/has-prefix? "resources/docs/" rel)     docs-ctx
-        etc-ctx))
-    (check-template-text rel src root-ctx errors))
+  # Ensure zero stray Wave-5G `.in` or `.nix` template wrappers remain under `resources/{etc,dotfiles,docs}`
+  (def stray-wrappers
+    (common/walk-files repo-root
+      (fn [rel _abs]
+        (and (or (string/has-prefix? "resources/etc/" rel)
+                 (string/has-prefix? "resources/dotfiles/" rel)
+                 (string/has-prefix? "resources/docs/" rel))
+             (or (string/has-suffix? ".in" rel)
+                 (string/has-suffix? ".nix" rel))))))
+  (each rel stray-wrappers
+    (array/push errors (string rel ": unexpected `.in`/`.nix` template wrapper (use canonical `.tmpl` for `gomplate`)")))
 
-  # Unconditional in-process template rendering across `resources/{etc,dotfiles,docs}` (Host & Guest contexts)
-  # via `scripts/render-tmpl.janet` (zero external `gomplate` binary needed; fail-closed on missing keys).
-  (def render-matrix
-    @[["resources/etc/" etc-ctx "etc"]
-      ["resources/dotfiles/" dotfiles-ctx "dotfiles-guest"]
-      ["resources/docs/" docs-ctx "docs-host"]])
+  (def host-excluded-dotfiles ["ante" "helix" "herdr" "kwt" "nvim"])
+  (def guest-excluded-dotfiles ["fnott" "foot" "fuzzel" "hypr" "imv" "satty" "waybar" "wob" "zathura"])
+
+  (def render-jobs
+    @[["etc"          "resources/etc"      etc-ctx           nil]
+      ["dotfiles"     "resources/dotfiles" dotfiles-ctx      guest-excluded-dotfiles]
+      ["docs"         "resources/docs"     docs-ctx          nil]])
   (when dotfiles-host-ctx
-    (array/push render-matrix ["resources/dotfiles/" dotfiles-host-ctx "dotfiles-host"]))
+    (array/push render-jobs ["dotfilesHost" "resources/dotfiles" dotfiles-host-ctx host-excluded-dotfiles]))
   (when docs-guest-ctx
-    (array/push render-matrix ["resources/docs/" docs-guest-ctx "docs-guest"]))
-  (each [prefix ctx ctx-label] render-matrix
-    (each rel (filter |(string/has-prefix? prefix $) tmpl-files)
-      (when (not (and (= ctx-label "dotfiles-host")
-                      (or (string/has-prefix? "resources/dotfiles/nvim/" rel)
-                          (string/has-prefix? "resources/dotfiles/helix/" rel)
-                          (string/has-prefix? "resources/dotfiles/herdr/" rel))))
-        (def abs (common/path-join repo-root rel))
-        (try
-          (let [rendered (tmpl/render-template (slurp abs) ctx rel)]
-            (when (truthy? (string/find "<%" rendered))
-              (array/push errors
-                (string rel " (" ctx-label "): unrendered '<%' delimiter left in output"))))
-          ([err]
+    (array/push render-jobs ["docsGuest" "resources/docs" docs-guest-ctx nil]))
+
+  (var rendered-count 0)
+  (each [label rel-dir ctx excl] render-jobs
+    (def src-dir (common/path-join repo-root rel-dir))
+    (def r (render-tree-with-gomplate gomplate-bin src-dir ctx :exclude-top-dirs excl))
+    (if (not (get r :ok))
+      (array/push errors (string label " (" rel-dir "): gomplate render failed:\n" (get r :error)))
+      (do
+        (def files (get r :files))
+        (put rendered label files)
+        (+= rendered-count (length files))
+        (eachp [rel-out content] files
+          (when (truthy? (string/find "<%" content))
             (array/push errors
-              (string rel " (" ctx-label "): template render failed: " err)))))))
-  # Also render RECOVERY.md.tmpl with LVM enabled and assert zero leaked Nix `''${` escapes
-  (def recovery-abs (common/path-join repo-root "resources/docs/RECOVERY.md.tmpl"))
-  (when (common/file-exists? recovery-abs)
-    (def lvm-summary (merge (or (get docs-ctx "storageSummary") {}) {"lvm" true "filesystem" "ext4"}))
-    (def lvm-ctx (merge docs-ctx {"storageSummary" lvm-summary}))
-    (try
-      (let [out (tmpl/render-template (slurp recovery-abs) lvm-ctx "resources/docs/RECOVERY.md.tmpl")]
-        (when (truthy? (string/find "''${" out))
+              (string rel-dir "/" rel-out ".tmpl (" label "): unrendered '<%' delimiter left in output")))))))
+
+  # Render firewall variants (`airgap=true` and `hasLanAppVmUids=true`) with upstream `gomplate`
+  (def nft-tmpl (common/path-join repo-root "resources/etc/nftables.conf.tmpl"))
+  (when (common/file-exists? nft-tmpl)
+    (each [vlabel extra]
+          [["airgap" {"airgap" true}]
+           ["lanAppVm" {"hasLanAppVmUids" true "lanAppVmUidsCsv" "15001" "lanAppVmUids" @[15001]}]
+           ["ipv6Enabled" {"disableIpv6" false}]]
+      (def rr (render-single-with-gomplate gomplate-bin nft-tmpl (merge etc-ctx extra)))
+      (if (not (get rr :ok))
+        (array/push errors (string "resources/etc/nftables.conf.tmpl (" vlabel "): " (get rr :error)))
+        (put rendered (string "nft-" vlabel) (get rr :text)))))
+
+  # Render RECOVERY.md.tmpl across Btrfs, Bcachefs, and Thin-LVM variants and assert zero leaked `''${` escapes
+  (def recovery-tmpl (common/path-join repo-root "resources/docs/RECOVERY.md.tmpl"))
+  (when (common/file-exists? recovery-tmpl)
+    (def base-sum (or (get docs-ctx "storageSummary") {}))
+    (each [vlabel sum-extra fs-val]
+          [["btrfs" {"filesystem" "btrfs" "lvm" false "thinPool" false} "btrfs"]
+           ["bcachefs" {"filesystem" "bcachefs" "lvm" false "thinPool" false} "bcachefs"]
+           ["lvm-thin" {"filesystem" "xfs" "lvm" true "thinPool" true} "xfs"]]
+      (def vctx (merge docs-ctx {"filesystem" fs-val "storageSummary" (merge base-sum sum-extra)}))
+      (def rr (render-single-with-gomplate gomplate-bin recovery-tmpl vctx))
+      (if (not (get rr :ok))
+        (array/push errors (string "resources/docs/RECOVERY.md.tmpl (" vlabel "): " (get rr :error)))
+        (when (truthy? (string/find "''${" (get rr :text)))
           (array/push errors
-            "resources/docs/RECOVERY.md.tmpl (lvm=true): leaked literal `''${` Nix escape in rendered shell block")))
-      ([err]
-        (array/push errors
-          (string "resources/docs/RECOVERY.md.tmpl (lvm=true): template render failed: " err)))))
+            (string "resources/docs/RECOVERY.md.tmpl (" vlabel "): leaked literal `''${` Nix escape"))))))
 
   {:ok (= (length errors) 0)
    :tmpl-count (length tmpl-files)
+   :rendered-count rendered-count
+   :rendered rendered
    :errors errors})
 
 (defn self-test
   []
-  (def errs @[])
-  (check-template-text "ok.tmpl"
-    "Port <% .sshPort %>\n<%- if .pam.sshUsePam %>yes<%- else %>no<%- end %>\n<% range .vms %><% .id %>@<% $.hostName %><% end %>"
-    {"sshPort" 22 "hostName" "kikko" "pam" {"sshUsePam" false} "vms" @[{"id" "sandbox.alpha"}]}
-    errs)
-  (assert (= (length errs) 0) (string "expected 0 errors on valid template, got: " (describe errs)))
+  (def gomplate-bin (common/which "gomplate"))
+  (assert gomplate-bin "gomplate binary must be present in PATH for self-test")
+  (def tag (common/unique-tmp-tag))
+  (def tmp-dir (string "/tmp/kikko-gomplate-selftest-" tag))
+  (os/mkdir tmp-dir)
+  (defer (rm-rf tmp-dir)
+    (def ok-tmpl (string tmp-dir "/ok.tmpl"))
+    (spit ok-tmpl "Port <% .sshPort %>\n<%- if .pam.sshUsePam %>yes<%- else %>no<%- end %>\n<% range .vms %><% .id %>@<% $.hostName %><% end %>")
+    (def r1 (render-single-with-gomplate gomplate-bin ok-tmpl
+              {"sshPort" 22 "hostName" "kikko" "pam" {"sshUsePam" false} "vms" @[{"id" "sandbox.alpha"}]}))
+    (assert (get r1 :ok) (string "expected valid template to pass, got: " (get r1 :error)))
+    (assert (= (get r1 :text) "Port 22no\nsandbox.alpha@kikko")
+            (string "unexpected render output: " (describe (get r1 :text))))
 
-  (def bad-errs @[])
-  (check-template-text "bad.tmpl" "<% .missingKey %>\n<% if .sshPort %>unclosed" {"sshPort" 22} bad-errs)
-  (assert (= (length bad-errs) 2) "expected missing key + unclosed if errors")
+    (def bad-tmpl (string tmp-dir "/bad.tmpl"))
+    (spit bad-tmpl "<% .missingKey %>")
+    (def r2 (render-single-with-gomplate gomplate-bin bad-tmpl {"sshPort" 22}))
+    (assert (not (get r2 :ok)) "expected missing key to fail closed under --missing-key error"))
   0)
 
 (defn main
@@ -365,8 +235,8 @@
   (def res (check-repo-gomplate repo-root))
   (if (get res :ok)
     (do
-      (print (string "[PASS] gomplate: verified all " (get res :tmpl-count)
-                     " .tmpl files across resources/{etc,dotfiles,docs}."))
+      (print (string "[PASS] gomplate: rendered & verified all " (get res :tmpl-count)
+                     " .tmpl files (" (get res :rendered-count) " outputs) via upstream `gomplate`."))
       (os/exit 0))
     (do
       (each err (get res :errors)

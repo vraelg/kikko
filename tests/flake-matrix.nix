@@ -27,9 +27,15 @@ let
   testGrubHash = "grub.pbkdf2.sha512.10000.00.00";
 in
 {
+  btrfsGrub =
+    (flake.lib.mkWorkstation {
+      system.grubPasswordHash = testGrubHash;
+    }).config.system.build.toplevel.drvPath;
+
   bcachefsGrub =
     (flake.lib.mkWorkstation {
       system.grubPasswordHash = testGrubHash;
+      storage.filesystem      = "bcachefs";
     }).config.system.build.toplevel.drvPath;
 
   limineSecBoot =
@@ -396,7 +402,7 @@ in
         system.grubPasswordHash = testGrubHash;
       };
       wsHostKernelDrv = ws.config.boot.kernelPackages.kernel.drvPath;
-      matHostKernelDrv = flake.packages.x86_64-linux.kernel-host-bcachefs.drvPath;
+      matHostKernelDrv = flake.packages.x86_64-linux.kernel-host-btrfs.drvPath;
       sandboxVm = builtins.head ws.config.kikko.vars.normalizedVms;
       sandboxProfile = ws.config.kikko.guest.uniqueVmProfiles.${sandboxVm.profileKey};
       wsDevFastKernelDrv = sandboxProfile.guestConfig.boot.kernelPackages.kernel.drvPath;
@@ -418,6 +424,15 @@ in
       throw "Expected Guest VM boot.initrd.systemd.enable == true!"
     else
       matHostKernelDrv;
+
+  kernelHostBalancedBtrfs =
+    flake.packages.x86_64-linux.kernel-host-balanced-btrfs.drvPath;
+
+  kernelHostBtrfsBundle =
+    flake.packages.x86_64-linux.kernel-host-btrfs-bundle.drvPath;
+
+  kernelHostBtrfsNoWifi =
+    flake.packages.x86_64-linux.kernel-host-btrfs-nowifi.drvPath;
 
   kernelHostBalancedBcachefs =
     flake.packages.x86_64-linux.kernel-host-balanced-bcachefs.drvPath;
@@ -464,14 +479,13 @@ in
           prime = { enable = true; mode = "offload"; nvidiaBusId = "PCI:1:0:0"; intelBusId = "PCI:0:2:0"; };
         };
       };
-      stockKernelDrv   = ws.pkgs.linuxPackages_6_18.kernel.drvPath;
-      stockBcachefsDrv = ws.pkgs.linuxPackages_6_18.bcachefs.drvPath;
-      pkgNames         = map (p: p.pname or p.name or "") ws.config.environment.systemPackages;
+      stockKernelDrv = ws.pkgs.linuxPackages_6_18.kernel.drvPath;
+      pkgNames       = map (p: p.pname or p.name or "") ws.config.environment.systemPackages;
     in
     if ws.config.boot.kernelPackages.kernel.drvPath != stockKernelDrv then
       throw "workstationPhase1 kernel diverged from stock 6.18!"
-    else if ws.config.boot.kernelPackages.bcachefs.drvPath != stockBcachefsDrv then
-      throw "workstationPhase1 bcachefs kmod diverged from stock 6.18 out-of-tree bcachefs!"
+    else if !ws.config.services.btrfs.autoScrub.enable then
+      throw "workstationPhase1 must enable services.btrfs.autoScrub on default btrfs!"
     else if !ws.config.kikko.vars.host.minimal || ws.config.kikko.vars.normalizedVms != [] || ws.config.kikko.vars.normalizedAppVms != [] then
       throw "workstationPhase1 must be minimal with zero Guest/App VMs!"
     else if !(builtins.elem "kikko-hydrate" pkgNames) || builtins.elem "kikko-ctl" pkgNames then
@@ -498,8 +512,8 @@ in
         system.grubPasswordHash = testGrubHash;
       };
     in
-    if ws.config.boot.kernelPackages.kernel.drvPath != flake.packages.x86_64-linux.kernel-host-bcachefs.drvPath then
-      throw "workstationHostFull kernel diverged from kernel-host-bcachefs!"
+    if ws.config.boot.kernelPackages.kernel.drvPath != flake.packages.x86_64-linux.kernel-host-btrfs.drvPath then
+      throw "workstationHostFull kernel diverged from kernel-host-btrfs!"
     else if ws.config.kikko.vars.normalizedVms != [] || ws.config.kikko.vars.normalizedAppVms != [] then
       throw "workstationHostFull must stay decoupled from Guest/App VMs!"
     else
@@ -570,7 +584,7 @@ in
         system.grubPasswordHash = testGrubHash;
         host.kernelToolchain    = "clang-cfi";
         storage = {
-          filesystem = "ext4";
+          filesystem = "btrfs";
           boot = { loader = "limine"; layout = "split"; encryption = "none"; };
           unlock.policy = "single-prompt";
         };
@@ -655,6 +669,7 @@ in
         };
         vms = {
           fast = guests.sandbox [ mixins.virtiofsWorkspace ];
+          minimal9p = guests.sandbox [ mixins.offline mixins.ninepWorkspace ];
         };
       };
     in

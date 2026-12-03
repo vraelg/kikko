@@ -26,7 +26,8 @@ use crate::config::{
 };
 use crate::storage_ops::{
     SnapshotBackend, bch_subvol_create, bch_subvol_destroy, bch_subvol_rollback,
-    ch_live_bch_snapshot, guest_vsock_sync, open_verified_ctrl_sock_dir, qmp_live_bch_snapshot,
+    build_lvm_thin_snap_create_args, build_lvm_thin_snap_remove_args, ch_live_bch_snapshot,
+    fsync_dir_path, guest_vsock_sync, open_verified_ctrl_sock_dir, qmp_live_bch_snapshot,
     read_secret_line,
 };
 
@@ -72,8 +73,9 @@ pub fn print_mode_help(mode: &str) {
             println!("  wifi <args...>         Manage Host Wi-Fi via wpa_cli");
             println!("  vm <args...>           Manage Sandbox Guest VMs (list/shell/gui/start/stop/checkpoint/rollback)");
             println!("  app <args...>          Manage Isolated App VMs (list/launch/stop/checkpoint/rollback)");
-            println!("  snapshot <args...>     Manage root snapshots (list/create/delete)");
-            println!("  subvol <args...>       Low-level bcachefs/reflink subvolume helper");
+            println!("  snapshot <args...>     Manage root snapshots (list/create/delete — Btrfs/bcachefs/ZFS/LVM-thin)");
+            println!("  lvm-snapshot <lv> [l]  Create LVM dm-thin snapshot (root/nix/var/ai-vms/home)");
+            println!("  subvol <args...>       Low-level Btrfs/bcachefs/reflink subvolume helper");
             println!("  win-checkpoint [n] [l] Create Windows KVM checkpoint snapshot");
             println!("  resolve-vm [raw] [nth] Resolve fuzzy VM identifier");
             println!("  doctor | docs          Run kikko-doctor or offline kikko-docs handbook");
@@ -886,6 +888,8 @@ fn handle_app_sub(cfg: &CtlConfig, args: &[String]) -> i32 {
                             eprintln!("kikko-ctl app checkpoint: crosvm suspend failed.");
                             return 1;
                         }
+                        // Flush Host page-cache writes while crosvm vCPUs are suspended
+                        fsync_dir_path(&src);
                         let snap_res = bch_subvol_create(
                             &ckpt_root.to_string_lossy(),
                             &ckpt_leaf,
@@ -1111,6 +1115,27 @@ fn handle_snapshot(cfg: &CtlConfig, args: &[String]) -> i32 {
                         println!("  {}", ln);
                     }
                 }
+            } else if cfg.storage.lvm && cfg.storage.thin_pool {
+                let lvs = bin_of(cfg, "lvs", "lvs");
+                if let Some(o) = run_capture(
+                    &[lvs, "--noheadings".into(), "--separator".into(), "|".into(), "-o".into(), "lv_name,origin,lv_size,lv_time".into(), cfg.storage.lvm_vg_name.clone()],
+                    None,
+                    None,
+                ) {
+                    let mut count = 0usize;
+                    for ln in o.stdout.lines() {
+                        let cols: Vec<&str> = ln.trim().split('|').collect();
+                        if cols.len() >= 2 && !cols[1].trim().is_empty() {
+                            count += 1;
+                            let sz = cols.get(2).map(|s| s.trim()).unwrap_or("");
+                            let tm = cols.get(3).map(|s| s.trim()).unwrap_or("");
+                            println!("  {}/{} (origin={}, size={}, created={})", cfg.storage.lvm_vg_name, cols[0].trim(), cols[1].trim(), sz, tm);
+                        }
+                    }
+                    if count == 0 {
+                        println!("  (no LVM thin snapshots in VG '{}')", cfg.storage.lvm_vg_name);
+                    }
+                }
             } else if let Ok(rd) = fs::read_dir("/.snapshots") {
                 let mut entries: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
                 entries.sort();
@@ -1147,14 +1172,31 @@ fn handle_snapshot(cfg: &CtlConfig, args: &[String]) -> i32 {
                     eprintln!("kikko-ctl snapshot create: zfs snapshot failed");
                     1
                 }
+            } else if cfg.storage.lvm && cfg.storage.thin_pool {
+                let lvcreate = bin_of(cfg, "lvcreate", "lvcreate");
+                let snap_lv = format!("root-{}", snap_id);
+                let mut argv = vec![lvcreate];
+                argv.extend(build_lvm_thin_snap_create_args(&cfg.storage.lvm_vg_name, "root", &snap_lv));
+                if run_capture(&argv, None, None).map(|o| o.exit_code == 0).unwrap_or(false) {
+                    println!("[KIKKO SNAPSHOT] Created LVM dm-thin root snapshot: {}/{}", cfg.storage.lvm_vg_name, snap_lv);
+                    0
+                } else {
+                    eprintln!("kikko-ctl snapshot create: lvcreate -s failed");
+                    1
+                }
             } else {
                 if !Path::new("/.snapshots").exists() {
                     let inst = bin_of(cfg, "install", "install");
                     let _ = run_capture(&[inst, "-d".into(), "-m".into(), "0700".into(), "-o".into(), "root".into(), "-g".into(), "root".into(), "/.snapshots".into()], None, None);
                 }
-                match bch_subvol_create("/.snapshots", &snap_id, Some("/"), 0o700, true, true, SnapshotBackend::BcachefsSubvol) {
+                let root_backend = if cfg.storage.filesystem == "bcachefs" {
+                    SnapshotBackend::BcachefsSubvol
+                } else {
+                    SnapshotBackend::BtrfsSubvol
+                };
+                match bch_subvol_create("/.snapshots", &snap_id, Some("/"), 0o700, true, true, root_backend) {
                     Ok(()) => {
-                        println!("[KIKKO SNAPSHOT] Created read-only root snapshot: /.snapshots/{}", snap_id);
+                        println!("[KIKKO SNAPSHOT] Created read-only root snapshot ({}): /.snapshots/{}", root_backend.as_str(), snap_id);
                         0
                     }
                     Err(e) => { eprintln!("kikko-ctl snapshot create: {}", e.message); 1 }
@@ -1190,8 +1232,37 @@ fn handle_snapshot(cfg: &CtlConfig, args: &[String]) -> i32 {
                     eprintln!("kikko-ctl snapshot delete: zfs destroy failed");
                     1
                 }
+            } else if cfg.storage.lvm && cfg.storage.thin_pool {
+                let lvs = bin_of(cfg, "lvs", "lvs");
+                let full_lv = format!("{}/{}", cfg.storage.lvm_vg_name, name);
+                let is_snap = run_capture(
+                    &[lvs, "--noheadings".into(), "-o".into(), "origin".into(), full_lv.clone()],
+                    None,
+                    None,
+                )
+                .map(|o| o.exit_code == 0 && !o.stdout.trim().is_empty())
+                .unwrap_or(false);
+                if !is_snap {
+                    eprintln!("kikko-ctl snapshot delete: refusing to delete '{}' (not an LVM snapshot with an origin LV)", full_lv);
+                    return 1;
+                }
+                let lvremove = bin_of(cfg, "lvremove", "lvremove");
+                let mut argv = vec![lvremove];
+                argv.extend(build_lvm_thin_snap_remove_args(&cfg.storage.lvm_vg_name, name));
+                if run_capture(&argv, None, None).map(|o| o.exit_code == 0).unwrap_or(false) {
+                    println!("[KIKKO SNAPSHOT] Destroyed LVM thin snapshot: {}", full_lv);
+                    0
+                } else {
+                    eprintln!("kikko-ctl snapshot delete: lvremove failed for {}", full_lv);
+                    1
+                }
             } else {
-                match bch_subvol_destroy("/.snapshots", name, true, SnapshotBackend::BcachefsSubvol) {
+                let root_backend = if cfg.storage.filesystem == "bcachefs" {
+                    SnapshotBackend::BcachefsSubvol
+                } else {
+                    SnapshotBackend::BtrfsSubvol
+                };
+                match bch_subvol_destroy("/.snapshots", name, true, root_backend) {
                     Ok(()) => {
                         println!("[KIKKO SNAPSHOT] Destroyed snapshot: /.snapshots/{}", name);
                         0
@@ -1208,6 +1279,40 @@ fn handle_snapshot(cfg: &CtlConfig, args: &[String]) -> i32 {
             eprintln!("kikko-ctl snapshot: unknown subcommand '{}'", other);
             2
         }
+    }
+}
+
+fn handle_lvm_snapshot(cfg: &CtlConfig, args: &[String]) -> i32 {
+    if !(cfg.storage.lvm && cfg.storage.thin_pool) {
+        eprintln!("kikko-ctl lvm-snapshot: requires storage.lvm.enable = true and storage.lvm.thinPool = true.");
+        return 1;
+    }
+    let Some(lv) = args.first().map(String::as_str) else {
+        eprintln!("Usage: kikko-ctl lvm-snapshot {{root|nix|var|ai-vms|home}} [label]");
+        return 2;
+    };
+    if !matches!(lv, "root" | "nix" | "var" | "ai-vms" | "home") {
+        eprintln!("kikko-ctl lvm-snapshot: unsupported LV '{}' (expected root, nix, var, ai-vms, or home)", lv);
+        return 2;
+    }
+    let label = args.get(1).map(String::as_str).unwrap_or("manual");
+    if !valid_snap_label(label) {
+        eprintln!("kikko-ctl lvm-snapshot: invalid label '{}'", label);
+        return 2;
+    }
+    if sys::current_euid() != 0 {
+        return reexec_as_root(cfg, "ctl", &["lvm-snapshot".into(), lv.into(), label.into()]);
+    }
+    let snap_lv = format!("{}-{}-{}", lv, label, sys::format_timestamp_compact(false));
+    let lvcreate = bin_of(cfg, "lvcreate", "lvcreate");
+    let mut argv = vec![lvcreate];
+    argv.extend(build_lvm_thin_snap_create_args(&cfg.storage.lvm_vg_name, lv, &snap_lv));
+    if run_capture(&argv, None, None).map(|o| o.exit_code == 0).unwrap_or(false) {
+        println!("[KIKKO LVM SNAPSHOT] Created dm-thin snapshot: {}/{}", cfg.storage.lvm_vg_name, snap_lv);
+        0
+    } else {
+        eprintln!("kikko-ctl lvm-snapshot: lvcreate -s failed for {}/{}", cfg.storage.lvm_vg_name, lv);
+        1
     }
 }
 
@@ -1586,6 +1691,8 @@ pub fn render_dashboard(cfg: &CtlConfig) {
         println!("  unavailable on filesystem '{}'", cfg.storage.filesystem);
     } else if cfg.storage.filesystem == "zfs" && !cfg.storage.zfs_root_dataset.is_empty() {
         println!("  ZFS dataset: {}", cfg.storage.zfs_root_dataset);
+    } else if cfg.storage.lvm && cfg.storage.thin_pool {
+        println!("  LVM dm-thin VG: {} (pool: {})", cfg.storage.lvm_vg_name, cfg.storage.lvm_thin_pool_name);
     } else if let Ok(rd) = fs::read_dir("/.snapshots") {
         println!("  /.snapshots: {} snapshot(s)", rd.count());
     } else {
@@ -1759,6 +1866,7 @@ pub fn handle_ctl(cfg: &CtlConfig, args: &[String]) -> i32 {
         "wg" => handle_wg(cfg, &args[1..]),
         "wifi" => handle_wifi(cfg, &args[1..]),
         "snapshot" => handle_snapshot(cfg, &args[1..]),
+        "lvm-snapshot" => handle_lvm_snapshot(cfg, &args[1..]),
         "subvol" => handle_subvol(cfg, &args[1..]),
         "win-checkpoint" => handle_win_checkpoint(cfg, &args[1..]),
         "resolve-vm" => handle_resolve_vm(cfg, &args[1..]),

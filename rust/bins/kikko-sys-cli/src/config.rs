@@ -27,6 +27,10 @@ pub struct VmEntry {
 #[derive(Clone, Debug)]
 pub struct StorageSummary {
     pub filesystem: String,
+    pub lvm: bool,
+    pub thin_pool: bool,
+    pub lvm_vg_name: String,
+    pub lvm_thin_pool_name: String,
     pub detached_header: bool,
     pub expected_gpt_partitions: Vec<u32>,
     pub expected_boot_disk_gpt_partitions: Vec<u32>,
@@ -46,13 +50,17 @@ pub struct StorageSummary {
 impl Default for StorageSummary {
     fn default() -> Self {
         Self {
-            filesystem: "bcachefs".into(),
+            filesystem: "btrfs".into(),
+            lvm: false,
+            thin_pool: false,
+            lvm_vg_name: "vg0".into(),
+            lvm_thin_pool_name: "kikko_thinpool".into(),
             detached_header: false,
             expected_gpt_partitions: vec![1, 2, 3, 4],
             expected_boot_disk_gpt_partitions: Vec::new(),
-            checkpoint_backend: "bcachefs-subvol".into(),
-            quota_backend: "vfs-prjquota".into(),
-            workspace_quota_mount: "/".into(),
+            checkpoint_backend: "btrfs-subvol".into(),
+            quota_backend: "btrfs-squota".into(),
+            workspace_quota_mount: "/home".into(),
             supports_root_snapshots: true,
             encryption_mode: "luks".into(),
             boot_encryption: "grub-luks1".into(),
@@ -289,6 +297,10 @@ pub fn validate_ctl_config(val: &JsonValue, custom_override: bool) -> Result<Ctl
             return Err("ctl.json 'storage' must be an object".into());
         }
         if let Some(s) = st.get_str("filesystem") { storage.filesystem = s.to_string(); }
+        if let Some(b) = st.get_bool("lvm") { storage.lvm = b; }
+        if let Some(b) = st.get_bool("thinPool") { storage.thin_pool = b; }
+        if let Some(s) = st.get_str("lvmVgName") { storage.lvm_vg_name = s.to_string(); }
+        if let Some(s) = st.get_str("lvmThinPoolName") { storage.lvm_thin_pool_name = s.to_string(); }
         if let Some(b) = st.get_bool("detachedHeader") { storage.detached_header = b; }
         storage.expected_gpt_partitions = parse_u32_list(st, "expectedGptPartitions", storage.expected_gpt_partitions);
         storage.expected_boot_disk_gpt_partitions = parse_u32_list(st, "expectedBootDiskGptPartitions", Vec::new());
@@ -316,6 +328,9 @@ pub fn validate_ctl_config(val: &JsonValue, custom_override: bool) -> Result<Ctl
         if let Some(s) = st.get_str("zfsRootDataset") { storage.zfs_root_dataset = s.to_string(); }
     }
 
+    if let Some(btr) = bins.get("btrfs") {
+        crate::storage_ops::set_btrfs_bin(btr);
+    }
     if let Some(bch) = bins.get("bcachefs") {
         crate::storage_ops::set_bcachefs_bin(bch);
     }

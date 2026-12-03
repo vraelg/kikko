@@ -36,6 +36,7 @@
 , disableIpv6 ? true
 , isolateVmUids ? true
 , winVmUser ? "kikko-win"
+, kikkoVirtiofsSupervisor
 }:
 
 let
@@ -59,7 +60,7 @@ let
     let
       prof             = uniqueVmProfiles.${vm.profileKey};
       storeBackend     = vm.storeBackend or "squashfs";
-      workspaceBackend = vm.workspaceBackend or "9p";
+      workspaceBackend = vm.workspaceBackend or "virtiofs";
       clipMode         = vm.gui.clipboard or "shared";
       compiledNet  = vmRuntimeHelpers.compileVmNetAndShares {
         inherit vm;
@@ -89,6 +90,30 @@ let
       portsList = map (f:
         if builtins.isString f then f else "${toString f.host}->${toString (f.guest or f.host)}"
       ) (vm.network.forwardPorts or []);
+      needsVfs = workspaceBackend == "virtiofs" || storeBackend == "hardlink-virtiofs";
+      vmmClosureInfo = pkgs.closureInfo {
+        rootPaths =
+          [
+            startAiVmInstance
+            acpiStopWinVm
+            pkgs.kikko-ipc-helpers
+            pkgs.coreutils
+            pkgs.e2fsprogs
+            pkgs.qemu_kvm
+          ]
+          ++ lib.optional (compiledNet.netMode == "passt") pkgs.passt;
+      };
+      vfsClosureInfo =
+        if needsVfs then
+          pkgs.closureInfo {
+            rootPaths = [
+              kikkoVirtiofsSupervisor
+              pkgs.kikko-ipc-helpers
+              pkgs.virtiofsd
+            ];
+          }
+        else
+          null;
     in
     {
       name = "kikko/vms/${vm.id}.json";
@@ -133,6 +158,8 @@ let
           initrd            = "${prof.guestInitrd}";
           regInfo           = "${prof.guestClosureInfo}/registration";
           closurePaths      = "${prof.guestClosureInfo}/store-paths";
+          vmmClosurePaths   = "${vmmClosureInfo}/store-paths";
+          vfsClosurePaths   = if vfsClosureInfo != null then "${vfsClosureInfo}/store-paths" else "";
           storeImg          = "${prof.guestStoreImg}";
           netMode           = compiledNet.netMode;
           fwdTcp            = compiledNet.fwdTcpCsv;
@@ -161,7 +188,8 @@ let
     Static-PIE `musl` Rust QEMU/KVM launcher (`start-ai-vm-instance`) invoked
     by `ai-vm@.service`, validating root ownership on `/etc/kikko/vms/<instance>.json`
     via TOCTOU-free `open`+`fstat`, sizing guest resources via `sysinfo(2)`/`sysconf`,
-    and supervising `virtiofsd`/`passt` helpers with `inotify(7)` (zero Bash).
+    supervising `passt` helpers with `inotify(7)`, and connecting to per-VM
+    `kikko-virtiofs-vm@` vhost-user sockets (zero Bash).
 
     # Type
 
@@ -192,8 +220,8 @@ let
     Systemd launcher script (`start-kikko-win-vm-instance`) for `kikko-win-vm@<name>.service`,
     booting a licensed Windows 10/11 Guest VM under QEMU/KVM (`q35,accel=kvm,smm=on`),
     Microsoft-keyed UEFI SecureBoot (`OVMF`), software TPM 2.0 (`swtpm`), signed Red Hat
-    `virtio-win.iso`, and loopback-only RDP (`127.0.0.1:<rdpPort> -> 3389`, with optional
-    `restrict=on` post-activation internet air-gap) without Polkit or `libvirtd`.
+    `virtio-win.iso`, and unprivileged `passt` loopback-only RDP (`127.0.0.1:<rdpPort> -> 3389`,
+    with optional post-activation internet air-gap) without Polkit or `libvirtd`.
 
     # Type
 
@@ -210,6 +238,7 @@ let
     else
       pkgs.writeShellScript "start-kikko-win-vm-instance" ''
         set -euo pipefail
+        export PATH="${pkgs.coreutils}/bin"
         NAME="''${1:-}"
         if [ -z "$NAME" ] || ! printf '%s' "$NAME" | ${pkgs.gnugrep}/bin/grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$' || printf '%s' "$NAME" | ${pkgs.gnugrep}/bin/grep -Fq '..'; then
           echo "Error: Invalid Windows VM instance name '$NAME'." >&2
@@ -270,14 +299,15 @@ let
         GUEST_MEM_MIB=$(( (10#$HOST_MEM_KIB * 10#$WIN_MAX_RAM_PCT) / (100 * 1024) ))
         if [ "$GUEST_MEM_MIB" -lt 4096 ]; then GUEST_MEM_MIB=4096; fi
 
-        rm -f "$TPM_SOCK" "$QMP_SOCK"
+        rm -f "$TPM_SOCK" "$QMP_SOCK" "''${RUN_DIR}/passt.sock"
         ${pkgs.swtpm}/bin/swtpm socket \
           --tpm2 \
           --tpmstate "dir=''${TPM_DIR},mode=0600" \
           --ctrl "type=unixio,path=''${TPM_SOCK},mode=0600" \
           --flags not-need-init &
         SWTPM_PID="$!"
-        trap 'kill "$SWTPM_PID" 2>/dev/null || true' EXIT INT TERM
+        PASST_PID=""
+        trap 'kill "$SWTPM_PID" 2>/dev/null || true; [ -n "$PASST_PID" ] && kill "$PASST_PID" 2>/dev/null || true' EXIT INT TERM
 
         for _ in $(seq 1 80); do
           [ -S "$TPM_SOCK" ] && break
@@ -288,9 +318,35 @@ let
           exit 1
         fi
 
-        RESTRICT_OPT=""
+        # Use unprivileged `passt` instead of QEMU SLIRP (`-nic user`) so compromised
+        # Windows Guests can NEVER reach Host 127.0.0.1 via 10.0.2.2; in `WIN_NET_RESTRICT=1`
+        # offline mode, omit default route & DNS (`--no-gw --no-dns`) alongside the per-instance
+        # systemd cgroup-BPF drop-in (`IPAddressDeny=any` + `IPAddressAllow=127.0.0.1/32`) so
+        # all WAN/LAN egress is severed while inbound 127.0.0.1:<rdpPort> -> :3389 stays alive.
+        PASST_SOCK="''${RUN_DIR}/passt.sock"
+        PASST_ARGS=(
+          -f -q
+          --no-map-gw
+          --map-host-loopback none
+          -4
+          -t "127.0.0.1/''${WIN_RDP_PORT}:3389"
+          -u none
+          -s "$PASST_SOCK"
+        )
         if [ "$WIN_NET_RESTRICT" = "1" ]; then
-          RESTRICT_OPT=",restrict=on"
+          PASST_ARGS+=(--no-dns --no-gw)
+        else
+          PASST_ARGS+=(--dns-forward 169.254.0.53)
+        fi
+        ${pkgs.passt}/bin/passt "''${PASST_ARGS[@]}" &
+        PASST_PID="$!"
+        for _ in $(seq 1 80); do
+          [ -S "$PASST_SOCK" ] && break
+          sleep 0.05
+        done
+        if [ ! -S "$PASST_SOCK" ]; then
+          echo "Error: passt failed to create $PASST_SOCK" >&2
+          exit 1
         fi
 
         CDROM_ARGS=(
@@ -336,7 +392,8 @@ let
           -device qemu-xhci,id=xhci0 \
           -device usb-tablet,bus=xhci0.0 \
           -device virtio-balloon-pci,deflate-on-oom=on \
-          -nic "user,model=virtio-net-pci,ipv6=off''${RESTRICT_OPT},hostfwd=tcp:127.0.0.1:''${WIN_RDP_PORT}-:3389" \
+          -netdev "stream,id=net0,server=off,addr.type=unix,addr.path=''${PASST_SOCK}" \
+          -device "virtio-net-pci,netdev=net0" \
           "''${DISPLAY_ARGS[@]}"
       '';
 
@@ -470,7 +527,7 @@ let
                 [ -n "$st" ] || st="inactive"
                 rdp="$(read_uint_kv "$cf" WIN_RDP_PORT 13389 1024 65535)"
                 rest="$(read_uint_kv "$cf" WIN_NET_RESTRICT 0 0 1)"
-                net_lbl="slirp"
+                net_lbl="passt"
                 [ "$rest" = "1" ] && net_lbl="offline"
                 printf "%-16s %-10s %-14s %-10s %s\n" "$name" "$st" "127.0.0.1:''${rdp}" "$net_lbl" "$d"
               done
@@ -528,7 +585,7 @@ let
 
             ${pkgs.coreutils}/bin/install -d -m 0755 -o root -g root "${winVmEtcRoot}"
             if [ ! -d "$STATE_DIR" ]; then
-              ${if storagePlan.filesystem == "bcachefs" then ''
+              ${if storagePlan.filesystem == "btrfs" || storagePlan.filesystem == "bcachefs" then ''
                 ${kikkoCtlCli}/bin/kikko-ctl subvol create --fallback-mkdir "$STATE_DIR"
               '' else ''
                 mkdir -p "$STATE_DIR"
@@ -536,6 +593,9 @@ let
             fi
             chown -h ${winRunUser}:${winRunGroup} "$STATE_DIR"
             chmod 0750 "$STATE_DIR"
+            ${lib.optionalString (storagePlan.filesystem == "btrfs") ''
+              ${pkgs.e2fsprogs}/bin/chattr +C "$STATE_DIR" 2>/dev/null || true
+            ''}
             ${lib.optionalString (storagePlan.filesystem == "bcachefs") ''
               ${pkgs.bcachefs-tools}/bin/bcachefs set-file-option \
                 --compression=none \
@@ -585,7 +645,7 @@ EOF
             fi
             echo "[kikko-win-vm] Initialized Windows KVM instance '$NAME':"
             echo "  Root config     : $CONF_FILE (0644 root:root)"
-            echo "  State subvolume : $STATE_DIR (uncompressed bcachefs + OVMF SecureBoot + TPM 2.0)"
+            echo "  State directory : $STATE_DIR (${storagePlan.filesystem} + OVMF SecureBoot + TPM 2.0)"
             echo "  Shared workspace: $WORK_DIR (mapped as \\\\tsclient\\workspace over FreeRDP)"
             echo "  VirtIO ISO      : ${virtioWinIsoPath} (auto-attached during install & boot)"
             echo "Next step:"
@@ -609,7 +669,7 @@ EOF
                 echo "kikko-win-vm: invalid ISO source or state directory" >&2
                 exit 1
               fi
-              echo "[kikko-win-vm] Staging installer ISO via bcachefs CoW reflink into $STATE_DIR/install.iso..."
+              echo "[kikko-win-vm] Staging installer ISO (${storagePlan.filesystem} CoW reflink if supported) into $STATE_DIR/install.iso..."
               exec 3< "$ISO_ABS"
               as_dev_kvm ${pkgs.bash}/bin/bash -euo pipefail -c '
                 dst="$1"
@@ -766,16 +826,27 @@ EOF
               exec "$PRIV_BIN" "$0" "$SUB" "$NAME"
             fi
             CONF_FILE="${winVmEtcRoot}/''${NAME}.conf"
+            DROPIN_DIR="/etc/systemd/system/kikko-win-vm@''${NAME}.service.d"
+            DROPIN_FILE="''${DROPIN_DIR}/offline.conf"
             VAL="0"
             [ "$SUB" = "offline" ] && VAL="1"
             ${pkgs.gnused}/bin/sed -i "s/^WIN_NET_RESTRICT=.*/WIN_NET_RESTRICT=''${VAL}/" "$CONF_FILE"
+            if [ "$VAL" = "1" ]; then
+              ${pkgs.coreutils}/bin/install -d -m 0755 "$DROPIN_DIR"
+              printf '[Service]\nIPAddressDeny=any\nIPAddressAllow=127.0.0.1/32\n' > "$DROPIN_FILE"
+              ${pkgs.coreutils}/bin/chmod 0644 "$DROPIN_FILE"
+            else
+              ${pkgs.coreutils}/bin/rm -f "$DROPIN_FILE"
+              ${pkgs.coreutils}/bin/rmdir "$DROPIN_DIR" 2>/dev/null || true
+            fi
+            systemctl daemon-reload
             if systemctl is-active --quiet "kikko-win-vm@''${NAME}.service"; then
               systemctl restart "kikko-win-vm@''${NAME}.service"
             fi
             if [ "$VAL" = "1" ]; then
-              echo "[kikko-win-vm] '$NAME' is now OFFLINE (QEMU SLIRP restrict=on: internet/LAN severed; loopback RDP & \\\\tsclient\\workspace remain active)."
+              echo "[kikko-win-vm] '$NAME' is now OFFLINE (passt --no-dns --no-gw + cgroup-BPF IPAddressDeny=any: internet/LAN severed; loopback RDP & \\\\tsclient\\workspace remain active)."
             else
-              echo "[kikko-win-vm] '$NAME' is now ONLINE (outbound SLIRP NAT enabled for license activation/updates)."
+              echo "[kikko-win-vm] '$NAME' is now ONLINE (outbound passt user-mode NAT enabled for license activation/updates; Host loopback & LAN remain blocked)."
             fi
             ;;
 
@@ -808,7 +879,7 @@ Usage:
   kikko-win-vm eject-iso <name>                              Detach install ISO & switch to headless loopback RDP mode
   kikko-win-vm rdp <name> [-u <user>] [--no-clipboard]       Connect via native Wayland FreeRDP (+ \\tsclient\workspace)
   kikko-win-vm console <name>                                Attach Wayland VNC (wlvncc) for OOBE / recovery
-  kikko-win-vm offline <name> | online <name>                Toggle QEMU SLIRP restrict=on air-gap after activation
+  kikko-win-vm offline <name> | online <name>                Toggle passt + cgroup-BPF offline air-gap after activation
   kikko-win-vm checkpoint <name> [label]                     Create VM checkpoint snapshot
   kikko-win-vm start|stop|restart|status|list [<name>]       Manage kikko-win-vm@<name>.service lifecycle
 EOF
@@ -818,8 +889,19 @@ EOF
       '';
 
   acpiStopWinVm = pkgs.runCommand "kikko-acpi-stop" {} ''
-    ln -s ${pkgs.kikko-ipc-helpers}/bin/kikko-vm-cli "$out"
+    ln -s "${pkgs.kikko-ipc-helpers}/bin/kikko-vm-cli" "$out"
   '';
+
+  winVmmClosureInfo =
+    if enableWindowsKvm then
+      pkgs.closureInfo {
+        rootPaths = [
+          startWindowsKvmInstance
+          acpiStopWinVm
+        ];
+      }
+    else
+      null;
 
   systemdServices =
     {
@@ -838,6 +920,7 @@ EOF
 
           RuntimeDirectory = "kikko-win-%i";
           RuntimeDirectoryMode = "0750";
+          ExecStartPre = "+${pkgs.kikko-ipc-helpers}/bin/kikko-vm-cli --mode=prepare-win-vmm-store %i ${winVmmClosureInfo}/store-paths";
           ExecStart = "${startWindowsKvmInstance} %i";
           ExecStop = "${acpiStopWinVm} win %i";
           TimeoutStopSec = 35;
@@ -874,12 +957,12 @@ EOF
           RestrictSUIDSGID = true;
           LockPersonality = true;
           SystemCallArchitectures = "native";
+          # `passt` requires mount-namespace `pivot_root` (`@mount`)
           SystemCallFilter = [
             "~@clock"
             "~@cpu-emulation"
             "~@debug"
             "~@module"
-            "~@mount"
             "~@obsolete"
             "~@raw-io"
             "~@reboot"
@@ -890,7 +973,7 @@ EOF
             "-${vmBaseStateDir}/win-%i"
           ];
           BindReadOnlyPaths = [
-            "/nix/store"
+            "/nix/.kikko-vmm-stores/win-%i:/nix/store"
             "-${winVmEtcRoot}"
           ];
         };
@@ -906,6 +989,10 @@ EOF
           hwSerial = hw.serial or [];
           hwVfio   = hw.vfioPci or [];
           isTap    = (vm.network.mode or "passt") == "tap";
+          useVfsWs = (vm.workspaceBackend or "virtiofs") == "virtiofs";
+          useVfsSt = (vm.storeBackend or "squashfs") == "hardlink-virtiofs";
+          needsVfs = useVfsWs || useVfsSt;
+          needsMountNs = (vm.network.mode or "passt") == "passt";
           hwDeviceAllow =
             lib.optional isTap "/dev/net/tun rw"
             ++ lib.optional (hwUsb != []) "char-usb_device rw"
@@ -915,21 +1002,61 @@ EOF
             lib.optional (hwUsb != []) "-/dev/bus/usb"
             ++ map (p: "-${p}") hwSerial
             ++ lib.optional (hwVfio != []) "-/dev/vfio";
-          allRwBindPaths = rwShares ++ hwBindPaths;
+          # When `virtiofs` is active, workspace & extraShares stay strictly inside
+          # `kikko-virtiofs-vm@<id>.service` (QEMU receives only the vhost-user socket dir).
+          allRwBindPaths =
+            lib.optional needsVfs "/run/kikko-vfs-vm-${vm.id}"
+            ++ lib.optionals (!useVfsWs) ([ "-${devWorkspacesDir}/${vm.id}" ] ++ rwShares)
+            ++ hwBindPaths;
+          allRoBindPaths =
+            [ "/nix/.kikko-vmm-stores/sandbox-${vm.id}:/nix/store" ]
+            ++ lib.optionals (!useVfsWs) roShares;
+          vfsRwBindPaths =
+            lib.optionals useVfsWs ([ "-${devWorkspacesDir}/${vm.id}" ] ++ rwShares);
+          vfsRoBindPaths =
+            [ "/nix/.kikko-vmm-stores/vfs-sandbox-${vm.id}:/nix/store" ]
+            ++ lib.optional useVfsSt "-/nix/.kikko-vm-closures/${vm.profileKey}"
+            ++ lib.optionals useVfsWs roShares;
         in
-        lib.optional (isolateVmUids || allRwBindPaths != [] || roShares != [] || hwDeviceAllow != []) {
-          name  = "ai-vm@${vm.id}";
+        [
+          {
+            name  = "ai-vm@${vm.id}";
+            value = {
+              overrideStrategy = "asDropin";
+              serviceConfig =
+                {
+                  BindReadOnlyPaths = allRoBindPaths;
+                }
+                // (lib.optionalAttrs isolateVmUids {
+                  User = vm.vmUser;
+                  Group = vm.vmUser;
+                })
+                // (lib.optionalAttrs (!needsMountNs) {
+                  SystemCallFilter = [ "~@mount" ];
+                })
+                // (lib.optionalAttrs (allRwBindPaths != []) { BindPaths = allRwBindPaths; })
+                // (lib.optionalAttrs (hwDeviceAllow != []) { DeviceAllow = hwDeviceAllow; })
+                // (lib.optionalAttrs (hwVfio != []) { LimitMEMLOCK = "infinity"; });
+            } // (lib.optionalAttrs needsVfs {
+              requires = [ "kikko-virtiofs-vm@${vm.id}.service" ];
+              bindsTo  = [ "kikko-virtiofs-vm@${vm.id}.service" ];
+              after    = [ "kikko-virtiofs-vm@${vm.id}.service" ];
+            });
+          }
+        ]
+        ++ lib.optional needsVfs {
+          name  = "kikko-virtiofs-vm@${vm.id}";
           value = {
             overrideStrategy = "asDropin";
             serviceConfig =
-              (lib.optionalAttrs isolateVmUids {
+              {
+                BindReadOnlyPaths = vfsRoBindPaths;
+              }
+              // (lib.optionalAttrs isolateVmUids {
                 User = vm.vmUser;
                 Group = vm.vmUser;
               })
-              // (lib.optionalAttrs (allRwBindPaths != []) { BindPaths = allRwBindPaths; })
-              // (lib.optionalAttrs (roShares != []) { BindReadOnlyPaths = roShares; })
-              // (lib.optionalAttrs (hwDeviceAllow != []) { DeviceAllow = hwDeviceAllow; })
-              // (lib.optionalAttrs (hwVfio != []) { LimitMEMLOCK = "infinity"; });
+              // (lib.optionalAttrs (vfsRwBindPaths != []) { BindPaths = vfsRwBindPaths; });
           };
         }
       ) normalizedVms

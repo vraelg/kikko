@@ -812,6 +812,7 @@ run_preflight_eval() {
         allowPrebuiltBinaries = allowPre;
         filesystem = sp.filesystem;
         lvmEnable = sp.lvm.enable;
+        lvmVgName = sp.lvm.vgName;
         lvmThin = sp.lvm.thinPool;
         encMode = sp.encryption.mode;
         luksVersion = sp.encryption.luksVersion;
@@ -863,6 +864,7 @@ run_preflight_eval() {
   LIVE_FB_BINARY_FRIENDLY="$(jq -c '.fallbackBinaryFriendly' "$pf_out")"
   LIVE_FILESYSTEM="$(jq -r '.filesystem' "$pf_out")"
   LIVE_LVM_ENABLE="$(jq -c '.lvmEnable' "$pf_out")"
+  LIVE_LVM_VG="$(jq -r '.lvmVgName' "$pf_out")"
   LIVE_LVM_THIN="$(jq -c '.lvmThin' "$pf_out")"
   LIVE_ENC_MODE="$(jq -r '.encMode' "$pf_out")"
   LIVE_LUKS_VERSION="$(jq -r '.luksVersion' "$pf_out")"
@@ -1503,7 +1505,12 @@ install -m 0600 -o root -g root /dev/null "$AUDIT_FILE"
       cryptsetup luksDump "$part" 2>&1 || true
     fi
   done
-  if [ "$LIVE_FILESYSTEM" = "bcachefs" ] && command -v bcachefs >/dev/null 2>&1; then
+  if [ "$LIVE_FILESYSTEM" = "btrfs" ] && command -v btrfs >/dev/null 2>&1; then
+    echo
+    echo "## 6. Btrfs Subvolumes & Initial Usage"
+    btrfs filesystem usage /mnt 2>&1 || true
+    btrfs subvolume list /mnt 2>&1 || true
+  elif [ "$LIVE_FILESYSTEM" = "bcachefs" ] && command -v bcachefs >/dev/null 2>&1; then
     echo
     echo "## 6. bcachefs Superblock & Initial Usage"
     bcachefs fs usage /mnt 2>&1 || true
@@ -1511,6 +1518,11 @@ install -m 0600 -o root -g root /dev/null "$AUDIT_FILE"
     echo
     echo "## 6. ZFS Pool Status"
     zpool status "${LIVE_ZFS_POOL}" 2>&1 || true
+  elif [ "$LIVE_LVM_ENABLE" = "true" ] && command -v lvs >/dev/null 2>&1; then
+    echo
+    echo "## 6. LVM2 Volume Group & Logical Volumes"
+    vgs "${LIVE_LVM_VG}" 2>&1 || true
+    lvs "${LIVE_LVM_VG}" 2>&1 || true
   fi
   echo
   echo "## 7. Mounted Root statfs"
@@ -1679,12 +1691,16 @@ jq -n \
 chmod 0600 "$MANIFEST_FILE"
 
 install -d -m 0700 -o root -g root /mnt/.snapshots /mnt/var/backups
-if [ "$LIVE_FILESYSTEM" = "bcachefs" ] && command -v bcachefs >/dev/null 2>&1 && [ ! -e /mnt/.snapshots/install-baseline ]; then
+if [ "$LIVE_FILESYSTEM" = "btrfs" ] && command -v btrfs >/dev/null 2>&1 && [ ! -e /mnt/.snapshots/install-baseline ]; then
+  btrfs subvolume snapshot -r /mnt /mnt/.snapshots/install-baseline 2>/dev/null || true
+elif [ "$LIVE_FILESYSTEM" = "bcachefs" ] && command -v bcachefs >/dev/null 2>&1 && [ ! -e /mnt/.snapshots/install-baseline ]; then
   bcachefs subvolume snapshot -r /mnt /mnt/.snapshots/install-baseline 2>/dev/null \
     || bcachefs subvolume snapshot /mnt /mnt/.snapshots/install-baseline 2>/dev/null \
     || true
 elif [ "$LIVE_FILESYSTEM" = "zfs" ] && command -v zfs >/dev/null 2>&1; then
   zfs snapshot "${LIVE_ZFS_POOL}/root@install-baseline" 2>/dev/null || true
+elif [ "$LIVE_LVM_ENABLE" = "true" ] && [ "$LIVE_LVM_THIN" = "true" ] && command -v lvcreate >/dev/null 2>&1; then
+  lvcreate -s -kn -n root-install-baseline "${LIVE_LVM_VG}/root" 2>/dev/null || true
 fi
 # Store factory /etc/nixos baseline in /var/backups (0700 root:root) so /.snapshots
 # on bcachefs contains strictly genuine subvolumes and /var/log holds only logs.

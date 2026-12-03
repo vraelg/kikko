@@ -596,9 +596,23 @@ pub fn handle_doctor_entry(mode: &str, ctl_override: Option<&str>, args: &[Strin
         }
     }
 
-    // 15. workspace quotas
+    // 15. workspace quotas & thin-pool health
     if cfg.enable_workspace_quota {
-        if cfg.storage.quota_backend == "zfs-projectquota" {
+        if cfg.storage.quota_backend == "btrfs-squota" {
+            if is_root {
+                let btrfs = bin_of(&cfg, "btrfs", "btrfs");
+                let ok = run_capture(&[btrfs, "qgroup".into(), "show".into(), cfg.storage.workspace_quota_mount.clone()], None, None)
+                    .map(|o| o.exit_code == 0)
+                    .unwrap_or(false);
+                if ok {
+                    push("quota:btrfs-squota", "pass", format!("Btrfs simple quotas active on {}", cfg.storage.workspace_quota_mount));
+                } else {
+                    push("quota:btrfs-squota", "warn", format!("Btrfs simple quotas not yet enabled on {} (run 'btrfs quota enable --simple {}')", cfg.storage.workspace_quota_mount, cfg.storage.workspace_quota_mount));
+                }
+            } else {
+                push("quota:btrfs-squota", "pass", format!("Btrfs simple quotas configured on {}", cfg.storage.workspace_quota_mount));
+            }
+        } else if cfg.storage.quota_backend == "zfs-projectquota" {
             if Path::new("/etc/projid").is_file() {
                 push("quota:zfs-projectquota", "pass", "ZFS project quota mapping (/etc/projid) present".into());
             } else {
@@ -618,6 +632,22 @@ pub fn handle_doctor_entry(mode: &str, ctl_override: Option<&str>, args: &[Strin
             }
         } else {
             push("quota:vfs-prjquota", "pass", "/etc/projid and /etc/projects present".into());
+        }
+    }
+    if is_root && cfg.storage.lvm && cfg.storage.thin_pool {
+        let lvs = bin_of(&cfg, "lvs", "lvs");
+        let pool_spec = format!("{}/{}", cfg.storage.lvm_vg_name, cfg.storage.lvm_thin_pool_name);
+        if let Some(o) = run_capture(&[lvs, "--noheadings".into(), "-o".into(), "data_percent,metadata_percent".into(), pool_spec.clone()], None, None) {
+            if o.exit_code == 0 {
+                let parts: Vec<&str> = o.stdout.split_whitespace().collect();
+                let dp = parts.first().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                let mp = parts.get(1).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                if dp >= 80.0 || mp >= 80.0 {
+                    push("lvm:thin-pool", "warn", format!("{} usage high (data={:.1}%, meta={:.1}%)", pool_spec, dp, mp));
+                } else {
+                    push("lvm:thin-pool", "pass", format!("{} healthy (data={:.1}%, meta={:.1}%)", pool_spec, dp, mp));
+                }
+            }
         }
     }
 

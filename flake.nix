@@ -337,7 +337,7 @@
             useDoas               = false;
             enableDoasSudoShim    = true;
             disableIpv6           = true;
-            disableThunderbolt    = true;
+            disableThunderbolt    = false;
             disableBluetooth      = true;
             randomizeMac          = true;
             blockVmLanEgress      = true;
@@ -371,6 +371,7 @@
               disableSmt        = false;
               enableWebcam      = false;
               enableIntelMei    = false;
+              enableKernelRust  = false;
               usbGuard = {
                 enable               = false;
                 presentDevicePolicy  = "allow";
@@ -653,6 +654,7 @@
           pkgs.systemd
           pkgs.keyutils
           pkgs.cryptsetup
+          pkgs.btrfs-progs
           pkgs.bcachefs-tools
           pkgs.dosfstools
           pkgs.e2fsprogs
@@ -906,6 +908,7 @@
           # `git`, or `nvim` binaries on non-NixOS workstations).
           verifyProfilePackages = [
             devPkgs.janet      # 5-stage verifier, Antigravity hooks & standalone Janet CLIs
+            devPkgs.gomplate   # Upstream Go template renderer (`modules/host/gomplate.nix` & `scripts/check-gomplate.janet`)
             devPkgs.gcc        # Native C linker for host `cargo test` / `rustc` compilation
             devPkgs.pkgsStatic.buildPackages.rustc.out # Static-PIE musl Rust compiler (all 9 `rust/` binaries)
             devPkgs.pkgsStatic.buildPackages.cargo.out # Offline `--locked` Cargo test & build runner for `rust/`

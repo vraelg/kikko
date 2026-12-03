@@ -277,32 +277,39 @@
         (array/push errors
           (string "docs/vm-profiles.md: guest blueprint `guests." entry "` is not documented"))))))
 
-(defn- check-gomplate-and-scdoc-templates
-  "Verify balanced `<% ... %>` delimiters across `resources/**/*.tmpl` and valid headers/fences in `*.scd.tmpl`."
-  [repo-root errors]
-  (def tmpl-files
+(defn- check-templates-and-scdoc
+  "Verify zero stray `.in`/`.nix` template wrappers exist under `resources/{etc,dotfiles,docs}`, and all `scdoc(5)` man pages have valid headers and balanced ``` fences."
+  [repo-root rendered-docs errors]
+  (def stray-wrappers
     (common/walk-files repo-root
       (fn [rel _abs]
-        (and (string/has-prefix? "resources/" rel)
-             (string/has-suffix? ".tmpl" rel)))))
-  (each rel tmpl-files
-    (def abs (common/path-join repo-root rel))
-    (def src (slurp abs))
-    (var pos 0)
-    (var open-count 0)
-    (while (< pos (length src))
-      (def next-open (string/find "<%" src pos))
-      (if (nil? next-open)
-        (set pos (length src))
-        (do
-          (++ open-count)
-          (def next-close (string/find "%>" src (+ next-open 2)))
-          (if (nil? next-close)
-            (do
-              (array/push errors (string rel ": unclosed `<%` gomplate delimiter"))
-              (set pos (length src)))
-            (set pos (+ next-close 2))))))
-    (when (string/has-suffix? ".scd.tmpl" rel)
+        (and (or (string/has-prefix? "resources/etc/" rel)
+                 (string/has-prefix? "resources/dotfiles/" rel)
+                 (string/has-prefix? "resources/docs/" rel))
+             (or (string/has-suffix? ".in" rel)
+                 (string/has-suffix? ".nix" rel))))))
+  (each rel stray-wrappers
+    (array/push errors (string rel ": stray `.in`/`.nix` template wrapper found (use canonical `.tmpl` for `gomplate`)")))
+
+  (def scd-files
+    (common/walk-files repo-root
+      (fn [rel _abs]
+        (and (string/has-prefix? "resources/docs/man/" rel)
+             (or (string/has-suffix? ".scd" rel)
+                 (string/has-suffix? ".scd.tmpl" rel))))))
+  (each rel scd-files
+    (def is-tmpl? (string/has-suffix? ".tmpl" rel))
+    (def out-key
+      (let [sub (string/slice rel (length "resources/docs/"))]
+        (if is-tmpl?
+          (string/slice sub 0 (- (length sub) 5))
+          sub)))
+    (def src
+      (if is-tmpl?
+        (or (and rendered-docs (get rendered-docs out-key))
+            (slurp (common/path-join repo-root rel)))
+        (slurp (common/path-join repo-root rel))))
+    (when src
       (def lines (string/split "\n" src))
       (def first-line (string/trimr (get lines 0 "") "\r"))
       (when (nil? (peg/match '(* (some (+ (range "az" "AZ" "09") "." "-" "_")) "(" (range "19") ")") first-line))
@@ -313,14 +320,14 @@
           (set fence-open (not fence-open))))
       (when fence-open
         (array/push errors (string rel ": unclosed ``` literal block in scdoc template")))))
-  (length tmpl-files))
+  (length scd-files))
 
 (defn check-repo-docs
-  "Run all Markdown link/anchor, template, and schema-to-documentation sync checks."
-  [repo-root]
+  "Run all Markdown link/anchor, scdoc template, and schema-to-documentation sync checks."
+  [repo-root &named rendered-docs]
   (def errors @[])
   (def md-count (check-markdown-links repo-root errors))
-  (def tmpl-count (check-gomplate-and-scdoc-templates repo-root errors))
+  (def tmpl-count (check-templates-and-scdoc repo-root rendered-docs errors))
   (check-language-and-guest-sync repo-root errors)
   {:ok (= (length errors) 0)
    :md-count md-count

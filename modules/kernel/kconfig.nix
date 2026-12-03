@@ -285,9 +285,9 @@ let
     ```
   */
   clangCfiKconfig = {
-    LTO_NONE       = option no;
-    LTO_CLANG_THIN = option yes;
-    CFI            = option yes;
+    LTO_NONE       = lib.mkForce no;
+    LTO_CLANG_THIN = yes;
+    CFI            = yes;
     CFI_CLANG      = option yes;
   };
 
@@ -309,11 +309,11 @@ let
     # Inputs
 
     `storagePlan`
-    : Compiled storage plan from `lib/storage.nix` (empty `{}` selects Kikko's default `bcachefs` + LUKS2 profile).
+    : Compiled storage plan from `lib/storage.nix` (empty `{}` selects Kikko's default in-tree `btrfs` + LUKS2 profile).
   */
   mkHostHardenedKconfig = storagePlan:
     let
-      fs              = storagePlan.filesystem or "bcachefs";
+      fs              = storagePlan.filesystem or "btrfs";
       lvmEnable       = (storagePlan.lvm or {}).enable   or false;
       lvmThin         = (storagePlan.lvm or {}).thinPool or false;
       hasLuks         = (storagePlan.encryption or {}).hasLuks or true;
@@ -322,17 +322,25 @@ let
       isLimine        = (storagePlan.boot or {}).isLimine      or false;
       usesCryptenroll    = (storagePlan.unlock or {}).usesCryptenroll or false;
       disableBluetooth   = storagePlan.disableBluetooth or true;
-      disableThunderbolt = storagePlan.disableThunderbolt or true;
+      disableThunderbolt = storagePlan.disableThunderbolt or false;
       enableWifi         = storagePlan.enableWifi or true;
       enableWebcam       = storagePlan.enableWebcam or false;
       enableIntelMei     = storagePlan.enableIntelMei or false;
+      enableKernelRust   = storagePlan.enableKernelRust or false;
+      hasVfioPassthrough = storagePlan.hasVfioPassthrough or false;
       sysrqMask          = storagePlan.sysrqMask or 0;
       hasOutOfTreeKmods  = (storagePlan.hasOutOfTreeKmods or false) || fs == "bcachefs" || fs == "zfs";
       needsExt4          = fs == "ext4" || (!isUnified && !isLimine);
       needsDm         = hasLuks || hasGrubLuks || lvmEnable;
       needsDmCrypt    = hasLuks || hasGrubLuks;
+      baseKconfig =
+        if enableKernelRust then
+          (removeAttrs commonHardenedKconfig [ "DRM_PANIC_SCREEN_QR_CODE" "DRM_NOVA" "NOVA_CORE" ])
+          // { RUST = lib.mkForce yes; }
+        else
+          commonHardenedKconfig;
     in
-    commonHardenedKconfig
+    baseKconfig
     // lib.optionalAttrs hasOutOfTreeKmods {
       # Out-of-tree Host modules (`bcachefs.ko` on 6.18+, `zfs.ko`, `nvidia.ko`) are
       # built in separate Nix derivations without the kernel's ephemeral signing key.
@@ -472,6 +480,16 @@ let
       ZLIB_INFLATE                   = yes;
       ZLIB_DEFLATE                   = yes;
     }
+    // lib.optionalAttrs (fs == "btrfs") {
+      # 100% in-tree Linux 6.18 Btrfs with xxhash64 checksums, Zstd compression, and POSIX ACLs:
+      # zero out-of-tree kernel modules -> immediate early-boot Confidentiality Lockdown & Clang-KCFI ready.
+      BTRFS_FS                       = yes;
+      BTRFS_FS_POSIX_ACL             = yes;
+      CRYPTO_XXHASH                  = yes;
+      CRYPTO_CRC32C                  = yes;
+      ZSTD_COMPRESS                  = yes;
+      ZSTD_DECOMPRESS                = yes;
+    }
     // lib.optionalAttrs (fs == "bcachefs") {
       # Using `option yes` compiles `BCACHEFS_FS` built-in (`=y`) on kernels with
       # in-tree `fs/bcachefs` (< 6.17) and silently succeeds on 6.17+ LTS kernels
@@ -507,11 +525,17 @@ let
       TCG_TPM                        = yes;
       TCG_TIS                        = yes;
       TCG_CRB                        = yes;
+    }
+    // lib.optionalAttrs hasVfioPassthrough {
+      # Declarative PCIe VFIO passthrough (`hardware.vfioPci != []`)
+      VFIO                           = module;
+      VFIO_PCI                       = module;
+      VFIO_IOMMU_TYPE1               = module;
     };
 
   /**
     Default whittled Host hypervisor structured Kconfig (`mkHostHardenedKconfig {}`
-    for Kikko's baseline `bcachefs` + 4K LUKS2 Host profile).
+    for Kikko's baseline in-tree `btrfs` + 4K LUKS2 Host profile).
 
     # Type
 
@@ -538,17 +562,18 @@ let
     # Inputs
 
     `storagePlan`
-    : Compiled storage plan from `lib/storage.nix` (empty `{}` selects Kikko's default `bcachefs` + LUKS2 profile).
+    : Compiled storage plan from `lib/storage.nix` (empty `{}` selects Kikko's default in-tree `btrfs` + LUKS2 profile).
   */
   mkHostBalancedKconfig = storagePlan:
     let
-      fs = storagePlan.filesystem or "bcachefs";
+      fs = storagePlan.filesystem or "btrfs";
       hasOutOfTreeKmods = (storagePlan.hasOutOfTreeKmods or false) || fs == "bcachefs" || fs == "zfs";
     in
     (mkHostHardenedKconfig storagePlan)
     // {
-      # Use integrity lockdown (not confidentiality) so debugfs, ftrace, kprobes,
-      # uprobes, perf, and /proc/kallsyms actually work at runtime on the balanced tier;
+      # Use integrity lockdown (not confidentiality) so read-only debugfs, ftrace,
+      # kprobes, uprobes, perf, and /proc/kallsyms work at runtime on the balanced tier
+      # while still blocking unsigned kmods, kexec, and raw kernel-memory writes;
       # defer to `kikko-kernel-lockdown.service` when out-of-tree kmods are present.
       LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY = lib.mkForce no;
       LOCK_DOWN_KERNEL_FORCE_INTEGRITY       = if hasOutOfTreeKmods then lib.mkForce no else yes;
@@ -864,6 +889,13 @@ let
       WLAN                                   = lib.mkForce yes;
       CFG80211                               = lib.mkForce module;
       MAC80211                               = lib.mkForce module;
+      # Re-enable common pentest USB Wi-Fi monitor/injection chipset sub-options stripped by Guest base `unsetAll`
+      RT2800USB_RT53XX                       = lib.mkForce (option yes);
+      RT2800USB_RT55XX                       = lib.mkForce (option yes);
+      RTW88                                  = lib.mkForce (option module);
+      RTW88_8822BE                           = lib.mkForce (option module);
+      RTW88_8822CE                           = lib.mkForce (option module);
+      ETHERNET                               = lib.mkForce yes;
       CAN_GS_USB                             = lib.mkForce module;
 
       KPROBES                                = lib.mkForce yes;
@@ -873,8 +905,11 @@ let
       USERFAULTFD                            = lib.mkForce yes;
       BPF_SYSCALL                            = lib.mkForce yes;
       BPF_JIT                                = lib.mkForce yes;
+      # Opt-in isolated RE/exploit-dev Guest VM: leave Lockdown off so debugfs writes,
+      # bpf_probe_write_user, and unsigned test kernel modules work inside the lab VM.
       LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY = lib.mkForce no;
-      LOCK_DOWN_KERNEL_FORCE_INTEGRITY       = lib.mkForce yes;
+      LOCK_DOWN_KERNEL_FORCE_INTEGRITY       = lib.mkForce no;
+      LOCK_DOWN_KERNEL_FORCE_NONE            = lib.mkForce yes;
     };
 
   /**

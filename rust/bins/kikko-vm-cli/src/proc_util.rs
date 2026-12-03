@@ -489,6 +489,128 @@ pub fn supervise(
     }
 }
 
+/// Supervise a homogeneous group of long-lived helper PIDs (e.g., per-share `virtiofsd --sandbox=namespace`
+/// processes in `kikko-virtiofs-{vm,app}@.service`) using a nonblocking signal-wakeup pipe (zero busy-wait).
+///
+/// 1. Waits `settle_ms` on the signal/SIGCHLD wakeup pipe to confirm every child survived namespace
+///    setup (`pivot_root`) cleanly; if any child exited early, tears down siblings and returns non-zero
+///    *before* calling `on_ready`.
+/// 2. Invokes `on_ready()` (e.g. `sd_notify("READY=1\n")`).
+/// 3. Blocks on `poll(2)` until `SIGTERM`/`SIGINT`/`SIGHUP` (clean shutdown -> exit `0`) or any child
+///    exits (tears down siblings and propagates the child's exit code — `0` on clean vhost-user EOF,
+///    non-zero on crash/`SIGSYS` so `BindsTo=` stops the dependent VMM).
+pub fn supervise_helpers_group<F: FnOnce()>(helpers: &[i32], settle_ms: i32, on_ready: F) -> i32 {
+    if helpers.is_empty() {
+        return 1;
+    }
+    let Ok((wake_rd, wake_wr)) = sys::pipe2_cloexec() else {
+        supervise_helpers_teardown(helpers);
+        return 1;
+    };
+    let _ = sys::set_nonblock(wake_rd.as_raw_fd());
+    let _ = sys::set_nonblock(wake_wr.as_raw_fd());
+
+    SUPERVISE_CHILD.store(0, Ordering::SeqCst);
+    SUPERVISE_SIG.store(0, Ordering::SeqCst);
+    SUPERVISE_WAKE_FD.store(wake_wr.as_raw_fd(), Ordering::Release);
+    let old_term = sys::install_signal_handler_save(SIGTERM, supervise_sig_handler, 0).ok();
+    let old_int = sys::install_signal_handler_save(SIGINT, supervise_sig_handler, 0).ok();
+    let old_hup = sys::install_signal_handler_save(SIGHUP, supervise_sig_handler, 0).ok();
+    let old_chld = sys::install_signal_handler_save(SIGCHLD, supervise_chld_handler, SA_NOCLDSTOP).ok();
+
+    let mut remaining: Vec<i32> = helpers.iter().copied().filter(|&p| p > 0).collect();
+
+    let reap_any = |pids: &mut Vec<i32>| -> Option<i32> {
+        for idx in 0..pids.len() {
+            let h = pids[idx];
+            let mut st: c_int = 0;
+            let w = unsafe { sys::waitpid(h, &mut st, sys::WNOHANG) };
+            if w == h {
+                pids.remove(idx);
+                let code = if sys::w_if_exited(st) {
+                    sys::w_exit_status(st)
+                } else if sys::w_if_signaled(st) {
+                    128 + sys::w_term_sig(st)
+                } else {
+                    1
+                };
+                return Some(code);
+            } else if w < 0 && sys::last_errno() == ECHILD {
+                pids.remove(idx);
+                return Some(1);
+            }
+        }
+        None
+    };
+
+    let drain_wake = |rfd: RawFd| {
+        let mut buf = [0u8; 64];
+        loop {
+            let n = unsafe { sys::read(rfd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    };
+
+    // Short settle wait before declaring READY=1 so namespace/pivot_root errors fail startup cleanly
+    let mut exit_rc: Option<i32> = None;
+    if settle_ms > 0 {
+        let dl = Instant::now() + Duration::from_millis(settle_ms as u64);
+        loop {
+            if SUPERVISE_SIG.load(Ordering::SeqCst) != 0 {
+                exit_rc = Some(0);
+                break;
+            }
+            if let Some(code) = reap_any(&mut remaining) {
+                exit_rc = Some(if code == 0 { 1 } else { code });
+                break;
+            }
+            let now = Instant::now();
+            if now >= dl {
+                break;
+            }
+            let rem = (dl - now).as_millis().min(settle_ms as u128) as i32;
+            let mut pfd = PollFd { fd: wake_rd.as_raw_fd(), events: POLLIN, revents: 0 };
+            let r = unsafe { sys::poll(&mut pfd, 1, rem.max(1)) };
+            if r > 0 {
+                drain_wake(wake_rd.as_raw_fd());
+            }
+        }
+    } else if let Some(code) = reap_any(&mut remaining) {
+        exit_rc = Some(if code == 0 { 1 } else { code });
+    }
+
+    let rc = if let Some(early) = exit_rc {
+        supervise_helpers_teardown(&remaining);
+        early
+    } else {
+        on_ready();
+        loop {
+            if SUPERVISE_SIG.load(Ordering::SeqCst) != 0 {
+                supervise_helpers_teardown(&remaining);
+                break 0;
+            }
+            if let Some(code) = reap_any(&mut remaining) {
+                supervise_helpers_teardown(&remaining);
+                break code;
+            }
+            let mut pfd = PollFd { fd: wake_rd.as_raw_fd(), events: POLLIN, revents: 0 };
+            let r = unsafe { sys::poll(&mut pfd, 1, -1) };
+            if r > 0 {
+                drain_wake(wake_rd.as_raw_fd());
+            }
+        }
+    };
+
+    SUPERVISE_WAKE_FD.store(-1, Ordering::Release);
+    if let Some(o) = old_chld { sys::restore_signal_handler(SIGCHLD, &o); }
+    if let Some(o) = old_term { sys::restore_signal_handler(SIGTERM, &o); }
+    if let Some(o) = old_int { sys::restore_signal_handler(SIGINT, &o); }
+    if let Some(o) = old_hup { sys::restore_signal_handler(SIGHUP, &o); }
+    rc
+}
+
 /// Supervise `prog` and all direct `helper_pids` as a coupled group: if EITHER `prog`
 /// OR any direct helper child exits unexpectedly (e.g., `waypipe client` exiting while
 /// `kikko-vsock-gate` is primary), immediately tear down the remaining peers so systemd

@@ -374,7 +374,7 @@
           (string/find "Back" sel)         (run-menu-route! parent-route)
           (string/find "Keybindings" sel)  (spawn-detached ["kikko-keybindings"])
           (string/find "(TUI)" sel)        (spawn-term "kikko-docs" "kikko-docs")
-          (string/find "(HTML)" sel)       (spawn-term "kikko-docs-html" "kikko-docs" "--html")
+          (string/find "(HTML)" sel)       (spawn-detached ["kikko-docs" "--browser"])
           (string/find "Multiplexer" sel)  (spawn-term "kikko-docs" "kikko-docs" "languages-and-editor"))))
 
     "trigger"

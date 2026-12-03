@@ -86,15 +86,16 @@ in
     suspendLock          = false;          # Opt-in anti-cold-boot sleep hardening (masks S3/s2idle sleep targets so LUKS2 keys never sit in suspended RAM; forces S5 poweroff)
 
     # 1a. Filesystem & Optional LVM Volume Topology:
-    #     - `filesystem`: "bcachefs" (default) | "zfs" | "xfs" | "ext4"
-    #     - `lvm`: supported on "ext4" and "xfs" (provisions NixOS-adapted Voidvault LVs:
-    #       `root` 4G, `nix` 80G, `opt` 512M, `srv` 512M, `var` 4G, `var-log` 2G, `var-opt` 512M,
-    #       `var-spool` 512M, `var-tmp` 2G, `var-sftp` 4G, `ai-vms` 128G, `home` 100%FREE)
-    filesystem = "bcachefs";
+    #     - `filesystem`: "btrfs" (default, 100% in-tree Linux 6.18, early boot lockdown + Clang-KCFI ready)
+    #       | "bcachefs" | "zfs" | "xfs" | "ext4"
+    #     - `lvm`: supported on "ext4" and "xfs" (clean 5-LV layout: `root`, `nix`, `var`,
+    #       `ai-vms`, `home`; linear leaves 15% VG reserve, `thinPool = true` allocates a 90%FREE
+    #       dm-thin pool with 10% VG reserve + `dmeventd` autoextend + `lvcreate -s` snapshots)
+    filesystem = "btrfs";
     lvm = {
       enable       = false;
       vgName       = "vg0";
-      thinPool     = false; # Optional dm-thin pool (`thinPoolName`) for `ai-vms` thin provisioning & `lvcreate -s` pool snapshots (pair with `filesystem = "xfs"` for live per-VM `FICLONE` checkpoints)
+      thinPool     = false; # Optional 90%FREE dm-thin pool (`thinPoolName`, 10% VG reserve + `dmeventd` autoextend) with thin LVs & `lvcreate -s` snapshots (pair with `filesystem = "xfs"` for live per-VM `FICLONE` checkpoints)
       thinPoolName = "kikko_thinpool";
       volumes      = {};    # Optional per-LV size overrides, e.g. `{ nix = "120G"; ai-vms = "256G"; }`
     };
@@ -279,7 +280,7 @@ in
     useDoas              = false;              # Set true for OpenDoas instead of sudo
     enableDoasSudoShim   = true;               # Provide 'sudo' -> 'doas' wrapper when useDoas = true
     disableIpv6          = true;
-    disableThunderbolt   = true;
+    disableThunderbolt   = false;              # Thunderbolt/USB4 enabled by default (IOMMU strict isolation active); set `true` to compile out TB/USB4 DMA buses
     disableBluetooth     = true;
     randomizeMac         = true;               # Randomize Wi-Fi probe/assoc MAC (`wpa_supplicant`) & Ethernet MAC (`udev` link policy)
     blockVmLanEgress     = true;               # Drop Guest VM (UIDs 10000..20699) egress to RFC1918/link-local LAN (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`) while keeping internet, loopback `dnscrypt-proxy`, and explicit `kikko-lan` ports working
@@ -378,6 +379,7 @@ in
     disableSmt        = false;          # Opt-in SMT/Hyper-Threading disable (`nosmt=force`, `mds=full,nosmt`, `tsx_async_abort=full,nosmt`, `l1tf=full,force`)
     enableWebcam      = false;          # Opt-in Host USB UVC webcam (`MEDIA_SUPPORT`/`uvcvideo`) on `strict-hardened` without switching to `"balanced"`
     enableIntelMei    = false;          # Opt-in Intel Management Engine Interface (`INTEL_MEI`/`INTEL_MEI_ME`) for `fwupd` CSME updates & Intel 11th-15th gen S0ix residency
+    enableKernelRust  = false;          # Opt-in Rust-in-kernel (`CONFIG_RUST=y`, unblocking `DRM_PANIC_SCREEN_QR_CODE`/`DRM_NOVA`/`NOVA_CORE`); default `false` omits rustc/bindgen from kernel builds
     usbGuard = {
       enable               = false;     # Opt-in Polkit-free USBGuard Host USB authorization daemon (`services.usbguard`, `dbus.enable = false`)
       presentDevicePolicy  = "allow";   # Boot-time policy for already-attached USB devices: "allow" | "block" | "reject" | "keep" | "apply-policy"

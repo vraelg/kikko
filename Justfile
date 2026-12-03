@@ -60,7 +60,11 @@ check-nixdoc *FILES:
 check-docs:
   janet ./scripts/check-docs.janet
 
-# Verify Fennel/Gomplate Neovim & Steel/Gomplate Helix dotfiles
+# Render & verify all `resources/{etc,dotfiles,docs}/**/*.tmpl` templates via upstream `gomplate`
+check-gomplate:
+  janet ./scripts/check-gomplate.janet
+
+# Verify Fennel Neovim & Steel Helix dotfiles
 check-nvim:
   janet ./scripts/check-nvim.janet
 
@@ -70,10 +74,6 @@ check-helix:
 # Verify Hyprland Lua 5.5 configuration & 16 theme palettes
 check-hypr:
   janet ./scripts/check-hypr.janet
-
-# Verify Gomplate `.tmpl` rendering against live Nix contexts
-check-gomplate:
-  janet ./scripts/check-gomplate.janet
 
 # Generate offline RFC 145 API Markdown docs
 gen-api-docs *ARGS:

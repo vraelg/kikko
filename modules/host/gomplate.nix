@@ -5,7 +5,8 @@
 /**
   Constructs JSON-safe `gomplate` template contexts and build-time directory tree
   renderers (`renderGomplateTree`, `renderedEtcDir`, `mkRenderedDotfilesDir`)
-  shared across the Kikko Host hypervisor and Guest VM profiles.
+  powered by upstream `pkgs.gomplate` (`nativeBuildInputs` only; zero Host runtime
+  dependency) shared across the Kikko Host hypervisor and Guest VM profiles.
 
   # Type
 
@@ -18,6 +19,7 @@
 , repoRoot
 , kikkoVars
 , storagePlan
+, normalizedAppVms ? (kikkoVars.normalizedAppVms or [])
 , pamCfg
 , serialConsoleCfg
 , privCmd
@@ -130,7 +132,7 @@ let
   /**
     Parse a raw `nixos-facter` JSON report attribute set (or `null`) into a
     deterministic, JSON-safe hardware summary consumed by both Host GPU auto-selection
-    (`modules/host/default.nix`) and Gomplate templates (`RECOVERY.md.tmpl`).
+    (`modules/host/default.nix`) and `gomplate` documentation templates (`RECOVERY.md.tmpl`).
 
     # Type
 
@@ -332,26 +334,11 @@ let
   };
 
   /**
-    Minimal 2-file store derivation holding `scripts/render-tmpl.janet` and
-    `scripts/lib/json.janet` so `renderGomplateTree` never hashes the full
-    `repoRoot` (`kikko.nix`, `docs/`, `tests/`, `hardware-configuration.nix`).
-
-    # Type
-
-    ```nix
-    Derivation
-    ```
-  */
-  renderTmplPkg = pkgs.linkFarm "kikko-render-tmpl" [
-    { name = "render-tmpl.janet"; path = repoRoot + "/scripts/render-tmpl.janet"; }
-    { name = "lib/json.janet";    path = repoRoot + "/scripts/lib/json.janet"; }
-  ];
-
-  /**
     Copy a directory tree into the Nix store while rendering every `<file>.tmpl`
-    template via Kikko's zero-dependency `scripts/render-tmpl.janet` (`pkgs.janet`,
-    `<% ... %>` delimiters, fail-closed missing-key checks — zero Go `gomplate`
-    dependency in build or runtime closures) and stripping the `.tmpl` suffix.
+    template via upstream `pkgs.gomplate` (`--left-delim '<%' --right-delim '%>'`,
+    `--missing-key error`, build-time `nativeBuildInputs` only; zero Host runtime
+    footprint) and stripping the `.tmpl` suffix. Static non-`.tmpl` files are
+    preserved untouched.
 
     # Type
 
@@ -361,13 +348,24 @@ let
   */
   renderGomplateTree = { name, src, context }:
     pkgs.runCommand name {
-      nativeBuildInputs = [ pkgs.janet ];
+      nativeBuildInputs = [ pkgs.gomplate pkgs.findutils ];
       jsonData = builtins.toJSON context;
       passAsFile = [ "jsonData" ];
     } ''
-      cp -r ${src} "$out"
+      mkdir -p "$out"
+      cp -r "${src}"/. "$out/"
       chmod -R u+w "$out"
-      janet ${renderTmplPkg}/render-tmpl.janet --context "$jsonDataPath" --tree "$out"
+      if [ -n "$(find "$out" -type f -name '*.tmpl' -print -quit)" ]; then
+        find "$out" -type f -name '*.tmpl' -delete
+        gomplate \
+          --left-delim '<%' \
+          --right-delim '%>' \
+          --missing-key error \
+          --context .="file://$jsonDataPath?type=application/json" \
+          --input-dir "${src}" \
+          --include '*.tmpl' \
+          --output-map "$out/"'<% .in | strings.TrimSuffix ".tmpl" %>'
+      fi
     '';
 
   /**
@@ -383,9 +381,20 @@ let
   */
   etcGomplateContext =
     let
-      inetIface = kikkoVars.inetInterface or "wlan0";
-      winVmUid  = kikkoVars.winVmUid or 20999;
+      inetIface   = kikkoVars.inetInterface or "wlan0";
+      winVmUid    = kikkoVars.winVmUid or 20999;
       dnscryptUid = if winVmUid == 20998 then 20997 else 20998;
+      hasLanBoundPort = v:
+        lib.any
+          (f: builtins.isAttrs f && (f.bind or "127.0.0.1") != "127.0.0.1")
+          (v.network.forwardPorts or []);
+      lanAppVmUids = lib.unique (
+        map (v: v.vmUid) (
+          builtins.filter
+            (v: hasLanBoundPort v && builtins.isInt (v.vmUid or null))
+            (normalizedAppVms ++ (kikkoVars.normalizedVms or []))
+        )
+      );
       _checkIface =
         if builtins.match "^[A-Za-z0-9._-]+$" inetIface == null then
           throw "kikko.system.inetInterface: Invalid interface name '${inetIface}' (must match ^[A-Za-z0-9._-]+$)."
@@ -401,15 +410,18 @@ let
       isolateVmUids     = kikkoVars.isolateVmUids or true;
       blockVmLanEgress  = kikkoVars.blockVmLanEgress or true;
       dnscryptUid       = dnscryptUid;
+      winVmUid          = winVmUid;
+      lanAppVmUids      = lanAppVmUids;
+      hasLanAppVmUids   = lanAppVmUids != [];
+      lanAppVmUidsCsv   = lib.concatMapStringsSep ", " toString lanAppVmUids;
       falseBin          = "${pkgs.coreutils}/bin/false";
     };
 
   /**
     Rendered `./resources/etc` configuration tree (`nftables.conf` and modular
-    WireGuard `nftables/wireguard` snippets) built directly from the canonical
-    `./resources/etc/*.tmpl` templates via `renderGomplateTree` (`scripts/render-tmpl.janet`),
-    keeping a single source of truth with zero `targetDisk` cache-busting and
-    strictly validated `inetInterface`.
+    WireGuard `nftables/wireguard` snippets) built directly via `renderGomplateTree`
+    (`pkgs.gomplate`), keeping a single source of truth with zero `targetDisk`
+    cache-busting and strictly validated `inetInterface`.
 
     # Type
 
@@ -467,7 +479,7 @@ let
     };
 
   /**
-    Render `./resources/dotfiles` via `gomplate` for either the neutered Host
+    Render `./resources/dotfiles` via `pkgs.gomplate` for either the neutered Host
     (`isHost = true`: Vim + Hyprland, zero Neovim/Helix/LSP/AI agents) or a specific
     Guest VM profile (`isHost = false`: tailored to `vmLanguages`, `vmLsp`, `vmHelix`, `vmGui`, and `vmCross`).
 

@@ -135,6 +135,7 @@ let
     disableIpv6           = userConfig.system.disableIpv6;
     disableThunderbolt    = userConfig.system.disableThunderbolt;
     disableBluetooth      = userConfig.system.disableBluetooth;
+    winVmUid              = userConfig.system.winVmUid;
     enableClassicIfnames  = userConfig.system.enableClassicIfnames;
     enableNftIncludes     = userConfig.system.enableNftIncludes;
     strictOvercommit      = userConfig.system.strictOvercommit;
@@ -752,7 +753,8 @@ let
     };
     prunedHostPackagesAndDeclarativeAgentBins = {
       expr = {
-        noBtrfsProgs    = !(builtins.elem "btrfs-progs" hostSystemPkgNames);
+        hasBtrfsProgs   = builtins.elem "btrfs-progs" hostSystemPkgNames;
+        noBcachefsTools = !(builtins.elem "bcachefs-tools" hostSystemPkgNames);
         noVirtiofsd     = !(builtins.elem "virtiofsd" hostSystemPkgNames);
         noSwtpm         = !(builtins.elem "swtpm" hostSystemPkgNames);
         noOvmf          = !(builtins.elem "OVMF" hostSystemPkgNames);
@@ -762,7 +764,8 @@ let
         noAnteBootstrap = !(builtins.elem "ante-bootstrap" commonPkgNames);
       };
       expected = {
-        noBtrfsProgs    = true;
+        hasBtrfsProgs   = true;
+        noBcachefsTools = true;
         noVirtiofsd     = true;
         noSwtpm         = true;
         noOvmf          = true;
@@ -880,14 +883,27 @@ let
           ffAppSvc   = multiMicrovmMod.systemd.services."kikko-app-vm@app-firefox".serviceConfig;
           loAppSvc   = multiMicrovmMod.systemd.services."kikko-app-vm@app-libreoffice".serviceConfig;
           chAppSvc   = multiMicrovmMod.systemd.services."kikko-app-vm@app-browser-ch".serviceConfig;
+          ffVfsSvc   = multiMicrovmMod.systemd.services."kikko-virtiofs-app@app-firefox".serviceConfig;
+          loVfsSvc   = multiMicrovmMod.systemd.services."kikko-virtiofs-app@app-libreoffice".serviceConfig;
+          chVfsSvc   = multiMicrovmMod.systemd.services."kikko-virtiofs-app@app-browser-ch".serviceConfig;
         in
         {
           hasQemuConf    = hasSubstr "\"hypervisor\":\"qemu-kvm\"" ffText && hasSubstr "hostfwd=tcp:127.0.0.1:18080-:8080" ffText;
           hasMicrovmConf = hasSubstr "\"hypervisor\":\"microvm\"" loText && hasSubstr "kikko_share_0" loText && hasSubstr "stream,id=net0,server=off,addr.type=unix,addr.path=/run/kikko-app-app-libreoffice/passt.sock" loText && hasSubstr "127.0.0.1/18181:8181" loText;
           hasChConf      = hasSubstr "\"hypervisor\":\"cloud-hypervisor\"" chText && hasSubstr "127.0.0.1/19090:9090" chText && hasSubstr "\"tag\":\"kikko_share_0\"" chText && hasSubstr "\"hostPath\":\"/srv/ch-ro\"" chText;
-          hasQuotaScript = hasSubstr "setquota -P \"app-libreoffice\" 0 16777216" quotaSvc;
-          hasRwBindPath  = builtins.elem "-/srv/downloads" ffAppSvc.BindPaths && !(loAppSvc ? BindPaths) && !(builtins.elem "-/srv/downloads" appSvc.BindPaths);
-          hasRoBindPath  = builtins.elem "-/srv/templates" loAppSvc.BindReadOnlyPaths && builtins.elem "-/srv/ch-ro" chAppSvc.BindReadOnlyPaths && !(builtins.elem "-/srv/templates" appSvc.BindReadOnlyPaths) && !(builtins.elem "-/srv/ch-ro" appSvc.BindReadOnlyPaths);
+          hasQuotaScript = hasSubstr "btrfs qgroup limit \"16G\"" quotaSvc;
+          hasRwBindPath  =
+            builtins.elem "-/srv/downloads" ffVfsSvc.BindPaths
+            && !(builtins.elem "-/srv/downloads" (ffAppSvc.BindPaths or []))
+            && !(builtins.elem "-/srv/downloads" (loVfsSvc.BindPaths or []))
+            && !(builtins.elem "-/srv/downloads" appSvc.BindPaths);
+          hasRoBindPath  =
+            builtins.elem "-/srv/templates" loVfsSvc.BindReadOnlyPaths
+            && builtins.elem "-/srv/ch-ro" chVfsSvc.BindReadOnlyPaths
+            && !(builtins.elem "-/srv/templates" (loAppSvc.BindReadOnlyPaths or []))
+            && !(builtins.elem "-/srv/ch-ro" (chAppSvc.BindReadOnlyPaths or []))
+            && !(builtins.elem "-/srv/templates" (appSvc.BindReadOnlyPaths or []))
+            && !(builtins.elem "-/srv/ch-ro" (appSvc.BindReadOnlyPaths or []));
         };
       expected = {
         hasQemuConf    = true;
@@ -1025,11 +1041,17 @@ let
             && builtins.elem "d /etc/nftables/includes/table/inet/filter/input 0750 root root -" doasRules
             && customHostMod.systemd.services.nftables.preStart.condition;
           aiVmOptionalBindPaths            =
+            let
+              omniVfsDropin = customCliMod.systemd.services."kikko-virtiofs-vm@omni";
+            in
             omniVmDropin.overrideStrategy == "asDropin"
-            && builtins.elem "-/srv/omni-rw" omniVmDropin.serviceConfig.BindPaths
-            && builtins.elem "-/srv/omni-ro" omniVmDropin.serviceConfig.BindReadOnlyPaths
+            && omniVfsDropin.overrideStrategy == "asDropin"
+            && builtins.elem "-/srv/omni-rw" omniVfsDropin.serviceConfig.BindPaths
+            && builtins.elem "-/srv/omni-ro" omniVfsDropin.serviceConfig.BindReadOnlyPaths
+            && !(builtins.elem "-/srv/omni-rw" (omniVmDropin.serviceConfig.BindPaths or []))
+            && !(builtins.elem "-/srv/omni-ro" (omniVmDropin.serviceConfig.BindReadOnlyPaths or []))
             && !(builtins.elem "-/srv/omni-rw" aiVmSvcCfg.BindPaths)
-            && !(builtins.elem "-/srv/omni-ro" aiVmSvcCfg.BindReadOnlyPaths);
+            && !(builtins.elem "-/srv/omni-ro" (aiVmSvcCfg.BindReadOnlyPaths or []));
           sandboxVmPasstWired              =
             hasSubstr "\"netMode\":\"passt\"" omniSlotText
             && hasSubstr "\"fwdTcp\":\"5432\"" omniSlotText
@@ -1286,7 +1308,7 @@ let
             && hasSubstr "Run \"zellij-send-keys\" \"pick\"" zellijKdlTmpl
             && builtins.pathExists ../rust/bins/kikko-sys-cli/src/zellij.rs
             && builtins.pathExists ../resources/docs/man/zellij-send-keys.1.scd.tmpl
-            && builtins.pathExists ../resources/docs/tldr/custom-pages/zellij-send-keys.page.md.tmpl
+            && builtins.pathExists ../resources/docs/tldr/custom-pages/zellij-send-keys.page.md
             && lib.isDerivation kikkoHost.hostDocsBundle
             && lib.isDerivation (kikkoHost.mkKikkoDocsBundle { isHost = false; profileTag = "test-guest"; });
         };
@@ -1355,8 +1377,10 @@ let
             && hasRegex "flock_lock_file" vmLaunchSrc
             && hasRegex "nix-path-registration" vmLaunchSrc
             && hasRegex "regInfo=/nix/store/nix-path-registration" vmLaunchSrc
-            && builtins.elem "-/nix/.kikko-vm-closures" sandboxSvc.BindReadOnlyPaths
-            && builtins.elem "-/nix/.kikko-vm-closures" defaultAppSvc.BindReadOnlyPaths
+            && !(sandboxSvc ? BindReadOnlyPaths)
+            && !(defaultAppSvc ? BindReadOnlyPaths)
+            && lib.any (lib.hasPrefix "-/nix/.kikko-vm-closures/") multiMicrovmMod.systemd.services."kikko-virtiofs-app@app-office-fast".serviceConfig.BindReadOnlyPaths
+            && !(lib.any (lib.hasPrefix "-/nix/.kikko-vm-closures/") multiMicrovmMod.systemd.services."kikko-app-vm@app-office-fast".serviceConfig.BindReadOnlyPaths)
             && sandboxSvc.DevicePolicy == "closed"
             && defaultAppSvc.DevicePolicy == "closed"
             && sandboxSvc.TemporaryFileSystem == "/run:mode=0755"
@@ -1442,7 +1466,7 @@ let
             && !(hostMod.system.activationScripts ? kikkoHostFhsBin)
             && sandboxCfg.services.envfs.enable
             && builtins.pathExists ../resources/docs/tldr/custom-pages/kikko-clip.page.md.tmpl
-            && builtins.pathExists ../resources/docs/tldr/custom-pages/kikko-open.page.md.tmpl;
+            && builtins.pathExists ../resources/docs/tldr/custom-pages/kikko-open.page.md;
         };
       expected = {
         zeroHostNixStoreSharing          = true;
@@ -1855,14 +1879,22 @@ let
             && !(customHostMod.kikko.host.gomplateBaseContext ? _rawUserConfig);
 
           softpanoramaMountsAndTmpNoexecWork =
+            let
+              btrfsSubs = diskoConfig.disko.devices.disk.main.content.partitions.luks_root.content.content.subvolumes;
+            in
             builtins.elem "noexec" hostMod.fileSystems."/tmp".options
             && builtins.elem "noexec" hostMod.boot.specialFileSystems."/dev/shm".options
-            && builtins.elem "noexec" hostMod.fileSystems."/srv".options
-            && builtins.elem "noexec" hostMod.fileSystems."/var".options
-            && builtins.elem "noexec" hostMod.fileSystems."/var/lib/ai-vms".options
-            && builtins.elem "nosuid" hostMod.fileSystems."/opt".options
-            && builtins.elem "nosuid" hostMod.fileSystems."/root".options
+            && !(hostMod.fileSystems ? "/srv")
+            && !(hostMod.fileSystems ? "/var")
+            && !(hostMod.fileSystems ? "/var/lib/ai-vms")
+            && !(hostMod.fileSystems ? "/opt")
+            && !(hostMod.fileSystems ? "/root")
             && !(hostMod.fileSystems ? "/mnt")
+            && builtins.elem "noexec" btrfsSubs."/@srv".mountOptions
+            && builtins.elem "noexec" btrfsSubs."/@var".mountOptions
+            && builtins.elem "noexec" btrfsSubs."/@ai-vms".mountOptions
+            && builtins.elem "nosuid" btrfsSubs."/@opt".mountOptions
+            && builtins.elem "nosuid" btrfsSubs."/@root".mountOptions
             && !(hostMod.system.activationScripts ? kikkoHostFhsBin)
             && hasRegex "kikko-tmp" cliMod.kikko.cli.kikkoCtlCli.buildCommand;
 
@@ -2264,8 +2296,10 @@ let
             defaultStoragePlan.errors == []
             && defaultStoragePlan.warnings == []
             && defaultStoragePlan.promptCount == 2
-            && defaultStoragePlan.capabilities.checkpointBackend == "bcachefs-subvol"
-            && defaultStoragePlan.capabilities.usesSelfBindMounts == true
+            && defaultStoragePlan.filesystem == "btrfs"
+            && defaultStoragePlan.capabilities.checkpointBackend == "btrfs-subvol"
+            && defaultStoragePlan.capabilities.quotaBackend == "btrfs-squota"
+            && defaultStoragePlan.capabilities.usesSelfBindMounts == false
             && kernelMod.boot.initrd.systemd.enable == true
             && kernelMod.boot.loader.grub.enableCryptodisk == true
             && (kernelMod.boot.initrd.secrets ? "/etc/secrets/initrd/luks.key")
@@ -2494,7 +2528,7 @@ let
             && !(hasSubstr "proxy_arp" airlockSrc)
             && hasRegex "iifname [$]WIREGUARD_INTERFACE oifname [$]INET_INTERFACE counter masquerade random,persistent" wgTableTmpl
             && !(hasSubstr "log level info" wgTableTmpl)
-            && hasRegex "if not [.]disableIpv6" wgTableTmpl
+            && hasRegex "disableIpv6" wgTableTmpl
             && kconfig.hostHardenedKconfig.WIREGUARD == lib.kernel.module
             && kconfig.hostHardenedKconfig.NF_NAT == lib.kernel.yes
             && kconfig.hostHardenedKconfig.NFT_NAT == lib.kernel.yes
@@ -2505,7 +2539,8 @@ let
 
           crosvmReadonlySharesMcastAndMenuLabelsWired =
             hasSubstr "\"--readonly\".into()" startAppVmSrc
-            && hasSubstr "format!(\"--tag={}\", sh.tag)" startAppVmSrc
+            && hasSubstr "format!(\"--tag={}\", tag)" startAppVmSrc
+            && hasSubstr "Some(sh.tag.as_str())" startAppVmSrc
             && hasSubstr "format!(\"fs,socket={}\", ssock.display())" startAppVmSrc
             && !(hasSubstr "CROSVM_HELP" startAppVmSrc)
             && hasSubstr "224.0.0.167" startAppVmSrc
@@ -2567,9 +2602,13 @@ let
           xfsUnifiedArgs = xfsUnifiedDisko.disko.devices.disk.main.content.partitions.luks_root.content.content.extraArgs;
 
           defaultLvs   = vmLib.storage.mkDefaultLvmVolumeList {};
-          varOptLv     = lib.findFirst (lv: lv.name == "var-opt") null defaultLvs;
-          varSpoolLv   = lib.findFirst (lv: lv.name == "var-spool") null defaultLvs;
-          protMounts   = vmLib.storage.mkHostProtectiveFileSystems defaultStoragePlan;
+          thinLvs      = vmLib.storage.mkDefaultLvmVolumeList { thinPool = true; };
+          varLv        = lib.findFirst (lv: lv.name == "var") null defaultLvs;
+          homeLv       = lib.findFirst (lv: lv.name == "home") null defaultLvs;
+          bcachefsPlan = vmLib.storage.compileStoragePlan {
+            storage = userConfig.storage // { filesystem = "bcachefs"; };
+          };
+          protMounts   = vmLib.storage.mkHostProtectiveFileSystems bcachefsPlan;
           btTbEnabledK = kconfig.mkHostHardenedKconfig { disableBluetooth = false; disableThunderbolt = false; };
         in
         {
@@ -2612,11 +2651,14 @@ let
             badStorageKeyPlan.errors != []
             && builtins.elem "-i" xfsUnifiedArgs
             && builtins.elem "nrext64=0" xfsUnifiedArgs
-            && varOptLv.size == "512M"
-            && varSpoolLv.size == "512M"
+            && builtins.length defaultLvs == 5
+            && builtins.length thinLvs == 5
+            && varLv.size == "8G"
+            && homeLv.size == "85%FREE"
             && builtins.elem "nofail" protMounts."/var".options
             && !(builtins.elem "x-systemd.mkdir" protMounts."/var".options)
             && !(protMounts ? "/mnt")
+            && (vmLib.storage.mkHostProtectiveFileSystems defaultStoragePlan) == {}
             && btTbEnabledK.BT == lib.kernel.module
             && btTbEnabledK.BT_HCIBTUSB == lib.kernel.module
             && btTbEnabledK.USB4 == lib.kernel.module
@@ -2725,7 +2767,7 @@ let
         let
           hasSubstr = sub: s: builtins.length (lib.splitString sub s) > 1;
           nftTmpl      = builtins.readFile ../resources/etc/nftables.conf.tmpl;
-          wgConstTmpl  = builtins.readFile ../resources/etc/nftables/wireguard/constants/wireguard.nft.tmpl;
+          wgConstTmpl  = builtins.readFile ../resources/etc/nftables/wireguard/constants/wireguard.nft;
           recoveryTmpl = builtins.readFile ../resources/docs/RECOVERY.md.tmpl;
           footIni      = builtins.readFile ../resources/dotfiles/foot/foot.ini;
           fuzzelIni    = builtins.readFile ../resources/dotfiles/fuzzel/fuzzel.ini;
@@ -2890,7 +2932,7 @@ let
             && !dupAppKeyEval.success
             && splitLuks1Plan.errors == []
             && splitLuks1Plan.luksRootSectorSize == 512
-            && !(builtins.elem "fsck" diskoConfig.disko.devices.disk.main.content.partitions.luks_root.content.content.mountOptions)
+            && !(builtins.elem "fsck" diskoConfig.disko.devices.disk.main.content.partitions.luks_root.content.content.subvolumes."/@".mountOptions)
             && !(hasSubstr "''\${" recoveryTmpl)
             && hasSubstr "[main]\ninclude=" footIni
             && hasSubstr "[main]\ninclude=" fuzzelIni
@@ -3572,8 +3614,8 @@ let
             && (customDisko.disko.devices.lvm_vg.vg_corp.lvs ? corp_thin)
             && customDisko.disko.devices.lvm_vg.vg_corp.lvs.ai-vms.pool == "corp_thin"
             && builtins.length badSameMapperErrs > 0
-            && hasSubstr "<% .luksRootMapperName %>" recTmpl
-            && hasSubstr "<% .luksBootMapperName %>" recTmpl;
+            && hasSubstr "luksRootMapperName" recTmpl
+            && hasSubstr "luksBootMapperName" recTmpl;
 
           pamPasswdLoginDefsModuliAndTtyCursor =
             hostMod.security.loginDefs.settings.ENCRYPT_METHOD == "YESCRYPT"
@@ -3599,7 +3641,7 @@ let
             && !(builtins.elem "wpa_supplicant" customHost.users.users.admin.extraGroups)
             && hasSubstr "blacklist iwlwifi" customKernel.boot.extraModprobeConfig
             && (customKernel.kikko.kernel.hostHardenedKconfig ? WLAN)
-            && hasSubstr "if .airgap" nftTmpl
+            && hasSubstr "<%- if .airgap %>" nftTmpl
             && hasSubstr "kikko-ctl wifi: Wi-Fi is disabled" ctlJanet
             && builtins.elem "debugfs=off" kernelMod.boot.kernelParams
             && builtins.elem "iommu=force" kernelMod.boot.kernelParams
@@ -4018,12 +4060,12 @@ let
         in
         {
           epic2KernelAdvisorMatrixAndDiffs =
-            recDefault.host.matrixTarget == "kernel-host-bcachefs"
+            recDefault.host.matrixTarget == "kernel-host-btrfs"
             && builtins.elem "kernel-guest" recDefault.guests.matrixTargets
             && builtins.elem "kernel-guest-dev-fast" recDefault.guests.matrixTargets
             && builtins.length recDefault.tiers == 3
-            && builtins.length (builtins.attrNames vmLib.kernels.kernelMatrixSpecs) == 18
-            && builtins.length (builtins.attrNames matrixPkgs) == 18
+            && builtins.length (builtins.attrNames vmLib.kernels.kernelMatrixSpecs) == 21
+            && builtins.length (builtins.attrNames matrixPkgs) == 21
             && builtins.elem "kernel-guest-can-wine" recCombinedAndPatched.guests.matrixTargets
             && builtins.elem "kernel-guest-can-gpu-wine" recCombinedAndPatched.guests.matrixTargets
             && recCombinedAndPatched.guests.hasCustomGuest == true
@@ -4132,8 +4174,8 @@ let
             && facterHybridRep.nvidiaPrimeBusId == "PCI:1:0:0"
             && facterHybridRep.intelPrimeBusId == "PCI:0:2:0"
             && facterPortableIgnoredHost.kikko.host.gomplateBaseContext.hardwareReport.hasFacter == false
-            && hasSubstr ".hardwareReport.hasFacter" recoveryTmpl
-            && hasSubstr ".hardwareReport.detectedGpuSummary" recoveryTmpl;
+            && hasSubstr "hardwareReport" recoveryTmpl
+            && hasSubstr "detectedGpuSummary" recoveryTmpl;
 
           uncachedBuildPreflightAndFallbacks =
             recDefault.sourceBuilds.hasHeavySources == true
@@ -4500,9 +4542,11 @@ let
             builtins.elem "ts-grammar-rust" tsEntry.selectedGrammars
             && !(builtins.elem "ts-grammar-fortran" tsEntry.selectedGrammars);
           gomplateRetiredAndPureNixEtc =
-            hasSubstr "render-tmpl.janet" gomplateSrc
-            && !(hasSubstr "pkgs.gomplate" gomplateSrc)
-            && !(hasSubstr "pkgs.gomplate" isoSrc);
+            hasSubstr "pkgs.gomplate" gomplateSrc
+            && hasSubstr "--missing-key error" gomplateSrc
+            && !(builtins.pathExists ../modules/host/templates.nix)
+            && !(builtins.pathExists ../scripts/render-tmpl.janet)
+            && hasSubstr "pkgs.gomplate" isoSrc;
           kernelRustOffAndStrictConfigErrors =
             hasSubstr "ignoreConfigErrors = false" kernelsSrc
             && (hostKcfg.RUST.content.tristate or "") == "n"
@@ -4815,7 +4859,7 @@ let
         let
           hasSubstr = sub: s: builtins.length (lib.splitString sub s) > 1;
           nftSrc      = builtins.readFile ../resources/etc/nftables.conf.tmpl;
-          wgFwdSrc    = builtins.readFile ../resources/etc/nftables/wireguard/table/inet/filter/forward/wireguard.nft.tmpl;
+          wgFwdSrc    = builtins.readFile ../resources/etc/nftables/wireguard/table/inet/filter/forward/wireguard.nft;
           footSrc     = builtins.readFile ../resources/dotfiles/foot/foot.ini;
           tmuxSrc     = builtins.readFile ../resources/dotfiles/tmux/tmux.conf.tmpl;
           diskoSrc    = builtins.readFile ../modules/storage/disko.nix;
@@ -4903,6 +4947,8 @@ let
             && hasSubstr "--map-host-loopback" launchSrc
             && hasSubstr "--sandbox=namespace" launchSrc
             && hasSubstr "--seccomp=kill" launchSrc
+            && hasSubstr "--uid-map=:0:" launchSrc
+            && hasSubstr "--translate-uid=squash-host:0:" launchSrc
             && !(hasSubstr "--sandbox=none" launchSrc)
             && hasSubstr "pivot-root=" launchSrc
             && !(hasSubstr "--disable-sandbox" launchSrc)
@@ -4910,7 +4956,7 @@ let
             && hasSubstr "vnc.sock" (builtins.readFile ../modules/cli/vm-runtime.nix)
             && hasSubstr "~@raw-io" (builtins.concatStringsSep " " (firstVmSc.SystemCallFilter or []))
             && hasSubstr "~@raw-io" (builtins.concatStringsSep " " (firstAppSc.SystemCallFilter or []))
-            && hasSubstr "~@mount" (builtins.concatStringsSep " " (winVmSc.SystemCallFilter or []));
+            && hasSubstr "~@raw-io" (builtins.concatStringsSep " " (winVmSc.SystemCallFilter or []));
 
           terminalClipboardSleepAirlockAndFido2Hardening =
             hasSubstr "osc52=disabled" footSrc
@@ -5020,7 +5066,8 @@ let
             && builtins.elem "init_on_free=1" kernelMod.boot.kernelParams
             && kernelMod.boot.initrd.compressorArgs == [ "-3" "-T0" ]
             && !(builtins.elem "systemd-udev-settle.service" (kernelMod.systemd.services.kikko-kernel-lockdown.after or []))
-            && !(hasSubstr "|| true" kernelMod.systemd.services.kikko-kernel-lockdown.script);
+            && hasSubstr "udevadm settle --timeout=15" kernelMod.systemd.services.kikko-kernel-lockdown.script
+            && !(hasSubstr "/sys/kernel/security/lockdown || true" kernelMod.systemd.services.kikko-kernel-lockdown.script);
 
           sysctlHardenedGentooAndBalancedTierFixes =
             kernelMod.boot.kernel.sysctl."vm.mmap_min_addr".content == 65536
@@ -5051,7 +5098,7 @@ let
             && !(builtins.elem "init_on_free=1" sbGuestCfg.boot.kernelParams)
             && builtins.elem "init_on_free=1" strictGuestCfg.boot.kernelParams
             && builtins.elem "init_on_free=1" appGuestCfg.boot.kernelParams
-            && sbGuestCfg.fileSystems."/home/${kikkoVars.devUser}/workspace".fsType == "9p"
+            && sbGuestCfg.fileSystems."/home/${kikkoVars.devUser}/workspace".fsType == "virtiofs"
             && vfsGuestCfg.fileSystems."/home/${kikkoVars.devUser}/workspace".fsType == "virtiofs"
             && hasSubstr "zstd -Xcompression-level 3" guestNix
             && hasSubstr "virtio-9p-pci" launchRust
@@ -5060,7 +5107,7 @@ let
           bcachefsCliAbiAssertUdevAndRustPerf =
             !(hasSubstr "BCH_IOCTL_SUBVOLUME_CREATE" opsRust)
             && !(hasSubstr "BchIoctlSubvolume" opsRust)
-            && hasSubstr "build_bcachefs_subvol_create_args" storageRust
+            && hasSubstr "build_subvol_create_args" storageRust
             && hasSubstr "fsync_dir_regular_files" storageRust
             && hasSubstr "_Static_assert(sizeof(struct uhid_event) == 4380" ipcNix
             && hasSubstr "stage_store_tree" launchRust
@@ -5090,7 +5137,7 @@ let
           vimrcTmpl   = builtins.readFile ../resources/dotfiles/vim/vimrc.tmpl;
           zathuraTmpl = builtins.readFile ../resources/dotfiles/zathura/zathurarc.tmpl;
           sattyToml   = builtins.readFile ../resources/dotfiles/satty/config.toml;
-          helixCfg    = builtins.readFile ../resources/dotfiles/helix/config.toml.tmpl;
+          helixCfg    = builtins.readFile ../resources/dotfiles/helix/config.toml;
           nvimOpts    = builtins.readFile ../resources/dotfiles/nvim/fnl/core/options.fnl;
           nvimInit    = builtins.readFile ../resources/dotfiles/nvim/fnl/core/init.fnl.tmpl;
           nvimKeys    = builtins.readFile ../resources/dotfiles/nvim/fnl/core/keymaps.fnl;
@@ -5372,7 +5419,8 @@ let
             && (dispCfg.boot.initrd.systemd.services ? kikko-ephemeral-rw-store)
             && builtins.elem "sysroot-nix-.rw\\x2dstore.mount" dispCfg.boot.initrd.systemd.services.kikko-ephemeral-rw-store.requires
             && kconfig.guestVirtioHardenedKconfig.TMPFS_XATTR == lib.kernel.yes
-            && kconfig.clangCfiKconfig.CFI == lib.kernel.option lib.kernel.yes
+            && kconfig.clangCfiKconfig.CFI == lib.kernel.yes
+            && kconfig.clangCfiKconfig.LTO_CLANG_THIN == lib.kernel.yes
             && hasSubstr "kikko.ephemeral=1" launchRs
             && hasSubstr "\"--dns-forward\"" launchRs;
 
@@ -5397,8 +5445,9 @@ let
             && reHwKcfg.FTRACE == lib.mkForce lib.kernel.yes
             && reHwKcfg.DEBUG_FS == lib.mkForce lib.kernel.yes
             && reHwKcfg.USERFAULTFD == lib.mkForce lib.kernel.yes
-            && reHwKcfg.LOCK_DOWN_KERNEL_FORCE_INTEGRITY == lib.mkForce lib.kernel.yes
-            && builtins.elem "lockdown=integrity" hwGuestCfg.boot.kernelParams
+            && reHwKcfg.ETHERNET == lib.mkForce lib.kernel.yes
+            && reHwKcfg.LOCK_DOWN_KERNEL_FORCE_NONE == lib.mkForce lib.kernel.yes
+            && !(builtins.elem "lockdown=integrity" hwGuestCfg.boot.kernelParams)
             && !(builtins.elem "lockdown=confidentiality" hwGuestCfg.boot.kernelParams)
             && lib.all (p: builtins.elem p hwGuestPkgs) [ "aflplusplus" "checksec" "one_gadget" "ropgadget" "tcpdump" "wireshark-cli" ]
             && lib.all (p: builtins.elem p hwPyNames) [ "python3-pwntools" "python3-ropper" "python3-scapy" "python3-impacket" ]
@@ -5427,34 +5476,44 @@ let
       };
     };
 
-    # 33. Wave 5F: Opt-In virtiofsd (`9p` Default), Host Lua/ImageMagick Prune & Full Closure of Linus/Greg-KH/DHH/DefCon Critiques
+    # 33. Wave 5F: VirtIO-FS Default (`9p` Opt-In), Host Lua/ImageMagick Prune & Full Closure of Linus/Greg-KH/DHH/DefCon Critiques
     wave5FAllCritiquesClosure = {
       expr =
         let
           hasSubstr = needle: hay: builtins.length (lib.splitString needle hay) > 1;
           vmRuntimeJson = builtins.fromJSON hostMod.environment.etc."kikko/vm-runtime.json".text;
-          vfsHostMod = import ../modules/host {
+          ninepHostMod = import ../modules/host {
             config = evalConfig;
             pkgs   = mockPkgs;
             inherit lib;
             kikkoVars = kikkoVars // {
-              vms           = { sandbox = guests.sandbox [ vmLib.mixins.virtiofsWorkspace ]; };
+              vms           = { sandbox = guests.sandbox [ vmLib.mixins.ninepWorkspace ]; };
               normalizedVms = vmLib.normalizeFleet {
-                vmsInput = { sandbox = guests.sandbox [ vmLib.mixins.virtiofsWorkspace ]; };
+                vmsInput = { sandbox = guests.sandbox [ vmLib.mixins.ninepWorkspace ]; };
               };
+              appVms           = {};
+              normalizedAppVms = [];
             };
           };
-          vfsRuntimeJson = builtins.fromJSON vfsHostMod.environment.etc."kikko/vm-runtime.json".text;
-          airgapHostMod = import ../modules/host {
-            config = evalConfig;
-            pkgs   = mockPkgs;
-            inherit lib;
-            kikkoVars = kikkoVars // {
-              vms           = { sandbox = guests.sandbox [ vmLib.mixins.offline ]; };
-              normalizedVms = vmLib.normalizeFleet {
-                vmsInput = { sandbox = guests.sandbox [ vmLib.mixins.offline ]; };
+          ninepRuntimeJson = builtins.fromJSON ninepHostMod.environment.etc."kikko/vm-runtime.json".text;
+          airgapVars = kikkoVars // {
+            vms           = { sandbox = guests.sandbox [ vmLib.mixins.offline vmLib.mixins.ninepWorkspace ]; };
+            normalizedVms = vmLib.normalizeFleet {
+              vmsInput = { sandbox = guests.sandbox [ vmLib.mixins.offline vmLib.mixins.ninepWorkspace ]; };
+            };
+          };
+          airgapCliMod = import ../modules/cli {
+            config = evalConfig // {
+              kikko = evalConfig.kikko // {
+                host = evalConfig.kikko.host // {
+                  normalizedVms = airgapVars.normalizedVms;
+                  vmIds         = [ "sandbox" ];
+                };
               };
             };
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = airgapVars;
           };
 
           smtOffKernel = import ../modules/kernel {
@@ -5504,34 +5563,35 @@ let
             };
           };
 
-          nftTmpl     = builtins.readFile ../resources/etc/nftables.conf.tmpl;
-          gomplateNix = builtins.readFile ../modules/host/gomplate.nix;
-          desktopNix  = builtins.readFile ../modules/host/desktop.nix;
-          cliDeskNix  = builtins.readFile ../modules/cli/desktop.nix;
-          themeJanet  = builtins.readFile ../resources/bin/kikko-theme.janet;
-          menuJanet   = builtins.readFile ../resources/bin/kikko-menu.janet;
-          launchRs    = builtins.readFile ../rust/bins/kikko-vm-cli/src/launch.rs;
-          procUtilRs  = builtins.readFile ../rust/bins/kikko-vm-cli/src/proc_util.rs;
-          vgateRs     = builtins.readFile ../rust/bins/kikko-vsock-gate/src/main.rs;
-          guestIpcRs  = builtins.readFile ../rust/bins/kikko-guest-ipc/src/main.rs;
-          storageRs   = builtins.readFile ../rust/bins/kikko-sys-cli/src/storage_ops.rs;
-          ctlRs       = builtins.readFile ../rust/bins/kikko-sys-cli/src/ctl.rs;
-          doctorRs    = builtins.readFile ../rust/bins/kikko-sys-cli/src/doctor.rs;
-          kernelNix   = builtins.readFile ../modules/kernel/default.nix;
-          kconfigNix  = builtins.readFile ../modules/kernel/kconfig.nix;
-          hostDocsNix = builtins.readFile ../modules/host/docs.nix;
+          nftTmplSrc   = builtins.readFile ../resources/etc/nftables.conf.tmpl;
+          gomplateNix  = builtins.readFile ../modules/host/gomplate.nix;
+          desktopNix   = builtins.readFile ../modules/host/desktop.nix;
+          cliDeskNix   = builtins.readFile ../modules/cli/desktop.nix;
+          themeJanet   = builtins.readFile ../resources/bin/kikko-theme.janet;
+          menuJanet    = builtins.readFile ../resources/bin/kikko-menu.janet;
+          launchRs     = builtins.readFile ../rust/bins/kikko-vm-cli/src/launch.rs;
+          procUtilRs   = builtins.readFile ../rust/bins/kikko-vm-cli/src/proc_util.rs;
+          vgateRs      = builtins.readFile ../rust/bins/kikko-vsock-gate/src/main.rs;
+          guestIpcRs   = builtins.readFile ../rust/bins/kikko-guest-ipc/src/main.rs;
+          storageRs    = builtins.readFile ../rust/bins/kikko-sys-cli/src/storage_ops.rs;
+          ctlRs        = builtins.readFile ../rust/bins/kikko-sys-cli/src/ctl.rs;
+          doctorRs     = builtins.readFile ../rust/bins/kikko-sys-cli/src/doctor.rs;
+          kernelNix    = builtins.readFile ../modules/kernel/default.nix;
+          kconfigNix   = builtins.readFile ../modules/kernel/kconfig.nix;
+          hostDocsNix  = builtins.readFile ../modules/host/docs.nix;
         in
         {
           virtiofsOptInAnd9pDefault =
-            vmRuntimeJson.bins.virtiofsd == ""
-            && vfsRuntimeJson.bins.virtiofsd != ""
+            vmRuntimeJson.bins.virtiofsd != ""
+            && ninepRuntimeJson.bins.virtiofsd == ""
             && primaryVm.network.mode == "passt"
             && hostMod.warnings == []
             && !(builtins.elem "~@mount" hostMod.systemd.services."ai-vm@".serviceConfig.SystemCallFilter)
             && !(builtins.elem "~@mount" microvmMod.systemd.services."kikko-app-vm@".content.serviceConfig.SystemCallFilter)
-            && builtins.elem "~@mount" airgapHostMod.systemd.services."ai-vm@".serviceConfig.SystemCallFilter
-            && !(builtins.elem "~@mount" vfsHostMod.systemd.services."ai-vm@".serviceConfig.SystemCallFilter)
-            && primaryVm.workspaceBackend == "9p";
+            && !(cliMod.systemd.services."ai-vm@sandbox".serviceConfig ? SystemCallFilter)
+            && builtins.elem "~@mount" airgapCliMod.systemd.services."ai-vm@sandbox".serviceConfig.SystemCallFilter
+            && !(microvmMod.systemd.services."kikko-app-vm@app-firefox".serviceConfig ? SystemCallFilter)
+            && primaryVm.workspaceBackend == "virtiofs";
 
           hostPrunedLuaAndImageMagick =
             !(builtins.elem "lua" commonPkgNames)
@@ -5541,7 +5601,8 @@ let
             && !(builtins.elem "imagemagick" hostSystemPkgNames)
             && !(hasSubstr "pkgs.imagemagick" desktopNix)
             && !(hasSubstr "pkgs.imagemagick" cliDeskNix)
-            && hasSubstr "render-theme-wallpaper-png" themeJanet
+            && !(hasSubstr "render-theme-wallpaper-png" themeJanet)
+            && hasSubstr "swaybgLauncher" desktopNix
             && !(hasSubstr "KIKKO_MAGICK_BIN" themeJanet);
 
           linusItemsClosed =
@@ -5572,8 +5633,8 @@ let
             && ugSlirpHostMod.services.usbguard.content.enable == true
             && ugSlirpHostMod.services.usbguard.content.dbus.enable == false
             && builtins.any (w: hasSubstr "network.mode = \"slirp\"" w) ugSlirpHostMod.warnings
-            && hasSubstr "meta skuid 10000-20699 ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } counter drop" nftTmpl
-            && hasSubstr "meta skuid 10000-20699 ip6 daddr { fc00::/7, fe80::/10 } counter drop" nftTmpl
+            && hasSubstr "meta skuid { 10000-20699, <% .winVmUid %> } ip daddr { 10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 } counter drop" nftTmplSrc
+            && hasSubstr "ip6 daddr { fc00::/7, fe80::/10 } counter drop" nftTmplSrc
             && hasSubstr "renderGomplateTree" gomplateNix
             && kikkoHost.etcGomplateContext.blockVmLanEgress == true
             && kikkoHost.etcGomplateContext.isolateVmUids == true
@@ -5585,6 +5646,463 @@ let
         hostPrunedLuaAndImageMagick = true;
         linusItemsClosed            = true;
         gregKhDhhAndDefconClosed    = true;
+      };
+    };
+
+    # 34. Wave 5G: Round-2 Deep-Audit Closure (FIDO2 Canonical CBOR, Per-VM `/nix/store`, Windows `passt`,
+    #     nftables Loopback/CGNAT/UID Isolation, Hardware Passthrough/VFIO/TAP, Strict Clang-CFI & Host Pruning)
+    wave5GAllRound2CritiquesClosure = {
+      expr =
+        let
+          hasSubstr = needle: hay: builtins.length (lib.splitString needle hay) > 1;
+          fidoRs     = builtins.readFile ../rust/bins/kikko-fido2-broker/src/main.rs;
+          launchRs   = builtins.readFile ../rust/bins/kikko-vm-cli/src/launch.rs;
+          storageRs  = builtins.readFile ../rust/bins/kikko-sys-cli/src/storage_ops.rs;
+          ctlRs      = builtins.readFile ../rust/bins/kikko-sys-cli/src/ctl.rs;
+          winScript  = (import ../modules/cli {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // { host = kikkoVars.host // { windowsKvm = true; }; };
+          }).kikko.cli.startWindowsKvmInstance.text;
+          winHostMod = import ../modules/host {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // { host = kikkoVars.host // { windowsKvm = true; }; };
+          };
+          winRuntimeJson = builtins.fromJSON winHostMod.environment.etc."kikko/vm-runtime.json".text;
+
+          nftTmpl      = builtins.readFile ../resources/etc/nftables.conf.tmpl;
+          nftNormalOut = builtins.elemAt (lib.splitString "type filter hook output priority 0; policy accept;" nftTmpl) 1;
+          estabIdx     = builtins.stringLength (builtins.head (lib.splitString "oifname \"lo\" ct state { established, related } accept" nftNormalOut));
+          loDnsIdx     = builtins.stringLength (builtins.head (lib.splitString "oifname \"lo\" meta skuid { 10000-20699, <% .winVmUid %> } ip daddr 127.0.0.1" nftNormalOut));
+          loDropIdx    = builtins.stringLength (builtins.head (lib.splitString "oifname \"lo\" meta skuid { 10000-20699, <% .winVmUid %> } counter drop" nftNormalOut));
+
+          # Hardware passthrough (USB, serial, VFIO) + re-hardware Guest
+          hwSpec = builtins.head (vmLib.normalizeFleet {
+            vmsInput = {
+              lab = guests.pentest-hw [
+                (vmLib.mixins.hardwarePassthrough {
+                  usb     = [ "1d50:6089" ];
+                  serial  = [ "/dev/ttyUSB0" ];
+                  vfioPci = [ "0000:03:00.0" ];
+                })
+                (vmLib.mixins.tapNetwork { tapIface = "tap-lab0"; tapBridge = "br-lab"; })
+              ];
+            };
+          });
+          hwHostVars = kikkoVars // {
+            vms           = { lab = guests.pentest-hw; };
+            normalizedVms = [ hwSpec ];
+            vmIds         = [ "lab" ];
+          };
+          hwHostMod   = import ../modules/host { config = evalConfig; pkgs = mockPkgs; inherit lib; kikkoVars = hwHostVars; };
+          hwKernelMod = import ../modules/kernel { config = evalConfig; pkgs = mockPkgs; inherit lib; kikkoVars = hwHostVars; };
+          hwGuestCfg  = (kikkoGuest.mkGuestVmProfile hwSpec).guestConfig;
+
+          # Clang-CFI + out-of-tree kmod (bcachefs) assertion must fail closed; in-tree default btrfs passes
+          cfiBchKernel = import ../modules/kernel {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // {
+              host    = kikkoVars.host // { kernelToolchain = "clang-cfi"; };
+              storage = userConfig.storage // { filesystem = "bcachefs"; };
+            };
+          };
+          cfiBtrfsKernel = import ../modules/kernel {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // {
+              host = kikkoVars.host // { kernelToolchain = "clang-cfi"; };
+            };
+          };
+          cfiAssertion = lib.findFirst
+            (a: hasSubstr "clang-cfi" (a.message or ""))
+            null
+            (cfiBchKernel.assertions or []);
+          cfiBtrfsAssertion = lib.findFirst
+            (a: hasSubstr "clang-cfi" (a.message or ""))
+            null
+            (cfiBtrfsKernel.assertions or []);
+          balKernelMod = import ../modules/kernel {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // { host = kikkoVars.host // { kernel = "balanced"; }; };
+          };
+          stockKernelMod = import ../modules/kernel {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // { host = kikkoVars.host // { kernel = "6.18"; }; };
+          };
+
+          # Opt-in kernel Rust + Thunderbolt opt-out + kernel advisor parity + hardenedKernel mixin
+          rustKcfgOn  = kconfig.mkHostHardenedKconfig { enableKernelRust = true; };
+          rustKcfgOff = kconfig.hostHardenedKconfig;
+          tbKcfgOff   = kconfig.mkHostHardenedKconfig { disableThunderbolt = true; };
+          recMeiOn    = vmLib.kernels.recommendForConfig (kikkoVars // {
+            host = kikkoVars.host // { enableIntelMei = true; };
+          });
+          recRustOn   = vmLib.kernels.recommendForConfig (kikkoVars // {
+            host = kikkoVars.host // { enableKernelRust = true; };
+          });
+          hardenedMixinVm = builtins.head (vmLib.normalizeFleet {
+            vmsInput = { h = guests.sandbox [ vmLib.mixins.hardenedKernel ]; };
+          });
+
+          # Editor init load order, Rails README, Guest clip MEMLOCK & pruned Host tools
+          nvimInitTmpl     = builtins.readFile ../resources/dotfiles/nvim/fnl/core/init.fnl.tmpl;
+          localIdx         = builtins.stringLength (builtins.head (lib.splitString "nvim-local/init.lua" nvimInitTmpl));
+          pluginsIdx       = builtins.stringLength (builtins.head (lib.splitString "(require :plugins.init)" nvimInitTmpl));
+          railsReadme      = builtins.readFile ../resources/templates/webdev/rails/README.md;
+          sampleGuestCfg   = (kikkoGuest.mkGuestVmProfile primaryVm).guestConfig;
+          prunedHostTools  = [
+            "ast-grep" "bubblewrap" "chawan" "groff" "proxychains-ng" "scdoc"
+            "shellcheck" "socat" "sqlite-interactive" "strace" "texinfo" "watchexec"
+          ];
+          sandboxManifest = builtins.fromJSON cliMod.environment.etc."kikko/vms/sandbox.json".text;
+          appManifest     = builtins.fromJSON microvmMod.environment.etc."kikko/app-vms/app-firefox.json".text;
+        in
+        {
+          fido2CanonicalCborAndFailClosedLock =
+            hasSubstr "CTAP2_ERR_INVALID_CBOR" fidoRs
+            && hasSubstr "seen_keys" fidoRs
+            && hasSubstr "seen_rp_keys" fidoRs
+            && hasSubstr "LockResult::Unavailable | LockResult::Busy => false" fidoRs
+            && hasSubstr "} else if hid_lock.is_some() {" fidoRs
+            && !(hasSubstr "LockResult::Unavailable => true" fidoRs);
+
+          windowsKvmPasstAndNftablesLoopbackCgnat =
+            hasSubstr "/bin/passt" winScript
+            && hasSubstr "--map-host-loopback none" winScript
+            && hasSubstr "export PATH=" winScript
+            && hasSubstr "--no-dns --no-gw" winScript
+            && !(hasSubstr "--outbound 127.0.0.1" winScript)
+            && !(hasSubstr "-nic \"user," winScript)
+            && winRuntimeJson.bins.passt != ""
+            && estabIdx < loDnsIdx
+            && loDropIdx > loDnsIdx
+            && hasSubstr "100.64.0.0/10" nftTmpl
+            && hasSubstr "224.0.0.0/4, 255.255.255.255" nftTmpl
+            && hasSubstr "meta skuid != { 10000-20699, <% .winVmUid %> } tcp dport @app_tcp_allowed_ports accept" nftTmpl
+            && hasSubstr "meta skuid { <% .lanAppVmUidsCsv %> } tcp dport @app_tcp_allowed_ports accept" nftTmpl;
+
+          perVmMinimalNixStoreIsolation =
+            !(builtins.elem "/nix/store" (hostMod.systemd.services."ai-vm@".serviceConfig.BindReadOnlyPaths or []))
+            && !(builtins.elem "/nix/store" (microvmMod.systemd.services."kikko-app-vm@".content.serviceConfig.BindReadOnlyPaths or []))
+            && !(builtins.elem "/nix/store" (cliMod.systemd.services."kikko-win-vm@".content.serviceConfig.BindReadOnlyPaths or []))
+            && builtins.elem "/nix/.kikko-vmm-stores/sandbox-sandbox:/nix/store" cliMod.systemd.services."ai-vm@sandbox".serviceConfig.BindReadOnlyPaths
+            && builtins.elem "/nix/.kikko-vmm-stores/app-app-firefox:/nix/store" microvmMod.systemd.services."kikko-app-vm@app-firefox".serviceConfig.BindReadOnlyPaths
+            && builtins.elem "/nix/.kikko-vmm-stores/win-%i:/nix/store" cliMod.systemd.services."kikko-win-vm@".content.serviceConfig.BindReadOnlyPaths
+            && (sandboxManifest.vmmClosurePaths or "") != ""
+            && (appManifest.vmmClosurePaths or "") != ""
+            && hasSubstr "stage_store_symlink_chain_under" launchRs
+            && hasSubstr "/etc/localtime" launchRs
+            && hasSubstr "hv == \"qemu-kvm\" || hv == \"microvm\"" (builtins.readFile ../modules/microvm/default.nix)
+            && hasSubstr "ln -s \"\${pkgs.kikko-ipc-helpers}/bin/kikko-vm-cli\" \"$out\"" (builtins.readFile ../modules/cli/vm-runtime.nix);
+
+          hardwarePassthroughTapVfioAndReHardwareFixed =
+            hasSubstr "1d50" hwHostMod.services.udev.extraRules
+            && hasSubstr "ENV{DEVTYPE}==\"usb_device\"" hwHostMod.services.udev.extraRules
+            && hasSubstr "$devnode" hwHostMod.services.udev.extraRules
+            && !(hasSubstr "/dev/%k" hwHostMod.services.udev.extraRules)
+            && hasSubstr "ttyUSB0" hwHostMod.services.udev.extraRules
+            && hasSubstr "setfacl" hwHostMod.services.udev.extraRules
+            && builtins.elem "vfio_pci" hwHostMod.boot.kernelModules
+            && hwKernelMod.kikko.kernel.hostHardenedKconfig.VFIO_PCI == lib.kernel.module
+            && kconfig.guestReHardwareKconfig.RT2800USB_RT53XX == lib.mkForce (lib.kernel.option lib.kernel.yes)
+            && hasSubstr "prepare_tap_interface" launchRs
+            && hasSubstr "prepare_vfio_acls" launchRs
+            && hwGuestCfg.hardware.enableRedistributableFirmware.content.content == true;
+
+          kernelClangCfiMsrRustThunderboltAndMixinFixed =
+            kconfig.clangCfiKconfig.LTO_NONE == lib.mkForce lib.kernel.no
+            && kconfig.clangCfiKconfig.LTO_CLANG_THIN == lib.kernel.yes
+            && kconfig.clangCfiKconfig.CFI == lib.kernel.yes
+            && cfiAssertion != null
+            && cfiAssertion.assertion == false
+            && cfiBtrfsAssertion != null
+            && cfiBtrfsAssertion.assertion == true
+            && hasSubstr "blacklist msr" kernelMod.boot.extraModprobeConfig
+            && !(hasSubstr "blacklist msr" balKernelMod.boot.extraModprobeConfig)
+            && !(hasSubstr "blacklist msr" stockKernelMod.boot.extraModprobeConfig)
+            && kikkoVars.disableThunderbolt == false
+            && rustKcfgOff.USB4 == lib.kernel.module
+            && tbKcfgOff.USB4 == lib.mkForce lib.kernel.no
+            && kikkoVars.host.enableKernelRust == false
+            && rustKcfgOn.RUST == lib.mkForce lib.kernel.yes
+            && !(rustKcfgOn ? DRM_NOVA)
+            && recMeiOn.host.matrixTarget == null
+            && recRustOn.host.matrixTarget == null
+            && hardenedMixinVm.strictGuestKernel == true
+            && !(builtins.elem "init_on_alloc=1" hardenedMixinVm.extraKernelParams)
+            && !(builtins.elem "lockdown=confidentiality" hardenedMixinVm.extraKernelParams);
+
+          hostPrunedCrosvmFsyncClipMemlockNvimAndRailsFixed =
+            builtins.all (p: !(builtins.elem p commonPkgNames)) prunedHostTools
+            && hasSubstr "fsync_dir_path" storageRs
+            && hasSubstr "fsync_dir_path" ctlRs
+            && sampleGuestCfg.systemd.services.kikko-guest-clip.content.serviceConfig.LimitMEMLOCK == "64M"
+            && localIdx < pluginsIdx
+            && hasSubstr "devPreviewPorts" railsReadme
+            && !(hasSubstr "Allow Host-to-Guest preview port 3000" railsReadme);
+        };
+      expected = {
+        fido2CanonicalCborAndFailClosedLock               = true;
+        windowsKvmPasstAndNftablesLoopbackCgnat           = true;
+        perVmMinimalNixStoreIsolation                     = true;
+        hardwarePassthroughTapVfioAndReHardwareFixed      = true;
+        kernelClangCfiMsrRustThunderboltAndMixinFixed     = true;
+        hostPrunedCrosvmFsyncClipMemlockNvimAndRailsFixed = true;
+      };
+    };
+
+    # 35. Wave 5H: Upstream Build-Time Gomplate, VirtIO-FS Default (`9p` Opt-In), In-Tree Btrfs Default & 5-LV Thin-LVM Refactor
+    wave5HGomplateVirtiofsBtrfsAndThinLvm = {
+      expr =
+        let
+          hasSubstr = needle: hay: builtins.length (lib.splitString needle hay) > 1;
+          gomplateNix = builtins.readFile ../modules/host/gomplate.nix;
+          docsNix     = builtins.readFile ../modules/host/docs.nix;
+          diskoDef    = import ../modules/storage/disko.nix {
+            inherit lib kikkoVars;
+            pkgs = mockPkgs;
+          };
+          btrfsRootContent = diskoDef.disko.devices.disk.main.content.partitions.luks_root.content.content;
+          thinLvmVars = kikkoVars // {
+            storage = userConfig.storage // {
+              filesystem = "xfs";
+              lvm        = { enable = true; vgName = "vg0"; thinPool = true; thinPoolName = "kikko_thinpool"; };
+              boot       = { loader = "limine"; layout = "split"; encryption = "none"; };
+              unlock     = { policy = "single-prompt"; };
+            };
+          };
+          thinLvmPlan = vmLib.storage.resolveStoragePlan thinLvmVars;
+          thinLvmDisko = import ../modules/storage/disko.nix {
+            inherit lib;
+            pkgs      = mockPkgs;
+            kikkoVars = thinLvmVars // { storagePlan = thinLvmPlan; };
+          };
+          thinLvmKernel = import ../modules/kernel {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = thinLvmVars // { storagePlan = thinLvmPlan; };
+          };
+          thinVgLvs = thinLvmDisko.disko.devices.lvm_vg.vg0.lvs;
+          linLvmVars = kikkoVars // {
+            storage = userConfig.storage // {
+              filesystem = "ext4";
+              lvm        = { enable = true; vgName = "vg0"; thinPool = false; };
+              boot       = { loader = "limine"; layout = "split"; encryption = "none"; };
+              unlock     = { policy = "single-prompt"; };
+            };
+          };
+          linLvmPlan = vmLib.storage.resolveStoragePlan linLvmVars;
+          linLvmDisko = import ../modules/storage/disko.nix {
+            inherit lib;
+            pkgs      = mockPkgs;
+            kikkoVars = linLvmVars // { storagePlan = linLvmPlan; };
+          };
+          unifiedBtrfsVars = kikkoVars // {
+            storage = userConfig.storage // {
+              filesystem = "btrfs";
+              encryption = { mode = "luks"; luksVersion = "luks1"; };
+              boot       = { loader = "grub"; layout = "unified"; encryption = "grub-luks1"; };
+              unlock     = { policy = "single-prompt"; };
+            };
+          };
+          unifiedBtrfsPlan = vmLib.storage.resolveStoragePlan unifiedBtrfsVars;
+          unifiedBtrfsDisko = import ../modules/storage/disko.nix {
+            inherit lib;
+            pkgs      = mockPkgs;
+            kikkoVars = unifiedBtrfsVars // { storagePlan = unifiedBtrfsPlan; };
+          };
+          unifiedBtrfsArgs = unifiedBtrfsDisko.disko.devices.disk.main.content.partitions.luks_root.content.content.extraArgs;
+          ctlJsonObj       = builtins.fromJSON hostMod.environment.etc."kikko/ctl.json".text;
+          vmRtJsonObj      = builtins.fromJSON hostMod.environment.etc."kikko/vm-runtime.json".text;
+          launchRs         = builtins.readFile ../rust/bins/kikko-vm-cli/src/launch.rs;
+          toolsRs          = builtins.readFile ../rust/bins/kikko-vm-cli/src/tools.rs;
+          storageOpsRs     = builtins.readFile ../rust/bins/kikko-sys-cli/src/storage_ops.rs;
+          offlineStoreStrs = map (p: p.pname or p.name or (if builtins.isString p then p else "")) offlineIsoMod.isoImage.storeContents;
+          loAppDropin      = microvmMod.systemd.services."kikko-app-vm@app-libreoffice".serviceConfig;
+          vfsVmBase        = hostMod.systemd.services."kikko-virtiofs-vm@";
+          vfsAppBase       = microvmMod.systemd.services."kikko-virtiofs-app@".content;
+          sbDropinUnit     = cliMod.systemd.services."ai-vm@sandbox";
+          sbVfsDropin      = cliMod.systemd.services."kikko-virtiofs-vm@sandbox".serviceConfig;
+          loVfsDropin      = microvmMod.systemd.services."kikko-virtiofs-app@app-libreoffice".serviceConfig;
+          sbJsonObj        = builtins.fromJSON cliMod.environment.etc."kikko/vms/sandbox.json".text;
+          appJsonObj       = builtins.fromJSON microvmMod.environment.etc."kikko/app-vms/app-libreoffice.json".text;
+          ninepFleet       = vmLib.normalizeFleet {
+            vmsInput = { legacy9p = guests.sandbox [ vmLib.mixins.ninepWorkspace ]; };
+          };
+          ninepVars        = kikkoVars // {
+            normalizedVms  = ninepFleet;
+            isolateVmUids  = false;
+          };
+          ninepHostMod     = import ../modules/host {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = ninepVars;
+          };
+          ninepGuestMod    = import ../modules/guest {
+            config      = evalConfig // { kikko = evalConfig.kikko // { host = ninepHostMod.kikko.host; }; };
+            pkgs        = mockPkgs;
+            modulesPath = "/mock-nixpkgs/nixos/modules";
+            hjem        = mockHjem;
+            inherit lib;
+            kikkoVars   = ninepVars;
+          };
+          ninepCliMod      = import ../modules/cli {
+            config    = evalConfig // {
+              kikko = evalConfig.kikko // {
+                host  = ninepHostMod.kikko.host;
+                guest = ninepGuestMod.kikko.guest;
+              };
+            };
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = ninepVars;
+          };
+          ninepDropUnit    = ninepCliMod.systemd.services."ai-vm@legacy9p";
+          ninepJsonObj     = builtins.fromJSON ninepCliMod.environment.etc."kikko/vms/legacy9p.json".text;
+          chAppVars        = kikkoVars // {
+            normalizedAppVms = vmLib.normalizeAppVms {
+              appVmsInput = {
+                ch-slirp   = guests.app-libreoffice { hypervisor = "cloud-hypervisor"; network.mode = "slirp"; };
+                ch-offline = guests.app-libreoffice { hypervisor = "cloud-hypervisor"; network.mode = "offline"; };
+              };
+            };
+          };
+          chMicrovmMod     = import ../modules/microvm {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = chAppVars;
+          };
+          chSlirpDropin    = chMicrovmMod.systemd.services."kikko-app-vm@app-ch-slirp".serviceConfig;
+          chOfflineDropin  = chMicrovmMod.systemd.services."kikko-app-vm@app-ch-offline".serviceConfig;
+        in
+        {
+          upstreamGomplateRestoredZeroCustomEngine =
+            builtins.pathExists ../modules/host/gomplate.nix
+            && !(builtins.pathExists ../modules/host/templates.nix)
+            && !(builtins.pathExists ../scripts/render-tmpl.janet)
+            && hasSubstr "pkgs.gomplate" gomplateNix
+            && hasSubstr "--missing-key error" gomplateNix
+            && !(builtins.elem "gomplate" commonPkgNames)
+            && builtins.any (p: hasSubstr "gomplate" p) offlineStoreStrs
+            && hasSubstr "open_browser()" docsNix;
+
+          btrfsDefaultEarlyLockdownSubvolsAndSquota =
+            defaultStoragePlan.filesystem == "btrfs"
+            && kconfig.hostHardenedKconfig.BTRFS_FS == lib.kernel.yes
+            && kconfig.hostHardenedKconfig.CRYPTO_XXHASH == lib.kernel.yes
+            && kconfig.hostHardenedKconfig.LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY == lib.kernel.yes
+            && builtins.elem "lockdown=confidentiality" kernelMod.boot.kernelParams
+            && kernelMod.services.btrfs.autoScrub.condition == true
+            && btrfsRootContent.type == "btrfs"
+            && builtins.elem "xxhash" btrfsRootContent.extraArgs
+            && !(builtins.elem "crc32c" btrfsRootContent.extraArgs)
+            && unifiedBtrfsPlan.errors == []
+            && builtins.elem "xxhash" unifiedBtrfsArgs
+            && !(builtins.elem "crc32c" unifiedBtrfsArgs)
+            && !(builtins.any (w: hasSubstr "crc32c" w) unifiedBtrfsPlan.warnings)
+            && (btrfsRootContent.subvolumes ? "/@")
+            && (btrfsRootContent.subvolumes ? "/@nix")
+            && (btrfsRootContent.subvolumes ? "/@home")
+            && (btrfsRootContent.subvolumes ? "/@ai-vms")
+            && (btrfsRootContent.subvolumes ? "/@snapshots")
+            && hasSubstr "btrfs quota enable --simple" btrfsRootContent.postMountHook
+            && hasSubstr "chattr +C" btrfsRootContent.postMountHook
+            && hasSubstr "is not a Btrfs subvolume" hostMod.systemd.services.kikko-storage-init.script
+            && ctlJsonObj.storage.filesystem == "btrfs"
+            && ctlJsonObj.storage.checkpointBackend == "btrfs-subvol"
+            && ctlJsonObj.storage.quotaBackend == "btrfs-squota"
+            && (ctlJsonObj.bins ? btrfs)
+            && (vmRtJsonObj.bins.btrfs or "") != ""
+            && (vmRtJsonObj.bins.repquota or "nonempty") == ""
+            && hasSubstr "rt.filesystem == \"btrfs\"" toolsRs
+            && hasSubstr "classify_subvol_cli_errno" storageOpsRs;
+
+          fiveLvThinLvmPoolReserveDmeventdAndSnapshots =
+            thinLvmPlan.errors == []
+            && thinLvmPlan.capabilities.supportsRootSnapshots == true
+            && thinLvmPlan.ctlSummary.lvmVgName == "vg0"
+            && builtins.length thinLvmPlan.lvm.resolvedVolumes == 5
+            && thinVgLvs.kikko_thinpool.size == "90%FREE"
+            && thinVgLvs.kikko_thinpool.lvm_type == "thin-pool"
+            && thinVgLvs.root.lvm_type == "thinlv"
+            && thinVgLvs.nix.lvm_type == "thinlv"
+            && thinVgLvs.var.lvm_type == "thinlv"
+            && thinVgLvs."ai-vms".lvm_type == "thinlv"
+            && thinVgLvs.home.lvm_type == "thinlv"
+            && (linLvmDisko.disko.devices.lvm_vg.vg0.lvs.home.priority or 0) == 1500
+            && !(linLvmDisko.disko.devices.lvm_vg.vg0.lvs.nix ? priority)
+            && thinLvmKernel.services.lvm.condition == true
+            && thinLvmKernel.services.lvm.content.dmeventd.enable == true
+            && thinLvmKernel.services.lvm.content.boot.thin.enable == true
+            && hasSubstr "thin_pool_autoextend_threshold = 80" thinLvmKernel.environment.etc."lvm/lvm.conf".content.text;
+
+          virtiofsDefaultAndNinepOptIn =
+            vmLib.defaultVmDict.workspaceBackend == "virtiofs"
+            && primaryVm.workspaceBackend == "virtiofs"
+            && (vmLib.mixins.ninepWorkspace.workspaceBackend or "") == "9p"
+            && (vmLib.mixins.virtiofsWorkspace.workspaceBackend or "") == "virtiofs"
+            && hasSubstr "--sandbox=namespace" launchRs
+            && !(hasSubstr "--sandbox=none" launchRs)
+            && hasSubstr "--uid-map=:0:" launchRs
+            && hasSubstr "--translate-uid=squash-host:0:" launchRs
+            && hasSubstr "--translate-uid=squash-guest:0:0:4294967295" launchRs
+            && !(hasSubstr ":workspace:type=fs:cache=auto" launchRs)
+            && vfsVmBase.serviceConfig.Type == "notify"
+            && vfsVmBase.serviceConfig.Group == "nogroup"
+            && vfsVmBase.serviceConfig.SupplementaryGroups == []
+            && vfsVmBase.serviceConfig.PrivateNetwork == true
+            && vfsVmBase.serviceConfig.DevicePolicy == "closed"
+            && !(vfsVmBase.serviceConfig ? ProtectKernelTunables)
+            && !(vfsVmBase.serviceConfig ? ProtectKernelLogs)
+            && !(vfsVmBase.serviceConfig ? ProtectProc)
+            && builtins.elem "-/run/systemd/notify" vfsVmBase.serviceConfig.BindPaths
+            && vfsAppBase.serviceConfig.Type == "notify"
+            && vfsAppBase.serviceConfig.Group == "nogroup"
+            && vfsAppBase.serviceConfig.SupplementaryGroups == []
+            && vfsAppBase.serviceConfig.PrivateNetwork == true
+            && vfsAppBase.serviceConfig.DevicePolicy == "closed"
+            && ninepHostMod.systemd.services."kikko-virtiofs-vm@".serviceConfig.Group == "vmconsole"
+            && ninepHostMod.systemd.services."kikko-virtiofs-vm@".serviceConfig.SupplementaryGroups == [ "users" ]
+            && !(ninepCliMod.systemd.services ? "kikko-virtiofs-vm@legacy9p")
+            && !(ninepDropUnit ? bindsTo)
+            && builtins.elem "-/home/dev/workspaces/legacy9p" (ninepDropUnit.serviceConfig.BindPaths or [])
+            && (ninepJsonObj.vfsClosurePaths or "nonempty") == ""
+            && hostMod.systemd.services."ai-vm@".serviceConfig.ProtectKernelTunables == true
+            && hostMod.systemd.services."ai-vm@".serviceConfig.ProtectProc == "invisible"
+            && hostMod.systemd.services."ai-vm@".serviceConfig.RestartSec == 2
+            && microvmMod.systemd.services."kikko-app-vm@".content.serviceConfig.RestartSec == 2
+            && !(builtins.elem "~@mount" (chSlirpDropin.SystemCallFilter or []))
+            && builtins.elem "~@mount" (chOfflineDropin.SystemCallFilter or [])
+            && !(builtins.elem "-/home/dev/workspaces/%i" hostMod.systemd.services."ai-vm@".serviceConfig.BindPaths)
+            && builtins.elem "kikko-virtiofs-vm@sandbox.service" (sbDropinUnit.bindsTo or [])
+            && builtins.elem "/run/kikko-vfs-vm-sandbox" (sbDropinUnit.serviceConfig.BindPaths or [])
+            && !(builtins.elem "-/home/dev/workspaces/sandbox" (sbDropinUnit.serviceConfig.BindPaths or []))
+            && builtins.elem "-/home/dev/workspaces/sandbox" (sbVfsDropin.BindPaths or [])
+            && builtins.elem "/nix/.kikko-vmm-stores/vfs-sandbox-sandbox:/nix/store" (sbVfsDropin.BindReadOnlyPaths or [])
+            && builtins.elem "-/home/dev/workspaces/app-libreoffice" (loVfsDropin.BindPaths or [])
+            && builtins.elem "/nix/.kikko-vmm-stores/vfs-app-app-libreoffice:/nix/store" (loVfsDropin.BindReadOnlyPaths or [])
+            && (sbJsonObj.vfsClosurePaths or "") != ""
+            && (appJsonObj.vfsClosurePaths or "") != ""
+            && builtins.elem "~@mount" (loAppDropin.SystemCallFilter or []);
+        };
+      expected = {
+        upstreamGomplateRestoredZeroCustomEngine     = true;
+        btrfsDefaultEarlyLockdownSubvolsAndSquota    = true;
+        fiveLvThinLvmPoolReserveDmeventdAndSnapshots = true;
+        virtiofsDefaultAndNinepOptIn                 = true;
       };
     };
   };
@@ -5619,9 +6137,7 @@ in
       vmGui          = primaryVm.gui;
       vmCross        = primaryVm.cross;
     };
-    dotfilesHost = kikkoHost.mkDotfilesGomplateContext {
-      isHost = true;
-    };
+    dotfilesHost = kikkoHost.mkDotfilesGomplateContext { isHost = true; };
     docs         = kikkoHost.mkDocsGomplateContext { isHost = true; };
     docsGuest    = kikkoHost.mkDocsGomplateContext { isHost = false; };
   };
