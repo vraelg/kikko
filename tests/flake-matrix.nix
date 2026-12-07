@@ -401,8 +401,10 @@ in
       ws = flake.lib.mkWorkstation {
         system.grubPasswordHash = testGrubHash;
       };
-      wsHostKernelDrv = ws.config.boot.kernelPackages.kernel.drvPath;
+      wsHostKernel = ws.config.boot.kernelPackages.kernel;
+      wsHostKernelDrv = wsHostKernel.drvPath;
       matHostKernelDrv = flake.packages.x86_64-linux.kernel-host-btrfs.drvPath;
+      wsHostPatches = map (p: p.name or "") (wsHostKernel.kernelPatches or []);
       sandboxVm = builtins.head ws.config.kikko.vars.normalizedVms;
       sandboxProfile = ws.config.kikko.guest.uniqueVmProfiles.${sandboxVm.profileKey};
       wsDevFastKernelDrv = sandboxProfile.guestConfig.boot.kernelPackages.kernel.drvPath;
@@ -416,6 +418,10 @@ in
     in
     if wsHostKernelDrv != matHostKernelDrv then
       throw "Host kernel cache-hit drift: workstation=${wsHostKernelDrv} vs matrix=${matHostKernelDrv}"
+    else if wsHostKernel.version != "6.18.63-hardened1" || wsHostKernel.modDirVersion != "6.18.63-hardened1" then
+      throw "Host hardened-lts kernel version/modDirVersion mismatch: ${wsHostKernel.version} / ${wsHostKernel.modDirVersion}"
+    else if !(builtins.elem "linux-hardened-v6.18.63-hardened1" wsHostPatches) || !(builtins.elem "bridge-stp-helper" wsHostPatches) || !(builtins.elem "request-key-helper" wsHostPatches) then
+      throw "Host hardened-lts kernel missing pinned linux-hardened or Nixpkgs base patches!"
     else if wsDevFastKernelDrv != matDevFastKernelDrv then
       throw "Guest dev-fast kernel cache-hit drift: workstation=${wsDevFastKernelDrv} vs matrix=${matDevFastKernelDrv}"
     else if wsStrictKernelDrv != matStrictKernelDrv then
@@ -679,6 +685,125 @@ in
       throw "USBGuard Polkit-free service was not configured cleanly!"
     else
       ws.config.system.build.toplevel.drvPath;
+
+  defaultHostPolkitClosureGuard =
+    let
+      ws      = flake.lib.mkWorkstation {
+        system.grubPasswordHash = testGrubHash;
+      };
+      defCfg  = flake.nixosConfigurations.workstation.config;
+      cfg     = ws.config;
+      hasPol  = xs: builtins.any (n: builtins.match ".*polkit.*" n != null) xs;
+      sysPkgs = map (p: p.pname or p.name or "") (cfg.environment.systemPackages or []);
+      dbusP   = map (p: p.pname or p.name or "") (cfg.services.dbus.packages or []);
+      units   = builtins.attrNames (cfg.systemd.units or {});
+      wraps   = builtins.attrNames (cfg.security.wrappers or {});
+      etcKeys = builtins.attrNames (cfg.environment.etc or {});
+      forb    = cfg.system.forbiddenDependenciesRegexes or [];
+    in
+    if defCfg.security.polkit.enable != false || cfg.security.polkit.enable != false then
+      throw "Default workstation unexpectedly enabled security.polkit!"
+    else if !(builtins.elem "-polkit-" forb) || !(builtins.elem "-polkit-" (defCfg.system.forbiddenDependenciesRegexes or [])) then
+      throw "Default workstation missing '-polkit-' in system.forbiddenDependenciesRegexes!"
+    else if hasPol sysPkgs || hasPol dbusP || hasPol units || hasPol wraps || hasPol etcKeys then
+      throw "Default workstation leaked polkit references into systemPackages/dbus/systemd/wrappers/etc!"
+    else
+      cfg.system.build.toplevel.drvPath;
+
+  polkitEnabledWorkstation =
+    let
+      ws  = flake.lib.mkWorkstation {
+        system.grubPasswordHash = testGrubHash;
+        host.enablePolkit       = true;
+      };
+      cfg = ws.config;
+    in
+    if cfg.security.polkit.enable != true then
+      throw "Opt-in host.enablePolkit = true did not enable security.polkit!"
+    else if builtins.elem "-polkit-" (cfg.system.forbiddenDependenciesRegexes or []) then
+      throw "Opt-in host.enablePolkit = true must not ban '-polkit-' in system.forbiddenDependenciesRegexes!"
+    else
+      cfg.system.build.toplevel.drvPath;
+
+  omarchyIwdPolkitFree =
+    let
+      ws = flake.lib.mkWorkstation (
+        vmLib.applyHostPreset vmLib.hostPresets.omarchyWifi {
+          system.grubPasswordHash = testGrubHash;
+        }
+      );
+      cfg  = ws.config;
+      pkgs = map (p: p.pname or p.name or "") (cfg.environment.systemPackages or []);
+    in
+    if cfg.security.polkit.enable != false then
+      throw "omarchyWifi (iwd) preset unexpectedly enabled Polkit!"
+    else if !(builtins.elem "-polkit-" (cfg.system.forbiddenDependenciesRegexes or [])) then
+      throw "omarchyWifi (iwd) preset missing '-polkit-' runtime closure ban!"
+    else if cfg.networking.wireless.iwd.enable != true || cfg.networking.wireless.enable != false then
+      throw "omarchyWifi preset did not activate networking.wireless.iwd exclusively!"
+    else if cfg.networking.dhcpcd.enable != true || cfg.networking.networkmanager.enable != false then
+      throw "omarchyWifi preset did not preserve dhcpcd + disabled NetworkManager!"
+    else if !(builtins.elem "impala" pkgs) then
+      throw "omarchyWifi preset missing impala TUI in systemPackages!"
+    else
+      cfg.system.build.toplevel.drvPath;
+
+  desktopConveniencePreset =
+    let
+      ws = flake.lib.mkWorkstation (
+        vmLib.applyHostPreset vmLib.hostPresets.desktopConvenience {
+          system.grubPasswordHash = testGrubHash;
+          host.usbGuard = {
+            enable = true;
+            dbus   = true;
+          };
+        }
+      );
+      cfg = ws.config;
+    in
+    if cfg.security.polkit.enable != true then
+      throw "desktopConvenience preset did not enable security.polkit!"
+    else if cfg.networking.networkmanager.enable != true || cfg.networking.networkmanager.dns != "none" then
+      throw "desktopConvenience preset did not configure NetworkManager with dns = none!"
+    else if cfg.networking.dhcpcd.enable != false then
+      throw "desktopConvenience preset must disable dhcpcd under NetworkManager!"
+    else if cfg.security.rtkit.enable != true || cfg.services.udisks2.enable != true || cfg.services.usbguard.dbus.enable != true then
+      throw "desktopConvenience preset did not activate rtkit, udisks2, and usbguard.dbus!"
+    else
+      cfg.system.build.toplevel.drvPath;
+
+  unpatchedEscapeHatchHost =
+    let
+      ws  = flake.lib.mkWorkstation {
+        system.grubPasswordHash     = testGrubHash;
+        host.enableHardenedPatchset = false;
+      };
+      k = ws.config.boot.kernelPackages.kernel;
+    in
+    if k.version != "6.18.63" || k.modDirVersion != "6.18.63" then
+      throw "host.enableHardenedPatchset = false did not revert to unpatched 6.18.63 (got ${k.version})!"
+    else
+      ws.config.system.build.toplevel.drvPath;
+
+  tuiContractJsonExport =
+    let
+      c   = flake.lib.tuiContract;
+      raw = builtins.toJSON c;
+    in
+    if (c.schemaVersion or 0) != 1 then
+      throw "flake.lib.tuiContract schemaVersion mismatch!"
+    else if (c.bootstrapOverrideRel or "") != "kikko-bootstrap.json" then
+      throw "flake.lib.tuiContract bootstrapOverrideRel mismatch!"
+    else if builtins.length (c.host.kernelTiers or []) != 3 then
+      throw "flake.lib.tuiContract expected 3 host kernel tiers!"
+    else if builtins.length (c.host.themes or []) < 16 then
+      throw "flake.lib.tuiContract expected >= 16 auto-discovered themes!"
+    else if builtins.length (c.guests.sandboxes or []) < 30 || builtins.length (c.guests.appVms or []) < 10 then
+      throw "flake.lib.tuiContract missing auto-discovered guests!"
+    else if builtins.stringLength raw < 1000 then
+      throw "flake.lib.tuiContract JSON unexpectedly empty!"
+    else
+      flake.packages.x86_64-linux.kikko-ipc-helpers.drvPath;
 
   defaultWorkstationGuard =
     let

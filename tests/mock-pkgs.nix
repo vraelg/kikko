@@ -50,7 +50,13 @@ let
           __toString = s: s.outPath;
         };
         __toString  = s: s.outPath;
-        override    = _args: self;
+        override    = args:
+          let
+            a  = if builtins.isAttrs args then args else {};
+            ao = if builtins.isAttrs (a.argsOverride or null) then a.argsOverride else {};
+            merged = a // ao;
+          in
+          mkDrv pname (extra // merged) // merged;
         overrideAttrs = fn:
           let
             delta = if builtins.isFunction fn then fn self else fn;
@@ -87,7 +93,7 @@ let
     "hyprland-qt-support" "hyprland-qtutils" "hyprlang" "hyprlock" "hyprls"
     "hyprpaper" "hyprpicker" "hyprsunset" "hyprutils" "hyprwayland-scanner" "iaito" "ibm-plex" "icdiff" "icoutils" "icu"
     "ideviceinstaller" "ifuse" "imagemagick" "imhex" "imv" "include-what-you-use" "inkscape" "intel-media-driver" "intel-vaapi-driver" "intelephense" "ipcalc" "iperf3" "iproute2" "iputils"
-    "iw" "janet" "janet-lsp" "janet-spork" "jdk25" "jdt-language-server" "jetbrains-mono" "john" "jq" "julia"
+    "impala" "iw" "iwd" "janet" "janet-lsp" "janet-spork" "jdk25" "jdt-language-server" "jetbrains-mono" "john" "jq" "julia"
     "julia-bin" "just" "k6" "kbd" "keyutils" "kikko-ipc-helpers" "kikko-webdev-templates" "kismet" "kitty" "kmod" "krita" "kwt" "lapack" "lazysql" "ldc" "ldns"
     "leiningen" "less" "let-go" "libGL" "libavif" "libdisplay-info" "libdrm" "libev" "libevent" "libffi" "libfido2"
     "libgit2" "libglvnd" "libimobiledevice" "libinput" "libliftoff"
@@ -97,7 +103,7 @@ let
     "lua5_5" "luajit" "lua-language-server" "luarocks" "lunarml" "lvm2" "lychee" "lz4" "mailpit" "makeInitrdNGTool" "mako" "mandrel"
     "man-pages" "man-pages-posix" "mariadb" "masscan" "maven" "mediainfo" "mesa" "meson" "metals" "metasploit" "microcode-amd" "microcode-intel" "mill" "millet"
     "minicom" "minisign" "mise" "mitmproxy" "mkvtoolnix" "mlton" "mold" "moreutils" "mpfr" "mpv" "msitools" "msmtp" "mtr" "mujoco" "multipath-tools"
-    "musl" "mycli" "nasm" "nbb" "ncurses" "neil" "neko" "neovim" "net-snmp" "netcat-gnu" "netexec" "nftables" "nginx" "nim"
+    "musl" "mycli" "nasm" "nbb" "ncurses" "neil" "neko" "neovim" "net-snmp" "netcat-gnu" "netexec" "networkmanager" "nftables" "nginx" "nim"
     "nimble" "nimlangserver" "nimlsp" "ninja" "nixos-facter" "nlohmann_json" "nmap" "nodejs_22" "noto-fonts" "noto-fonts-cjk-sans" "noto-fonts-cjk-serif" "noto-fonts-monochrome-emoji" "nrepl-janet"
     "nsis" "nuclei" "nushell" "nvidia-vaapi-driver" "nvme-cli" "obs-studio" "obsidian" "ocaml" "ollama" "omnisharp-roslyn" "one_gadget" "oniguruma"
     "opam" "opencv" "openocd" "openresolv" "openresty" "openssh" "openssl" "osslsigncode" "ouch" "p7zip"
@@ -418,13 +424,13 @@ let
         };
 
         linuxPackages_6_12     = mkKernelPackages "6.12.24";
-        linuxPackages_6_18     = mkKernelPackages "6.18.8";
-        linuxPackages_latest   = mkKernelPackages "6.18.8";
+        linuxPackages_6_18     = mkKernelPackages "6.18.63";
+        linuxPackages_latest   = mkKernelPackages "6.18.63";
         linuxPackages_hardened = mkKernelPackages "6.12.24-hardened1";
         linuxPackages_zen      = mkKernelPackages "6.12.24-zen1";
         linuxPackages_xanmod   = mkKernelPackages "6.12.24-xanmod1";
         linuxPackages_rt       = mkKernelPackages "6.12.24-rt1";
-        linuxPackagesFor       = k: mkKernelPackages (k.version or "6.12.24");
+        linuxPackagesFor       = k: (mkKernelPackages (k.version or "6.18.63")) // { kernel = k; };
 
         nixos = moduleFn:
           let

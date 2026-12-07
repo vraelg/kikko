@@ -116,6 +116,11 @@ let
     builtins.isString hostKernelSpec
     && builtins.elem hostKernelSpec [ "6.18" "lts" "6.12" "latest" "mainline" "zen" "xanmod" "rt" ];
   hostMinimal         = hostConfig.minimal          or false;
+  hostEnablePolkit    = hostConfig.enablePolkit     or false;
+  hostNetworkBackend  = hostConfig.networkBackend   or "wpa_supplicant";
+  hostRtkit           = hostConfig.rtkit            or false;
+  hostUdisks2         = hostConfig.udisks2          or false;
+  hostUsbGuardDbus    = hostUsbGuard.dbus           or false;
   hostExtraShells     = hostConfig.extraShells      or [];
   hostEnableXwayland  = (!hostMinimal) && (hostConfig.enableXwayland or true);
   rawHostGpu          = if builtins.isAttrs (hostConfig.gpu or null) then hostConfig.gpu else {};
@@ -419,8 +424,10 @@ in
       mkI18nHunspellDicts;
   };
 
-  # 0. Build-time invariants (No Polkit; `lvm2` owns Stage-1 & Stage-2 `dm-*` udev rules + `dmsetup` required by `cryptsetup`)
-  security.polkit.enable = lib.mkForce false;
+  # 0. Build-time invariants (Polkit disabled & runtime-closure-banned by default unless `host.enablePolkit = true`;
+  #    `lvm2` owns Stage-1 & Stage-2 `dm-*` udev rules + `dmsetup` required by `cryptsetup`)
+  security.polkit.enable = if hostEnablePolkit then true else lib.mkForce false;
+  system.forbiddenDependenciesRegexes = lib.optional (!hostEnablePolkit) "-polkit-";
   services.lvm = {
     enable           = lib.mkForce (storagePlan.lvm.enable || storagePlan.encryption.hasLuks || storagePlan.boot.hasGrubLuks);
     boot.thin.enable = storagePlan.lvm.enable && storagePlan.lvm.thinPool;
@@ -432,8 +439,24 @@ in
 
   assertions = [
     {
-      assertion = !config.security.polkit.enable;
-      message = "Polkit is strictly forbidden on this system (security.polkit.enable must be false).";
+      assertion = hostEnablePolkit || !config.security.polkit.enable;
+      message = "Polkit is forbidden on this system unless host.enablePolkit = true (security.polkit.enable must be false).";
+    }
+    {
+      assertion = hostNetworkBackend != "networkmanager" || hostEnablePolkit;
+      message = "host.networkBackend = \"networkmanager\" requires host.enablePolkit = true (use \"wpa_supplicant\" or \"iwd\" for Polkit-free Wi-Fi).";
+    }
+    {
+      assertion = !hostRtkit || hostEnablePolkit;
+      message = "host.rtkit = true requires host.enablePolkit = true.";
+    }
+    {
+      assertion = !hostUdisks2 || hostEnablePolkit;
+      message = "host.udisks2 = true requires host.enablePolkit = true.";
+    }
+    {
+      assertion = !(hostUsbGuard.enable or false) || !hostUsbGuardDbus || hostEnablePolkit;
+      message = "host.usbGuard.dbus = true requires host.enablePolkit = true.";
     }
     {
       assertion =
@@ -607,7 +630,8 @@ in
 
   hardware.enableAllFirmware = !airgapHost && !isPhase1 && allowUnfree;
   hardware.enableRedistributableFirmware = !airgapHost;
-  hardware.wirelessRegulatoryDatabase = effectiveEnableWifi;
+  hardware.wirelessRegulatoryDatabase =
+    if (!airgapHost && hostNetworkBackend == "networkmanager") then true else effectiveEnableWifi;
   hardware.firmware = lib.mkIf airgapHost (
     [ airgapRadioFreeFirmware ]
     ++ lib.optional (!hostMinimal) pkgs.sof-firmware
@@ -965,7 +989,7 @@ in
     enableNotifications = false;
     extraArgs = [
       "-g"
-      "--avoid" "(^|/)(systemd|Hyprland|hyprlock|seatd|waybar|foot|tmux|zellij|vim|bcachefs|dnscrypt-proxy|chronyd|wpa_supplicant|dhcpcd)$"
+      "--avoid" "(^|/)(systemd|Hyprland|hyprlock|seatd|waybar|foot|tmux|zellij|vim|bcachefs|dnscrypt-proxy|chronyd|wpa_supplicant|iwd|NetworkManager|dhcpcd)$"
       "--prefer" "(^|/)(qemu-system-x86_64|cloud-hypervisor|crosvm|nix-daemon|nix|waypipe)$"
     ];
   };
@@ -977,6 +1001,9 @@ in
       vmconsole = {};
       fido = {};
       ${sftpUser} = {};
+    }
+    // lib.optionalAttrs (effectiveEnableWifi && hostNetworkBackend == "iwd") {
+      kikko-wifi = {};
     }
     // lib.optionalAttrs (!airgapHost) {
       dnscrypt-proxy.gid = dnscryptUid;
@@ -1033,11 +1060,12 @@ in
   services.chrony           = netLib.chronyConfig;
   services.dnscrypt-proxy   = netLib.dnscryptProxyConfig;
   services.openssh          = netLib.opensshConfig;
-  # Opt-in Polkit-free USBGuard Host USB authorization daemon (`host.usbGuard.enable = true`)
+  # Opt-in USBGuard Host USB authorization daemon (`host.usbGuard.enable = true`;
+  # `dbus.enable = false` by default so it stays Polkit-free unless `host.usbGuard.dbus = true`)
   services.usbguard = lib.mkIf (hostUsbGuard.enable or false) (
     {
       enable               = true;
-      dbus.enable          = false;
+      dbus.enable          = hostUsbGuardDbus;
       presentDevicePolicy  = hostUsbGuard.presentDevicePolicy or "allow";
       implicitPolicyTarget = hostUsbGuard.implicitPolicyTarget or "block";
     }
@@ -1045,6 +1073,10 @@ in
       rules = hostUsbGuard.rules;
     }
   );
+  services.dbus.packages = lib.optionals (effectiveEnableWifi && hostNetworkBackend == "iwd") [
+    netLib.iwdDbusPolicyPkg
+  ];
+  services.udisks2.enable = hostUdisks2;
 
   # Hardened-Gentoo-inspired system-wide glibc memory allocator (`environment.memoryAllocator.provider`)
   environment.memoryAllocator.provider = hostMemoryAllocator;
@@ -1093,7 +1125,7 @@ in
   '';
 
   services.seatd.enable = !hostMinimal;
-  security.rtkit.enable = false;
+  security.rtkit.enable = hostRtkit && !hostMinimal;
   services.pipewire =
     {
       enable = !hostMinimal;
@@ -1447,6 +1479,9 @@ in
           enableWifi      = effectiveEnableWifi;
           airgap          = airgapHost;
           minimal         = hostMinimal;
+          enablePolkit    = hostEnablePolkit;
+          networkBackend  = hostNetworkBackend;
+          inetInterface   = kikkoVars.inetInterface or "wlan0";
           hasVms          = hasAnyVm;
           gpuDriver       = hostGpu.driver;
           expectedLockdown = if isBalancedHostKernel then "integrity" else "confidentiality";
@@ -1479,8 +1514,17 @@ in
             fzf        = "${pkgs.fzf}/bin/fzf";
           } // lib.optionalAttrs (!airgapHost) {
             dnscryptProxy = "${pkgs.dnscrypt-proxy}/bin/dnscrypt-proxy";
-          } // lib.optionalAttrs effectiveEnableWifi {
+          } // lib.optionalAttrs (effectiveEnableWifi && hostNetworkBackend == "wpa_supplicant") {
             wpaCli     = "${pkgs.wpa_supplicant}/bin/wpa_cli";
+          } // lib.optionalAttrs (effectiveEnableWifi && hostNetworkBackend == "iwd") (
+            {
+              iwctl    = "${pkgs.iwd}/bin/iwctl";
+            } // lib.optionalAttrs (!hostMinimal) {
+              impala   = "${pkgs.impala}/bin/impala";
+            }
+          ) // lib.optionalAttrs (!airgapHost && hostNetworkBackend == "networkmanager") {
+            nmcli      = "${pkgs.networkmanager}/bin/nmcli";
+            nmtui      = "${pkgs.networkmanager}/bin/nmtui";
           } // lib.optionalAttrs (storagePlan.filesystem == "btrfs") {
             btrfs      = "${pkgs.btrfs-progs}/bin/btrfs";
           } // lib.optionalAttrs (storagePlan.filesystem == "bcachefs") {
@@ -1637,7 +1681,9 @@ in
           [ "wheel" "kvm" "vmconsole" "fido" "proc" ]
           ++ lib.optionals (!hostMinimal) [ "seat" "video" "audio" "render" ]
           ++ lib.optionals (hostMinimal && enableHostGraphics) [ "video" "render" ]
-          ++ lib.optional effectiveEnableWifi "wpa_supplicant"
+          ++ lib.optional (effectiveEnableWifi && hostNetworkBackend == "wpa_supplicant") "wpa_supplicant"
+          ++ lib.optional (effectiveEnableWifi && hostNetworkBackend == "iwd") "kikko-wifi"
+          ++ lib.optional (!airgapHost && hostNetworkBackend == "networkmanager") "networkmanager"
           ++ lib.optionals isolateVmUids (
             (map (vm: vm.vmUser) (normalizedVms ++ normalizedAppVms))
             ++ lib.optional (hostConfig.windowsKvm or false) winVmUser
@@ -1655,7 +1701,9 @@ in
         extraGroups =
           [ "vmconsole" "fido" ]
           ++ lib.optionals (!hostMinimal) [ "seat" "video" "audio" "render" ]
-          ++ lib.optional (!hostMinimal && effectiveEnableWifi) "wpa_supplicant"
+          ++ lib.optional (!hostMinimal && effectiveEnableWifi && hostNetworkBackend == "wpa_supplicant") "wpa_supplicant"
+          ++ lib.optional (!hostMinimal && effectiveEnableWifi && hostNetworkBackend == "iwd") "kikko-wifi"
+          ++ lib.optional (!hostMinimal && !airgapHost && hostNetworkBackend == "networkmanager") "networkmanager"
           ++ lib.optionals (hostMinimal && enableHostGraphics) [ "video" "render" ]
           ++ lib.optionals isolateVmUids (
             (map (vm: vm.vmUser) (normalizedVms ++ normalizedAppVms))
@@ -1928,7 +1976,7 @@ in
     "a+ ${devWorkspacesDir} - - - - u:${adminUser}:rx"
     "L+ /usr/share/doc/kikko - - - - /run/current-system/sw/share/doc/kikko"
   ]
-  ++ lib.optionals effectiveEnableWifi [
+  ++ lib.optionals (effectiveEnableWifi && hostNetworkBackend == "wpa_supplicant") [
     "d /etc/wpa_supplicant 0750 wpa_supplicant wpa_supplicant -"
     "f /etc/wpa_supplicant/imperative.conf 0660 wpa_supplicant wpa_supplicant -"
     "z /etc/wpa_supplicant 0750 wpa_supplicant wpa_supplicant -"
@@ -2055,8 +2103,14 @@ in
       wob
     ])
     ++ lib.optional (!hostMinimal && (isBalancedHostKernel || isStockHostKernel)) pkgs.powertop
-    ++ lib.optional (!airgapHost) pkgs.dhcpcd
-    ++ lib.optionals effectiveEnableWifi [ pkgs.iw pkgs.wpa_supplicant ]
+    ++ lib.optional (!airgapHost && hostNetworkBackend != "networkmanager") pkgs.dhcpcd
+    ++ lib.optionals effectiveEnableWifi (
+      [ pkgs.iw ]
+      ++ lib.optional (hostNetworkBackend == "wpa_supplicant") pkgs.wpa_supplicant
+      ++ lib.optionals (hostNetworkBackend == "iwd") (
+        [ pkgs.iwd ] ++ lib.optional (!hostMinimal) pkgs.impala
+      )
+    )
     ++ lib.optional (storagePlan.filesystem == "btrfs") pkgs.btrfs-progs
     ++ lib.optional (storagePlan.filesystem == "bcachefs") pkgs.bcachefs-tools
     ++ lib.optional (storagePlan.filesystem == "xfs") pkgs.xfsprogs

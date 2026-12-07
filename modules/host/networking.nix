@@ -3,7 +3,9 @@
 # Kikko Hardened Host Networking, DNSCrypt-Proxy, Chrony & Two-Unit SSH Airlock
 # =============================================================================
 /**
-  Constructs Kikko's hardened Host networking stack: `wpa_supplicant` + `dhcpcd`,
+  Constructs Kikko's hardened Host networking stack: selectable Wi-Fi/link backend
+  (`wpa_supplicant` + `dhcpcd` default, Polkit-free Omarchy-style `iwd` + `impala`
+  + `dhcpcd`, or opt-in Polkit-backed `networkmanager` with `dns = "none"`),
   `nftables` firewall (`table inet filter`) + Netlink `kikko-sys-cli --mode=nft-sync`
   hook, `chrony` Anycast NTP, `dnscrypt-proxy` (with a declarative
   `/etc/dnscrypt-proxy/kikko-base.toml` reference file for `kikko-wg-server-up`),
@@ -32,6 +34,8 @@ let
   airgapHost          = kikkoVars.airgap or false;
   randomizeMac        = kikkoVars.randomizeMac or true;
   hostCfg             = kikkoVars.host or {};
+  networkBackend      = hostCfg.networkBackend or "wpa_supplicant";
+  useNetworkManager   = (networkBackend == "networkmanager") && !airgapHost;
   dnscryptCache       = hostCfg.dnscryptCache or false;
   dnscryptForceTcp    = hostCfg.dnscryptForceTcp or true;
   effectiveEnableWifi = (kikkoVars.enableWifi or true) && !airgapHost;
@@ -197,11 +201,49 @@ let
   */
   dnscryptBaseToml = (pkgs.formats.toml {}).generate "kikko-dnscrypt-base.toml" dnscryptProxySettings;
 
+  /**
+    Polkit-free D-Bus policy package granting the least-privilege `kikko-wifi` group
+    (`adminUser` + desktop `devUser`, keeping `devUser` out of `wheel`) control over
+    `net.connman.iwd` so `impala` and `iwctl` work without `sudo` or Polkit when
+    `host.networkBackend = "iwd"`.
+
+    # Type
+
+    ```nix
+    Derivation
+    ```
+  */
+  iwdDbusPolicyPkg = pkgs.writeTextDir "share/dbus-1/system.d/90-kikko-iwd.conf" ''
+    <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+      "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+    <busconfig>
+      <policy group="kikko-wifi">
+        <allow send_destination="net.connman.iwd"/>
+      </policy>
+    </busconfig>
+  '';
+
   networking = {
     inherit hostName;
     enableIPv6 = !disableIpv6;
     usePredictableInterfaceNames = !kikkoVars.enableClassicIfnames;
-    networkmanager.enable = false;
+    networkmanager =
+      if useNetworkManager then
+        {
+          enable = true;
+          dns    = "none"; # Keep Kikko's local `dnscrypt-proxy` (`127.0.0.1:53`) authoritative
+          wifi = {
+            scanRandMacAddress = randomizeMac;
+            macAddress         = if randomizeMac then "random" else "preserve";
+          };
+          ethernet = {
+            macAddress = if randomizeMac then "random" else "preserve";
+          };
+        }
+      else
+        {
+          enable = false;
+        };
 
     nameservers = [ "127.0.0.1" ];
     resolvconf = {
@@ -213,22 +255,8 @@ let
       '';
     };
 
-    wireless = {
-      enable = effectiveEnableWifi;
-    } // lib.optionalAttrs effectiveEnableWifi {
-      userControlled = true;
-      allowAuxiliaryImperativeNetworks = true;
-      extraConfig =
-        "update_config=1\n"
-        + lib.optionalString randomizeMac ''
-          mac_addr=1
-          preassoc_mac_addr=1
-          gas_rand_mac_address=1
-        '';
-    };
-
     dhcpcd = {
-      enable = !airgapHost;
+      enable = (!airgapHost) && !useNetworkManager;
       IPv6rs = !disableIpv6;
       extraConfig = ''
         noarp
@@ -248,6 +276,49 @@ let
       checkRuleset = !kikkoVars.enableNftIncludes;
       rulesetFile = "${renderedEtcDir}/nftables.conf";
     };
+  }
+  // lib.optionalAttrs useNetworkManager {
+    modemmanager.enable = lib.mkOverride 900 false;
+  }
+  // lib.optionalAttrs (networkBackend == "wpa_supplicant") {
+    wireless = {
+      enable = effectiveEnableWifi;
+    } // lib.optionalAttrs effectiveEnableWifi {
+      userControlled = true;
+      allowAuxiliaryImperativeNetworks = true;
+      extraConfig =
+        "update_config=1\n"
+        + lib.optionalString randomizeMac ''
+          mac_addr=1
+          preassoc_mac_addr=1
+          gas_rand_mac_address=1
+        '';
+    };
+  }
+  // lib.optionalAttrs (networkBackend == "iwd") {
+    wireless = {
+      enable = false;
+      iwd = {
+        enable = effectiveEnableWifi;
+      } // lib.optionalAttrs effectiveEnableWifi {
+        settings = {
+          General = {
+            # Keep Kikko's hardened `dhcpcd` (`nohook resolv.conf`, `anonymous`, `ipv4only`)
+            # as the single DHCP client across Ethernet + Wi-Fi so two DHCP clients never race.
+            EnableNetworkConfiguration = false;
+          } // lib.optionalAttrs randomizeMac {
+            AddressRandomization      = "network";
+            AddressRandomizationRange = "nic";
+          };
+          Settings = {
+            AutoConnect = true;
+          };
+        };
+      };
+    };
+  }
+  // lib.optionalAttrs (networkBackend == "networkmanager" && airgapHost) {
+    wireless.enable = false;
   };
 
   etcEntries = {
@@ -425,6 +496,7 @@ in
     sshdConfigSftpFile
     dnscryptProxySettings
     dnscryptBaseToml
+    iwdDbusPolicyPkg
     networking
     etcEntries
     chronyConfig

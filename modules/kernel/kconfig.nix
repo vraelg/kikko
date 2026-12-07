@@ -929,6 +929,113 @@ let
     };
 
   /**
+    Out-of-tree `anthraxx/linux-hardened` Kconfig symbols layered ONLY when the
+    pinned `linux-hardened` patchset is applied (`host.enableHardenedPatchset = true`):
+    enables SLUB random canaries (`SLAB_CANARY`), recycled slab/page zero-verification
+    (`SLAB_SANITIZE_VERIFY`, `PAGE_SANITIZE_VERIFY`), KFENCE data-corruption BUGs,
+    `perf_event_paranoid=3` (`SECURITY_PERF_EVENTS_RESTRICT`), `TIOCSTI` restriction,
+    boot-default `unprivileged_userns_clone=0` (`USER_NS_UNPRIVILEGED=n`), disabled
+    unprivileged `overlayfs` mounts (`OVERLAY_FS_UNPRIVILEGED=n`), disabled TCP
+    simultaneous connect (`TCP_SIMULT_CONNECT_DEFAULT_ON=n`), `DEBUG_WX`, and
+    `MSEAL_SYSTEM_MAPPINGS`, while explicitly keeping `SECURITY_SELINUX = option no`
+    (Kikko uses Lockdown LSM + Yama + seccomp without an SELinux policy).
+
+    Kept separate from `commonHardenedKconfig` so opting out via
+    `host.enableHardenedPatchset = false` never triggers `ignoreConfigErrors = false`
+    on unpatched mainline Linux 6.18 LTS.
+
+    # Type
+
+    ```nix
+    AttrSet
+    ```
+  */
+  linuxHardenedPatchKconfig = {
+    SLAB_CANARY                    = yes;
+    SLAB_SANITIZE_VERIFY           = yes;
+    PAGE_SANITIZE_VERIFY           = yes;
+    KFENCE_BUG_ON_DATA_CORRUPTION  = option yes;
+    SECURITY_PERF_EVENTS_RESTRICT  = option yes;
+    SECURITY_TIOCSTI_RESTRICT      = yes;
+    SECURITY_SELINUX               = lib.mkForce (option no);
+    OVERLAY_FS_UNPRIVILEGED        = option no;
+    USER_NS_UNPRIVILEGED           = option no;
+    TCP_SIMULT_CONNECT_DEFAULT_ON  = no;
+    DEBUG_WX                       = option yes;
+    MSEAL_SYSTEM_MAPPINGS          = option yes;
+  };
+
+  /**
+    `linux-hardened` Kconfig overrides for the `"balanced"` Host kernel tier,
+    retaining `SLAB_CANARY`, `SLAB_SANITIZE_VERIFY`, `PAGE_SANITIZE_VERIFY`,
+    and `OVERLAY_FS_UNPRIVILEGED=n` while letting `perf` profiling work
+    (`SECURITY_PERF_EVENTS_RESTRICT = option no`).
+
+    # Type
+
+    ```nix
+    AttrSet
+    ```
+  */
+  linuxHardenedPatchBalancedOverrides = {
+    SECURITY_PERF_EVENTS_RESTRICT  = option no;
+  };
+
+  /**
+    `linux-hardened` Kconfig overrides for strict Guest App VMs (`strictGuest = true`),
+    keeping `SLAB_CANARY`, `SLAB_SANITIZE_VERIFY`, `PAGE_SANITIZE_VERIFY`, and
+    `OVERLAY_FS_UNPRIVILEGED=n` while enabling `USER_NS_UNPRIVILEGED = option yes`
+    so Firefox, Chromium/Electron (`app-antigravity`, `app-obsidian`, `app-signal`),
+    and rootless container sandboxes inside isolated KVM App VMs work out of the box.
+
+    # Type
+
+    ```nix
+    AttrSet
+    ```
+  */
+  linuxHardenedPatchGuestStrictOverrides = {
+    USER_NS_UNPRIVILEGED           = option yes;
+  };
+
+  /**
+    `linux-hardened` Kconfig overrides for lean `dev-fast` Sandbox Guests
+    (`strictGuest = false`), retaining zero-overhead `__ro_after_init` / PaX CR4 /
+    ASLR / `TIOCSTI` / `OVERLAY_FS_UNPRIVILEGED=n` / `TCP_SIMULT_CONNECT_DEFAULT_ON=n`
+    protections while dropping per-allocation/per-page slab verification overhead
+    (aligned with `INIT_ON_FREE_DEFAULT_ON = no`) and allowing unprivileged userns
+    for browser/container dev workflows.
+
+    # Type
+
+    ```nix
+    AttrSet
+    ```
+  */
+  linuxHardenedPatchGuestDevFastOverrides = {
+    SLAB_CANARY                    = lib.mkForce no;
+    SLAB_SANITIZE_VERIFY           = lib.mkForce no;
+    PAGE_SANITIZE_VERIFY           = lib.mkForce no;
+    USER_NS_UNPRIVILEGED           = option yes;
+  };
+
+  /**
+    `linux-hardened` Kconfig overrides for opt-in `re-hardware` debug/RE lab Guest VMs,
+    allowing `perf` profiling (`SECURITY_PERF_EVENTS_RESTRICT = option no`) and
+    unprivileged user namespaces inside the isolated lab VM.
+
+    # Type
+
+    ```nix
+    AttrSet
+    ```
+  */
+  linuxHardenedPatchGuestReHardwareOverrides = {
+    SECURITY_PERF_EVENTS_RESTRICT  = option no;
+    USER_NS_UNPRIVILEGED           = option yes;
+  };
+
+  /**
     Default opt-in `re-hardware` Guest VM Kconfig alias (`mkGuestReHardwareKconfig`).
 
     # Type
@@ -943,6 +1050,11 @@ in
   inherit
     commonHardenedKconfig
     clangCfiKconfig
+    linuxHardenedPatchKconfig
+    linuxHardenedPatchBalancedOverrides
+    linuxHardenedPatchGuestStrictOverrides
+    linuxHardenedPatchGuestDevFastOverrides
+    linuxHardenedPatchGuestReHardwareOverrides
     mkHostHardenedKconfig
     hostHardenedKconfig
     mkHostBalancedKconfig

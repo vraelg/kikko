@@ -285,10 +285,71 @@ let
     };
 
   /**
-    Resolve the base Linux 6.18 LTS (`linux_6_18_hardened` -> `linuxPackages_6_18`)
-    kernel package set from `pkgs`, ensuring custom `"hardened-lts"` builds stay on
-    the exact same 6.18 LTS series as stock `"6.18"` rather than silently downgrading
-    to 6.12 when `linux_6_18_hardened` is absent from `nixpkgs`.
+    Pinned upstream `anthraxx/linux-hardened` patchset catalog keyed by exact
+    mainline Linux LTS version string (`pkgs.linuxPackages_6_18.kernel.version`).
+
+    Upstream Nixpkgs removed `linuxPackages_hardened` on 2026-03-18, while
+    `anthraxx/linux-hardened` remains actively maintained on 6.18 LTS. Pinning
+    the exact unified patch by SRI SHA-256 hash lets Kikko apply all ~54 out-of-tree
+    `linux-hardened` source mitigations (`SLAB_CANARY`, constructor-slab zeroing,
+    `SLAB_SANITIZE_VERIFY`, `PAGE_SANITIZE_VERIFY`, `__ro_after_init` on
+    `softirq_vec`/`kmem_cache`/PTE masks, PaX CR4 shadow check, stack/brk/argv ASLR,
+    `perf_event_paranoid=3`, `unprivileged_userns_clone`, `deny_new_usb`,
+    `OVERLAY_FS_UNPRIVILEGED=n`, `TCP_SIMULT_CONNECT_DEFAULT_ON=n`) cleanly atop
+    Nixpkgs' `linux_6_18`, while failing closed with an actionable message if a
+    `nixpkgs` bump advances past the pinned point release (with `host.enableHardenedPatchset = false`
+    available as an explicit escape hatch).
+
+    # Type
+
+    ```nix
+    hardenedPatchCatalog :: AttrSet
+    ```
+  */
+  hardenedPatchCatalog = {
+    "6.18.63" = {
+      name        = "linux-hardened-v6.18.63-hardened1";
+      tag         = "v6.18.63-hardened1";
+      extraSuffix = "-hardened1";
+      url         = "https://github.com/anthraxx/linux-hardened/releases/download/v6.18.63-hardened1/linux-hardened-v6.18.63-hardened1.patch";
+      hash        = "sha256-BvZ1Q4TNkaMqsxM3aHVDMDWOVDJeVilSO+uHLhMzgUQ=";
+    };
+  };
+
+  /**
+    Resolve the pinned `anthraxx/linux-hardened` patch entry and `fetchurl`
+    derivation for a given base Linux version string (`"6.18.63"`), or `null`
+    when no exact version match is pinned in `hardenedPatchCatalog`.
+
+    # Type
+
+    ```nix
+    resolveHardenedPatch :: AttrSet -> String -> (AttrSet | null)
+    ```
+  */
+  resolveHardenedPatch = pkgs: baseVer:
+    if hardenedPatchCatalog ? ${baseVer} then
+      let
+        meta = hardenedPatchCatalog.${baseVer};
+      in
+      meta // {
+        patch = pkgs.fetchurl {
+          inherit (meta) url hash;
+        };
+      }
+    else
+      null;
+
+  /**
+    Resolve the base Linux 6.18 LTS kernel package set from `pkgs`.
+
+    Note: Upstream Nixpkgs removed `linuxPackages_hardened` and all `linux_*_hardened`
+    patchset derivations on 2026-03-18 due to lack of maintenance (they now evaluate to
+    `throw`). This resolver still probes `linux_6_18_hardened` first via `tryEval` in
+    case an overlay supplies a pre-patched 6.18 LTS kernel, and otherwise resolves to
+    `pkgs.linuxPackages_6_18` (`6.18.63`), onto which `mkWhittledHardenedLtsPackagesEx`
+    applies Kikko's pinned `anthraxx/linux-hardened` patchset (`v6.18.63-hardened1`)
+    and PlagueOS/KSPP `structuredExtraConfig` whittling.
 
     Shared between `modules/kernel/default.nix` and `flake.nix` so published
     `packages.x86_64-linux.kernel-*` derivations match workstation builds 1:1.
@@ -317,9 +378,85 @@ let
 
   /**
     Construct a `linuxPackagesFor` set atop `resolveBaseHardenedLtsPackages pkgs`
-    overridden with the given `structuredExtraConfig` Kconfig attribute set and
-    compiler toolchain (`"gcc"` default, or `"clang-cfi"` for LLVM Clang + LLD +
-    ThinLTO + `CONFIG_CFI_CLANG` KCFI).
+    with explicit control over `toolchain` (`"gcc"` or `"clang-cfi"`),
+    `enableHardenedPatchset` (default `true`: applies pinned `anthraxx/linux-hardened`
+    patchset + `kconfig.linuxHardenedPatchKconfig` + `patchKconfigOverrides`, preserving
+    existing `bridge_stp_helper`/`request_key_helper` patches and updating `version` &
+    `modDirVersion` to `${baseVer}-hardened1`), and `structuredExtraConfig`.
+
+    # Type
+
+    ```nix
+    mkWhittledHardenedLtsPackagesEx :: { pkgs :: AttrSet, toolchain ? String, structuredExtraConfig :: AttrSet, enableHardenedPatchset ? Bool, patchKconfigOverrides ? AttrSet } -> AttrSet
+    ```
+  */
+  mkWhittledHardenedLtsPackagesEx =
+    { pkgs
+    , toolchain ? "gcc"
+    , structuredExtraConfig
+    , enableHardenedPatchset ? true
+    , patchKconfigOverrides ? {}
+    }:
+    let
+      basePkgs        = resolveBaseHardenedLtsPackages pkgs;
+      baseKernel      = basePkgs.kernel;
+      baseVer         = baseKernel.version or "";
+      baseModDirVer   = baseKernel.modDirVersion or baseVer;
+      alreadyHardened = (builtins.match ".*-hardened.*" baseVer) != null;
+      applyPatchset   = enableHardenedPatchset && !alreadyHardened;
+      lhEntry         = if applyPatchset then resolveHardenedPatch pkgs baseVer else null;
+      _checkPatch     =
+        if applyPatchset && lhEntry == null then
+          throw "Kikko hardened-lts: no pinned anthraxx/linux-hardened patch found for Linux '${baseVer}' in lib/kernels.nix (hardenedPatchCatalog). Add the pinned v${baseVer}-hardened1 entry from https://github.com/anthraxx/linux-hardened/releases, or set host.enableHardenedPatchset = false temporarily."
+        else
+          true;
+      useClangCfi = toolchain == "clang-cfi";
+      patchCfg    =
+        if enableHardenedPatchset then
+          kconfig.linuxHardenedPatchKconfig // patchKconfigOverrides
+        else
+          {};
+      mergedCfg   =
+        structuredExtraConfig
+        // patchCfg
+        // lib.optionalAttrs useClangCfi kconfig.clangCfiKconfig;
+      llvmStdenv  =
+        let
+          llvmCc = pkgs.llvmPackages.clang.override { bintools = pkgs.llvmPackages.bintools; };
+        in
+        pkgs.stdenvAdapters.overrideCC pkgs.llvmPackages.stdenv llvmCc;
+      whittledKernel = builtins.seq _checkPatch (baseKernel.override (
+        {
+          structuredExtraConfig = lib.mapAttrs (
+            _: v:
+              if builtins.isAttrs v && (v._type or null) == "override" then v else lib.mkForce v
+          ) mergedCfg;
+          ignoreConfigErrors = false;
+        }
+        // lib.optionalAttrs applyPatchset {
+          kernelPatches = (baseKernel.kernelPatches or []) ++ [
+            {
+              inherit (lhEntry) name patch;
+            }
+          ];
+          argsOverride = {
+            version       = "${baseVer}${lhEntry.extraSuffix}";
+            modDirVersion = "${baseModDirVer}${lhEntry.extraSuffix}";
+          };
+        }
+        // lib.optionalAttrs useClangCfi {
+          stdenv         = llvmStdenv;
+          extraMakeFlags = [ "LLVM=1" "LLVM_IAS=1" ];
+        }
+      ));
+    in
+    pkgs.linuxPackagesFor whittledKernel;
+
+  /**
+    Construct a `linuxPackagesFor` set atop `resolveBaseHardenedLtsPackages pkgs`
+    overridden with the given `structuredExtraConfig` Kconfig attribute set,
+    pinned `anthraxx/linux-hardened` patchset, and compiler toolchain (`"gcc"`
+    default, or `"clang-cfi"` for LLVM Clang + LLD + ThinLTO + `CONFIG_CFI_CLANG` KCFI).
 
     # Type
 
@@ -328,30 +465,9 @@ let
     ```
   */
   mkWhittledHardenedLtsPackagesWithToolchain = pkgs: toolchain: structuredExtraConfig:
-    let
-      basePkgs    = resolveBaseHardenedLtsPackages pkgs;
-      useClangCfi = toolchain == "clang-cfi";
-      mergedCfg   = structuredExtraConfig // lib.optionalAttrs useClangCfi kconfig.clangCfiKconfig;
-      llvmStdenv  =
-        let
-          llvmCc = pkgs.llvmPackages.clang.override { bintools = pkgs.llvmPackages.bintools; };
-        in
-        pkgs.stdenvAdapters.overrideCC pkgs.llvmPackages.stdenv llvmCc;
-      whittledKernel = basePkgs.kernel.override (
-        {
-          structuredExtraConfig = lib.mapAttrs (
-            _: v:
-              if builtins.isAttrs v && (v._type or null) == "override" then v else lib.mkForce v
-          ) mergedCfg;
-          ignoreConfigErrors = false;
-        }
-        // lib.optionalAttrs useClangCfi {
-          stdenv         = llvmStdenv;
-          extraMakeFlags = [ "LLVM=1" "LLVM_IAS=1" ];
-        }
-      );
-    in
-    pkgs.linuxPackagesFor whittledKernel;
+    mkWhittledHardenedLtsPackagesEx {
+      inherit pkgs toolchain structuredExtraConfig;
+    };
 
   /**
     Construct a `linuxPackagesFor` set atop `resolveBaseHardenedLtsPackages pkgs`
@@ -381,18 +497,18 @@ let
     strict-hardened = {
       id             = "strict-hardened";
       hostKernelValue = "hardened-lts";
-      title          = "Strict Hardened (PlagueOS + KSPP Whittled Linux 6.18 LTS — Kikko Default)";
-      summary        = "Maximum compile-time attack-surface reduction on Nixpkgs' Linux 6.18 LTS kernel (or linux-hardened if available): slab/page/stack/KASLR hardening, Confidentiality Lockdown, zero debugfs/ftrace/kprobes/kexec/hibernation, zero legacy protocols/FS/DMA/webcams.";
-      cacheNote      = "Custom compiled once and published to a local/LAN/cloud Nix binary cache via `kikko-kernel build` or `kikko-kernel publish-matrix`.";
-      kconfig        = serializeKconfig kconfig.hostHardenedKconfig;
+      title          = "Strict Hardened (Linux 6.18.63 LTS + anthraxx/linux-hardened + PlagueOS/KSPP Whittling — Kikko Default)";
+      summary        = "Applies Kikko's pinned upstream anthraxx/linux-hardened patchset (v6.18.63-hardened1: SLAB_CANARY, constructor-slab zeroing, SLAB/PAGE_SANITIZE_VERIFY, __ro_after_init hardening, PaX CR4 shadow check, stack/brk/argv ASLR, perf_event_paranoid=3, OVERLAY_FS_UNPRIVILEGED=n, deny_new_usb) atop Linux 6.18 LTS alongside PlagueOS/KSPP compile-time driver/subsystem whittling and early Confidentiality Lockdown.";
+      cacheNote      = "Phase-1 & Stage-2a automatically use stock 6.18 from cache.nixos.org; final workstation substitutes this kernel from a self-hosted cache (`kikko-kernel publish-matrix`) or compiles once locally on NVMe.";
+      kconfig        = serializeKconfig (kconfig.hostHardenedKconfig // kconfig.linuxHardenedPatchKconfig);
     };
     balanced = {
       id             = "balanced";
       hostKernelValue = "balanced";
-      title          = "Balanced Hardened (KSPP + Integrity Lockdown + Tracing/Profiling & USB Webcams)";
-      summary        = "Keeps all KSPP memory/stack/KASLR protections, integrity lockdown, and legacy protocol/FS/DMA stripping while retaining debugfs, ftrace, kprobes, perf profiling, Magic SysRq, and UVC webcams.";
+      title          = "Balanced Hardened (linux-hardened + KSPP + Integrity Lockdown + Tracing/Profiling & USB Webcams)";
+      summary        = "Keeps anthraxx/linux-hardened SLUB/page/ASLR/integrity mitigations, integrity lockdown, and legacy protocol/FS/DMA stripping while retaining debugfs, ftrace, kprobes, perf profiling, Magic SysRq, and UVC webcams.";
       cacheNote      = "Custom compiled once (select `host.kernel = \"balanced\"` in `kikko.nix` or pre-build `packages.x86_64-linux.kernel-host-balanced-btrfs`).";
-      kconfig        = serializeKconfig kconfig.balancedHostKconfig;
+      kconfig        = serializeKconfig (kconfig.balancedHostKconfig // kconfig.linuxHardenedPatchKconfig // kconfig.linuxHardenedPatchBalancedOverrides);
     };
     stock-6-18 = {
       id             = "stock-6.18";
@@ -706,7 +822,18 @@ let
     in
     lib.mapAttrs (_name: spec:
       let
-        rawSet = mkWhittledHardenedLtsPackages pkgs spec.kconfigAttr;
+        patchOverrides =
+          if spec.tier == "balanced" then kconfig.linuxHardenedPatchBalancedOverrides
+          else if spec.tier == "dev-fast" then kconfig.linuxHardenedPatchGuestDevFastOverrides
+          else if spec.tier == "re-hardware" then kconfig.linuxHardenedPatchGuestReHardwareOverrides
+          else if lib.hasPrefix "guest" spec.role then kconfig.linuxHardenedPatchGuestStrictOverrides
+          else {};
+        rawSet = mkWhittledHardenedLtsPackagesEx {
+          inherit pkgs;
+          structuredExtraConfig  = spec.kconfigAttr;
+          enableHardenedPatchset = true;
+          patchKconfigOverrides  = patchOverrides;
+        };
         zfsCand =
           if (spec.zfsFallback or false) then
             let c1 = tryAttr rawSet zfsKmodAttr; in
@@ -815,10 +942,11 @@ let
       hostCfg        = kikkoVars.host or {};
       hostKernelSpec = hostCfg.kernel or "hardened-lts";
       hostPatches    = hostCfg.kernelPatches or [];
-      enableWebcam   = hostCfg.enableWebcam or false;
-      enableIntelMei = hostCfg.enableIntelMei or false;
+      enableWebcam     = hostCfg.enableWebcam or false;
+      enableIntelMei   = hostCfg.enableIntelMei or false;
       enableKernelRust = hostCfg.enableKernelRust or false;
-      sysrqMask      = kikkoVars.sysrqMask or 0;
+      enableHardenedPatchset = hostCfg.enableHardenedPatchset or true;
+      sysrqMask        = kikkoVars.sysrqMask or 0;
       hostHasNvidiaOutOfTree =
         builtins.elem ((hostCfg.gpu or {}).driver or "auto") [ "nvidia" "nvidia-open" ];
       hasOutOfTreeKmods =
@@ -844,6 +972,7 @@ let
         || (hostHasNvidiaOutOfTree && fs != "bcachefs" && fs != "zfs")
         || (sysrqMask != 0)
         || ((hostCfg.kernelToolchain or "gcc") != "gcc")
+        || (!enableHardenedPatchset)
         || usesCryptenroll
         || (hostPatches != [])
         || (!hasLuks)
@@ -1028,7 +1157,10 @@ in
     serializeKconfigValue
     serializeKconfig
     diffKconfigs
+    hardenedPatchCatalog
+    resolveHardenedPatch
     resolveBaseHardenedLtsPackages
+    mkWhittledHardenedLtsPackagesEx
     mkWhittledHardenedLtsPackagesWithToolchain
     mkWhittledHardenedLtsPackages
     hostTierCatalog

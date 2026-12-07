@@ -989,6 +989,7 @@
       lib.vms                   = vmLib;
       lib.storage               = vmLib.storage;
       lib.kernels               = vmLib.kernels;
+      lib.tuiContract           = vmLib.tuiContract;
       lib.hostPresets           = vmLib.hostPresets;
       lib.goldenHostTopologies  = vmLib.goldenHostTopologies;
       lib.kernelRecommendation  = vmLib.kernels.recommendForConfig kikkoVars;

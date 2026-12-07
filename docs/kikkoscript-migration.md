@@ -1,0 +1,68 @@
+# Janet → KikkoScript (`kk`) Migration Inventory
+
+Kikko currently splits its non-Nix code cleanly into two layers:
+
+1. **Keep in Rust (`rust/bins/*`, `rust/crates/*`)**: The 9 zero-crate static-PIE `musl` security-boundary daemons & low-level CLIs (`kikko-vm-cli`, `kikko-sys-cli`, `kikko-guest-ipc`, `kikko-fido2-broker`, `kikko-fido2-guest`, `kikko-mcast-join`, `kikko-serial-hub`, `kikko-vsock-gate`, `kikko-wayland-relay`). These talk directly to Linux kernel UAPI (`NETLINK_NETFILTER`, `uhid`/CTAPHID/CBOR, `AF_VSOCK`, `wp_security_context_v1`, `mlock` SecBuf, `openat` + `O_NOFOLLOW`, `ioctl(FICLONE)`) and stay static-PIE Rust permanently.
+2. **Replace with KikkoScript (`kk`)**: All **18 Janet scripts** (~9,101 lines) plus the Bash LiveUSB installer ([`resources/bin/kikko-install.sh`](../resources/bin/kikko-install.sh), 1,812 lines) — high-level orchestration, desktop menu/theming, binary-cache publishing, CLI/TUI bootstrap, repository verification, and agent hooks.
+
+---
+
+## 1. Pure-JSON Contracts (Zero `.nix` Scraping Required)
+
+Before writing any KikkoScript replacement, Kikko exposes stable RFC 8259 JSON contracts so `kk` never parses Nix syntax with regexes:
+
+| Contract | Source | Consumer Role |
+| :--- | :--- | :--- |
+| **`flake.lib.tuiContract`** | `nix eval --json .#lib.tuiContract` ([`lib/default.nix`](../lib/default.nix)) | Bootstrap CLI/TUI installer: storage schema + constraints (`tuiSchema`), golden topologies, Host kernel tiers, GPU drivers, themes, default Host/System flags, and all auto-discovered Sandbox/App VM blueprints & presets. Writes strictly `./kikko-bootstrap.json`. |
+| **`/etc/kikko/ctl.json`** | Rendered by [`modules/host/default.nix`](../modules/host/default.nix) | Host status, storage summary, VM list, App VM aliases, `privCmd`, `enablePolkit`, and pinned Nix store binary paths. |
+| **`/etc/kikko/vm-runtime.json`** | Rendered by [`modules/host/default.nix`](../modules/host/default.nix) | VM directories, filesystem, quota mount, and App VM alias map. |
+| **`/etc/kikko/{vms,app-vms}/*.json`** | Rendered by [`modules/cli/`](../modules/cli/default.nix) & [`modules/microvm/`](../modules/microvm/default.nix) | Per-VM profile keys, CIDs, vsock ports, network modes, and store paths. |
+| **`flake.lib.kernelRecommendation`** | `nix eval --json .#lib.kernelRecommendation` ([`lib/kernels.nix`](../lib/kernels.nix)) | Recommended Host/Guest kernel targets, source bundles, and Kconfig diffs for `kikko-kernel`. |
+
+---
+
+## 2. Exact Replacement Inventory (19 Files, 10,913 Lines)
+
+### A. Bootstrap & Phase-2 Hydration (Priority 1 — New `kk` CLI/TUI Bootstrapper)
+
+| Current File | LoC | Role | Inputs / External Binaries | Self-Test |
+| :--- | ---: | :--- | :--- | :--- |
+| [`resources/bin/kikko-install.sh`](../resources/bin/kikko-install.sh) | 1,812 | LiveUSB 9-step installer (`workstation-phase1` / `--single-phase`, Disko, LUKS/TPM2, retry supervisor, Step `[0b/9]` cache gate, `--resume`, `--portable`) | `flake.lib.tuiContract` -> writes `./kikko-bootstrap.json`; invokes `nix`, `disko`, `cryptsetup`, `systemd-cryptenroll`, `nixos-install`, `nixos-enter`, `nixos-facter` | `bash -n` + `shellcheck` |
+| [`resources/bin/kikko-hydrate.janet`](../resources/bin/kikko-hydrate.janet) | 1,304 | On-NVMe resumable Phase-2 hydration (Stage 2a Desktop → 2b Custom Kernel → 2c Per-Profile GC-Rooted VMs → 2d Final Switch + rescue GC-root mgmt) | `nix eval --json`, `nix build`, `nixos-rebuild`, `/nix/var/nix/gcroots/kikko-*` | `--self-test` |
+
+### B. Host Runtime Desktop & Ops CLIs (Priority 2 — Removes `pkgs.janet` from Host Closure)
+
+| Current File | LoC | Role | Inputs / External Binaries | Self-Test |
+| :--- | ---: | :--- | :--- | :--- |
+| [`resources/bin/kikko-menu.janet`](../resources/bin/kikko-menu.janet) | 575 | Hierarchical Omarchy-style Fuzzel launcher (`Super+Space`: Apps, Capture, Style, Share/Airlocks, Toggles, System) + `hyprlock` guard | `fuzzel`, `hyprctl`, `systemctl`, `kikko-{app,theme,hypr,capture,clip,ctl}`, `vmfind` | `--self-test` |
+| [`resources/bin/kikko-theme.janet`](../resources/bin/kikko-theme.janet) | 1,239 | Cross-app color theme & wallpaper switcher across 16 `colors.toml` themes + live PTY OSC sequences (`foot`, `waybar`, `hyprland`, `hyprlock`, `fuzzel`, `fnott`, `wob`, `tmux`, `vim`) | `resources/themes/*/colors.toml`, `fuzzel`, `notify-send`, `hyprctl`, `tmux`, `systemctl` | `--self-test` |
+| [`resources/bin/kikko-kernel.janet`](../resources/bin/kikko-kernel.janet) | 1,029 | Kernel advisor, algorithmic Kconfig diff, and binary-cache builder/publisher (`recommend`, `diff`, `list`, `build`, `build-sources`, `publish-matrix`) | `nix eval --json .#lib.kernelRecommendation`, `nix build`, `nix copy`, `attic`, `cachix` | `--self-test` |
+| [`resources/bin/kikko-sync-bundle.janet`](../resources/bin/kikko-sync-bundle.janet) | 704 | Air-gapped sneakernet USB bundle `export` / `verify` / `apply` (`minisign` / `nix store sign`) | `nix copy`, `minisign`, `sha256sum`, `nixos-rebuild` | `--self-test` |
+
+*Removing these 5 `resources/bin/*.janet` scripts drops `pkgs.janet` completely from the default Host runtime closure (note `modules/host/default.nix` `ctl.json` `bins.janet` and `modules/cli/desktop.nix` / `modules/cli/admin.nix` wrappers switch to `kk`).*
+
+### C. Repo Verification Suite & Agent Hooks (Priority 3 — Dev-Shell Only)
+
+| Current File | LoC | Role | External Binaries |
+| :--- | ---: | :--- | :--- |
+| [`scripts/lib/common.janet`](../scripts/lib/common.janet) | 269 | Shared repo-root discovery, tree walker, process runner, SHA-256 tree digest | `git`, `sha256sum` |
+| [`scripts/lib/json.janet`](../scripts/lib/json.janet) | 191 | Pure-Janet RFC 8259 JSON parser/serializer | — |
+| [`scripts/verify.janet`](../scripts/verify.janet) | 585 | 5-stage master verification runner (`--flake`, stamp writer for `Stop` / `git commit` gate) | `nix-instantiate`, `nix`, `cargo`, `rustc`, `bash`, `shellcheck`, `gomplate`, `nvim`, `lua` |
+| [`scripts/check-nixdoc.janet`](../scripts/check-nixdoc.janet) | 385 | RFC 145 `/** ... */` docstring lexical & attachment validator across all `.nix` files | — |
+| [`scripts/gen-api-docs.janet`](../scripts/gen-api-docs.janet) | 380 | Compiles inline RFC 145 docstrings into offline Markdown (`lib.md`, `guests.md`, `modules.md`) | — |
+| [`scripts/check-docs.janet`](../scripts/check-docs.janet) | 352 | Markdown relative link & `#anchor` validator, scdoc header/fence check, language/guest doc sync | — |
+| [`scripts/check-gomplate.janet`](../scripts/check-gomplate.janet) | 244 | Renders all `resources/{etc,dotfiles,docs}/**/*.tmpl` via real `gomplate` & verifies zero stray `<%` | `gomplate` |
+| [`scripts/check-nvim.janet`](../scripts/check-nvim.janet) | 298 | Balanced Fennel form check, language/LSP template parity, headless `nvim` check | `nvim` |
+| [`scripts/check-helix.janet`](../scripts/check-helix.janet) | 443 | Balanced Steel Scheme forms, 15-plugin & monochrome `preto.toml` verifier | — |
+| [`scripts/check-hypr.janet`](../scripts/check-hypr.janet) | 320 | Evaluates rendered `hyprland.lua` inside mock Lua 5.5 compositor harness + 16 theme checks | `lua` |
+| [`.agents/hooks/pre-tool-gate.janet`](../.agents/hooks/pre-tool-gate.janet) | 685 | Shadow pre-mutation gate (`nix-instantiate --parse`, `nixdoc`, `bash -n`, `git commit` stamp check) | `nix-instantiate`, `bash` |
+| [`.agents/hooks/stop-verify.janet`](../.agents/hooks/stop-verify.janet) | 81 | Turn-completion working-tree digest stamp gate | `git`, `sha256sum` |
+| [`.agents/hooks/session-start.janet`](../.agents/hooks/session-start.janet) | 17 | Session startup orientation hook | — |
+
+---
+
+## 3. Clean Migration Order
+
+1. **Wave KK-1 (Bootstrap CLI/TUI)**: Build the `kk` installer against `flake.lib.tuiContract` writing `./kikko-bootstrap.json`, superseding `kikko-install.sh` + `kikko-hydrate.janet`.
+2. **Wave KK-2 (Host Runtime CLIs)**: Port `kikko-menu`, `kikko-theme`, `kikko-kernel`, and `kikko-sync-bundle` to `kk` and drop `pkgs.janet` from the Host runtime closure.
+3. **Wave KK-3 (Verification & Hooks)**: Port `scripts/*.janet` + `.agents/hooks/*.janet` to `kk`, updating `Justfile`, `flake.nix` (`devShells.verify`), and `.agents/hooks.json` in one cutover commit.

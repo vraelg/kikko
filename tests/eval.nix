@@ -5114,7 +5114,7 @@ let
             && kernelMod.boot.kernel.sysctl."net.ipv4.tcp_timestamps".content == 1
             && kernelMod.boot.kernel.sysctl."-net.core.default_qdisc".content == "fq"
             && kernelMod.boot.kernel.sysctl."net.ipv4.tcp_syn_retries".content == 5
-            && kernelMod.boot.kernel.sysctl."-kernel.perf_event_paranoid".content == 2
+            && kernelMod.boot.kernel.sysctl."-kernel.perf_event_paranoid".content == 3
             && balKernel.boot.kernel.sysctl."kernel.kptr_restrict".content == 1
             && balKernel.boot.kernel.sysctl."-kernel.perf_event_paranoid".content == 1
             && hostMod.environment.memoryAllocator.provider == "graphene-hardened-light"
@@ -6264,6 +6264,18 @@ let
           vmRtNix    = builtins.readFile ../modules/cli/vm-runtime.nix;
           optsNix    = builtins.readFile ../modules/options/default.nix;
           kikkoMan   = builtins.readFile ../resources/docs/man/kikko.7.scd.tmpl;
+          polkitHostMod = import ../modules/host {
+            config    = evalConfig // { security.polkit.enable = true; };
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // {
+              host = kikkoVars.host // { enablePolkit = true; };
+            };
+          };
+          polkitCtlObj = builtins.fromJSON polkitHostMod.environment.etc."kikko/ctl.json".text;
+          defaultCtlObj = builtins.fromJSON hostMod.environment.etc."kikko/ctl.json".text;
+          tuiJsonStr   = builtins.toJSON vmLib.tuiContract;
+          tuiParsed    = builtins.fromJSON tuiJsonStr;
         in
         {
           inputGroupBannedAndAdminHyprlandParity =
@@ -6344,13 +6356,273 @@ let
             && !(hasSubstr "--vnc-port" vmRtNix)
             && hasSubstr "tpm2Pcrs = mkOption { type = types.str; default = \"0+7\"; };" optsNix
             && hasSubstr "kikko-docs --browser" kikkoMan
-            && !(hasSubstr "lua5_5" cliMod.kikko.cli.kikkoKeybindingsCli.text);
+            && !(hasSubstr "lua5_5" cliMod.kikko.cli.kikkoKeybindingsCli.text)
+            && builtins.elem "-polkit-" hostMod.system.forbiddenDependenciesRegexes
+            && defaultCtlObj.enablePolkit == false
+            && polkitHostMod.security.polkit.enable == true
+            && polkitHostMod.system.forbiddenDependenciesRegexes == []
+            && polkitCtlObj.enablePolkit == true
+            && (lib.findFirst (a: hasSubstr "Polkit" (a.message or "")) null polkitHostMod.assertions).assertion == true
+            && tuiParsed.schemaVersion == 1
+            && tuiParsed.bootstrapOverrideRel == "kikko-bootstrap.json"
+            && builtins.length tuiParsed.host.kernelTiers == 3
+            && builtins.length tuiParsed.host.gpuDrivers == 7
+            && builtins.length tuiParsed.host.themes >= 16
+            && tuiParsed.host.defaults.enablePolkit == false
+            && tuiParsed.host.defaults.enableIntelMei == false
+            && builtins.length tuiParsed.guests.sandboxes >= 30
+            && builtins.length tuiParsed.guests.appVms >= 10
+            && builtins.pathExists ../docs/kikkoscript-migration.md;
         };
       expected = {
         inputGroupBannedAndAdminHyprlandParity             = true;
         vmmPrivatePidsIoUringBlockOfflineCageAndHwTeardown = true;
         kernelLockdownStockGateVfioIoUringAndRubyToolchain = true;
         hostDietZeroGitSafeDirPureRustVmfindAndOobResize   = true;
+      };
+    };
+
+    hostSubsystemsAndComposablePresets = {
+      expr =
+        let
+          hasSubstr = needle: hay:
+            builtins.length (lib.splitString needle hay) > 1;
+          iwdHostMod = import ../modules/host {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // {
+              host = kikkoVars.host // {
+                networkBackend = "iwd";
+              };
+            };
+          };
+          nmHostMod = import ../modules/host {
+            config    = evalConfig // { security.polkit.enable = true; };
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // {
+              host = kikkoVars.host // {
+                enablePolkit   = true;
+                networkBackend = "networkmanager";
+                rtkit          = true;
+                udisks2        = true;
+                usbGuard       = kikkoVars.host.usbGuard // { enable = true; dbus = true; };
+              };
+            };
+          };
+          iwdCtl   = builtins.fromJSON iwdHostMod.environment.etc."kikko/ctl.json".text;
+          nmCtl    = builtins.fromJSON nmHostMod.environment.etc."kikko/ctl.json".text;
+          iwdPkgs  = map (p: p.pname or p.name or "") iwdHostMod.environment.systemPackages;
+          nmPkgs   = map (p: p.pname or p.name or "") nmHostMod.environment.systemPackages;
+
+          nmNoPolkitErrs     = vmLib.validateStorageAndAuthConfig (kikkoVars // { host = kikkoVars.host // { networkBackend = "networkmanager"; }; });
+          rtkitNoPolkitErrs  = vmLib.validateStorageAndAuthConfig (kikkoVars // { host = kikkoVars.host // { rtkit = true; }; });
+          udisksNoPolkitErrs = vmLib.validateStorageAndAuthConfig (kikkoVars // { host = kikkoVars.host // { udisks2 = true; }; });
+          ugDbusNoPolkitErrs = vmLib.validateStorageAndAuthConfig (kikkoVars // { host = kikkoVars.host // { usbGuard = kikkoVars.host.usbGuard // { enable = true; dbus = true; }; }; });
+          iwdNoPolkitErrs    = vmLib.validateStorageAndAuthConfig (kikkoVars // { host = kikkoVars.host // { networkBackend = "iwd"; }; });
+          badBackendErrs     = vmLib.validateStorageAndAuthConfig (kikkoVars // { host = kikkoVars.host // { networkBackend = "connman"; }; });
+
+          mergedOmarchy = vmLib.applyHostPreset vmLib.hostPresets.omarchyWifi {
+            host = { kernel = "balanced"; };
+            vms  = { sandbox = guests.sandbox; };
+          };
+          mergedConvenience = vmLib.applyHostPreset vmLib.hostPresets.desktopConvenience {
+            host = { kernel = "balanced"; };
+            vms  = { sandbox = guests.sandbox; };
+          };
+          phase1Convenience = vmLib.projectBootstrapPhase {
+            phase      = "phase1";
+            userConfig = mergedConvenience;
+          };
+          tuiParsed         = builtins.fromJSON (builtins.toJSON vmLib.tuiContract);
+        in
+        {
+          iwdPolkitFreeOmarchyStack =
+            iwdNoPolkitErrs == []
+            && iwdHostMod.networking.wireless.enable == false
+            && iwdHostMod.networking.wireless.iwd.enable == true
+            && iwdHostMod.networking.wireless.iwd.settings.General.EnableNetworkConfiguration == false
+            && iwdHostMod.networking.wireless.iwd.settings.General.AddressRandomization == "network"
+            && iwdHostMod.networking.dhcpcd.enable == true
+            && iwdHostMod.networking.networkmanager.enable == false
+            && builtins.elem "-polkit-" iwdHostMod.system.forbiddenDependenciesRegexes
+            && builtins.length iwdHostMod.services.dbus.packages == 1
+            && builtins.hasAttr "kikko-wifi" iwdHostMod.users.groups
+            && builtins.elem "kikko-wifi" iwdHostMod.users.users.${kikkoVars.adminUser}.extraGroups
+            && builtins.elem "kikko-wifi" iwdHostMod.users.users.${kikkoVars.devUser}.extraGroups
+            && !(builtins.elem "wpa_supplicant" iwdHostMod.users.users.${kikkoVars.adminUser}.extraGroups)
+            && !(builtins.any (r: hasSubstr "/etc/wpa_supplicant" r) iwdHostMod.systemd.tmpfiles.rules)
+            && builtins.elem "iwd" iwdPkgs
+            && builtins.elem "impala" iwdPkgs
+            && !(builtins.elem "wpa_supplicant" iwdPkgs)
+            && iwdCtl.networkBackend == "iwd"
+            && builtins.hasAttr "iwctl" iwdCtl.bins
+            && builtins.hasAttr "impala" iwdCtl.bins
+            && !(builtins.hasAttr "wpaCli" iwdCtl.bins);
+
+          polkitGatedSubsystemsAndValidation =
+            builtins.any (hasSubstr "requires host.enablePolkit = true") nmNoPolkitErrs
+            && builtins.any (hasSubstr "host.rtkit = true requires host.enablePolkit = true") rtkitNoPolkitErrs
+            && builtins.any (hasSubstr "host.udisks2 = true requires host.enablePolkit = true") udisksNoPolkitErrs
+            && builtins.any (hasSubstr "host.usbGuard.dbus = true requires host.enablePolkit = true") ugDbusNoPolkitErrs
+            && builtins.any (hasSubstr "host.networkBackend") badBackendErrs
+            && nmHostMod.security.polkit.enable == true
+            && nmHostMod.system.forbiddenDependenciesRegexes == []
+            && nmHostMod.networking.networkmanager.enable == true
+            && nmHostMod.networking.networkmanager.dns == "none"
+            && nmHostMod.networking.dhcpcd.enable == false
+            && nmHostMod.security.rtkit.enable == true
+            && nmHostMod.services.udisks2.enable == true
+            && nmHostMod.services.usbguard.content.dbus.enable == true
+            && builtins.elem "networkmanager" nmHostMod.users.users.${kikkoVars.adminUser}.extraGroups
+            && builtins.elem "networkmanager" nmHostMod.users.users.${kikkoVars.devUser}.extraGroups
+            && !(builtins.elem "dhcpcd" nmPkgs)
+            && nmCtl.networkBackend == "networkmanager"
+            && builtins.hasAttr "nmcli" nmCtl.bins
+            && builtins.hasAttr "nmtui" nmCtl.bins;
+
+          composablePresetsPhase1AndTuiContract =
+            mergedOmarchy.host.kernel == "balanced"
+            && mergedOmarchy.host.networkBackend == "iwd"
+            && builtins.hasAttr "sandbox" mergedOmarchy.vms
+            && mergedConvenience.host.kernel == "balanced"
+            && mergedConvenience.host.enablePolkit == true
+            && mergedConvenience.host.networkBackend == "networkmanager"
+            && mergedConvenience.host.rtkit == true
+            && mergedConvenience.host.udisks2 == true
+            && builtins.hasAttr "sandbox" mergedConvenience.vms
+            && phase1Convenience.host.enablePolkit == false
+            && phase1Convenience.host.networkBackend == "wpa_supplicant"
+            && phase1Convenience.host.rtkit == false
+            && phase1Convenience.host.udisks2 == false
+            && phase1Convenience.host.usbGuard.dbus == false
+            && tuiParsed.host.networkBackends == [ "wpa_supplicant" "iwd" "networkmanager" ]
+            && tuiParsed.host.defaults.networkBackend == "wpa_supplicant"
+            && tuiParsed.host.defaults.rtkit == false
+            && tuiParsed.host.defaults.udisks2 == false
+            && tuiParsed.host.defaults.usbGuard.dbus == false
+            && builtins.elem "omarchyWifi" tuiParsed.host.presets
+            && builtins.elem "desktopConvenience" tuiParsed.host.presets;
+        };
+      expected = {
+        iwdPolkitFreeOmarchyStack             = true;
+        polkitGatedSubsystemsAndValidation    = true;
+        composablePresetsPhase1AndTuiContract = true;
+      };
+    };
+
+    linuxHardenedPatchsetIntegration = {
+      expr =
+        let
+          hasSubstr = needle: hay:
+            builtins.length (lib.splitString needle hay) > 1;
+          kModVm = import ../modules/kernel {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars;
+          };
+          kModNoVm = import ../modules/kernel {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // {
+              normalizedVms    = [];
+              normalizedAppVms = [];
+              host             = kikkoVars.host // { minimal = true; windowsKvm = false; };
+            };
+          };
+          kModBalanced = import ../modules/kernel {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // {
+              host = kikkoVars.host // { kernel = "balanced"; };
+            };
+          };
+          kModUnpatched = import ../modules/kernel {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // {
+              host = kikkoVars.host // { enableHardenedPatchset = false; };
+            };
+          };
+          kModStock = import ../modules/kernel {
+            config    = evalConfig;
+            pkgs      = mockPkgs;
+            inherit lib;
+            kikkoVars = kikkoVars // {
+              host = kikkoVars.host // { kernel = "6.18"; };
+            };
+          };
+          hostK      = kModVm.boot.kernelPackages.kernel;
+          balK       = kModBalanced.boot.kernelPackages.kernel;
+          unpatchedK = kModUnpatched.boot.kernelPackages.kernel;
+          strictG    = (kModVm.kikko.kernel.resolveGuestKernelForSpec { strictGuestKernel = true; }).kernel;
+          devFastG   = (kModVm.kikko.kernel.resolveGuestKernelForSpec { strictGuestKernel = false; }).kernel;
+          hostPatchNames = map (p: p.name or "") (hostK.kernelPatches or []);
+          mismatchEval = builtins.tryEval (builtins.deepSeq (
+            vmLib.kernels.mkWhittledHardenedLtsPackagesEx {
+              pkgs = mockPkgs // {
+                linuxPackages_6_18 = mockPkgs.linuxPackages_6_18 // {
+                  kernel = mockPkgs.linuxPackages_6_18.kernel.override { version = "6.18.99"; modDirVersion = "6.18.99"; };
+                };
+              };
+              structuredExtraConfig = kconfig.hostHardenedKconfig;
+            }
+          ) true);
+          kconfig = import ../modules/kernel/kconfig.nix { inherit lib; };
+          tuiParsed = builtins.fromJSON (builtins.toJSON vmLib.tuiContract);
+        in
+        {
+          pinnedPatchAndKconfigWired =
+            hostK.version == "6.18.63-hardened1"
+            && hostK.modDirVersion == "6.18.63-hardened1"
+            && builtins.elem "linux-hardened-v6.18.63-hardened1" hostPatchNames
+            && hostK.structuredExtraConfig.SLAB_CANARY.content.tristate == "y"
+            && hostK.structuredExtraConfig.SLAB_SANITIZE_VERIFY.content.tristate == "y"
+            && hostK.structuredExtraConfig.PAGE_SANITIZE_VERIFY.content.tristate == "y"
+            && hostK.structuredExtraConfig.SECURITY_PERF_EVENTS_RESTRICT.content.tristate == "y"
+            && hostK.structuredExtraConfig.SECURITY_TIOCSTI_RESTRICT.content.tristate == "y"
+            && hostK.structuredExtraConfig.SECURITY_SELINUX.content.tristate == "n"
+            && hostK.structuredExtraConfig.OVERLAY_FS_UNPRIVILEGED.content.tristate == "n"
+            && hostK.structuredExtraConfig.USER_NS_UNPRIVILEGED.content.tristate == "n"
+            && hostK.structuredExtraConfig.TCP_SIMULT_CONNECT_DEFAULT_ON.content.tristate == "n"
+            && balK.version == "6.18.63-hardened1"
+            && balK.structuredExtraConfig.SLAB_CANARY.content.tristate == "y"
+            && balK.structuredExtraConfig.SECURITY_PERF_EVENTS_RESTRICT.content.tristate == "n"
+            && strictG.version == "6.18.63-hardened1"
+            && strictG.structuredExtraConfig.SLAB_CANARY.content.tristate == "y"
+            && strictG.structuredExtraConfig.USER_NS_UNPRIVILEGED.content.tristate == "y"
+            && devFastG.version == "6.18.63-hardened1"
+            && devFastG.structuredExtraConfig.SLAB_CANARY.content.tristate == "n"
+            && devFastG.structuredExtraConfig.SLAB_SANITIZE_VERIFY.content.tristate == "n"
+            && devFastG.structuredExtraConfig.PAGE_SANITIZE_VERIFY.content.tristate == "n"
+            && devFastG.structuredExtraConfig.USER_NS_UNPRIVILEGED.content.tristate == "y";
+
+          hostSysctlUsernsPerfAndEscapeHatch =
+            kModVm.boot.kernel.sysctl."-kernel.perf_event_paranoid".content == 3
+            && kModVm.boot.kernel.sysctl."-kernel.unprivileged_userns_clone".content == 1
+            && kModVm.boot.kernel.sysctl."-kernel.tiocsti_restrict".content == 1
+            && kModVm.boot.kernel.sysctl."-kernel.device_sidechannel_restrict".content == 1
+            && kModVm.boot.kernel.sysctl."-net.ipv4.tcp_simult_connect".content == 0
+            && kModNoVm.boot.kernel.sysctl."-kernel.unprivileged_userns_clone".content == 0
+            && kModBalanced.boot.kernel.sysctl."-kernel.perf_event_paranoid".content == 1
+            && kModStock.boot.kernel.sysctl."-kernel.perf_event_paranoid".content == 2
+            && !(kModStock.boot.kernel.sysctl ? "-kernel.unprivileged_userns_clone")
+            && unpatchedK.version == "6.18.63"
+            && !(unpatchedK.structuredExtraConfig ? SLAB_CANARY)
+            && !(kModUnpatched.boot.kernel.sysctl ? "-kernel.unprivileged_userns_clone")
+            && kModUnpatched.boot.kernel.sysctl."-kernel.perf_event_paranoid".content == 2
+            && !mismatchEval.success
+            && tuiParsed.host.defaults.enableHardenedPatchset == true
+            && hasSubstr "v6.18.63-hardened1" (builtins.head tuiParsed.host.kernelTiers).summary;
+        };
+      expected = {
+        pinnedPatchAndKconfigWired         = true;
+        hostSysctlUsernsPerfAndEscapeHatch = true;
       };
     };
   };

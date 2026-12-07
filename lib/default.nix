@@ -159,6 +159,188 @@ let
   presetSet = guestsCatalog.presets;
 
   /**
+    Auto-discovered sorted list of built-in desktop color theme slugs from `../resources/themes`.
+
+    # Type
+
+    ```nix
+    availableThemes :: [String]
+    ```
+  */
+  availableThemes =
+    let
+      entries = builtins.readDir ../resources/themes;
+    in
+    builtins.sort (a: b: a < b) (
+      builtins.filter (k: entries.${k} == "directory") (builtins.attrNames entries)
+    );
+
+  /**
+    Pure-JSON bootstrap & configuration contract (`flake.lib.tuiContract`) consumed by
+    future external CLI/TUI installers (e.g., KikkoScript `kk`) via `nix eval --json .#lib.tuiContract`
+    so interactive wizards never scrape `.nix` files with regexes and write strictly `./kikko-bootstrap.json`.
+
+    # Type
+
+    ```nix
+    tuiContract :: AttrSet
+    ```
+  */
+  tuiContract =
+    let
+      discoveredNames = builtins.sort (a: b: a < b) (builtins.attrNames guestsCatalog.discoveredGuests);
+      isAppSpec = spec: (spec.isAppVm or false) || ((spec.appCommand or "") != "");
+      hasUnfreePkg = spec:
+        let ep = spec.extraPackages or []; in
+        builtins.isList ep && builtins.any (p: builtins.isString p && builtins.elem p [ "antigravity" "obsidian" "burpsuite" "caido-desktop" ]) ep;
+      enabledKeys = attrSet:
+        builtins.sort (a: b: a < b) (
+          builtins.filter (k: (attrSet.${k} or false) == true) (builtins.attrNames attrSet)
+        );
+      summarizeSandbox = key:
+        let
+          spec    = guestsCatalog.discoveredGuests.${key};
+          domains = spec.domains or {};
+          flatDom = removeAttrs domains [ "remote" ];
+          remDom  = domains.remote or {};
+        in
+        {
+          inherit key;
+          name              = spec.name or key;
+          description       = spec.description or "";
+          kernel            = if builtins.isString (spec.kernel or null) then spec.kernel else "custom";
+          strictGuestKernel = spec.strictGuestKernel or false;
+          hypervisor        = spec.hypervisor or "qemu-kvm";
+          storeBackend      = spec.storeBackend or "squashfs";
+          workspaceBackend  = spec.workspaceBackend or "virtiofs";
+          networkMode       = (spec.network or {}).mode or "passt";
+          ephemeral         = spec.ephemeral or false;
+          guiEnable         = (spec.gui or {}).enable or true;
+          requiresUnfree    = hasUnfreePkg spec;
+          enabledLanguages  = enabledKeys (spec.languages or {});
+          enabledDomains    =
+            (enabledKeys flatDom)
+            ++ map (r: "remote.${r}") (enabledKeys remDom);
+        };
+      summarizeAppVm = key:
+        let
+          spec = guestsCatalog.discoveredGuests.${key};
+        in
+        {
+          inherit key;
+          name           = spec.name or key;
+          shortAlias     = lib.removePrefix "app-" (spec.name or key);
+          desktopName    = spec.desktopName or (spec.name or key);
+          description    = spec.description or "";
+          hypervisor     = spec.hypervisor or "qemu-kvm";
+          guiAccel       = (spec.gui or {}).accel or "waypipe";
+          clipboardMode  = (spec.gui or {}).clipboard or "shared";
+          networkMode    = (spec.network or {}).mode or "passt";
+          audioEnable    = (spec.audio or {}).enable or false;
+          audioMic       = (spec.audio or {}).mic or false;
+          fido2Enable    = (spec.fido2 or {}).enable or false;
+          requiresUnfree = hasUnfreePkg spec;
+        };
+      sandboxNames = builtins.filter (k: !(isAppSpec guestsCatalog.discoveredGuests.${k})) discoveredNames;
+      appVmNames   = builtins.filter (k: isAppSpec guestsCatalog.discoveredGuests.${k}) discoveredNames;
+      canonicalPresetNames = builtins.sort (a: b: a < b) (builtins.attrNames presetSet);
+      kernelTiers = map (tierKey:
+        let t = kernels.hostTierCatalog.${tierKey}; in
+        {
+          inherit (t) id hostKernelValue title summary cacheNote;
+        }
+      ) [ "strict-hardened" "balanced" "stock-6-18" ];
+      goldenTopos = map (k:
+        let g = engine.goldenHostTopologies.${k}; in
+        {
+          id          = k;
+          description = g.description or k;
+          storage     = g.storage or {};
+        }
+      ) (builtins.sort (a: b: a < b) (builtins.attrNames engine.goldenHostTopologies));
+    in
+    {
+      schemaVersion        = 1;
+      bootstrapOverrideRel = storage.tuiSchema.bootstrapOverrideRel;
+      storage              = storage.tuiSchema;
+      goldenHostTopologies = goldenTopos;
+      host = {
+        inherit kernelTiers;
+        kernelToolchains = [ "gcc" "clang-cfi" ];
+        memoryAllocators = [ "graphene-hardened-light" "graphene-hardened" "scudo" "libc" ];
+        networkBackends  = [ "wpa_supplicant" "iwd" "networkmanager" ];
+        gpuDrivers       = [ "auto" "modesetting" "intel" "amd" "nvidia" "nvidia-open" "none" ];
+        gpuPrimeModes    = [ "offload" "sync" "reverse-sync" ];
+        themes           = availableThemes;
+        extraShells      = [ "nushell" "elvish" ];
+        presets          = [ "minimal" "hypervisor" "omarchyWifi" "desktopConvenience" ];
+        defaults = {
+          inherit (engine.defaultHostDict)
+            kernel
+            kernelToolchain
+            enableHardenedPatchset
+            memoryAllocator
+            theme
+            minimal
+            enablePolkit
+            networkBackend
+            rtkit
+            udisks2
+            enableXwayland
+            windowsKvm
+            disableSmt
+            enableWebcam
+            enableIntelMei
+            enableKernelRust
+            usbGuard
+            dnscryptCache
+            dnscryptForceTcp
+            gpu;
+        };
+      };
+      system = {
+        cpuVendors     = [ "intel" "amd" "auto" ];
+        gitPagers      = [ "delta" "comview" "difftastic" "diffr" "diff-so-fancy" "less" ];
+        i18nPacks      = [ "cjk" "southeastAsian" "tibetan" "southAsian" "hebrew" "arabic" "russian" ];
+        bootstrapModes = [ "two-phase" "single-phase" ];
+        defaults = {
+          hostName              = "kikko";
+          cpuVendor             = "intel";
+          adminUser             = "admin";
+          devUser               = "dev";
+          sftpUser              = "sftp";
+          grubUser              = "grub";
+          timeZone              = "America/New_York";
+          locale                = "en_US.UTF-8";
+          gitPager              = "delta";
+          xkbLayout             = "us";
+          xkbOptions            = "caps:backspace";
+          inetInterface         = "wlan0";
+          enableWifi            = true;
+          airgap                = false;
+          allowPrebuiltBinaries = false;
+          allowUnfree           = false;
+          useDoas               = false;
+          disableIpv6           = true;
+          disableThunderbolt    = false;
+          disableBluetooth      = true;
+          randomizeMac          = true;
+          blockVmLanEgress      = true;
+          isolateVmUids         = true;
+        };
+      };
+      guests = {
+        sandboxes       = map summarizeSandbox sandboxNames;
+        appVms          = map summarizeAppVm appVmNames;
+        presets         = canonicalPresetNames;
+        languages       = engine.allLanguageKeys;
+        defaultLangs    = enabledKeys engine.defaultVmDict.languages;
+        domains         = engine.allFlatDomainKeys;
+        remoteDomains   = [ "filen" "localsend" "syncthing" "tailscale" ];
+      };
+    };
+
+  /**
     Normalizes a user-declared `vms` fleet (`{ <name> = <spec>; }`, preset name, or list) with `presets` and `roles` pre-bound from `../guests`.
 
     # Type
@@ -333,16 +515,20 @@ baseVmLib // {
     ) baseCfg preset;
 
   /**
-    Top-level Host + Fleet profile presets for headless/minimal deployments
-    (`minimal`: pure hardened TTY-only NixOS Host with zero desktop and zero VMs;
-    `hypervisor`: minimal headless hypervisor Host paired with one Sandbox VM).
-    Uses a minimal `host = { minimal = true; }` delta so `applyHostPreset` and
-    `mkWorkstation` preserve custom `host.kernel`, `host.gpu`, and `host.extraPackages`.
+    Top-level Host + Fleet profile presets composable via `vmLib.applyHostPreset`:
+    - `minimal`: pure hardened TTY-only NixOS Host with zero desktop and zero VMs;
+    - `hypervisor`: minimal headless hypervisor Host paired with one Sandbox VM;
+    - `omarchyWifi`: Polkit-free Omarchy-style Wi-Fi stack (`host.networkBackend = "iwd"` + `impala` TUI + `kikko-wifi` D-Bus group);
+    - `desktopConvenience`: opt-in desktop ergonomics enabling `enablePolkit = true`, `networkBackend = "networkmanager"` (`dns = "none"` preserving `dnscrypt-proxy`), `rtkit = true`, and `udisks2 = true`.
+
+    Each preset declares only a minimal `host = { ... }` delta so `applyHostPreset` and
+    `mkWorkstation` preserve custom `host.kernel`, `host.gpu`, `host.extraPackages`, and
+    unrelated fleet keys.
 
     # Type
 
     ```nix
-    hostPresets :: { minimal :: AttrSet, hypervisor :: AttrSet }
+    hostPresets :: { minimal :: AttrSet, hypervisor :: AttrSet, omarchyWifi :: AttrSet, desktopConvenience :: AttrSet }
     ```
 
     # Examples
@@ -350,8 +536,10 @@ baseVmLib // {
     ```nix
     # Inside kikko.nix (deep-merge preserving host.kernel / host.extraPackages):
     vmLib.applyHostPreset vmLib.hostPresets.minimal { ... }
-    # Or minimal CLI-only hypervisor Host with a single Sandbox VM:
-    vmLib.applyHostPreset vmLib.hostPresets.hypervisor { ... }
+    # Polkit-free Omarchy-style iwd + impala Wi-Fi on full workstation:
+    vmLib.applyHostPreset vmLib.hostPresets.omarchyWifi { ... }
+    # Opt-in Polkit + NetworkManager + rtkit + udisks2 desktop ergonomics:
+    vmLib.applyHostPreset vmLib.hostPresets.desktopConvenience { ... }
     ```
   */
   hostPresets = {
@@ -377,6 +565,19 @@ baseVmLib // {
       appVms = {};
       vms = {
         main = roleSet.sandbox;
+      };
+    };
+    omarchyWifi = {
+      host = {
+        networkBackend = "iwd";
+      };
+    };
+    desktopConvenience = {
+      host = {
+        enablePolkit   = true;
+        networkBackend = "networkmanager";
+        rtkit          = true;
+        udisks2        = true;
       };
     };
   };
@@ -547,6 +748,17 @@ baseVmLib // {
     ```
   */
   vm     = spec: if spec ? __functor then spec else engine.define spec;
+
+  /**
+    Pure-JSON bootstrap & configuration contract (`flake.lib.tuiContract`) for external CLI/TUI wizards.
+
+    # Type
+
+    ```nix
+    tuiContract :: AttrSet
+    ```
+  */
+  inherit tuiContract;
 
   /**
     Looks up a named fleet preset in `vmLib.presets`, throwing a descriptive error if unknown.

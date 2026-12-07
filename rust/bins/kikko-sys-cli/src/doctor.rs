@@ -420,8 +420,17 @@ pub fn handle_doctor_entry(mode: &str, ctl_override: Option<&str>, args: &[Strin
     let polkit_active = run_capture(&[sc.clone(), "is-active".into(), "--quiet".into(), "polkit.service".into()], None, None)
         .map(|o| o.exit_code == 0)
         .unwrap_or(false);
-    if polkit_active || pkexec_installed() {
-        push("polkit", "fail", "Polkit service or pkexec binary detected (forbidden)".into());
+    if cfg.enable_polkit {
+        push(
+            "polkit",
+            "pass",
+            format!(
+                "Polkit explicitly enabled via host.enablePolkit = true (polkit.service {})",
+                if polkit_active { "active" } else { "inactive" }
+            ),
+        );
+    } else if polkit_active || pkexec_installed() {
+        push("polkit", "fail", "Polkit service or pkexec binary detected (forbidden when host.enablePolkit = false)".into());
     } else {
         push("polkit", "pass", "Polkit absent (polkit.service inactive, pkexec not installed)".into());
     }

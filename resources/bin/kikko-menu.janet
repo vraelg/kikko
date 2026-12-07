@@ -499,7 +499,7 @@
         (cond
           (string/find "Back" sel)           (run-menu-route! parent-route)
           (string/find "Control Center" sel) (spawn-term "kikko-ctl" "kikko-ctl")
-          (string/find "Wi-Fi" sel)          (spawn-term "wpa_cli" "kikko-ctl" "wifi" "cli")
+          (string/find "Wi-Fi" sel)          (spawn-term "kikko-wifi" "kikko-ctl" "wifi" "cli")
           (string/find "Input Methods" sel)  (when fcitx-cfg-bin (spawn-detached [fcitx-cfg-bin]))
           (string/find "Audio Mute" sel)     (spawn-detached ["kikko-osd" "volume-mute"])
           (string/find "Microphone" sel)     (spawn-detached ["kikko-osd" "mic-mute"])

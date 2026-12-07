@@ -308,7 +308,7 @@ let
     ```
   */
   allowedUsbGuardKeys = [
-    "enable" "presentDevicePolicy" "implicitPolicyTarget" "rules"
+    "enable" "dbus" "presentDevicePolicy" "implicitPolicyTarget" "rules"
   ];
 
   /**
@@ -321,7 +321,8 @@ let
     ```
   */
   allowedHostKeys = [
-    "kernel" "kernelToolchain" "memoryAllocator" "theme" "minimal" "extraShells" "enableXwayland"
+    "kernel" "kernelToolchain" "enableHardenedPatchset" "memoryAllocator" "theme" "minimal" "enablePolkit"
+    "networkBackend" "rtkit" "udisks2" "extraShells" "enableXwayland"
     "windowsKvm" "disableSmt" "enableWebcam" "enableIntelMei" "enableKernelRust" "usbGuard"
     "dnscryptCache" "dnscryptForceTcp" "gpu"
     "kernelPatches" "extraKernelParams" "extraSysctl" "extraPackages"

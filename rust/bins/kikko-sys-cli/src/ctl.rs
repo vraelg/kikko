@@ -70,7 +70,7 @@ pub fn print_mode_help(mode: &str) {
             println!("  lan <args...>          Control LAN app port airlock (localsend, syncthing, tcp/<p>)");
             println!("  tmp <args...>          Control /tmp noexec <-> exec timed airlock");
             println!("  wg <args...>           Control WireGuard server routing & dnscrypt-proxy");
-            println!("  wifi <args...>         Manage Host Wi-Fi via wpa_cli");
+            println!("  wifi <args...>         Manage Host Wi-Fi (wpa_cli / impala+iwctl / nmtui+nmcli)");
             println!("  vm <args...>           Manage Sandbox Guest VMs (list/shell/gui/start/stop/checkpoint/rollback)");
             println!("  app <args...>          Manage Isolated App VMs (list/launch/stop/checkpoint/rollback)");
             println!("  snapshot <args...>     Manage root snapshots (list/create/delete — Btrfs/bcachefs/ZFS/LVM-thin)");
@@ -1518,6 +1518,73 @@ fn handle_wifi(cfg: &CtlConfig, args: &[String]) -> i32 {
         eprintln!("kikko-ctl wifi: Wi-Fi is disabled on this Host (system.enableWifi = false or system.airgap = true).");
         return 1;
     }
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    if matches!(sub, "-h" | "--help" | "help") {
+        println!(
+            "Usage: kikko-ctl wifi {{status|scan|list|cli|tui|connect <ssid>|disconnect}}  (backend: {})",
+            cfg.network_backend
+        );
+        return 0;
+    }
+
+    if cfg.network_backend == "iwd" {
+        let iwctl = bin_of(cfg, "iwctl", "iwctl");
+        let iface = cfg.inet_interface.as_str();
+        return match sub {
+            "cli" | "tui" => {
+                if let Some(impala) = cfg.bins.get("impala") {
+                    run_interactive(&[impala.clone()])
+                } else {
+                    run_interactive(&[iwctl])
+                }
+            }
+            "status" => run_interactive(&[iwctl, "station".into(), "list".into()]),
+            "list" => run_interactive(&[iwctl, "known-networks".into(), "list".into()]),
+            "scan" => {
+                let rc = run_interactive(&[iwctl.clone(), "station".into(), iface.into(), "scan".into()]);
+                if rc != 0 { return rc; }
+                thread::sleep(Duration::from_millis(1500));
+                run_interactive(&[iwctl, "station".into(), iface.into(), "get-networks".into()])
+            }
+            "connect" => {
+                let Some(ssid) = args.get(1).filter(|s| !s.is_empty()) else {
+                    eprintln!("Usage: kikko-ctl wifi connect <ssid>");
+                    return 2;
+                };
+                run_interactive(&[iwctl, "station".into(), iface.into(), "connect".into(), ssid.clone()])
+            }
+            "disconnect" => run_interactive(&[iwctl, "station".into(), iface.into(), "disconnect".into()]),
+            other => {
+                eprintln!("kikko-ctl wifi: unknown subcommand '{}'", other);
+                2
+            }
+        };
+    }
+
+    if cfg.network_backend == "networkmanager" {
+        let nmcli = bin_of(cfg, "nmcli", "nmcli");
+        let nmtui = bin_of(cfg, "nmtui", "nmtui");
+        let iface = cfg.inet_interface.as_str();
+        return match sub {
+            "cli" | "tui" => run_interactive(&[nmtui]),
+            "status" => run_interactive(&[nmcli, "device".into(), "status".into()]),
+            "list" => run_interactive(&[nmcli, "connection".into(), "show".into()]),
+            "scan" => run_interactive(&[nmcli, "device".into(), "wifi".into(), "list".into(), "--rescan".into(), "yes".into()]),
+            "connect" => {
+                let Some(ssid) = args.get(1).filter(|s| !s.is_empty()) else {
+                    eprintln!("Usage: kikko-ctl wifi connect <ssid>");
+                    return 2;
+                };
+                run_interactive(&[nmcli, "--ask".into(), "device".into(), "wifi".into(), "connect".into(), ssid.clone()])
+            }
+            "disconnect" => run_interactive(&[nmcli, "device".into(), "disconnect".into(), iface.into()]),
+            other => {
+                eprintln!("kikko-ctl wifi: unknown subcommand '{}'", other);
+                2
+            }
+        };
+    }
+
     let has_sock = sys::current_euid() == 0 || fs::read_dir("/run/wpa_supplicant").is_ok();
     let wpa_cli = bin_of(cfg, "wpaCli", "wpa_cli");
     let wrap_cmd = |sub_args: &[&str]| -> Vec<String> {
@@ -1532,11 +1599,10 @@ fn handle_wifi(cfg: &CtlConfig, args: &[String]) -> i32 {
         argv
     };
 
-    let sub = args.first().map(String::as_str).unwrap_or("status");
     match sub {
         "status" => run_interactive(&wrap_cmd(&["status"])),
         "list" => run_interactive(&wrap_cmd(&["list_networks"])),
-        "cli" => run_interactive(&wrap_cmd(&[])),
+        "cli" | "tui" => run_interactive(&wrap_cmd(&[])),
         "scan" => {
             let rc = run_interactive(&wrap_cmd(&["scan"]));
             if rc != 0 { return rc; }
@@ -1630,10 +1696,6 @@ fn handle_wifi(cfg: &CtlConfig, args: &[String]) -> i32 {
             0
         }
         "disconnect" => run_interactive(&wrap_cmd(&["disconnect"])),
-        "-h" | "--help" | "help" => {
-            println!("Usage: kikko-ctl wifi {{status|scan|list|connect <ssid>|disconnect}}");
-            0
-        }
         other => {
             eprintln!("kikko-ctl wifi: unknown subcommand '{}'", other);
             2
@@ -1749,7 +1811,13 @@ fn run_tui(cfg: &CtlConfig) -> i32 {
             add(&format!("app-sh:{}", a), "APP VMs", &format!("Attach console to App VM '{}'", a));
             add(&format!("app-stop:{}", a), "APP VMs", &format!("Stop App VM '{}'", a));
         }
-        add("wifi-cli", "NETWORK", "Open interactive wpa_cli Wi-Fi console");
+        let wifi_label = match cfg.network_backend.as_str() {
+            "iwd" if cfg.bins.contains_key("impala") => "Open interactive impala (iwd) Wi-Fi TUI",
+            "iwd" => "Open interactive iwctl (iwd) Wi-Fi console",
+            "networkmanager" => "Open interactive nmtui (NetworkManager) TUI",
+            _ => "Open interactive wpa_cli Wi-Fi console",
+        };
+        add("wifi-cli", "NETWORK", wifi_label);
         if cfg.storage.supports_root_snapshots {
             add("snap-create", "SNAPSHOTS", "Create read-only root snapshot");
             add("snap-list", "SNAPSHOTS", "List root snapshots");
@@ -1927,12 +1995,16 @@ pub fn run_ctl_self_test() -> Result<(), String> {
         return Err("resolve_vm_id_pure nth match failed".into());
     }
     let sample = kikko_json::parse(
-        r#"{"schemaVersion":1,"hostName":"kikko","privCmd":"sudo","sshPort":22,"disableIpv6":true,"targetDisk":"/dev/nvme0n1","luksRootSectorSize":4096,"devWorkspacesDir":"/home/dev/workspaces","defaultVmId":"vm1","vmRangeLabel":"vm1","sftpUploadDir":"/var/lib/sftp/upload","etcKikkoDir":"/etc/kikko","runDir":"/run","vms":[{"id":"vm1","name":"sandbox","description":"","profileKey":"pk1"}],"appAliases":[],"bins":{"systemctl":"/nix/store/mock/bin/systemctl"}}"#,
+        r#"{"schemaVersion":1,"hostName":"kikko","privCmd":"sudo","sshPort":22,"disableIpv6":true,"enablePolkit":false,"networkBackend":"iwd","inetInterface":"wlp2s0","targetDisk":"/dev/nvme0n1","luksRootSectorSize":4096,"devWorkspacesDir":"/home/dev/workspaces","defaultVmId":"vm1","vmRangeLabel":"vm1","sftpUploadDir":"/var/lib/sftp/upload","etcKikkoDir":"/etc/kikko","runDir":"/run","vms":[{"id":"vm1","name":"sandbox","description":"","profileKey":"pk1"}],"appAliases":[],"bins":{"systemctl":"/nix/store/mock/bin/systemctl"}}"#,
     )
     .map_err(|e| e.to_string())?;
     let vcfg = crate::config::validate_ctl_config(&sample, false)?;
-    if vcfg.bins.get("systemctl").map(String::as_str) != Some("/nix/store/mock/bin/systemctl") {
-        return Err("ctl.json bins decode failed".into());
+    if vcfg.bins.get("systemctl").map(String::as_str) != Some("/nix/store/mock/bin/systemctl")
+        || vcfg.network_backend != "iwd"
+        || vcfg.inet_interface != "wlp2s0"
+        || vcfg.enable_polkit
+    {
+        return Err("ctl.json decode failed".into());
     }
     if wpa_quote("my\"wifi\\1").ok().as_deref() != Some("\"my\\\"wifi\\\\1\"")
         || wpa_quote("bad\nssid").is_ok()

@@ -95,6 +95,9 @@ pub struct CtlConfig {
     pub enable_wifi: bool,
     pub airgap: bool,
     pub minimal: bool,
+    pub enable_polkit: bool,
+    pub network_backend: String,
+    pub inet_interface: String,
     pub has_vms: bool,
     pub expected_lockdown: String,
     pub sftp_upload_dir: String,
@@ -137,6 +140,9 @@ impl CtlConfig {
             enable_wifi: true,
             airgap: false,
             minimal: false,
+            enable_polkit: false,
+            network_backend: "wpa_supplicant".into(),
+            inet_interface: "wlan0".into(),
             has_vms: true,
             expected_lockdown: "confidentiality".into(),
             sftp_upload_dir: "/var/lib/sftp/upload".into(),
@@ -360,6 +366,17 @@ pub fn validate_ctl_config(val: &JsonValue, custom_override: bool) -> Result<Ctl
         enable_wifi: val.get_bool("enableWifi").unwrap_or(true),
         airgap: val.get_bool("airgap").unwrap_or(false),
         minimal,
+        enable_polkit: val.get_bool("enablePolkit").unwrap_or(false),
+        network_backend: match val.get_str("networkBackend").unwrap_or("wpa_supplicant") {
+            "iwd" => "iwd".into(),
+            "networkmanager" => "networkmanager".into(),
+            _ => "wpa_supplicant".into(),
+        },
+        inet_interface: val
+            .get_str("inetInterface")
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+            .unwrap_or("wlan0")
+            .into(),
         has_vms,
         expected_lockdown,
         sftp_upload_dir,

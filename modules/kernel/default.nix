@@ -45,14 +45,18 @@ let
     else
       storagePlan.errors;
 
-  hostConfig          = kikkoVars.host or {};
-  hostKernelSpecEarly = hostConfig.kernel or "hardened-lts";
-  hostKernelToolchain = hostConfig.kernelToolchain or "gcc";
-  hostMemoryAllocator = hostConfig.memoryAllocator or "graphene-hardened-light";
-  hostEnableWebcam     = hostConfig.enableWebcam or false;
-  hostEnableIntelMei   = hostConfig.enableIntelMei or false;
-  hostEnableKernelRust = hostConfig.enableKernelRust or false;
-  hostSysrqMask        = kikkoVars.sysrqMask or 0;
+  hostConfig               = kikkoVars.host or {};
+  hostKernelSpecEarly      = hostConfig.kernel or "hardened-lts";
+  hostKernelToolchain      = hostConfig.kernelToolchain or "gcc";
+  hostEnableHardenedPatchset = hostConfig.enableHardenedPatchset or true;
+  hostMemoryAllocator      = hostConfig.memoryAllocator or "graphene-hardened-light";
+  hostEnableWebcam         = hostConfig.enableWebcam or false;
+  hostEnableIntelMei       = hostConfig.enableIntelMei or false;
+  hostEnableKernelRust     = hostConfig.enableKernelRust or false;
+  hostSysrqMask            = kikkoVars.sysrqMask or 0;
+  hasAnyVm                 =
+    ((kikkoVars.normalizedVms or []) ++ (kikkoVars.normalizedAppVms or [])) != []
+    || (hostConfig.windowsKvm or false);
   isBalancedHostKernel =
     hostKernelSpecEarly == "balanced"
     || hostKernelSpecEarly == "hardened-balanced";
@@ -161,15 +165,17 @@ let
     else
       null;
 
-  # Base Linux 6.18 LTS (+ `linux-hardened` when available) kernel derivation:
-  # Prefers `linux_6_18_hardened` / `linuxPackages_hardened` when available in nixpkgs,
-  # falling back cleanly via `tryEval` (when nixpkgs aliases `linuxPackages_hardened`
-  # to a `throw` stub) to `pkgs.linuxPackages_6_18` (and `pkgs.linuxPackages_6_12`).
+  # Base Linux 6.18 LTS kernel derivation:
+  # Upstream Nixpkgs removed `linuxPackages_hardened` (2026-03-18, lack of maintenance),
+  # so `resolveBaseHardenedLtsPackages` probes `linux_6_18_hardened` via `tryEval` and
+  # resolves to `pkgs.linuxPackages_6_18` (`6.18.63`), onto which
+  # `kernelsLib.mkWhittledHardenedLtsPackagesEx` applies Kikko's pinned upstream
+  # `anthraxx/linux-hardened` patchset (`v6.18.63-hardened1`) and PlagueOS/KSPP Kconfig
+  # hardening & compile-time module whittling (opt-out via `host.enableHardenedPatchset = false`).
   /**
-    Base Linux LTS (`linux-hardened` / `6.18` LTS) kernel package set from `pkgs`,
-    falling back gracefully across `linux_6_18_hardened`, `linux_6_12_hardened`,
-    `linuxPackages_hardened`, `linuxPackages_6_18`, and `linuxPackages_6_12`
-    (safely handling `throw` removal aliases via `builtins.tryEval`).
+    Base Linux 6.18 LTS kernel package set from `pkgs` (probing `linux_6_18_hardened`
+    first via `builtins.tryEval` and resolving to `pkgs.linuxPackages_6_18`, onto
+    which Kikko layers pinned `anthraxx/linux-hardened` + PlagueOS/KSPP Kconfig).
 
     # Type
 
@@ -181,9 +187,11 @@ let
 
   /**
     Construct a `linuxPackagesFor` set atop `baseHardenedLtsPackages.kernel`
-    overridden with the given `structuredExtraConfig` Kconfig attribute set
-    (delegated to `lib/kernels.nix` so top-level `packages.x86_64-linux.kernel-*`
-    and workstation builds yield byte-identical `.drvPath` hashes).
+    overridden with the given `structuredExtraConfig` Kconfig attribute set,
+    pinned `anthraxx/linux-hardened` patchset (`host.enableHardenedPatchset = true`),
+    and optional `patchKconfigOverrides` (delegated to `lib/kernels.nix` so top-level
+    `packages.x86_64-linux.kernel-*` and workstation builds yield byte-identical
+    `.drvPath` hashes).
 
     # Type
 
@@ -196,8 +204,23 @@ let
     `structuredExtraConfig`
     : Structured `lib.kernel` Kconfig attribute set (e.g. `hostHardenedKconfig` or `guestVirtioHardenedKconfig`).
   */
-  mkWhittledHardenedLtsPackages = kernelsLib.mkWhittledHardenedLtsPackages pkgs;
-  mkHostWhittledPackages        = kernelsLib.mkWhittledHardenedLtsPackagesWithToolchain pkgs hostKernelToolchain;
+  mkWhittledHardenedLtsPackages = structuredExtraConfig:
+    kernelsLib.mkWhittledHardenedLtsPackagesEx {
+      inherit pkgs structuredExtraConfig;
+      enableHardenedPatchset = hostEnableHardenedPatchset;
+    };
+  mkHostWhittledPackages = structuredExtraConfig: patchKconfigOverrides:
+    kernelsLib.mkWhittledHardenedLtsPackagesEx {
+      inherit pkgs structuredExtraConfig patchKconfigOverrides;
+      toolchain              = hostKernelToolchain;
+      enableHardenedPatchset = hostEnableHardenedPatchset;
+    };
+  mkGuestWhittledPackages = structuredExtraConfig: patchKconfigOverrides:
+    kernelsLib.mkWhittledHardenedLtsPackagesEx {
+      inherit pkgs structuredExtraConfig patchKconfigOverrides;
+      toolchain              = "gcc";
+      enableHardenedPatchset = hostEnableHardenedPatchset;
+    };
 
   # 1. Whittled Host Hypervisor Kernel (`hardened-lts` on Host)
   /**
@@ -209,7 +232,7 @@ let
     AttrSet
     ```
   */
-  linuxPackages_hardened_lts_host = mkHostWhittledPackages hostHardenedKconfig;
+  linuxPackages_hardened_lts_host = mkHostWhittledPackages hostHardenedKconfig {};
 
   # 1b. Balanced KSPP Host Hypervisor Kernel (`balanced` / `hardened-balanced`)
   /**
@@ -222,7 +245,7 @@ let
     AttrSet
     ```
   */
-  linuxPackages_balanced_lts_host = mkHostWhittledPackages hostBalancedKconfig;
+  linuxPackages_balanced_lts_host = mkHostWhittledPackages hostBalancedKconfig kconfig.linuxHardenedPatchBalancedOverrides;
 
   # 2. Whittled `virtio`-Only Guest VM Kernel (`hardened-lts` strict App VM / `strictGuestKernel = true`)
   /**
@@ -234,7 +257,7 @@ let
     AttrSet
     ```
   */
-  linuxPackages_hardened_lts_guest = mkWhittledHardenedLtsPackages guestVirtioHardenedKconfig;
+  linuxPackages_hardened_lts_guest = mkGuestWhittledPackages guestVirtioHardenedKconfig kconfig.linuxHardenedPatchGuestStrictOverrides;
 
   # 2a. Whittled `virtio`-Only Lean Dev-Fast Sandbox Kernel (`strictGuestKernel = false` on dev Sandboxes)
   /**
@@ -247,7 +270,7 @@ let
     AttrSet
     ```
   */
-  linuxPackages_hardened_lts_guest_dev_fast = mkWhittledHardenedLtsPackages guestVirtioDevFastKconfig;
+  linuxPackages_hardened_lts_guest_dev_fast = mkGuestWhittledPackages guestVirtioDevFastKconfig kconfig.linuxHardenedPatchGuestDevFastOverrides;
 
   # 2b. Whittled `virtio` + SocketCAN Guest VM Kernel (`domains.robotics = true` Guest VMs)
   /**
@@ -260,7 +283,7 @@ let
     AttrSet
     ```
   */
-  linuxPackages_hardened_lts_guest_can = mkWhittledHardenedLtsPackages guestVirtioCanHardenedKconfig;
+  linuxPackages_hardened_lts_guest_can = mkGuestWhittledPackages guestVirtioCanHardenedKconfig kconfig.linuxHardenedPatchGuestStrictOverrides;
 
   # 3. Whittled `virtio-gpu` Cross-Domain Guest VM Kernel (`gui.accel = "crosvm-gpu"` App VMs)
   /**
@@ -273,7 +296,7 @@ let
     AttrSet
     ```
   */
-  linuxPackages_hardened_lts_guest_gpu = mkWhittledHardenedLtsPackages guestVirtioGpuHardenedKconfig;
+  linuxPackages_hardened_lts_guest_gpu = mkGuestWhittledPackages guestVirtioGpuHardenedKconfig kconfig.linuxHardenedPatchGuestStrictOverrides;
 
   # 4. Opt-In Hardware Hacking & Exploit-Dev Guest VM Kernel (`kernel = "re-hardware"`)
   /**
@@ -287,7 +310,7 @@ let
     AttrSet
     ```
   */
-  linuxPackages_re_hardware_guest = mkWhittledHardenedLtsPackages guestReHardwareKconfig;
+  linuxPackages_re_hardware_guest = mkGuestWhittledPackages guestReHardwareKconfig kconfig.linuxHardenedPatchGuestReHardwareOverrides;
 
   # Kernel selector helper (`void-mklive -v` equivalent for Host & Guest VMs):
   # Accepts:
@@ -446,9 +469,12 @@ let
       else if strictGuest && !enableCan && enableGpu && !enableWineLdt then
         linuxPackages_hardened_lts_guest_gpu
       else
-        mkWhittledHardenedLtsPackages (mkGuestVirtioHardenedKconfig {
-          inherit enableCan enableGpu enableWineLdt strictGuest;
-        })
+        mkGuestWhittledPackages
+          (mkGuestVirtioHardenedKconfig {
+            inherit enableCan enableGpu enableWineLdt strictGuest;
+          })
+          (if strictGuest then kconfig.linuxHardenedPatchGuestStrictOverrides
+           else kconfig.linuxHardenedPatchGuestDevFastOverrides)
     else
       resolveKernelPackagesFor
         (if enableGpu then "guest-gpu" else if enableCan then "guest-can" else "guest")
@@ -519,6 +545,10 @@ let
     || hostKernelSpec == "hardened"
     || hostKernelSpec == "linux-hardened";
 
+  usesHardenedPatchset =
+    hostEnableHardenedPatchset
+    && (isWhittledHardenedKernel || hostKernelSpec == "hardened" || hostKernelSpec == "linux-hardened");
+
   # Future-proof detection of in-tree vs. out-of-tree `bcachefs`:
   # Inspects the selected kernel's source tree for `fs/bcachefs` (present in 6.7..6.16,
   # absent in 6.17+ and future LTS releases). When absent from the kernel tree, Kikko
@@ -560,8 +590,9 @@ let
         "kernel.unprivileged_bpf_disabled"         = 1;
         "kernel.perf_cpu_time_max_percent"         = if isBalancedHostKernel then 25 else 1;
         "kernel.perf_event_max_sample_rate"        = if isBalancedHostKernel then 100000 else 1;
-        # Prefix with `-` so `systemd-sysctl` succeeds cleanly when PROFILING=n or stock mainline max=2
-        "-kernel.perf_event_paranoid"              = if isBalancedHostKernel then 1 else 2;
+        # Prefix with `-` so `systemd-sysctl` succeeds cleanly when PROFILING=n or stock mainline max=2;
+        # `anthraxx/linux-hardened` adds level 3 (`SECURITY_PERF_EVENTS_RESTRICT`) blocking all unprivileged perf_event_open.
+        "-kernel.perf_event_paranoid"              = if isBalancedHostKernel then 1 else if usesHardenedPatchset then 3 else 2;
         "kernel.yama.ptrace_scope"                 = 1;
         "-kernel.kexec_load_disabled"              = 1;
         "-kernel.sysrq"                            = sysrqMask;
@@ -614,6 +645,19 @@ let
         "vm.dirty_ratio"                           = 10;
         "-vm.unprivileged_userfaultfd"             = 0;
         "vm.swappiness"                            = swappiness;
+      }
+      // lib.optionalAttrs usesHardenedPatchset {
+        # `anthraxx/linux-hardened` sysctls (emitted only when the patchset is active so stock
+        # 6.18 / opt-out boots stay clean):
+        # - `kernel.unprivileged_userns_clone`: locked to `0` on VM-less Hosts (`!hasAnyVm`);
+        #   set to `1` on Hosts running VMs because unprivileged `kikko-vm-<uid>` `virtiofsd
+        #   --sandbox=namespace` and `passt` helpers call `unshare(CLONE_NEWUSER)` to pivot_root
+        #   and isolate themselves without `CAP_SYS_ADMIN` (unprivileged overlayfs mounts stay
+        #   compiled out via `CONFIG_OVERLAY_FS_UNPRIVILEGED=n`).
+        "-kernel.unprivileged_userns_clone"        = if hasAnyVm then 1 else 0;
+        "-kernel.tiocsti_restrict"                 = 1;
+        "-kernel.device_sidechannel_restrict"      = 1;
+        "-net.ipv4.tcp_simult_connect"             = 0;
       }
       // lib.optionalAttrs disableIpv6 {
         "-net.ipv6.conf.all.disable_ipv6"          = 1;

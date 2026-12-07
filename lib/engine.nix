@@ -794,9 +794,14 @@ let
   defaultHostDict = {
     kernel            = "hardened-lts";
     kernelToolchain   = "gcc"; # Custom kernel compiler toolchain: "gcc" (default, max out-of-tree kmod compat) | "clang-cfi" (LLVM Clang + LLD + ThinLTO + CONFIG_CFI_CLANG KCFI)
+    enableHardenedPatchset = true; # Apply pinned upstream `anthraxx/linux-hardened` patchset (`v6.18.63-hardened1`) to `"hardened-lts"`/`"balanced"` kernels (set `false` as an explicit escape hatch if a `nixpkgs` bump briefly outruns `anthraxx/linux-hardened`)
     memoryAllocator   = "graphene-hardened-light"; # Host glibc preload allocator: "graphene-hardened-light" (default) | "graphene-hardened" | "scudo" | "libc"
     theme             = "preto"; # Default cross-application Host desktop theme (`kikko-theme`: `preto`, `tokyo-night`, `catppuccin`, `gruvbox`, `kanagawa`, `nord`, ...)
     minimal           = false;   # Stripped-down headless/TTY-only Host mode (omits Hyprland, XWayland, PipeWire, seatd, fcitx5, extra shells, desktop UX)
+    enablePolkit      = false;   # Opt-in Host Polkit authorization daemon (`security.polkit.enable`); default `false` bans `-polkit-` from the Host runtime closure
+    networkBackend    = "wpa_supplicant"; # Host networking stack: "wpa_supplicant" (default, Polkit-free + dhcpcd) | "iwd" (Polkit-free Omarchy-style iwd + impala + dhcpcd) | "networkmanager" (requires enablePolkit = true)
+    rtkit             = false;   # Opt-in RealtimeKit (`security.rtkit.enable`) for PipeWire RT scheduling (requires `host.enablePolkit = true`)
+    udisks2           = false;   # Opt-in `services.udisks2` for unprivileged removable-media mounting/LUKS unlock (requires `host.enablePolkit = true`)
     enableXwayland    = true;    # Enable rootless XWayland legacy X11 bridge on Hyprland (ignored when `minimal = true`; set `false` for pure Wayland Host)
     windowsKvm        = false;   # Enable Polkit-free licensed Windows 10/11 QEMU/KVM + OVMF SecureBoot + TPM 2.0 + VirtIO + loopback FreeRDP (`kikko-win-vm`)
     disableSmt        = false;   # Opt-in SMT/Hyper-Threading disable (`nosmt=force`, `mds=full,nosmt`, `tsx_async_abort=full,nosmt`, `l1tf=full,force`)
@@ -804,7 +809,8 @@ let
     enableIntelMei    = false;   # Opt-in Intel Management Engine Interface (`INTEL_MEI`/`INTEL_MEI_ME`) for `fwupd` CSME updates & Intel 11th-15th gen S0ix residency
     enableKernelRust  = false;   # Opt-in Rust-in-kernel (`CONFIG_RUST=y`, unblocking `DRM_PANIC_SCREEN_QR_CODE` / `DRM_NOVA` / `NOVA_CORE`); disabled by default to avoid pulling rustc/bindgen into kernel builds
     usbGuard = {
-      enable               = false;   # Opt-in Polkit-free USBGuard Host USB authorization daemon (`services.usbguard`, `dbus.enable = false`)
+      enable               = false;   # Opt-in Polkit-free USBGuard Host USB authorization daemon (`services.usbguard`, `dbus.enable = false` default)
+      dbus                 = false;   # Opt-in USBGuard D-Bus authorization service (`services.usbguard.dbus.enable`; requires `host.enablePolkit = true`)
       presentDevicePolicy  = "allow"; # Boot-time policy for already-attached USB devices: "allow" | "block" | "reject" | "keep" | "apply-policy"
       implicitPolicyTarget = "block"; # Hotplug default for unrecognized USB devices: "block" | "reject" | "allow"
       rules                = "";      # Optional explicit USBGuard allow/block rules (`/etc/usbguard/rules.conf`)
@@ -1261,12 +1267,22 @@ let
       "system.cpuVendor ('${toString cpuVendorVal}') must be \"intel\", \"amd\", or \"auto\"."
     ++ lib.optional (!validMachineId)
       "system.machineId ('${toString machineIdVal}') must be null, \"whonix\", or a non-zero 32-character lowercase hexadecimal string."
-    ++ lib.optional (!(builtins.isBool hostDisableSmt) || !(builtins.isBool hostMinimal) || !(builtins.isBool hostEnableXway) || !(builtins.isBool (hostCfg.enableWebcam or false)) || !(builtins.isBool (hostCfg.enableIntelMei or false)) || !(builtins.isBool (hostCfg.enableKernelRust or false)) || !(builtins.isBool (hostCfg.dnscryptCache or false)) || !(builtins.isBool (hostCfg.dnscryptForceTcp or true)))
-      "host.{disableSmt,minimal,enableXwayland,enableWebcam,enableIntelMei,enableKernelRust,dnscryptCache,dnscryptForceTcp} must be booleans."
+    ++ lib.optional (!(builtins.isBool hostDisableSmt) || !(builtins.isBool hostMinimal) || !(builtins.isBool (hostCfg.enablePolkit or false)) || !(builtins.isBool (hostCfg.enableHardenedPatchset or true)) || !(builtins.isBool (hostCfg.rtkit or false)) || !(builtins.isBool (hostCfg.udisks2 or false)) || !(builtins.isBool hostEnableXway) || !(builtins.isBool (hostCfg.enableWebcam or false)) || !(builtins.isBool (hostCfg.enableIntelMei or false)) || !(builtins.isBool (hostCfg.enableKernelRust or false)) || !(builtins.isBool (hostCfg.dnscryptCache or false)) || !(builtins.isBool (hostCfg.dnscryptForceTcp or true)))
+      "host.{disableSmt,minimal,enablePolkit,enableHardenedPatchset,rtkit,udisks2,enableXwayland,enableWebcam,enableIntelMei,enableKernelRust,dnscryptCache,dnscryptForceTcp} must be booleans."
+    ++ lib.optional (!(builtins.elem (hostCfg.networkBackend or "wpa_supplicant") [ "wpa_supplicant" "iwd" "networkmanager" ]))
+      "host.networkBackend ('${toString (hostCfg.networkBackend or "")}') must be \"wpa_supplicant\", \"iwd\", or \"networkmanager\"."
+    ++ lib.optional ((hostCfg.networkBackend or "wpa_supplicant") == "networkmanager" && !(hostCfg.enablePolkit or false))
+      "host.networkBackend = \"networkmanager\" requires host.enablePolkit = true (use \"wpa_supplicant\" or \"iwd\" for Polkit-free Wi-Fi)."
+    ++ lib.optional ((hostCfg.rtkit or false) && !(hostCfg.enablePolkit or false))
+      "host.rtkit = true requires host.enablePolkit = true."
+    ++ lib.optional ((hostCfg.udisks2 or false) && !(hostCfg.enablePolkit or false))
+      "host.udisks2 = true requires host.enablePolkit = true."
     ++ lib.optional (badUgKeys != [])
       "host.usbGuard contains unknown option(s): ${lib.concatStringsSep ", " badUgKeys}."
-    ++ lib.optional (!(builtins.isBool (hostUsbGuard.enable or false)))
-      "host.usbGuard.enable must be a boolean."
+    ++ lib.optional (!(builtins.isBool (hostUsbGuard.enable or false)) || !(builtins.isBool (hostUsbGuard.dbus or false)))
+      "host.usbGuard.{enable,dbus} must be booleans."
+    ++ lib.optional ((hostUsbGuard.dbus or false) && !(hostCfg.enablePolkit or false))
+      "host.usbGuard.dbus = true requires host.enablePolkit = true."
     ++ lib.optional (!(builtins.elem (hostUsbGuard.presentDevicePolicy or "allow") [ "allow" "block" "reject" "keep" "apply-policy" ]))
       "host.usbGuard.presentDevicePolicy ('${toString (hostUsbGuard.presentDevicePolicy or "")}') must be one of: allow, block, reject, keep, apply-policy."
     ++ lib.optional (!(builtins.elem (hostUsbGuard.implicitPolicyTarget or "block") [ "block" "reject" "allow" ]))
@@ -3781,9 +3797,15 @@ in
       (stripVms userConfig) // {
         host = rawHost // {
           minimal         = true;
-          kernel          = "6.18";
-          kernelToolchain = "gcc";
-          kernelPatches   = [];
+          enablePolkit    = false;
+          networkBackend  = "wpa_supplicant";
+          rtkit           = false;
+          udisks2         = false;
+          usbGuard        = defaultHostDict.usbGuard;
+          kernel                 = "6.18";
+          kernelToolchain        = "gcc";
+          enableHardenedPatchset = false;
+          kernelPatches          = [];
           windowsKvm     = false;
           packagePatches = {};
           extraPackages  = [];
@@ -3805,9 +3827,10 @@ in
     else if phase == "stage2a-host" then
       (stripVms userConfig) // {
         host = rawHost // {
-          kernel          = "6.18";
-          kernelToolchain = "gcc";
-          kernelPatches   = [];
+          kernel                 = "6.18";
+          kernelToolchain        = "gcc";
+          enableHardenedPatchset = false;
+          kernelPatches          = [];
           windowsKvm     = false;
           packagePatches = {};
         };

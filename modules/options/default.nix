@@ -327,11 +327,16 @@ let
         default = {};
         type = types.submodule {
           options = {
-            kernel            = mkOption { type = types.nullOr (types.either types.str (types.either (types.functionTo types.raw) (types.attrsOf types.raw))); default = "hardened-lts"; };
-            kernelToolchain   = mkOption { type = types.enum [ "gcc" "clang-cfi" ]; default = "gcc"; };
+            kernel                 = mkOption { type = types.nullOr (types.either types.str (types.either (types.functionTo types.raw) (types.attrsOf types.raw))); default = "hardened-lts"; };
+            kernelToolchain        = mkOption { type = types.enum [ "gcc" "clang-cfi" ]; default = "gcc"; };
+            enableHardenedPatchset = mkOption { type = types.bool; default = true; };
             memoryAllocator   = mkOption { type = types.enum [ "graphene-hardened-light" "graphene-hardened" "scudo" "libc" ]; default = "graphene-hardened-light"; };
             theme             = mkOption { type = types.str; default = "preto"; };
             minimal           = mkOption { type = types.bool; default = false; };
+            enablePolkit      = mkOption { type = types.bool; default = false; };
+            networkBackend    = mkOption { type = types.enum [ "wpa_supplicant" "iwd" "networkmanager" ]; default = "wpa_supplicant"; };
+            rtkit             = mkOption { type = types.bool; default = false; };
+            udisks2           = mkOption { type = types.bool; default = false; };
             enableXwayland    = mkOption { type = types.bool; default = true; };
             windowsKvm        = mkOption { type = types.bool; default = false; };
             disableSmt        = mkOption { type = types.bool; default = false; };
@@ -343,6 +348,7 @@ let
               type = types.submodule {
                 options = {
                   enable               = mkOption { type = types.bool; default = false; };
+                  dbus                 = mkOption { type = types.bool; default = false; };
                   presentDevicePolicy  = mkOption { type = types.enum [ "allow" "block" "reject" "keep" "apply-policy" ]; default = "allow"; };
                   implicitPolicyTarget = mkOption { type = types.enum [ "block" "reject" "allow" ]; default = "block"; };
                   rules                = mkOption { type = types.lines; default = ""; };

@@ -536,7 +536,10 @@
            "devToolsX86" "verifyToolsX86" "devToolsAarch64" "verifyToolsAarch64"
            "devShellX86" "verifyShellX86" "devShellAarch64" "verifyShellAarch64"
            "clangCfiHost" "ephemeralDispVmAndMachineId" "antigravityAppVmUnfree"
-           "pentestHwReHardware" "wave5FUsbGuardIntelMeiAndVirtiofsOptIn"])
+           "pentestHwReHardware" "wave5FUsbGuardIntelMeiAndVirtiofsOptIn"
+           "defaultHostPolkitClosureGuard" "polkitEnabledWorkstation"
+           "omarchyIwdPolkitFree" "desktopConveniencePreset"
+           "unpatchedEscapeHatchHost" "tuiContractJsonExport"])
         (var matrix-ok true)
         (each k expected-drv-keys
           (def v (get mparsed k))
