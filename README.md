@@ -7,6 +7,19 @@ Declarative NixOS Flake workstation (**Kikko** / 亀甲 — Japanese hexagonal t
 
 ---
 
+## Disclaimer & Authorship (Read This First)
+
+**Kikko is a bikeshed.** Take it no more seriously than the average Vim plugin hosted on GitHub — or even less seriously than that. Treat it as having no more import than a kitchen recipe.
+
+In particular, note the central irony: **this entire NixOS flake was written by Gemini inside Google's Antigravity**, yet its stated purpose is to build a contained, VM-isolated environment for writing AI-generated software inside… Google's Antigravity. In other words, it is AI containment software written — ironically, and seemingly inherently to the detriment of that containment — by that very same AI.
+
+Its real audience is **humans who want to rip through it like a junkyard** — scavenging parts, Kconfig fragments, systemd isolation patterns, NixOS module ideas, or static Rust boundary helpers, and discarding whatever doesn't survive scrutiny.
+
+- **AI-Generated Works — Gavriel Aela (`<aela@tuta.com>`)**: A house pen name credited for all AI-generated code, documentation, and even the Git commit messages. None of those artifacts are hand-written by a human.
+- **Ideation — Andrew Weidenbaum (`<atweiden@ioiojo.com>`)**: The legal person responsible solely for *acknowledging the existence of the idea* — bringing the idea to a coding agent, staying with it across many rounds of massaging and revision until willing to publish the result, and then typing `git push` and pressing Enter.
+
+---
+
 ## Quick Start
 
 Kikko separates its **NixOS engine** (`./lib`, `./guests`, `./modules`) from your **Single Source of Truth**: **[`kikko.nix`](./kikko.nix)**. You never need to edit `flake.nix` or `configuration.nix` to customize disk layout, Host packages/patches, GUI App VMs, or your Guest VM fleet.
