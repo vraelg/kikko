@@ -20,7 +20,10 @@ Adapted from Wes McKinney's *Agentic Engineering* and *Clanker Constitution*:
 
 ## 2. Architectural Invariants & Boundaries
 
-- **Single Source of Truth ([`kikko.nix`](./kikko.nix) & [`flake.nix`](./flake.nix))**: User-facing workstation configuration lives in [`kikko.nix`](./kikko.nix) (`storage`, `bootstrap`, `system`, `host`, `rootfs`, `vmTemplate`, `appVms`, `defaultVm`, `vms`).
+- **Bare Starter & Standalone Utility Bricks ([`templates/bare/`](./templates/bare/INSTALL.md), [`bricks/`](./bricks/default.nix), [`bricks/disko/`](./bricks/disko/default.nix))**:
+  - Kikko prioritizes small, clunky, auditable Lego bricks ("Tailwind CSS of NixOS", *Void : Arch :: Kikko : NixOS*; see [`docs/roadmap.md`](./docs/roadmap.md) & [`docs/bricks.md`](./docs/bricks.md)): `flake.templates.bare` (~176 LoC plain NixOS + Disko), 9 `flake.nixosModules.*` bricks, 4 `flake.diskoModules.*` layouts, and 7 individual zero-crate static-PIE `musl` Rust `flake.packages.{x86_64-linux,aarch64-linux}.*` tools (`allowedReferences = []`).
+  - **Zero-Coupling Brick Invariant**: Every file under `./templates/bare/`, `./bricks/`, and `./bricks/disko/` MUST use standard NixOS module arguments (`{ config, lib, pkgs, ... }:`) with **zero `kikkoVars`**, **zero `specialArgs`**, and **zero `gomplate`**, and must evaluate cleanly on a bare `nixpkgs.lib.nixosSystem` (enforced in [`tests/eval.nix`](./tests/eval.nix) and [`tests/flake-matrix.nix`](./tests/flake-matrix.nix)).
+- **Reference Assembly Single Source of Truth ([`kikko.nix`](./kikko.nix) & [`flake.nix`](./flake.nix))**: Pre-assembled full workstation configuration lives in [`kikko.nix`](./kikko.nix) (`storage`, `bootstrap`, `system`, `host`, `rootfs`, `vmTemplate`, `appVms`, `defaultVm`, `vms`).
 - **Pure Combinator Engine ([`lib/`](./lib/)) vs. Blueprint Catalog ([`guests/`](./guests/))**:
   - [`lib/engine.nix`](./lib/engine.nix) and [`lib/mixins.nix`](./lib/mixins.nix) must remain pure Nix (`lib` + optional lazy `pkgs`) so fleet normalization, curried `mkVm` functors, `install*` directives, and `patchPkg` evaluate in milliseconds without realizing derivations.
   - Every `./guests/<name>/default.nix` directory is auto-discovered by [`guests/default.nix`](./guests/default.nix) as `guests.<name>` and may co-locate `./files/` and `./patches/` assets.

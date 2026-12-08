@@ -1,9 +1,9 @@
 # Kikko
 
-A declarative NixOS workstation flake (**Kikko** / 亀甲 — tortoise-shell armor; inspired by [voidvault](https://github.com/atweiden/voidvault)): full-disk encrypted `btrfs` on 4K LUKS2, a lean monochrome Hyprland host, static-PIE Rust Host↔Guest boundary daemons, and privilege-separated QEMU/KVM sandboxes and Wayland App VMs.
+The **"Tailwind CSS" of NixOS** (**Kikko** / 亀甲 — tortoise-shell armor; philosophically *Void : Arch :: Kikko : NixOS*, inspired by [voidvault](https://github.com/atweiden/voidvault)): a deliberately clunky, ~176-line auditable bare NixOS starter paired with small, standalone, zero-DSL utility bricks (`nixosModules.*`, `diskoModules.*`, and static-PIE Rust tools) you can snap together — or copy-paste straight out of the repo — plus an optional full pre-assembled hypervisor workstation (`kikko.nix`).
 
 > [!WARNING]
-> Running `nix run .#install` or Disko **destroys all partitions and data** on `storage.targetDisk` in [`kikko.nix`](./kikko.nix) (`/dev/nvme0n1` by default). Check `lsblk` first.
+> Running Disko or `nix run .#install` **destroys all partitions and data** on the configured target disk (`/dev/nvme0n1` by default). Check `lsblk` first.
 
 ## Disclaimer & Authorship (Read This First)
 
@@ -18,59 +18,75 @@ Its real audience is **humans who want to rip through it like a junkyard** — s
 
 ---
 
-## Synopsis
+## 1. Bare Starter (Clunky, Boring, Auditable)
 
-All workstation configuration lives in [`kikko.nix`](./kikko.nix) (88 lines of defaults; everything omitted inherits hardened defaults from `./lib/`).
-
-```bash
-# 1. From a NixOS Minimal LiveUSB: edit kikko.nix (set targetDisk & grubPasswordHash)
-nix --experimental-features "nix-command flakes" shell nixpkgs#grub2 -c grub-mkpasswd-pbkdf2
-vim kikko.nix
-
-# 2. Phase 1: partition, encrypt, and install minimal stock-6.18 base onto NVMe
-sudo nix --experimental-features "nix-command flakes" run .#install
-
-# 3. After rebooting onto NVMe, hydrate desktop, custom kernel & VMs
-sudo kikko-hydrate
-```
-
-Day-2 commands once booted:
+Start with a plain ~176-line encrypted NixOS flake (`flake.nix`, `disko.nix`, `configuration.nix` — zero custom DSL, zero wrapper installers) you can audit line-by-line in five minutes:
 
 ```bash
-vmshell sandbox               # Auto-start & attach to Sandbox VM (live AF_VSOCK PTY resize)
-vmfind                        # Fuzzy VM switcher & lifecycle menu (`Super + Shift + V` in Hyprland)
-kikko-app firefox             # Launch compartmentalized Firefox App VM over Wayland/vsock
-kikko-ctl                     # Control Center TUI (SSH/SFTP/LAN/tmp airlocks, snapshots, Wi-Fi)
-kikko-docs                    # Offline Markdown/HTML handbook & RFC 145 API docs (`Super + F1`)
-sudo kikko-doctor             # Runtime security, 4K alignment & flake audit
+# Initialize the bare encrypted NixOS starter
+nix --experimental-features "nix-command flakes" flake init -t github:vraelg/kikko#bare
+
+# 1. Edit disko.nix (set target disk) & configuration.nix, then partition/format/mount:
+sudo nix --experimental-features "nix-command flakes" \
+  run github:nix-community/disko -- --mode destroy,format,mount ./disko.nix
+
+# 2. Generate hardware config, install stock 6.18 LTS base, and reboot:
+sudo nixos-generate-config --no-filesystems --root /mnt
+cp /mnt/etc/nixos/hardware-configuration.nix . && git init && git add -A
+sudo nixos-install --flake .#myhost && sudo reboot
 ```
 
 ---
 
-## What It Is
+## 2. Pick-n-Pull Brick Catalog (`docs/bricks.md`)
 
-- **Storage & Encryption** ([`lib/storage.nix`](./lib/storage.nix), [`modules/storage/disko.nix`](./modules/storage/disko.nix)): Defaults to in-tree `btrfs` (`--csum xxhash`, 10 Softpanorama subvolumes, `squota` 64 GiB per-VM caps, `chattr +C` on VM state) on 4K LUKS2 Argon2id + encrypted GRUB2 `/boot` (`two-prompts`). Also supports `bcachefs`, `zfs`, `xfs`, `ext4`, 5-LV Thin-LVM, Limine + `sbctl`, TPM2/FIDO2 `cryptenroll`, and detached LUKS headers.
-- **Whittled `linux-hardened` 6.18 LTS Kernels** ([`modules/kernel/`](./modules/kernel/default.nix), [`docs/kernels.md`](./docs/kernels.md)): Applies Kikko's pinned upstream [`anthraxx/linux-hardened`](https://github.com/anthraxx/linux-hardened) patchset (`v6.18.63-hardened1`: `SLAB_CANARY`, constructor-slab zeroing, `SLAB`/`PAGE_SANITIZE_VERIFY`, `__ro_after_init` hardening, PaX CR4 shadow check, stack/brk/argv ASLR, `perf_event_paranoid=3`, `OVERLAY_FS_UNPRIVILEGED=n`, `deny_new_usb`; opt-out escape hatch via `host.enableHardenedPatchset = false`) alongside PlagueOS/KSPP compile-time driver/subsystem whittling (early Confidentiality Lockdown, signed in-tree modules, opt-in `clang-cfi`, opt-in `host.enableIntelMei`, VirtIO-only Guest kernels). Phase 1 and Stage 2a boot stock `"6.18"` from `cache.nixos.org` with zero local kernel build; final `workstation` pairs with `kikko-kernel publish-matrix` binary caches (or compiles once locally / opts into `host.kernel = "6.18"`).
-- **Lean Host, Networking & Opt-In Polkit** ([`modules/host/`](./modules/host/default.nix), [`docs/nix-and-hjem.md`](./docs/nix-and-hjem.md)): Monochrome `vim-preto` Hyprland + `seatd` + PipeWire + Hjem pure-XDG dotfiles, standalone Vim, Fish + Bash, `graphene-hardened-light` allocator, and zero compilers/LSPs/AI agents on Host by default. Polkit is disabled and runtime-closure-banned by default (`host.enablePolkit = false` -> `system.forbiddenDependenciesRegexes = [ "-polkit-" ]`). Selectable `host.networkBackend` (`"wpa_supplicant"` default, Polkit-free Omarchy-style `"iwd"` + `impala` via `vmLib.hostPresets.omarchyWifi`, or `"networkmanager"` with `dns = "none"`), plus opt-in Polkit-gated `host.rtkit`, `host.udisks2`, and `host.usbGuard.dbus` (or one-line `vmLib.hostPresets.desktopConvenience`).
-- **Isolated Guest Fleet** ([`guests/`](./guests/default.nix), [`docs/vm-profiles.md`](./docs/vm-profiles.md)): Named `vms` + `appVms` with static per-VM Host UIDs (`kikko-vm-<uid>`), dedicated namespace-sandboxed `kikko-virtiofs-{vm,app}@` units (`--sandbox=namespace --seccomp=kill`), isolated per-VMM `/nix/store` views (`PrivatePIDs=true`, `~io_uring_*`), zero Host `/nix/store` sharing (`squashfs`/`erofs`/`hardlink-virtiofs`), 48 gated languages (lean `lua`/`fennel` default), 41 LSPs, 15 domain stacks, AOT Fennel Neovim, opt-in Steel Helix, and Apache-2.0 `gemini-cli` (opt-in `ante`, `app-antigravity`).
-- **Static-PIE Rust Boundary Layer** ([`rust/`](./rust/Cargo.toml)): 9 zero-crate `musl` binaries (`allowedReferences = []`) handling `waypipe`/Wayland `secctx`, CTAPHID/CBOR FIDO2 mediation, `AF_VSOCK` URL/clipboard/resize IPC, `NETLINK_NETFILTER` airlocks, pure-Rust `.git/HEAD` inspection, and live QMP/Cloud-Hypervisor checkpoints.
-- **Future CLI/TUI Contract**: `nix eval --json .#lib.tuiContract` exports the full storage, kernel, GPU, theme, and Guest catalog schema for external installers (planned in KikkoScript; see [`docs/kikkoscript-migration.md`](./docs/kikkoscript-migration.md)) writing strictly `./kikko-bootstrap.json`.
+Once you trust the bare base, snap on individual standalone modules (`kikko.nixosModules.*`, `kikko.diskoModules.*`) — or literally `cp bricks/<name>.nix` into your own repo and drop Kikko as a flake input:
+
+| Brick / Export | Size | What You Get (Zero `kikkoVars`, Zero `specialArgs`) |
+| :--- | ---: | :--- |
+| `nixosModules.polkit-ban` | 46 LoC | Disable Polkit + ban `-polkit-` from the runtime closure |
+| `nixosModules.mounts-softpanorama` | 125 LoC | `/proc` `hidepid=2`, `/dev/shm` & `/tmp` `noexec,nosuid,nodev`, `input`/`proc` group bans |
+| `nixosModules.pam-hardening` | 216 LoC | `pam_faillock`, `pam_securetty`, `wheel`-only `su`, `umask 0027`, opt-in `pwquality`/`u2f` |
+| `nixosModules.wifi-iwd-impala` | 118 LoC | Polkit-free Omarchy-style `iwd` + `impala` TUI + `kikko-wifi` D-Bus policy + `dhcpcd` |
+| `nixosModules.net-dnscrypt-nftables` | 186 LoC | `dnscrypt-proxy` (`127.0.0.1:53`) + composable `nftables` default-deny + NTS `chrony` |
+| `nixosModules.ssh-sftp-airlock` | 202 LoC | Closed-by-default hardened `sshd` + >=4096-bit DH moduli + chrooted `sshd-sftp` |
+| `nixosModules.kernel-hardened` | 227 LoC | Pinned `anthraxx/linux-hardened` (`v6.18.63-hardened1`) + PlagueOS/KSPP Kconfig + Lockdown LSM |
+| `nixosModules.desktop-hyprland-seatd` | 125 LoC | Polkit-free `seatd` + `Hyprland` + `PipeWire` + lean Wayland toolkit (zero display manager) |
+| `nixosModules.vm-isolated-host` | 273 LoC | Static per-VM UIDs + sandboxed `virtiofsd` + `PrivatePIDs`/`~io_uring_*` QEMU + VM egress cage |
+| `diskoModules.{btrfs,ext4}-luks2`, `xfs-thin-lvm`, `zfs-native` | 97–170 LoC | Standalone 4K-aligned encrypted Disko partition layouts |
+| `packages.{x86_64,aarch64}-linux.kikko-{fido2-broker,fido2-guest,wayland-relay,vsock-gate,guest-ipc,serial-hub,mcast-join}` | 336–2,165 LoC | 7 zero-crate static-PIE `musl` Rust binaries (`allowedReferences = []` — steal onto any Linux distro) |
+
+See **[docs/bricks.md](./docs/bricks.md)** for full options and progressive glomming recipes.
+
+---
+
+## 3. Reference Assembly (`kikko.nix` / `nixosConfigurations.workstation`)
+
+For those who want to see all the parts wired into one full pre-assembled hypervisor workstation (encrypted `btrfs` + 10 Softpanorama subvolumes, `linux-hardened` 6.18.63 + 21-target `kikko-kernel` cache matrix, monochrome `vim-preto` Hyprland + Hjem dotfiles, opt-in Polkit + `vmLib.hostPresets.{omarchyWifi,desktopConvenience}`, and 49 QEMU/KVM Guest & Wayland App VM blueprints with 48 languages, 41 LSPs, AOT Fennel Neovim, opt-in Steel Helix, and `gemini-cli`):
+
+```bash
+vim kikko.nix                                                 # Set targetDisk & grubPasswordHash
+sudo nix --experimental-features "nix-command flakes" run .#install   # Phase 1 stock-6.18 base
+sudo kikko-hydrate                                            # Post-reboot desktop, kernel & VMs
+```
+
+*(Day-2 operator commands on the reference assembly: `vmshell sandbox`, `vmfind`, `kikko-app firefox`, `kikko-ctl`, `kikko-docs`, `sudo kikko-doctor`. Future CLI/TUI installer is paused pending [KikkoScript](https://github.com/vraelg/kikkoscript) alpha — see [`docs/roadmap.md`](./docs/roadmap.md) & [`docs/kikkoscript-migration.md`](./docs/kikkoscript-migration.md).)*
 
 ---
 
 ## Layout
 
 ```text
-kikko.nix          Single Source of Truth (storage, system, host, rootfs, appVms, vms)
-flake.nix          Flake inputs, overlays, kernel/ISO targets & `lib.tuiContract`
-lib/               Pure-Nix VM combinators, storage planner, kernel catalog & mixins
-guests/            49 auto-discovered Sandbox, Hardware/RE & GUI App VM blueprints
-modules/           NixOS Host, Kernel, Guest, MicroVM, Storage, ISO, Options & CLI modules
-pkgs/              Pinned Rust IPC helpers, editors, AI harnesses & Clojure dialects
-rust/              9 zero-crate static-PIE musl Rust boundary daemons & CLIs
-resources/         Gomplate `.tmpl` dotfiles/etc/docs, themes, 23 webdev starters & scripts
-scripts/ & tests/  5-stage verifier (`verify.janet`), pure-Nix assertions (`eval.nix`) & flake matrix
-docs/              Deep-dive architecture & operations guides
+templates/bare/    ~176-line auditable bare NixOS starter (`flake.templates.bare`)
+bricks/            9 standalone NixOS utility bricks (`flake.nixosModules.*`) & 4 Disko layouts (`flake.diskoModules.*`)
+rust/              9 zero-crate static-PIE musl Rust tools (7 exported individually with `allowedReferences = []`)
+kikko.nix          Reference assembly config (storage, system, host, rootfs, appVms, vms)
+flake.nix          Flake exports (`templates`, `nixosModules`, `diskoModules`, `packages`, `lib`, `nixosConfigurations`)
+lib/ & guests/     Pure-Nix VM combinators, kernel/storage planners & 49 Guest/App VM blueprints
+modules/ & pkgs/   Reference workstation NixOS modules, overlays & pinned Rust/editor/AI packages
+resources/         Gomplate `.tmpl` dotfiles/etc/docs, 16 themes, 23 webdev starters & scripts
+scripts/ & tests/  5-stage verifier (`verify.janet`), pure-Nix assertions (`eval.nix`) & real-Nixpkgs flake matrix
+docs/              Brick catalog, roadmap, and deep-dive architecture guides
 ```
 
 ---
@@ -81,10 +97,10 @@ docs/              Deep-dive architecture & operations guides
 # Ephemeral reviewer shell (x86_64-linux & aarch64-linux; or `nix profile add .#dev-tools`)
 nix --experimental-features "nix-command flakes" develop .#verify
 
-# Fast 5-stage suite (Janet, shellcheck, 9 static-PIE Rust builds/tests, nix-parse, nixdoc, 68 eval tests, gomplate, docs)
+# Fast 5-stage suite (Janet, shellcheck, 9 static-PIE Rust builds/tests, nix-parse, nixdoc, 70 eval tests, gomplate, docs)
 just verify
 
-# Full real-Nixpkgs matrix (62 `.drvPath` closures + workstation/Polkit/iwd/desktopConvenience/linux-hardened/TUI guards)
+# Full real-Nixpkgs matrix (66 `.drvPath` closures: bare starter, all 9 bricks, 4 Disko layouts, 7 Rust binaries, workstation)
 janet ./scripts/verify.janet --flake
 ```
 
@@ -94,13 +110,15 @@ janet ./scripts/verify.janet --flake
 
 | Guide | Topic |
 | :--- | :--- |
-| **[docs/bootstrap.md](./docs/bootstrap.md)** | Two-phase vs. single-phase install, `kikko-hydrate`, offline ISOs, `host.minimal` → Hyprland upgrade, golden topologies |
-| **[docs/kernels.md](./docs/kernels.md)** | `hardened-lts` vs. `balanced` vs. stock `6.18`, Nixpkgs `linux-hardened` status, 21-target `kikko-kernel` binary cache |
-| **[docs/vm-profiles.md](./docs/vm-profiles.md)** | VM schema, 49 blueprints, mixins, DispVMs, hardware passthrough, 15 domains, 23 webdev templates, Windows KVM |
+| **[docs/bricks.md](./docs/bricks.md)** | Full pick-n-pull catalog (`nixosModules.*`, `diskoModules.*`, static-PIE Rust tools) & glomming recipes |
+| **[docs/roadmap.md](./docs/roadmap.md)** | Revised "Tailwind CSS of NixOS" / Void-inspired direction and KikkoScript sequencing |
+| **[docs/kernels.md](./docs/kernels.md)** | Pinned `anthraxx/linux-hardened` (`v6.18.63-hardened1`), `balanced` vs. stock `6.18`, 21-target binary cache |
+| **[docs/bootstrap.md](./docs/bootstrap.md)** | Reference workstation two-phase install, `kikko-hydrate`, offline ISOs, golden topologies |
+| **[docs/vm-profiles.md](./docs/vm-profiles.md)** | Reference VM schema, 49 blueprints, mixins, DispVMs, hardware passthrough, 15 domains, Windows KVM |
 | **[docs/languages-and-editor.md](./docs/languages-and-editor.md)** | 48 languages, 41 LSPs, AOT Fennel Neovim, opt-in Steel Helix, `tmux`/`zellij`, Fish/Bash/Nu/Elvish |
 | **[docs/nix-and-hjem.md](./docs/nix-and-hjem.md)** | NixOS vs. Hjem boundaries, pure XDG layout, Hyprland user services, PAM & Softpanorama mounts |
 | **[docs/cross-compilation.md](./docs/cross-compilation.md)** | `waypipe` over `AF_VSOCK`, headless screenshots, MinGW/MSVC `cargo-xwin`, Wine, `qemu-user-static` |
 | **[docs/wireguard.md](./docs/wireguard.md)** | Host/Guest WireGuard setup, airlock-preserving `nftables` & `dnscrypt-proxy` hooks |
 | **[docs/kikkoscript-migration.md](./docs/kikkoscript-migration.md)** | Inventory of all 18 Janet scripts + `kikko-install.sh` slated for KikkoScript (`kk`) replacement |
 | **[docs/agentic-workflow.md](./docs/agentic-workflow.md)** | Verification harness, Antigravity hooks (`.agents/hooks.json`), and human review checklist |
-| **[AGENTS.md](./AGENTS.md)** | Engineering invariants, Host/Guest separation rules, and mandatory verification commands |
+| **[AGENTS.md](./AGENTS.md)** | Engineering invariants, standalone brick rules, Host/Guest separation, and mandatory verification |
