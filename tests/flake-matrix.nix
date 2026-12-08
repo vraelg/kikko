@@ -785,6 +785,24 @@ in
     else
       ws.config.system.build.toplevel.drvPath;
 
+  bareTemplateWorkstation =
+    let
+      sys = flake.inputs.nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          flake.inputs.disko.nixosModules.disko
+          ../templates/bare/disko.nix
+          ../templates/bare/configuration.nix
+        ];
+      };
+    in
+    if sys.config.networking.hostName != "myhost" then
+      throw "templates/bare hostName mismatch!"
+    else if sys.config.services.openssh.enable != false then
+      throw "templates/bare must keep sshd disabled by default!"
+    else
+      sys.config.system.build.toplevel.drvPath;
+
   tuiContractJsonExport =
     let
       c   = flake.lib.tuiContract;

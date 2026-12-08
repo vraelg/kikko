@@ -6625,6 +6625,42 @@ let
         hostSysctlUsernsPerfAndEscapeHatch = true;
       };
     };
+
+    bareStarterTemplateAuditable = {
+      expr =
+        let
+          hasSubstr = needle: hay:
+            builtins.length (lib.splitString needle hay) > 1;
+          bareFlake  = builtins.readFile ../templates/bare/flake.nix;
+          bareDisko  = builtins.readFile ../templates/bare/disko.nix;
+          bareCfgSrc = builtins.readFile ../templates/bare/configuration.nix;
+          bareDoc    = builtins.readFile ../templates/bare/INSTALL.md;
+          bareCfgMod = import ../templates/bare/configuration.nix { pkgs = mockPkgs; };
+          bareDskMod = import ../templates/bare/disko.nix {};
+          flakeSrc   = builtins.readFile ../flake.nix;
+        in
+        {
+          zeroKikkoVarsAndSmallAuditableFootprint =
+            !(hasSubstr "kikkoVars" bareFlake)
+            && !(hasSubstr "kikkoVars" bareDisko)
+            && !(hasSubstr "kikkoVars" bareCfgSrc)
+            && !(hasSubstr "kikko-install" bareDoc)
+            && !(hasSubstr "kikko-hydrate" bareDoc)
+            && builtins.stringLength bareFlake < 2500
+            && builtins.stringLength bareDisko < 2500
+            && builtins.stringLength bareCfgSrc < 2500
+            && bareCfgMod.networking.hostName == "myhost"
+            && bareCfgMod.services.openssh.enable == false
+            && bareCfgMod.boot.kernelPackages.kernel.version == "6.18.63"
+            && bareDskMod.disko.devices.disk.main.content.partitions.luks.content.type == "luks"
+            && hasSubstr "templates = {" flakeSrc
+            && hasSubstr "path        = ./templates/bare;" flakeSrc
+            && builtins.pathExists ../docs/roadmap.md;
+        };
+      expected = {
+        zeroKikkoVarsAndSmallAuditableFootprint = true;
+      };
+    };
   };
 
   failures = lib.runTests assertions;

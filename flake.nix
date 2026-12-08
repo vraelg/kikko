@@ -1091,6 +1091,17 @@
         };
       };
 
+      templates = {
+        bare = {
+          path        = ./templates/bare;
+          description = "Radically simple, clunky, human-auditable encrypted NixOS starter (zero kikkoVars; manual 3-step Disko + nixos-install)";
+        };
+        default = {
+          path        = ./templates/bare;
+          description = "Radically simple, clunky, human-auditable encrypted NixOS starter (alias for templates.bare)";
+        };
+      };
+
       nixosConfigurations = {
         workstation           = mkWorkstationForPhase "full" {};
         workstation-phase1    = mkPhase1Workstation {};

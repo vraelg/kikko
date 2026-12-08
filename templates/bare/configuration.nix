@@ -1,0 +1,50 @@
+/**
+  Minimal, boring, human-auditable NixOS host configuration for `templates/bare`.
+
+  Boots stock Linux 6.18 LTS to a plain TTY with `vim`, `git`, and a single `wheel`
+  user. Everything beyond this base is added explicitly by importing standalone bricks
+  (or writing plain NixOS options right here).
+
+  # Type
+
+  ```nix
+  NixOSModule
+  ```
+*/
+{ pkgs, ... }:
+{
+  # Generate on target machine with `nixos-generate-config --no-filesystems --root /mnt`
+  # and uncomment once `./hardware-configuration.nix` exists:
+  # imports = [ ./hardware-configuration.nix ];
+
+  networking.hostName = "myhost";
+  time.timeZone       = "UTC";
+  i18n.defaultLocale  = "en_US.UTF-8";
+
+  boot.kernelPackages        = pkgs.linuxPackages_6_18;
+  boot.loader.efi.canTouchEfiVariables = true;
+  boot.loader.grub = {
+    enable     = true;
+    efiSupport = true;
+    device     = "nodev";
+  };
+
+  nix.settings.experimental-features = [ "nix-command" "flakes" ];
+
+  # Minimal TTY baseline: no display manager, no SSH daemon running by default.
+  services.openssh.enable = false;
+
+  users.users.admin = {
+    isNormalUser = true;
+    extraGroups  = [ "wheel" ];
+    # Set password during install (`nixos-install`) or replace with `mkpasswd -m yescrypt`.
+  };
+
+  environment.systemPackages = with pkgs; [
+    git
+    vim
+  ];
+
+  # Keep this pinned to the NixOS release you originally installed.
+  system.stateVersion = "26.05";
+}
