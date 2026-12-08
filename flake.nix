@@ -1091,6 +1091,8 @@
         };
       };
 
+      nixosModules = import ./bricks;
+
       templates = {
         bare = {
           path        = ./templates/bare;

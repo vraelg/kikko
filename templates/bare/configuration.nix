@@ -11,7 +11,7 @@
   NixOSModule
   ```
 */
-{ pkgs, ... }:
+{ lib, pkgs, ... }:
 {
   # Generate on target machine with `nixos-generate-config --no-filesystems --root /mnt`
   # and uncomment once `./hardware-configuration.nix` exists:
@@ -21,7 +21,7 @@
   time.timeZone       = "UTC";
   i18n.defaultLocale  = "en_US.UTF-8";
 
-  boot.kernelPackages        = pkgs.linuxPackages_6_18;
+  boot.kernelPackages                  = lib.mkDefault pkgs.linuxPackages_6_18;
   boot.loader.efi.canTouchEfiVariables = true;
   boot.loader.grub = {
     enable     = true;
@@ -32,7 +32,7 @@
   nix.settings.experimental-features = [ "nix-command" "flakes" ];
 
   # Minimal TTY baseline: no display manager, no SSH daemon running by default.
-  services.openssh.enable = false;
+  services.openssh.enable = lib.mkDefault false;
 
   users.users.admin = {
     isNormalUser = true;

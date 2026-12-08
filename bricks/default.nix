@@ -1,0 +1,25 @@
+# bricks/default.nix
+/**
+  Index of Kikko's standalone, zero-`kikkoVars` NixOS utility bricks exported as
+  `flake.nixosModules.*`.
+
+  Every brick in this directory uses only standard NixOS module arguments
+  (`{ config, lib, pkgs, ... }:`) and plain `options.kikko.bricks.<name>.*` so
+  skeptical humans can audit one small file, import it cleanly into any plain
+  NixOS configuration, or copy-paste the single file straight out of Kikko.
+
+  # Type
+
+  ```nix
+  AttrSet
+  ```
+*/
+{
+  polkit-ban             = ./polkit-ban.nix;
+  mounts-softpanorama    = ./mounts-softpanorama.nix;
+  pam-hardening          = ./pam-hardening.nix;
+  wifi-iwd-impala        = ./wifi-iwd-impala.nix;
+  net-dnscrypt-nftables  = ./net-dnscrypt-nftables.nix;
+  ssh-sftp-airlock       = ./ssh-sftp-airlock.nix;
+  kernel-hardened        = ./kernel-hardened.nix;
+}

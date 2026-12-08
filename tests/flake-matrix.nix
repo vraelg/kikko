@@ -803,6 +803,49 @@ in
     else
       sys.config.system.build.toplevel.drvPath;
 
+  barePlusAllPhase2ABricks =
+    let
+      nm = flake.nixosModules;
+      sys = flake.inputs.nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          flake.inputs.disko.nixosModules.disko
+          ../templates/bare/disko.nix
+          ../templates/bare/configuration.nix
+          nm.polkit-ban
+          nm.mounts-softpanorama
+          nm.pam-hardening
+          nm.wifi-iwd-impala
+          nm.net-dnscrypt-nftables
+          nm.ssh-sftp-airlock
+          nm.kernel-hardened
+          {
+            kikko.bricks.mountsSoftpanorama.banInputGroupUsers = [ "admin" ];
+            kikko.bricks.wifiIwdImpala.users                   = [ "admin" ];
+            kikko.bricks.sshSftpAirlock = {
+              allowedUsers      = [ "admin" ];
+              enableSftpDropbox = true;
+            };
+          }
+        ];
+      };
+      cfg = sys.config;
+    in
+    if cfg.security.polkit.enable != false || !(builtins.elem "-polkit-" (cfg.system.forbiddenDependenciesRegexes or [])) then
+      throw "polkit-ban brick did not enforce Polkit ban on bare host!"
+    else if cfg.networking.wireless.iwd.enable != true || cfg.networking.nftables.enable != true then
+      throw "wifi-iwd-impala / net-dnscrypt-nftables bricks did not activate cleanly!"
+    else if cfg.services.dnscrypt-proxy.enable != true || cfg.services.chrony.enable != true then
+      throw "net-dnscrypt-nftables did not enable dnscrypt-proxy + chrony!"
+    else if cfg.systemd.services.sshd.wantedBy != [] then
+      throw "ssh-sftp-airlock must keep sshd closed by default (wantedBy == [])!"
+    else if cfg.boot.kernelPackages.kernel.drvPath != flake.packages.x86_64-linux.kernel-host-btrfs.drvPath then
+      throw "kernel-hardened brick drifted from packages.x86_64-linux.kernel-host-btrfs!"
+    else if cfg.boot.kernel.sysctl."-kernel.unprivileged_userns_clone" != 0 then
+      throw "kernel-hardened brick must lock unprivileged_userns_clone=0 by default on bare host!"
+    else
+      cfg.system.build.toplevel.drvPath;
+
   tuiContractJsonExport =
     let
       c   = flake.lib.tuiContract;

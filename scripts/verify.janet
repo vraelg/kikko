@@ -539,7 +539,8 @@
            "pentestHwReHardware" "wave5FUsbGuardIntelMeiAndVirtiofsOptIn"
            "defaultHostPolkitClosureGuard" "polkitEnabledWorkstation"
            "omarchyIwdPolkitFree" "desktopConveniencePreset"
-           "unpatchedEscapeHatchHost" "bareTemplateWorkstation" "tuiContractJsonExport"])
+           "unpatchedEscapeHatchHost" "bareTemplateWorkstation"
+           "barePlusAllPhase2ABricks" "tuiContractJsonExport"])
         (var matrix-ok true)
         (each k expected-drv-keys
           (def v (get mparsed k))

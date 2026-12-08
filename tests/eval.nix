@@ -6635,7 +6635,7 @@ let
           bareDisko  = builtins.readFile ../templates/bare/disko.nix;
           bareCfgSrc = builtins.readFile ../templates/bare/configuration.nix;
           bareDoc    = builtins.readFile ../templates/bare/INSTALL.md;
-          bareCfgMod = import ../templates/bare/configuration.nix { pkgs = mockPkgs; };
+          bareCfgMod = import ../templates/bare/configuration.nix { inherit lib; pkgs = mockPkgs; };
           bareDskMod = import ../templates/bare/disko.nix {};
           flakeSrc   = builtins.readFile ../flake.nix;
         in
@@ -6650,15 +6650,48 @@ let
             && builtins.stringLength bareDisko < 2500
             && builtins.stringLength bareCfgSrc < 2500
             && bareCfgMod.networking.hostName == "myhost"
-            && bareCfgMod.services.openssh.enable == false
-            && bareCfgMod.boot.kernelPackages.kernel.version == "6.18.63"
+            && bareCfgMod.services.openssh.enable.content == false
+            && bareCfgMod.boot.kernelPackages.content.kernel.version == "6.18.63"
             && bareDskMod.disko.devices.disk.main.content.partitions.luks.content.type == "luks"
             && hasSubstr "templates = {" flakeSrc
+            && hasSubstr "nixosModules = import ./bricks;" flakeSrc
             && hasSubstr "path        = ./templates/bare;" flakeSrc
             && builtins.pathExists ../docs/roadmap.md;
         };
       expected = {
         zeroKikkoVarsAndSmallAuditableFootprint = true;
+      };
+    };
+
+    standaloneNixosModulesBricks = {
+      expr =
+        let
+          hasSubstr = needle: hay:
+            builtins.length (lib.splitString needle hay) > 1;
+          bricksIndex = import ../bricks;
+          brickNames  = builtins.attrNames bricksIndex;
+          brickSrcs   = lib.genAttrs brickNames (n: builtins.readFile bricksIndex.${n});
+          # Every standalone brick MUST avoid kikkoVars, gomplate, and specialArgs coupling
+          allBricksPureAndSmall = builtins.all (n:
+            let s = brickSrcs.${n}; in
+            !(hasSubstr "kikkoVars" s)
+            && !(hasSubstr "gomplate" s)
+            && builtins.stringLength s < 12000
+          ) brickNames;
+        in
+        {
+          phase2ABricksExportedAndZeroKikkoVars =
+            builtins.elem "polkit-ban" brickNames
+            && builtins.elem "mounts-softpanorama" brickNames
+            && builtins.elem "pam-hardening" brickNames
+            && builtins.elem "wifi-iwd-impala" brickNames
+            && builtins.elem "net-dnscrypt-nftables" brickNames
+            && builtins.elem "ssh-sftp-airlock" brickNames
+            && builtins.elem "kernel-hardened" brickNames
+            && allBricksPureAndSmall;
+        };
+      expected = {
+        phase2ABricksExportedAndZeroKikkoVars = true;
       };
     };
   };
