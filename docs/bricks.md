@@ -1,6 +1,6 @@
-# Kikko Pick-n-Pull Brick Catalog ("Tailwind CSS for NixOS")
+# Kikko Pick-n-Pull Brick Catalog
 
-Kikko is designed like a **junkyard of small, boring, auditable NixOS bricks** rather than a mandatory framework. Start with a clunky ~176-line bare NixOS flake ([`templates/bare/`](../templates/bare/INSTALL.md)), audit one file at a time, and either:
+Kikko is organized as a collection of small, independent, auditable NixOS modules rather than a mandatory framework. Start with a plain ~176-line encrypted NixOS flake ([`templates/bare/`](../templates/bare/INSTALL.md)), read one module at a time, and either:
 
 1. **Import it from the flake**: `inputs.kikko.nixosModules.<brick>` (or `inputs.kikko.diskoModules.<layout>`), **or**
 2. **Steal the single file**: `cp bricks/<brick>.nix ./` into your own repository and delete Kikko from `flake.nix` altogether.

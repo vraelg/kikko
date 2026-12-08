@@ -1,6 +1,6 @@
 # Kikko
 
-The **"Tailwind CSS" of NixOS** (**Kikko** / 亀甲 — tortoise-shell armor; philosophically *Void : Arch :: Kikko : NixOS*, inspired by [voidvault](https://github.com/atweiden/voidvault)): a deliberately clunky, ~176-line auditable bare NixOS starter paired with small, standalone, zero-DSL utility bricks (`nixosModules.*`, `diskoModules.*`, and static-PIE Rust tools) you can snap together — or copy-paste straight out of the repo — plus an optional full pre-assembled hypervisor workstation (`kikko.nix`).
+**Kikko** (亀甲 — tortoise-shell armor; inspired by [voidvault](https://github.com/atweiden/voidvault)) is a bare ~176-line encrypted NixOS starter paired with small, standalone NixOS modules (`nixosModules.*`), Disko layouts (`diskoModules.*`), and static-PIE Rust tools you can compose or copy-paste out of the repo — plus an optional full pre-assembled hypervisor workstation (`kikko.nix`).
 
 > [!WARNING]
 > Running Disko or `nix run .#install` **destroys all partitions and data** on the configured target disk (`/dev/nvme0n1` by default). Check `lsblk` first.
@@ -111,7 +111,7 @@ janet ./scripts/verify.janet --flake
 | Guide | Topic |
 | :--- | :--- |
 | **[docs/bricks.md](./docs/bricks.md)** | Full pick-n-pull catalog (`nixosModules.*`, `diskoModules.*`, static-PIE Rust tools) & glomming recipes |
-| **[docs/roadmap.md](./docs/roadmap.md)** | Revised "Tailwind CSS of NixOS" / Void-inspired direction and KikkoScript sequencing |
+| **[docs/roadmap.md](./docs/roadmap.md)** | Bare-starter + standalone-bricks architecture roadmap and KikkoScript sequencing |
 | **[docs/kernels.md](./docs/kernels.md)** | Pinned `anthraxx/linux-hardened` (`v6.18.63-hardened1`), `balanced` vs. stock `6.18`, 21-target binary cache |
 | **[docs/bootstrap.md](./docs/bootstrap.md)** | Reference workstation two-phase install, `kikko-hydrate`, offline ISOs, golden topologies |
 | **[docs/vm-profiles.md](./docs/vm-profiles.md)** | Reference VM schema, 49 blueprints, mixins, DispVMs, hardware passthrough, 15 domains, Windows KVM |

@@ -1,12 +1,10 @@
-# Kikko Roadmap — The "Tailwind CSS" of NixOS
-
-**Philosophical North Star**: *Void : Arch :: Kikko : NixOS* (and *runit : systemd*).
+# Kikko Roadmap — Bare Base & Standalone Bricks
 
 Kikko's [`README.md`](../README.md) promises a pick-n-pull junkyard of auditable security, storage, kernel, networking, desktop, and VM containment parts. Previously, those ideas lived behind a monolithic `kikkoVars` god-object (`modules/host/default.nix`, `lib/engine.nix`, `kikko-install.sh`, `kikko-hydrate.janet`) with zero exported `nixosModules` or `templates`.
 
-This roadmap flips the priority order: **deliberately clunky, boring, auditable foundations first; small, orthogonal, stealable Lego bricks second; optional turnkey orchestration last.**
+This roadmap puts **minimal, manual, auditable foundations first; small, orthogonal, stealable NixOS/Disko modules and static binaries second; and optional turnkey orchestration last.**
 
-*(The interactive CLI/TUI bootstrapper is intentionally delayed pending an alpha release of [KikkoScript](https://github.com/vraelg/kikkoscript) — see [`docs/kikkoscript-migration.md`](./kikkoscript-migration.md). When `kk` arrives, it will simply generate plain Nix files importing whichever bricks the user selected, closer to `void-installer` than to a stateful provisioning framework.)*
+*(The interactive CLI/TUI bootstrapper is intentionally delayed pending an alpha release of [KikkoScript](https://github.com/vraelg/kikkoscript) — see [`docs/kikkoscript-migration.md`](./kikkoscript-migration.md). When `kk` arrives, it will simply generate plain Nix files importing whichever modules the user selected rather than acting as a stateful provisioning framework.)*
 
 ---
 
