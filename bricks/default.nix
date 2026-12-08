@@ -22,4 +22,6 @@
   net-dnscrypt-nftables  = ./net-dnscrypt-nftables.nix;
   ssh-sftp-airlock       = ./ssh-sftp-airlock.nix;
   kernel-hardened        = ./kernel-hardened.nix;
+  desktop-hyprland-seatd = ./desktop-hyprland-seatd.nix;
+  vm-isolated-host       = ./vm-isolated-host.nix;
 }

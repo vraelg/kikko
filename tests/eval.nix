@@ -6680,7 +6680,7 @@ let
           ) brickNames;
         in
         {
-          phase2ABricksExportedAndZeroKikkoVars =
+          allNineBricksExportedAndZeroKikkoVars =
             builtins.elem "polkit-ban" brickNames
             && builtins.elem "mounts-softpanorama" brickNames
             && builtins.elem "pam-hardening" brickNames
@@ -6688,10 +6688,13 @@ let
             && builtins.elem "net-dnscrypt-nftables" brickNames
             && builtins.elem "ssh-sftp-airlock" brickNames
             && builtins.elem "kernel-hardened" brickNames
+            && builtins.elem "desktop-hyprland-seatd" brickNames
+            && builtins.elem "vm-isolated-host" brickNames
+            && builtins.length brickNames == 9
             && allBricksPureAndSmall;
         };
       expected = {
-        phase2ABricksExportedAndZeroKikkoVars = true;
+        allNineBricksExportedAndZeroKikkoVars = true;
       };
     };
   };

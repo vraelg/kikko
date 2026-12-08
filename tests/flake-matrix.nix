@@ -819,12 +819,21 @@ in
           nm.net-dnscrypt-nftables
           nm.ssh-sftp-airlock
           nm.kernel-hardened
+          nm.desktop-hyprland-seatd
+          nm.vm-isolated-host
           {
             kikko.bricks.mountsSoftpanorama.banInputGroupUsers = [ "admin" ];
             kikko.bricks.wifiIwdImpala.users                   = [ "admin" ];
+            kikko.bricks.desktopHyprlandSeatd.users            = [ "admin" ];
+            kikko.bricks.kernelHardened.allowUnprivilegedUserns = true;
             kikko.bricks.sshSftpAirlock = {
               allowedUsers      = [ "admin" ];
               enableSftpDropbox = true;
+            };
+            kikko.bricks.vmIsolatedHost.vms.sandbox = {
+              uid       = 10100;
+              sharedDir = "/home/admin/workspaces/sandbox";
+              offline   = true;
             };
           }
         ];
@@ -835,14 +844,20 @@ in
       throw "polkit-ban brick did not enforce Polkit ban on bare host!"
     else if cfg.networking.wireless.iwd.enable != true || cfg.networking.nftables.enable != true then
       throw "wifi-iwd-impala / net-dnscrypt-nftables bricks did not activate cleanly!"
+    else if !(cfg.networking.nftables.tables ? kikko_filter) || !(cfg.networking.nftables.tables ? kikko_vm_egress) then
+      throw "net-dnscrypt-nftables and vm-isolated-host nftables tables did not compose side-by-side!"
     else if cfg.services.dnscrypt-proxy.enable != true || cfg.services.chrony.enable != true then
       throw "net-dnscrypt-nftables did not enable dnscrypt-proxy + chrony!"
     else if cfg.systemd.services.sshd.wantedBy != [] then
       throw "ssh-sftp-airlock must keep sshd closed by default (wantedBy == [])!"
+    else if cfg.programs.hyprland.enable != true || cfg.services.seatd.enable != true then
+      throw "desktop-hyprland-seatd brick did not enable Polkit-free Hyprland + seatd!"
+    else if !(cfg.systemd.services ? kikko-vm-sandbox) || !(cfg.systemd.services ? kikko-virtiofs-sandbox) then
+      throw "vm-isolated-host brick did not synthesize isolated QEMU + virtiofsd units!"
     else if cfg.boot.kernelPackages.kernel.drvPath != flake.packages.x86_64-linux.kernel-host-btrfs.drvPath then
       throw "kernel-hardened brick drifted from packages.x86_64-linux.kernel-host-btrfs!"
-    else if cfg.boot.kernel.sysctl."-kernel.unprivileged_userns_clone" != 0 then
-      throw "kernel-hardened brick must lock unprivileged_userns_clone=0 by default on bare host!"
+    else if cfg.boot.kernel.sysctl."-kernel.unprivileged_userns_clone" != 1 then
+      throw "kernel-hardened brick did not honor allowUnprivilegedUserns = true!"
     else
       cfg.system.build.toplevel.drvPath;
 

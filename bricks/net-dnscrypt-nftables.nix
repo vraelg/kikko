@@ -102,9 +102,10 @@ in
       firewall.enable = false;
       nftables = {
         enable       = true;
-        checkRuleset = true;
-        ruleset = ''
-          table inet filter {
+        checkRuleset = lib.mkDefault true;
+        tables.kikko_filter = {
+          family  = "inet";
+          content = ''
             chain input {
               type filter hook input priority filter; policy drop;
               iifname "lo" accept
@@ -130,8 +131,8 @@ in
               ct state invalid drop
           ${cfg.extraOutputRules}
             }
-          }
-        '';
+          '';
+        };
       };
     };
 
