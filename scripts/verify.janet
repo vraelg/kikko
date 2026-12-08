@@ -540,7 +540,8 @@
            "defaultHostPolkitClosureGuard" "polkitEnabledWorkstation"
            "omarchyIwdPolkitFree" "desktopConveniencePreset"
            "unpatchedEscapeHatchHost" "bareTemplateWorkstation"
-           "barePlusAllPhase2ABricks" "tuiContractJsonExport"])
+           "barePlusAllPhase2ABricks" "standaloneDiskoModulesMatrix"
+           "standaloneRustStaticTools" "tuiContractJsonExport"])
         (var matrix-ok true)
         (each k expected-drv-keys
           (def v (get mparsed k))

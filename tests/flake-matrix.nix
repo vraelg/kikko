@@ -861,6 +861,47 @@ in
     else
       cfg.system.build.toplevel.drvPath;
 
+  standaloneDiskoModulesMatrix =
+    let
+      mkDiskoSys = name:
+        (flake.inputs.nixpkgs.lib.nixosSystem {
+          system = "x86_64-linux";
+          modules = [
+            flake.inputs.disko.nixosModules.disko
+            flake.diskoModules.${name}
+            ../templates/bare/configuration.nix
+          ];
+        }).config.system.build.toplevel.drvPath;
+      btrfsDrv = mkDiskoSys "btrfs-luks2";
+      ext4Drv  = mkDiskoSys "ext4-luks2";
+      xfsDrv   = mkDiskoSys "xfs-thin-lvm";
+      zfsDrv   = mkDiskoSys "zfs-native";
+    in
+    builtins.seq ext4Drv (builtins.seq xfsDrv (builtins.seq zfsDrv btrfsDrv));
+
+  standaloneRustStaticTools =
+    let
+      names = [
+        "kikko-fido2-broker"
+        "kikko-fido2-guest"
+        "kikko-wayland-relay"
+        "kikko-vsock-gate"
+        "kikko-guest-ipc"
+        "kikko-serial-hub"
+        "kikko-mcast-join"
+      ];
+      checkSys = sys:
+        builtins.all (n:
+          let p = flake.packages.${sys}.${n}; in
+          (p.allowedReferences or null) == []
+          && builtins.isString p.drvPath
+        ) names;
+    in
+    if !(checkSys "x86_64-linux") || !(checkSys "aarch64-linux") then
+      throw "Standalone static-PIE Rust packages missing allowedReferences = [] or failed eval!"
+    else
+      flake.packages.x86_64-linux.kikko-fido2-broker.drvPath;
+
   tuiContractJsonExport =
     let
       c   = flake.lib.tuiContract;

@@ -6671,6 +6671,11 @@ let
           bricksIndex = import ../bricks;
           brickNames  = builtins.attrNames bricksIndex;
           brickSrcs   = lib.genAttrs brickNames (n: builtins.readFile bricksIndex.${n});
+          diskoIndex  = import ../bricks/disko;
+          diskoNames  = builtins.attrNames diskoIndex;
+          diskoSrcs   = lib.genAttrs diskoNames (n: builtins.readFile diskoIndex.${n});
+          flakeSrc    = builtins.readFile ../flake.nix;
+          ipcNixSrc   = builtins.readFile ../pkgs/ipc-helpers.nix;
           # Every standalone brick MUST avoid kikkoVars, gomplate, and specialArgs coupling
           allBricksPureAndSmall = builtins.all (n:
             let s = brickSrcs.${n}; in
@@ -6678,6 +6683,12 @@ let
             && !(hasSubstr "gomplate" s)
             && builtins.stringLength s < 12000
           ) brickNames;
+          allDiskoBricksPureAndSmall = builtins.all (n:
+            let s = diskoSrcs.${n}; in
+            !(hasSubstr "kikkoVars" s)
+            && !(hasSubstr "storagePlan" s)
+            && builtins.stringLength s < 7000
+          ) diskoNames;
         in
         {
           allNineBricksExportedAndZeroKikkoVars =
@@ -6692,9 +6703,23 @@ let
             && builtins.elem "vm-isolated-host" brickNames
             && builtins.length brickNames == 9
             && allBricksPureAndSmall;
+
+          diskoModulesAndStandaloneRustToolsExported =
+            builtins.elem "btrfs-luks2" diskoNames
+            && builtins.elem "ext4-luks2" diskoNames
+            && builtins.elem "xfs-thin-lvm" diskoNames
+            && builtins.elem "zfs-native" diskoNames
+            && builtins.length diskoNames == 4
+            && allDiskoBricksPureAndSmall
+            && hasSubstr "diskoModules = import ./bricks/disko;" flakeSrc
+            && hasSubstr "standaloneRustPkgsX86" flakeSrc
+            && hasSubstr "standaloneRustPkgsAarch64" flakeSrc
+            && hasSubstr "allowedReferences = [];" ipcNixSrc
+            && hasSubstr "kikko-fido2-broker  = mkStandaloneStaticBin" ipcNixSrc;
         };
       expected = {
-        allNineBricksExportedAndZeroKikkoVars = true;
+        allNineBricksExportedAndZeroKikkoVars      = true;
+        diskoModulesAndStandaloneRustToolsExported = true;
       };
     };
   };

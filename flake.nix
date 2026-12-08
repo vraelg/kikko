@@ -981,6 +981,22 @@
         };
 
       devToolingBySystem = lib.genAttrs devSystems mkDevTooling;
+
+      ipcPkgsAarch64 = import nixpkgs {
+        system   = "aarch64-linux";
+        overlays = [ (import ./pkgs/ipc-helpers.nix { repoRoot = ./.; }) ];
+      };
+      standaloneRustBinNames = [
+        "kikko-fido2-broker"
+        "kikko-fido2-guest"
+        "kikko-wayland-relay"
+        "kikko-vsock-gate"
+        "kikko-guest-ipc"
+        "kikko-serial-hub"
+        "kikko-mcast-join"
+      ];
+      standaloneRustPkgsX86     = lib.genAttrs standaloneRustBinNames (n: pkgs.${n});
+      standaloneRustPkgsAarch64 = lib.genAttrs standaloneRustBinNames (n: ipcPkgsAarch64.${n});
     in
     {
       /**
@@ -1025,6 +1041,7 @@
             dev-tools           = devToolingBySystem.x86_64-linux.devToolsPkg;
             verify-tools        = devToolingBySystem.x86_64-linux.verifyToolsPkg;
           }
+          // standaloneRustPkgsX86
           // sourceOverlayPackages
           // kernelMatrixPackages
           // kernelMatrixBundles;
@@ -1035,7 +1052,8 @@
           kikko-kernel        = devToolingBySystem.aarch64-linux.kikkoKernelPkg;
           kikko-sync-bundle   = devToolingBySystem.aarch64-linux.kikkoSyncBundlePkg;
           kikko-hydrate       = devToolingBySystem.aarch64-linux.kikkoHydratePkg;
-        };
+          kikko-ipc-helpers   = ipcPkgsAarch64.kikko-ipc-helpers;
+        } // standaloneRustPkgsAarch64;
       };
 
       devShells = lib.genAttrs devSystems (sys: {
@@ -1092,6 +1110,7 @@
       };
 
       nixosModules = import ./bricks;
+      diskoModules = import ./bricks/disko;
 
       templates = {
         bare = {

@@ -26,6 +26,23 @@
 */
 { repoRoot, ... }:
 final: prev:
+let
+  mkStandaloneStaticBin = name: desc:
+    final.stdenvNoCC.mkDerivation {
+      pname             = name;
+      version           = final.kikko-ipc-helpers.version;
+      dontUnpack        = true;
+      allowedReferences = [];
+      installPhase      = ''
+        install -Dm0755 "${final.kikko-ipc-helpers}/bin/${name}" "$out/bin/${name}"
+      '';
+      meta = {
+        description = desc;
+        mainProgram = name;
+        platforms   = [ "x86_64-linux" "aarch64-linux" ];
+      };
+    };
+in
 {
   # Static-PIE `musl` Host/Guest boundary IPC, Wayland `SCM_RIGHTS`, CTAPHID & Operator CLIs:
   #   - All 9 binaries built from `rust/` as zero-external-crate static-PIE `musl` Rust
@@ -256,6 +273,14 @@ final: prev:
         platforms = [ "x86_64-linux" "aarch64-linux" ];
       };
     };
+
+  kikko-fido2-broker  = mkStandaloneStaticBin "kikko-fido2-broker"  "Static-PIE musl Host CTAPHID/CBOR FIDO2 hardware-key broker over AF_VSOCK";
+  kikko-fido2-guest   = mkStandaloneStaticBin "kikko-fido2-guest"   "Static-PIE musl Guest uhid virtual FIDO2/CTAPHID client over AF_VSOCK";
+  kikko-wayland-relay = mkStandaloneStaticBin "kikko-wayland-relay" "Static-PIE musl Host Wayland wp_security_context_v1 / SCM_RIGHTS relay for waypipe";
+  kikko-vsock-gate    = mkStandaloneStaticBin "kikko-vsock-gate"    "Static-PIE musl Host AF_VSOCK URL/clipboard broker and explicit transfer gate";
+  kikko-guest-ipc     = mkStandaloneStaticBin "kikko-guest-ipc"     "Static-PIE musl Guest AF_VSOCK IPC helper (URL opener, clipboard bridge, TTY resize)";
+  kikko-serial-hub    = mkStandaloneStaticBin "kikko-serial-hub"    "Static-PIE musl multi-client Unix-socket serial console hub for VM ttyS0";
+  kikko-mcast-join    = mkStandaloneStaticBin "kikko-mcast-join"    "Static-PIE musl multicast group join helper for isolated LAN discovery";
 
   zellij-send-keys = final.stdenvNoCC.mkDerivation {
     pname = "zellij-send-keys";
