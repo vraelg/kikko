@@ -46,7 +46,7 @@ let
     else
       {};
 
-  vmSubmodule = lib.types.submodule ({ name, ... }: {
+  vmSubmodule = lib.types.submodule ({ name, config, ... }: {
     options = {
       cid = lib.mkOption {
         type        = lib.types.int;
@@ -56,6 +56,11 @@ let
         type        = lib.types.int;
         default     = 5200;
         description = "Host `AF_VSOCK` port where `kikko-vsock-gate` accepts `waypipe --vsock` from this Guest CID.";
+      };
+      clipPort = lib.mkOption {
+        type        = lib.types.int;
+        default     = 8000 + config.cid;
+        description = "Guest `AF_VSOCK` control/clipboard port (`kikko-guest-ipc --mode=clip-daemon`) used by `kikko-gui-clip` and `LAUNCH`.";
       };
       clipboardMode = lib.mkOption {
         type        = lib.types.enum [ "explicit" "shared" ];
@@ -240,26 +245,83 @@ let
         printf 'DENIED\n'
         exit 0
       fi
-      PREVIEW="$(printf '%.96s' "$URL")"
-      CHOICE="$(printf 'Deny\nCopy URL\nOpen URL\n' | ${pkgs.fuzzel}/bin/fuzzel --dmenu -p "[${name}] ''${PREVIEW} > " 2>/dev/null || true)"
+      HOST_PART="$(printf '%s' "$URL" | ${pkgs.gnused}/bin/sed -E 's|^([a-zA-Z]+://[^/?#]+).*|\1|')"
+      PREVIEW="$(printf '%.72s' "$HOST_PART")"
+      ${if vm.urlBroker.openCommand != "" then ''
+        CHOICE="$(printf 'Deny\nCopy URL\nOpen URL\n' | ${pkgs.fuzzel}/bin/fuzzel --dmenu --width 84 --lines 3 -p "[${name}] ''${PREVIEW} > " 2>/dev/null || true)"
+      '' else ''
+        CHOICE="$(printf 'Deny\nCopy URL\n' | ${pkgs.fuzzel}/bin/fuzzel --dmenu --width 84 --lines 2 -p "[${name}] ''${PREVIEW} > " 2>/dev/null || true)"
+      ''}
       case "$CHOICE" in
         "Copy URL")
           printf '%s' "$URL" | ${pkgs.wl-clipboard}/bin/wl-copy >/dev/null 2>&1
+          ${pkgs.libnotify}/bin/notify-send "Kikko URL Gate [${name}]" "Copied: ''${PREVIEW}" >/dev/null 2>&1 || true
           printf 'OK\n'
           ;;
         "Open URL")
           ${if vm.urlBroker.openCommand != "" then ''
             ${vm.urlBroker.openCommand} "$URL" </dev/null >/dev/null 2>&1 &
+            ${pkgs.libnotify}/bin/notify-send "Kikko URL Gate [${name}]" "Opened: ''${PREVIEW}" >/dev/null 2>&1 || true
+            printf 'OK\n'
           '' else ''
-            printf '%s' "$URL" | ${pkgs.wl-clipboard}/bin/wl-copy >/dev/null 2>&1
+            printf 'DENIED\n'
           ''}
-          printf 'OK\n'
           ;;
         *)
           printf 'DENIED\n'
           ;;
       esac
     '';
+
+  guiBridgesTsv = lib.concatStringsSep "\n" (map (v:
+    "${v.name}\t${toString v.cid}\t${toString v.clipPort}"
+  ) vmList) + lib.optionalString (vmList != []) "\n";
+
+  guiClipCli = pkgs.writeShellScriptBin "kikko-gui-clip" ''
+    set -euo pipefail
+    if [ "$#" -lt 2 ]; then
+      echo "Usage: kikko-gui-clip <push|pull> <vm-name>" >&2
+      exit 1
+    fi
+    MODE="$1"
+    NAME="$2"
+    case "$NAME" in
+      ""|*[!A-Za-z0-9._-]*)
+        echo "kikko-gui-clip: invalid VM name '$NAME'" >&2
+        exit 1
+        ;;
+    esac
+    ROW="$(${pkgs.gawk}/bin/awk -F '\t' -v n="$NAME" '$1 == n { print $2 "\t" $3; exit }' /etc/kikko/gui-bridges.tsv 2>/dev/null || true)"
+    if [ -z "$ROW" ]; then
+      echo "kikko-gui-clip: unknown VM '$NAME' (not in /etc/kikko/gui-bridges.tsv)" >&2
+      exit 1
+    fi
+    CID="$(printf '%s' "$ROW" | ${pkgs.coreutils}/bin/cut -f1)"
+    PORT="$(printf '%s' "$ROW" | ${pkgs.coreutils}/bin/cut -f2)"
+    case "$MODE" in
+      push)
+        RESP="$({ printf 'PUSH text/plain;charset=utf-8\n'; ${pkgs.wl-clipboard}/bin/wl-paste --no-newline 2>/dev/null || true; } | ${gateBin} --connect "$CID" "$PORT")"
+        if [ "$RESP" != "OK" ]; then
+          echo "kikko-gui-clip: push to $NAME (CID $CID:$PORT) failed ($RESP)" >&2
+          exit 1
+        fi
+        ${pkgs.libnotify}/bin/notify-send "Kikko Clipboard" "Pushed Host clipboard -> [$NAME]" >/dev/null 2>&1 || true
+        ;;
+      pull)
+        DATA="$(printf 'PULL\n' | ${gateBin} --connect "$CID" "$PORT")"
+        if [ -z "$DATA" ]; then
+          echo "kikko-gui-clip: empty Guest clipboard in $NAME" >&2
+          exit 1
+        fi
+        printf '%s' "$DATA" | ${pkgs.wl-clipboard}/bin/wl-copy
+        ${pkgs.libnotify}/bin/notify-send "Kikko Clipboard" "Pulled [$NAME] -> Host clipboard" >/dev/null 2>&1 || true
+        ;;
+      *)
+        echo "Usage: kikko-gui-clip <push|pull> <vm-name>" >&2
+        exit 1
+        ;;
+    esac
+  '';
 
   guiBridgeCli = pkgs.writeShellScriptBin "kikko-gui-bridge" ''
     set -euo pipefail
@@ -431,12 +493,19 @@ in
       }
     ) cfg.vms;
 
+    environment.etc."kikko/gui-bridges.tsv" = lib.mkIf (vmList != []) {
+      mode = "0644";
+      text = guiBridgesTsv;
+    };
+
     environment.systemPackages = [
       pkgs.waypipe
       pkgs.wl-clipboard
+      pkgs.libnotify
       cfg.packages.waylandRelay
       cfg.packages.vsockGate
       guiBridgeCli
+      guiClipCli
     ] ++ lib.optional anyFido2 cfg.packages.fido2Broker;
   };
 }

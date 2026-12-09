@@ -341,6 +341,26 @@ fn cmd_peer_cid() -> i32 {
     }
 }
 
+fn cmd_connect(cid_str: &str, port_str: &str) -> i32 {
+    let Some(cid) = parse_u32_strict(cid_str).filter(|&c| c >= 3) else {
+        eprintln!("kikko-vsock-gate: invalid Guest CID '{}'", cid_str);
+        return 2;
+    };
+    let Some(port) = parse_u32_strict(port_str).filter(|&p| p > 0) else {
+        eprintln!("kikko-vsock-gate: invalid AF_VSOCK port '{}'", port_str);
+        return 2;
+    };
+    let Ok(sock) = sys::vsock_connect(cid, port, 5000) else {
+        return 1;
+    };
+    let fl = unsafe { sys::fcntl(sock.as_raw_fd(), F_GETFL) };
+    if fl >= 0 {
+        let _ = unsafe { sys::fcntl(sock.as_raw_fd(), F_SETFL, fl & !O_NONBLOCK) };
+    }
+    pump_bidirectional(STDIN_FILENO, STDOUT_FILENO, sock.as_raw_fd());
+    0
+}
+
 fn cmd_ch_connect(uds_path: &str, port_str: &str) -> i32 {
     let Some(port) = parse_u32_strict(port_str).filter(|&p| p > 0) else {
         return 1;
@@ -710,6 +730,10 @@ fn run_self_test() -> Result<(), String> {
         return Err("ch-connect self-test failed".into());
     }
 
+    if cmd_connect("2", "8200") != 2 || cmd_connect("200", "0") != 2 {
+        return Err("cmd_connect validation failed".into());
+    }
+
     println!("kikko-vsock-gate self-test ok");
     Ok(())
 }
@@ -727,6 +751,9 @@ fn main() {
     }
     if args.len() == 2 && args[1] == "--peer-cid" {
         process::exit(cmd_peer_cid());
+    }
+    if args.len() == 4 && args[1] == "--connect" {
+        process::exit(cmd_connect(&args[2], &args[3]));
     }
     if args.len() == 4 && args[1] == "--ch-connect" {
         process::exit(cmd_ch_connect(&args[2], &args[3]));
@@ -756,7 +783,7 @@ fn main() {
     }
 
     eprintln!(
-        "Usage:\n  kikko-vsock-gate --listen <port> <cid|any> {{--unix <sock> | --exec <cmd> [args...]}}\n  kikko-vsock-gate --peer-cid\n  kikko-vsock-gate --ch-connect <ch_vsock_uds> <port>\n  kikko-vsock-gate <expected_cid> <target_unix_sock>"
+        "Usage:\n  kikko-vsock-gate --listen <port> <cid|any> {{--unix <sock> | --exec <cmd> [args...]}}\n  kikko-vsock-gate --connect <cid> <port>\n  kikko-vsock-gate --peer-cid\n  kikko-vsock-gate --ch-connect <ch_vsock_uds> <port>\n  kikko-vsock-gate <expected_cid> <target_unix_sock>"
     );
     process::exit(2);
 }

@@ -136,6 +136,11 @@ let
         default     = false;
         description = "Forward `xdg-open` / `kikko-open` URLs to an interactive Host approval gate over `AF_VSOCK`.";
       };
+      urlOpenCommand = lib.mkOption {
+        type        = lib.types.str;
+        default     = "";
+        description = "Optional Host command passed approved URLs as `$1` (empty shows only Deny / Copy URL in the Host gate).";
+      };
       autoStart = lib.mkOption {
         type        = lib.types.bool;
         default     = true;
@@ -207,9 +212,12 @@ let
       wlEnv = [
         "NIXOS_OZONE_WL=1"
         "ELECTRON_OZONE_PLATFORM_HINT=wayland"
+        "GDK_BACKEND=wayland"
         "MOZ_ENABLE_WAYLAND=1"
         "QT_QPA_PLATFORM=wayland;xcb"
         "SDL_VIDEODRIVER=wayland"
+        "SAL_USE_VCLPLUGIN=gtk3"
+        "XCURSOR_SIZE=24"
       ] ++ lib.optional app.audio "PULSE_SERVER=unix:/run/kikko-audio/pulse.sock";
       guestNixos = gPkgs.nixos ({ lib, modulesPath, ... }: {
         imports = [ "${modulesPath}/virtualisation/qemu-vm.nix" ] ++ app.extraGuestModules;
@@ -282,7 +290,15 @@ let
         '';
         systemd.tmpfiles.rules = [ "d /home/${app.guestUser} 0700 ${app.guestUser} users -" ];
 
-        fonts.packages = [ gPkgs.ibm-plex gPkgs.jetbrains-mono ];
+        fonts = {
+          packages = [ gPkgs.ibm-plex gPkgs.jetbrains-mono gPkgs.noto-fonts-color-emoji ];
+          fontconfig.defaultFonts = {
+            sansSerif = [ "IBM Plex Sans" "Noto Color Emoji" ];
+            serif     = [ "IBM Plex Serif" "Noto Color Emoji" ];
+            monospace = [ "JetBrains Mono" "IBM Plex Mono" "Noto Color Emoji" ];
+            emoji     = [ "Noto Color Emoji" ];
+          };
+        };
         environment.etc."kikko/guest-broker.json" = {
           mode = "0644";
           text = builtins.toJSON {
@@ -337,7 +353,7 @@ let
             script = ''
               set -euo pipefail
               rm -f /run/kikko-wayland/wayland-0
-              exec ${gPkgs.waypipe}/bin/waypipe --vsock -s "2:${toString app.waylandPort}" --display wayland-0 server -- ${gPkgs.bash}/bin/bash -lc ${lib.escapeShellArg app.command}
+              exec ${gPkgs.waypipe}/bin/waypipe --no-gpu --vsock -s "2:${toString app.waylandPort}" --display wayland-0 server -- ${gPkgs.bash}/bin/bash -lc ${lib.escapeShellArg app.command}
             '';
           };
           kikko-guest-audio = lib.mkIf app.audio {
@@ -362,6 +378,7 @@ let
         };
 
         environment.systemPackages = [
+          gPkgs.adwaita-icon-theme
           gPkgs.waypipe
           gPkgs.wl-clipboard
           guestIpcShims
@@ -468,6 +485,7 @@ let
   useDoas      = config.security.doas.enable;
   privBin      = if useDoas then "/run/wrappers/bin/doas" else "/run/wrappers/bin/sudo";
   guiBridgeBin = config.kikko.bricks.vmGuiWayland.guiBridgeBin;
+  vsockGateBin = "${config.kikko.bricks.vmGuiWayland.packages.vsockGate}/bin/kikko-vsock-gate";
 
   appLaunchCli = pkgs.writeShellScriptBin "kikko-app-launch" ''
     set -euo pipefail
@@ -483,18 +501,35 @@ let
         exit 1
         ;;
     esac
+    UNIT="kikko-vm-app-''${NAME}.service"
     case "$ACTION" in
-      start|restart)
-        ${guiBridgeBin} "$ACTION" "$NAME"
-        exec ${privBin} ${pkgs.systemd}/bin/systemctl "$ACTION" "kikko-vm-app-''${NAME}.service"
+      start)
+        ${guiBridgeBin} start "$NAME"
+        if ${pkgs.systemd}/bin/systemctl is-active --quiet "$UNIT"; then
+          ROW="$(${pkgs.gawk}/bin/awk -F '\t' -v n="$NAME" '$1 == n { print $2 "\t" $3; exit }' /etc/kikko/gui-bridges.tsv 2>/dev/null || true)"
+          if [ -n "$ROW" ]; then
+            CID="$(printf '%s' "$ROW" | ${pkgs.coreutils}/bin/cut -f1)"
+            PORT="$(printf '%s' "$ROW" | ${pkgs.coreutils}/bin/cut -f2)"
+            if [ "$(printf 'LAUNCH\n' | ${vsockGateBin} --connect "$CID" "$PORT" 2>/dev/null || true)" = "OK" ]; then
+              exit 0
+            fi
+          fi
+        fi
+        ${pkgs.libnotify}/bin/notify-send "Kikko App VM" "Starting [''${NAME}]..." >/dev/null 2>&1 || true
+        exec ${privBin} ${pkgs.systemd}/bin/systemctl start "$UNIT"
+        ;;
+      restart)
+        ${guiBridgeBin} restart "$NAME"
+        ${pkgs.libnotify}/bin/notify-send "Kikko App VM" "Restarting [''${NAME}]..." >/dev/null 2>&1 || true
+        exec ${privBin} ${pkgs.systemd}/bin/systemctl restart "$UNIT"
         ;;
       stop)
-        ${privBin} ${pkgs.systemd}/bin/systemctl stop "kikko-vm-app-''${NAME}.service" || true
+        ${privBin} ${pkgs.systemd}/bin/systemctl stop "$UNIT" || true
         exec ${guiBridgeBin} stop "$NAME"
         ;;
       status)
         ${guiBridgeBin} status "$NAME" || true
-        exec ${pkgs.systemd}/bin/systemctl status "kikko-vm-app-''${NAME}.service"
+        exec ${pkgs.systemd}/bin/systemctl status "$UNIT"
         ;;
       *)
         echo "kikko-app-launch: unknown action '$ACTION'" >&2
@@ -599,11 +634,12 @@ in
       vms = lib.mapAttrs (name: app: {
         cid           = app.cid;
         waylandPort   = app.waylandPort;
+        clipPort      = app.clipPort;
         clipboardMode = app.clipboardMode;
         titlePrefix   = "[${name}] ";
         audio         = { enable = app.audio; port = app.audioPort; };
         fido2         = { enable = app.fido2; port = app.fido2Port; };
-        urlBroker     = { enable = app.urlBroker; port = app.urlPort; };
+        urlBroker     = { enable = app.urlBroker; port = app.urlPort; openCommand = app.urlOpenCommand; };
       }) cfg.apps;
     };
 

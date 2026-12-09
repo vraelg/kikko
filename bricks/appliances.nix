@@ -324,6 +324,8 @@ let
     antigravity = {
       realm            = "isolation";
       category         = "ide";
+      trustBadge       = "UNFREE (Guest-only)";
+      clipboardNote    = "Explicit via kikko-gui-clip (strips Wayland wl_data_device_manager; switch to shared for live copy/drag-and-drop).";
       uid              = 10200;
       cid              = 200;
       allowUnfree      = true;
@@ -332,7 +334,7 @@ let
       clipboardMode    = "explicit";
       audio            = false;
       fido2            = false;
-      urlBroker        = false;
+      urlBroker        = true;
       memoryMiB        = 6144;
       vcpus            = 4;
       diskSizeGiB      = 32;
@@ -345,6 +347,8 @@ let
     firefox = {
       realm            = "isolation";
       category         = "browser";
+      trustBadge       = "FREE";
+      clipboardNote    = "Explicit via kikko-gui-clip (strips Wayland wl_data_device_manager; switch to shared for live copy/tab-drag).";
       uid              = 10201;
       cid              = 201;
       allowUnfree      = false;
@@ -366,6 +370,8 @@ let
     libreoffice = {
       realm            = "isolation";
       category         = "office";
+      trustBadge       = "FREE • OFFLINE";
+      clipboardNote    = "Explicit via kikko-gui-clip.";
       uid              = 10202;
       cid              = 202;
       allowUnfree      = false;
@@ -387,6 +393,8 @@ let
     dev-sandbox = {
       realm            = "isolation";
       category         = "dev";
+      trustBadge       = "FREE";
+      clipboardNote    = "Explicit via kikko-gui-clip / Guest kikko-clip copy.";
       uid              = 10203;
       cid              = 203;
       allowUnfree      = false;

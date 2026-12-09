@@ -209,7 +209,7 @@
   (each nix-rel ["modules/cli/desktop.nix" "modules/cli/admin.nix" "modules/cli/vm-runtime.nix"
                  "modules/cli/vm-tools.nix" "modules/host/vms.nix" "modules/host/desktop.nix"
                  "modules/microvm/default.nix" "modules/guest/brokers.nix"
-                 "bricks/vm-isolated-host.nix" "bricks/vm-gui-wayland.nix" "bricks/vm-app-guests.nix"]
+                 "bricks/desktop-hyprland-seatd.nix" "bricks/vm-isolated-host.nix" "bricks/vm-gui-wayland.nix" "bricks/vm-app-guests.nix"]
     (def abs (common/path-join repo-root nix-rel))
     (when (common/file-exists? abs)
       (each [sname body] (extract-inline-nix-shell-scripts (slurp abs))
