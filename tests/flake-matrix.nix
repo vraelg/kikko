@@ -800,6 +800,8 @@ in
       throw "templates/bare hostName mismatch!"
     else if sys.config.services.openssh.enable != false then
       throw "templates/bare must keep sshd disabled by default!"
+    else if (sys.config.boot.loader.grub.configurationLimit or 100) != 10 then
+      throw "templates/bare must cap grub.configurationLimit to protect /boot ESP!"
     else
       sys.config.system.build.toplevel.drvPath;
 
@@ -878,8 +880,9 @@ in
 
   standaloneDiskoModulesMatrix =
     let
-      lib = flake.inputs.nixpkgs.lib;
-      mkDiskoSys = name:
+      lib  = flake.inputs.nixpkgs.lib;
+      pkgs = flake.inputs.nixpkgs.legacyPackages.x86_64-linux;
+      mkDiskoSys = name: extraCheck:
         let
           sys = flake.inputs.nixpkgs.lib.nixosSystem {
             system = "x86_64-linux";
@@ -888,6 +891,11 @@ in
               flake.diskoModules.${name}
               ../templates/bare/configuration.nix
             ];
+          };
+          cliMount = import (flake.inputs.disko + "/cli.nix") {
+            inherit pkgs;
+            diskoFile = flake.diskoModules.${name};
+            mode      = "mount";
           };
           recMounts = flake.lib.brickCatalog.foundation.diskoModules.${name}.recovery.mounts;
           fs        = sys.config.fileSystems;
@@ -902,12 +910,28 @@ in
         in
         if !mountsMatch then
           throw "brickCatalog recovery.mounts drifted from real Disko fileSystems for ${name}!"
+        else if !(builtins.isString cliMount.drvPath) then
+          throw "Standalone disko/cli.nix failed to evaluate ${name}!"
+        else if !(extraCheck sys.config) then
+          throw "Disko storage invariant check failed for ${name}!"
         else
-          sys.config.system.build.toplevel.drvPath;
-      btrfsDrv = mkDiskoSys "btrfs-luks2";
-      ext4Drv  = mkDiskoSys "ext4-luks2";
-      xfsDrv   = mkDiskoSys "xfs-thin-lvm";
-      zfsDrv   = mkDiskoSys "zfs-native";
+          builtins.seq cliMount.drvPath sys.config.system.build.toplevel.drvPath;
+      btrfsDrv = mkDiskoSys "btrfs-luks2" (c:
+        (c.services.btrfs.autoScrub.enable or false) == true
+        && builtins.elem "flush" (c.fileSystems."/boot".options or [])
+      );
+      ext4Drv  = mkDiskoSys "ext4-luks2" (c:
+        builtins.elem "flush" (c.fileSystems."/boot".options or [])
+      );
+      xfsDrv   = mkDiskoSys "xfs-thin-lvm" (c:
+        lib.hasInfix "thin_pool_autoextend_threshold = 80" (c.environment.etc."lvm/lvm.conf".text or "")
+        && lib.hasInfix "thin_pool_autoextend_percent = 20" (c.environment.etc."lvm/lvm.conf".text or "")
+      );
+      zfsDrv   = mkDiskoSys "zfs-native" (c:
+        (c.boot.zfs.devNodes or "") == "/dev/disk/by-partlabel"
+        && (c.disko.devices.zpool.rpool.datasets.root.options.canmount or "") == "noauto"
+        && (c.disko.devices.zpool.rpool.datasets.var.options.canmount or "") == "off"
+      );
     in
     builtins.seq ext4Drv (builtins.seq xfsDrv (builtins.seq zfsDrv btrfsDrv));
 

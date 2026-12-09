@@ -277,8 +277,16 @@ let
   };
 
   # Always invoke Disko from the locked local flake input (`packages.${system}.disko`), never floating remote refs.
-  diskoMountCmd = "sudo nix --experimental-features 'nix-command flakes' run .#disko -- --mode mount ./disko.nix";
-  enterCmd      = "sudo nixos-enter --root /mnt";
+  # Note: `disko --mode mount` requires access to `./disko.nix` + cached/networked Disko; use offline `unlockSteps` + `mounts` on air-gapped LiveUSBs.
+  diskoMountCmd  = "sudo nix --experimental-features 'nix-command flakes' run .#disko -- --mode mount ./disko.nix";
+  enterCmd       = "sudo nixos-enter --root /mnt";
+  verifyMountCmd = "findmnt -R /mnt";
+  espMountOpts   = [ "fmask=0077" "dmask=0077" "nodev" "nosuid" "noexec" "flush" ];
+  preflightSteps = [
+    "test -d /sys/firmware/efi/efivars && echo UEFI || echo LEGACY-BIOS"
+    "lsblk -f"
+    "ls -la /dev/disk/by-partlabel/"
+  ];
 
   foundationDiskoModules = {
     btrfs-luks2 = withProvenance {
@@ -286,19 +294,22 @@ let
       file        = "bricks/disko/btrfs-luks2.nix";
       filesystem  = "btrfs";
       enableLvm   = false;
-      description = "4K LUKS2 Argon2id + Btrfs (--csum xxhash, zstd:3) with @, @home, @nix, @var_log, @snapshots.";
+      description = "4K LUKS2 Argon2id + Btrfs (--csum xxhash, zstd:3, monthly autoScrub) with @, @home, @nix, @var_log, @snapshots and 1G hardened ESP.";
       recovery = {
-        inherit diskoMountCmd enterCmd;
+        inherit diskoMountCmd enterCmd verifyMountCmd preflightSteps;
         encryption      = "luks2";
         partLabel       = "disk-main-luks";
         mapperName      = "crypted-root";
         espPartLabel    = "disk-main-esp";
-        espMountOptions = [ "umask=0077" ];
+        espMountOptions = espMountOpts;
         lvm             = null;
         zpool           = null;
         liveUsbPackages = [ "cryptsetup" "btrfs-progs" ];
         unlockSteps = [
           "sudo cryptsetup open --allow-discards /dev/disk/by-partlabel/disk-main-luks crypted-root"
+        ];
+        preMountSteps = [
+          "sudo mkdir -p /mnt/home /mnt/nix /mnt/var/log /mnt/.snapshots /mnt/boot"
         ];
         mounts = [
           { device = "/dev/mapper/crypted-root";          fsType = "btrfs"; target = "/mnt";            options = [ "subvol=@"          "compress=zstd:3" "noatime" ]; }
@@ -306,9 +317,10 @@ let
           { device = "/dev/mapper/crypted-root";          fsType = "btrfs"; target = "/mnt/nix";        options = [ "subvol=@nix"       "compress=zstd:3" "noatime" "nodev" "nosuid" ]; }
           { device = "/dev/mapper/crypted-root";          fsType = "btrfs"; target = "/mnt/var/log";    options = [ "subvol=@var_log"   "compress=zstd:3" "noatime" "nodev" "nosuid" "noexec" ]; }
           { device = "/dev/mapper/crypted-root";          fsType = "btrfs"; target = "/mnt/.snapshots"; options = [ "subvol=@snapshots" "compress=zstd:3" "noatime" "nodev" "nosuid" "noexec" ]; }
-          { device = "/dev/disk/by-partlabel/disk-main-esp"; fsType = "vfat"; target = "/mnt/boot";     options = [ "umask=0077" ]; }
+          { device = "/dev/disk/by-partlabel/disk-main-esp"; fsType = "vfat"; target = "/mnt/boot";     options = espMountOpts; }
         ];
         teardownSteps = [
+          "sync"
           "sudo umount -R /mnt"
           "sudo cryptsetup close crypted-root"
         ];
@@ -320,25 +332,29 @@ let
       file        = "bricks/disko/ext4-luks2.nix";
       filesystem  = "ext4";
       enableLvm   = false;
-      description = "Minimal 4K LUKS2 Argon2id + Ext4 root + 0077 GPT ESP.";
+      description = "Minimal 4K LUKS2 Argon2id + Ext4 root + 1G hardened GPT ESP.";
       recovery = {
-        inherit diskoMountCmd enterCmd;
+        inherit diskoMountCmd enterCmd verifyMountCmd preflightSteps;
         encryption      = "luks2";
         partLabel       = "disk-main-luks";
         mapperName      = "crypted-root";
         espPartLabel    = "disk-main-esp";
-        espMountOptions = [ "umask=0077" ];
+        espMountOptions = espMountOpts;
         lvm             = null;
         zpool           = null;
         liveUsbPackages = [ "cryptsetup" "e2fsprogs" ];
         unlockSteps = [
           "sudo cryptsetup open --allow-discards /dev/disk/by-partlabel/disk-main-luks crypted-root"
         ];
+        preMountSteps = [
+          "sudo mkdir -p /mnt/boot"
+        ];
         mounts = [
           { device = "/dev/mapper/crypted-root";          fsType = "ext4"; target = "/mnt";      options = [ "noatime" ]; }
-          { device = "/dev/disk/by-partlabel/disk-main-esp"; fsType = "vfat"; target = "/mnt/boot"; options = [ "umask=0077" ]; }
+          { device = "/dev/disk/by-partlabel/disk-main-esp"; fsType = "vfat"; target = "/mnt/boot"; options = espMountOpts; }
         ];
         teardownSteps = [
+          "sync"
           "sudo umount -R /mnt"
           "sudo cryptsetup close crypted-root"
         ];
@@ -350,29 +366,35 @@ let
       file        = "bricks/disko/xfs-thin-lvm.nix";
       filesystem  = "xfs";
       enableLvm   = true;
-      description = "4K LUKS2 Argon2id + LVM2 thin-pool + dmeventd + XFS root/home/nix/var_log LVs.";
+      description = "4K LUKS2 Argon2id + LVM2 thin-pool (90%FREE, dmeventd autoextend 80/20) + XFS root/home/nix/var_log LVs + 1G hardened ESP.";
       recovery = {
-        inherit diskoMountCmd enterCmd;
+        inherit diskoMountCmd enterCmd verifyMountCmd preflightSteps;
         encryption      = "luks2";
         partLabel       = "disk-main-luks";
         mapperName      = "crypted-root";
         espPartLabel    = "disk-main-esp";
-        espMountOptions = [ "umask=0077" ];
+        espMountOptions = espMountOpts;
         lvm             = { vgName = "vg0"; thinPoolName = "thinpool"; };
         zpool           = null;
-        liveUsbPackages = [ "cryptsetup" "lvm2" "xfsprogs" ];
+        liveUsbPackages = [ "cryptsetup" "lvm2" "thin-provisioning-tools" "xfsprogs" ];
         unlockSteps = [
           "sudo cryptsetup open --allow-discards /dev/disk/by-partlabel/disk-main-luks crypted-root"
-          "sudo vgchange -ay vg0"
+          "sudo modprobe dm_thin_pool"
+          "sudo vgchange -ay --config 'global/thin_check_executable=\"\"' vg0"
         ];
+        preMountSteps = [
+          "sudo mkdir -p /mnt/home /mnt/nix /mnt/var/log /mnt/boot"
+        ];
+        repairHint = "Inspect thin-pool utilization with `sudo lvs -a -o +data_percent,metadata_percent vg0`; if metadata is damaged, boot media with thin-provisioning-tools and run `sudo lvconvert --repair vg0/thinpool`.";
         mounts = [
           { device = "/dev/vg0/root";                     fsType = "xfs";  target = "/mnt";         options = [ "noatime" ]; }
           { device = "/dev/vg0/home";                     fsType = "xfs";  target = "/mnt/home";    options = [ "noatime" "nodev" "nosuid" ]; }
           { device = "/dev/vg0/nix";                      fsType = "xfs";  target = "/mnt/nix";     options = [ "noatime" "nodev" "nosuid" ]; }
           { device = "/dev/vg0/var_log";                  fsType = "xfs";  target = "/mnt/var/log"; options = [ "noatime" "nodev" "nosuid" "noexec" ]; }
-          { device = "/dev/disk/by-partlabel/disk-main-esp"; fsType = "vfat"; target = "/mnt/boot"; options = [ "umask=0077" ]; }
+          { device = "/dev/disk/by-partlabel/disk-main-esp"; fsType = "vfat"; target = "/mnt/boot"; options = espMountOpts; }
         ];
         teardownSteps = [
+          "sync"
           "sudo umount -R /mnt"
           "sudo vgchange -an vg0"
           "sudo cryptsetup close crypted-root"
@@ -385,31 +407,35 @@ let
       file        = "bricks/disko/zfs-native.nix";
       filesystem  = "zfs";
       enableLvm   = false;
-      description = "Native OpenZFS aes-256-gcm (ashift=12, zstd, forceImportRoot=false) with root/home/nix/var/log datasets.";
+      description = "Native OpenZFS aes-256-gcm (ashift=12, zstd, canmount=noauto, by-partlabel devNodes, forceImportRoot=false) with root/home/nix/var/log datasets + 1G hardened ESP.";
       recovery = {
-        inherit diskoMountCmd enterCmd;
+        inherit diskoMountCmd enterCmd verifyMountCmd preflightSteps;
         encryption      = "zfs-native";
         partLabel       = "disk-main-zfs";
         mapperName      = null;
         espPartLabel    = "disk-main-esp";
-        espMountOptions = [ "umask=0077" ];
+        espMountOptions = espMountOpts;
         lvm             = null;
         zpool           = { poolName = "rpool"; };
         liveUsbPackages = [ "zfs" ];
         unlockSteps = [
-          "sudo zpool import -f -R /mnt -N rpool"
+          "sudo zpool import -f -R /mnt -N -d /dev/disk/by-partlabel rpool"
           "sudo zfs load-key rpool"
         ];
+        preMountSteps = [
+          "sudo mkdir -p /mnt/home /mnt/nix /mnt/var/log /mnt/boot"
+        ];
+        bootEscapeHatch = "Because boot.zfs.forceImportRoot = false, always run `sudo umount -R /mnt && sudo zpool export rpool` before rebooting from a LiveUSB; if boot #1 drops to initrd on hostId mismatch, press 'e' in GRUB and append `zfs_force=1`.";
         mounts = [
           { device = "rpool/root";                        fsType = "zfs";  target = "/mnt";         options = [ "zfsutil" ]; }
           { device = "rpool/home";                        fsType = "zfs";  target = "/mnt/home";    options = [ "zfsutil" ]; }
           { device = "rpool/nix";                         fsType = "zfs";  target = "/mnt/nix";     options = [ "zfsutil" ]; }
           { device = "rpool/var/log";                     fsType = "zfs";  target = "/mnt/var/log"; options = [ "zfsutil" ]; }
-          { device = "/dev/disk/by-partlabel/disk-main-esp"; fsType = "vfat"; target = "/mnt/boot"; options = [ "umask=0077" ]; }
+          { device = "/dev/disk/by-partlabel/disk-main-esp"; fsType = "vfat"; target = "/mnt/boot"; options = espMountOpts; }
         ];
         teardownSteps = [
-          "sudo umount /mnt/boot"
-          "sudo zfs unmount -a"
+          "sync"
+          "sudo umount -R /mnt"
           "sudo zpool export rpool"
         ];
       };

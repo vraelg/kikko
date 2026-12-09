@@ -33,9 +33,10 @@ in
   boot.kernelPackages                  = lib.mkDefault pkgs.linuxPackages_6_18;
   boot.loader.efi.canTouchEfiVariables = true;
   boot.loader.grub = {
-    enable     = true;
-    efiSupport = true;
-    device     = "nodev";
+    enable             = true;
+    efiSupport         = true;
+    device             = "nodev";
+    configurationLimit = lib.mkDefault 10;
   };
 
   nix.settings.experimental-features = [ "nix-command" "flakes" ];

@@ -6784,13 +6784,19 @@ let
               let r = catalog.foundation.diskoModules.${dn}.recovery or {}; in
               builtins.isString (r.diskoMountCmd or null)
               && builtins.isString (r.enterCmd or null)
+              && builtins.isString (r.verifyMountCmd or null)
+              && builtins.length (r.preflightSteps or []) >= 2
+              && builtins.length (r.preMountSteps or []) >= 1
               && builtins.length (r.unlockSteps or []) >= 1
               && builtins.length (r.mounts or []) >= 2
               && (builtins.head r.mounts).target == "/mnt"
               && builtins.any (m: m.target == "/mnt/boot") r.mounts
               && builtins.length (r.teardownSteps or []) >= 2
               && builtins.length (r.liveUsbPackages or []) >= 1
+              && builtins.elem "flush" (r.espMountOptions or [])
             ) diskoNames
+            && builtins.elem "thin-provisioning-tools" catalog.foundation.diskoModules.xfs-thin-lvm.recovery.liveUsbPackages
+            && !(builtins.elem "sudo zfs unmount -a" catalog.foundation.diskoModules.zfs-native.recovery.teardownSteps)
             && builtins.length containedAppNames == 4
             && builtins.elem "antigravity" containedAppNames
             && builtins.elem "firefox" containedAppNames

@@ -15,7 +15,7 @@
 let
   # --- config.h ---
   disk          = "/dev/nvme0n1"; # CHANGE THIS — check `lsblk` first!
-  espSize       = "512M";
+  espSize       = "1G";
   mapperName    = "crypted-root";
   sectorSize    = 4096;
   allowDiscards = true;
@@ -37,7 +37,7 @@ in
             type         = "filesystem";
             format       = "vfat";
             mountpoint   = "/boot";
-            mountOptions = [ "umask=0077" ];
+            mountOptions = [ "fmask=0077" "dmask=0077" "nodev" "nosuid" "noexec" "flush" ];
           };
         };
         luks = {

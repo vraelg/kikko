@@ -234,7 +234,11 @@ in
     ) cfg.vms;
 
     systemd.tmpfiles.rules =
-      [ "d ${cfg.stateDir} 0711 root kvm -" ]
+      [
+        "d ${cfg.stateDir} 0711 root kvm -"
+        # Set FS_NOCOW_FL (+C) on Btrfs VM image directory to prevent CoW write amplification; no-op on ext4/xfs/zfs.
+        "h ${cfg.stateDir} - - - - +C"
+      ]
       ++ lib.concatLists (lib.mapAttrsToList (name: vm:
         let u = vmUserOf name vm; in
         [ "d ${cfg.stateDir}/${name} 0700 ${u} ${u} -" ]
