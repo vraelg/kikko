@@ -3,7 +3,7 @@
 
   Boots stock Linux 6.18 LTS to a plain TTY with `vim`, `git`, and a single `wheel`
   user. Edit `# --- config.h ---` below directly; everything beyond this base is
-  added by copying bricks into `./bricks/` (or importing `kikko.nixosModules.*`).
+  added by copying bricks into `./bricks/` (and listing them in `flake.nix`).
 
   # Type
 
@@ -14,17 +14,16 @@
 { lib, pkgs, ... }:
 let
   # --- config.h ---
-  hostName     = "myhost";
-  timeZone     = "UTC";
-  locale       = "en_US.UTF-8";
-  user         = "admin";
-  stateVersion = "26.05";
+  hostName              = "myhost";
+  timeZone              = "UTC";
+  locale                = "en_US.UTF-8";
+  user                  = "admin";
+  stateVersion          = "26.05";
+  includeHardwareConfig = false; # Flip to true after running nixos-generate-config --no-filesystems
   # --- /config.h ---
 in
 {
-  # Generate on target machine with `nixos-generate-config --no-filesystems --root /mnt`
-  # and uncomment once `./hardware-configuration.nix` exists:
-  # imports = [ ./hardware-configuration.nix ];
+  imports = lib.optional includeHardwareConfig ./hardware-configuration.nix;
 
   networking.hostName = hostName;
   time.timeZone       = timeZone;

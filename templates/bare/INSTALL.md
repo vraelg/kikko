@@ -26,7 +26,7 @@ sudo nix --experimental-features "nix-command flakes" \
 ```bash
 sudo nixos-generate-config --no-filesystems --root /mnt
 cp /mnt/etc/nixos/hardware-configuration.nix ./hardware-configuration.nix
-# Uncomment `./hardware-configuration.nix` in `configuration.nix`, then persist the repo:
+# Set `includeHardwareConfig = true;` in `configuration.nix`, then persist the repo:
 git add -A
 sudo mkdir -p /mnt/etc/nixos
 sudo cp -a . /mnt/etc/nixos/

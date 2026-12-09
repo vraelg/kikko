@@ -181,6 +181,7 @@
                 "resources/bin/kikko-sync-bundle.janet"
                 "resources/bin/kikko-hydrate.janet"
                 "scripts/check-gomplate.janet"
+                "scripts/kikko-brick.janet"
                 ".agents/hooks/pre-tool-gate.janet"]
     (when (common/file-exists? (common/path-join repo-root st-rel))
       (def bres (common/run-proc ["janet" st-rel "--self-test"] :cwd repo-root))

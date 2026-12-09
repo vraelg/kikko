@@ -3,7 +3,7 @@
 Kikko currently splits its non-Nix code cleanly into two layers:
 
 1. **Keep in Rust (`rust/bins/*`, `rust/crates/*`)**: The 9 zero-crate static-PIE `musl` security-boundary daemons & low-level CLIs (`kikko-vm-cli`, `kikko-sys-cli`, `kikko-guest-ipc`, `kikko-fido2-broker`, `kikko-fido2-guest`, `kikko-mcast-join`, `kikko-serial-hub`, `kikko-vsock-gate`, `kikko-wayland-relay`). These talk directly to Linux kernel UAPI (`NETLINK_NETFILTER`, `uhid`/CTAPHID/CBOR, `AF_VSOCK`, `wp_security_context_v1`, `mlock` SecBuf, `openat` + `O_NOFOLLOW`, `ioctl(FICLONE)`) and stay static-PIE Rust permanently.
-2. **Replace with KikkoScript (`kk`)**: All **18 Janet scripts** (~9,101 lines) plus the Bash LiveUSB installer ([`resources/bin/kikko-install.sh`](../resources/bin/kikko-install.sh), 1,812 lines) — high-level orchestration, desktop menu/theming, binary-cache publishing, CLI/TUI bootstrap, repository verification, and agent hooks.
+2. **Replace with KikkoScript (`kk`)**: All **19 Janet scripts** (including the [`scripts/kikko-brick.janet`](../scripts/kikko-brick.janet) reference brick-catalog vendor/patch/verify/seal prototype) plus the Bash LiveUSB installer ([`resources/bin/kikko-install.sh`](../resources/bin/kikko-install.sh), 1,812 lines) — high-level orchestration, desktop menu/theming, binary-cache publishing, CLI/TUI bootstrap, repository verification, and agent hooks.
 
 ---
 
@@ -22,12 +22,13 @@ Before writing any KikkoScript replacement, Kikko exposes stable RFC 8259 JSON c
 
 ---
 
-## 2. Exact Replacement Inventory (19 Files, 10,913 Lines)
+## 2. Exact Replacement Inventory (20 Files)
 
 ### A. Bootstrap & Phase-2 Hydration (Priority 1 — New `kk` CLI/TUI Bootstrapper)
 
 | Current File | LoC | Role | Inputs / External Binaries | Self-Test |
 | :--- | ---: | :--- | :--- | :--- |
+| [`scripts/kikko-brick.janet`](../scripts/kikko-brick.janet) | 814 | Executable reference prototype for `flake.lib.brickCatalog`: `list`, `inspect`, `patch` (`# --- config.h ---` single-line literal editor), `emit` (vendored NixOS tree + `PROVENANCE.json` + `RECOVERY.md`), fail-closed `verify` (`bodySha256` + header literal/key allowlist), and `seal` | `flake.lib.brickCatalog`, `sha256sum`, `nix-instantiate` | `--self-test` |
 | [`resources/bin/kikko-install.sh`](../resources/bin/kikko-install.sh) | 1,812 | LiveUSB 9-step installer (`workstation-phase1` / `--single-phase`, Disko, LUKS/TPM2, retry supervisor, Step `[0b/9]` cache gate, `--resume`, `--portable`) | `flake.lib.tuiContract` -> writes `./kikko-bootstrap.json`; invokes `nix`, `disko`, `cryptsetup`, `systemd-cryptenroll`, `nixos-install`, `nixos-enter`, `nixos-facter` | `bash -n` + `shellcheck` |
 | [`resources/bin/kikko-hydrate.janet`](../resources/bin/kikko-hydrate.janet) | 1,304 | On-NVMe resumable Phase-2 hydration (Stage 2a Desktop → 2b Custom Kernel → 2c Per-Profile GC-Rooted VMs → 2d Final Switch + rescue GC-root mgmt) | `nix eval --json`, `nix build`, `nixos-rebuild`, `/nix/var/nix/gcroots/kikko-*` | `--self-test` |
 
