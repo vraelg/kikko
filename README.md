@@ -1,6 +1,6 @@
 # Kikko
 
-**Kikko** (亀甲 — tortoise-shell armor; inspired by [voidvault](https://github.com/atweiden/voidvault)) is a bare ~179-line encrypted NixOS starter paired with small, standalone NixOS modules (`nixosModules.*`), Disko layouts (`diskoModules.*`), and static-PIE Rust tools you can compose or copy-paste out of the repo — plus an optional full pre-assembled hypervisor workstation (`kikko.nix`).
+**Kikko** (亀甲 — tortoise-shell armor; inspired by [voidvault](https://github.com/atweiden/voidvault)) is a bare 180-line encrypted NixOS starter paired with small, standalone NixOS modules (`nixosModules.*`), dual-mode Disko layouts (`diskoModules.*`), and static-PIE Rust tools you can compose or copy-paste out of the repo — plus an optional full pre-assembled hypervisor workstation (`kikko.nix`).
 
 > [!WARNING]
 > Running Disko or `nix run .#install` **destroys all partitions and data** on the configured target disk (`/dev/nvme0n1` by default). Check `lsblk` first.
@@ -20,46 +20,50 @@ Its real audience is **humans who want to rip through it like a junkyard** — s
 
 ## 1. Bare Starter (Clunky, Boring, Auditable)
 
-Start with a plain ~179-line encrypted NixOS flake (`flake.nix`, `disko.nix`, `configuration.nix` — zero custom DSL, zero wrapper installers) you can audit line-by-line in five minutes:
+Start with a plain 180-line encrypted NixOS flake (`flake.nix`, `disko.nix`, `configuration.nix` — zero custom DSL, zero wrapper installers) you can audit line-by-line in five minutes:
 
 ```bash
-# Initialize the bare encrypted NixOS starter
+# Initialize the bare encrypted NixOS starter (or emit a brick-assembled tree via `janet ./scripts/kikko-brick.janet emit`)
 nix --experimental-features "nix-command flakes" flake init -t github:vraelg/kikko#bare
 
-# 1. Edit disko.nix (set target disk) & configuration.nix, then partition/format/mount:
-sudo nix --experimental-features "nix-command flakes" \
-  run github:nix-community/disko -- --mode destroy,format,mount ./disko.nix
+# 1. Confirm UEFI, edit `# --- config.h ---` in disko.nix/flake.nix/configuration.nix, lock & partition with locked `.#disko`:
+test -d /sys/firmware/efi/efivars && lsblk -o NAME,SIZE,MODEL,TRAN
+git init && git add -A && nix --experimental-features "nix-command flakes" flake lock
+sudo nix --experimental-features "nix-command flakes" run .#disko -- --mode destroy,format,mount ./disko.nix
 
-# 2. Generate hardware config, install stock 6.18 LTS base, and reboot:
+# 2. Generate hardware config, set `includeHardwareConfig = true;`, persist flake to /mnt/etc/nixos, install & cleanly unmount:
 sudo nixos-generate-config --no-filesystems --root /mnt
-cp /mnt/etc/nixos/hardware-configuration.nix . && git init && git add -A
-sudo nixos-install --flake .#myhost && sudo reboot
+cp /mnt/etc/nixos/hardware-configuration.nix . && vim configuration.nix
+git add -A && sudo mkdir -p /mnt/etc/nixos && sudo cp -a . /mnt/etc/nixos/
+sudo nixos-install --flake /mnt/etc/nixos#myhost
+sudo nixos-enter --root /mnt -c 'passwd admin'
+sync && sudo umount -R /mnt && sudo cryptsetup close crypted-root && sudo reboot
 ```
 
 ---
 
 ## 2. Pick-n-Pull Brick Catalog (`docs/bricks.md`)
 
-Once you trust the bare base, snap on individual standalone modules (`kikko.nixosModules.*`, `kikko.diskoModules.*`) — or literally `cp bricks/<name>.nix` into your own repo and drop Kikko as a flake input:
+Once you trust the bare base, snap on individual standalone modules (`kikko.nixosModules.*`, `kikko.diskoModules.*`) — or vendor standalone bricks into `./bricks/`, patch their single-line `# --- config.h ---` headers (all 11/11 bricks & 4/4 Disko layouts), verify `bodySha256` with [`scripts/kikko-brick.janet`](./scripts/kikko-brick.janet), and drop Kikko as a flake input:
 
 | Brick / Export | Size | What You Get (Zero `kikkoVars`, Zero `specialArgs`) |
 | :--- | ---: | :--- |
-| `nixosModules.polkit-ban` | 46 LoC | Disable Polkit + ban `-polkit-` from the runtime closure |
-| `nixosModules.mounts-softpanorama` | 125 LoC | `/proc` `hidepid=2`, `/dev/shm` & `/tmp` `noexec,nosuid,nodev`, `input`/`proc` group bans |
-| `nixosModules.pam-hardening` | 216 LoC | `pam_faillock`, `pam_securetty`, `wheel`-only `su`, `umask 0027`, opt-in `pwquality`/`u2f` |
-| `nixosModules.wifi-iwd-impala` | 118 LoC | Polkit-free Omarchy-style `iwd` + `impala` TUI + `kikko-wifi` D-Bus policy + `dhcpcd` |
-| `nixosModules.net-dnscrypt-nftables` | 186 LoC | `dnscrypt-proxy` (`127.0.0.1:53`) + composable `nftables` default-deny + NTS `chrony` |
-| `nixosModules.ssh-sftp-airlock` | 202 LoC | Closed-by-default hardened `sshd` + >=4096-bit DH moduli + chrooted `sshd-sftp` |
-| `nixosModules.kernel-hardened` | 227 LoC | Pinned `anthraxx/linux-hardened` (`v6.18.63-hardened1`) + PlagueOS/KSPP Kconfig + Lockdown LSM |
-| `nixosModules.desktop-hyprland-seatd` | 125 LoC | Polkit-free `seatd` + `Hyprland` + `PipeWire` + lean Wayland toolkit (zero display manager) |
-| `nixosModules.vm-isolated-host` | 397 LoC | Static per-VM UIDs + sandboxed `virtiofsd` + rootless `passt` + `PrivatePIDs`/`~io_uring_*` QEMU + VM egress cage |
-| `nixosModules.vm-gui-wayland` | 442 LoC | Host `AF_VSOCK` Wayland bridge (`kikko-wayland-relay --no-clipboard` + `waypipe` + `kikko-vsock-gate` + audio/FIDO2/URL gate) |
-| `nixosModules.vm-app-guests` | 637 LoC | Declarative NixOS GUI App VMs (Antigravity, Firefox) over `AF_VSOCK` with zstd SquashFS & per-Guest scoped `allowUnfree` |
-| `lib.brickCatalog` (`bricks/appliances.nix`) | Pure JSON | Two-realm catalog (`foundation` + LiveUSB recovery specs, `isolation` + 4 `containedApps`) & 5 transparent appliances for zero-cost CLI bootstrap |
-| `diskoModules.{btrfs,ext4}-luks2`, `xfs-thin-lvm`, `zfs-native` | 97–170 LoC | Standalone 4K-aligned encrypted Disko partition layouts |
-| `packages.{x86_64,aarch64}-linux.kikko-{fido2-broker,fido2-guest,wayland-relay,vsock-gate,guest-ipc,serial-hub,mcast-join}` | 336–2,165 LoC | 7 zero-crate static-PIE `musl` Rust binaries (`allowedReferences = []` — steal onto any Linux distro) |
+| `nixosModules.polkit-ban` | 55 LoC | Disable Polkit, ban `-polkit-[0-9]` from the runtime closure, assert against `rtkit`/`udisks2` |
+| `nixosModules.mounts-softpanorama` | 115 LoC | `/proc` `hidepid=2`, `/dev/shm` + `/tmp` + `/var/tmp` `noexec,nosuid,nodev`, fail-closed `input` group guard |
+| `nixosModules.pam-hardening` | 217 LoC | `pam_faillock`, `allowNullPassword = false`, `pam_securetty`, `wheel`-only `su`, `umask 0027`, `core = 0`, zero-timeout `sudo`, opt-in `pwquality`/scoped `u2f` |
+| `nixosModules.wifi-iwd-impala` | 128 LoC | Polkit-free `iwd` (full MAC randomization) + `impala` TUI + `kikko-wifi` D-Bus policy + hardened `dhcpcd` |
+| `nixosModules.net-dnscrypt-nftables` | 209 LoC | `dnscrypt-proxy` (`127.0.0.1:53`, fail-closed port-53 reject) + loopback-hardened `nftables` + client-only NTS `chrony` + Ethernet MAC policy |
+| `nixosModules.ssh-sftp-airlock` | 238 LoC | Closed-by-default hardened `sshd` (ML-KEM-768/sntrup761 PQ KEX, AEAD, `DisableForwarding`) + sandboxed chrooted `sshd-sftp` (`-u 0077`) |
+| `nixosModules.kernel-hardened` | 256 LoC | Pinned `anthraxx/linux-hardened` (`v6.18.63-hardened1`) + PlagueOS/KSPP Kconfig + `security.lsm` Lockdown + IOMMU/DMA hardening (`enableIntelMei = false`) |
+| `nixosModules.desktop-hyprland-seatd` | 221 LoC | Polkit-free `seatd` + `Hyprland` + `PipeWire` + `hyprlock` PAM + `fnott` + `kikko-hyprland` TTY session wrapper (zero display manager) |
+| `nixosModules.vm-isolated-host` | 455 LoC | Static per-VM UIDs + bounded `virtiofsd` (`sharedDir` path guards) + rootless `passt` + hardened `x86_64`/`aarch64` QEMU + `fib local`/RFC1918 egress cage |
+| `nixosModules.vm-gui-wayland` | 578 LoC | Host `AF_VSOCK` Wayland bridge (`kikko-wayland-relay --secctx` + `waypipe --no-gpu` + `kikko-vsock-gate` + `kikko-gui-clip` + audio/FIDO2/SSRF-guarded URL gate) |
+| `nixosModules.vm-app-guests` | 643 LoC | Declarative NixOS GUI App VMs (Antigravity, Firefox, LibreOffice, Dev Sandbox) over `AF_VSOCK` with zstd SquashFS, hardened Guest sysctls, `/dev/uhid` isolation & per-Guest `allowUnfreePackages` allowlists |
+| `lib.brickCatalog` (`bricks/appliances.nix`) | Pure JSON | Two-realm catalog (`foundation` + offline LiveUSB recovery specs, `isolation` + 4 `containedApps`), `sha256`/`bodySha256` provenance, `pinnedInputs`, & 5 transparent appliances |
+| `diskoModules.{btrfs,ext4}-luks2`, `xfs-thin-lvm`, `zfs-native` | 88–115 LoC | Dual-mode CLI+NixOS 4K encrypted Disko layouts (`1G` hardened ESP, Btrfs `autoScrub`, LVM `dmeventd` `80`/`20`, ZFS `canmount=noauto`) |
+| `packages.{x86_64,aarch64}-linux.kikko-{fido2-broker,fido2-guest,wayland-relay,vsock-gate,guest-ipc,serial-hub,mcast-join}` | 336–2,171 LoC | 7 zero-crate static-PIE `musl` Rust binaries (`allowedReferences = []`, `--build-id=none`, `GNU_RELRO`/`BIND_NOW` verified) |
 
-See **[docs/bricks.md](./docs/bricks.md)** for full options, transparent appliance recipes, and the `app-hypervisor` Antigravity/Firefox example.
+See **[docs/bricks.md](./docs/bricks.md)** for full options, `kikko-brick.janet` vendoring/verification commands, transparent appliance recipes, and the residual threat model.
 
 ---
 
@@ -80,15 +84,15 @@ sudo kikko-hydrate                                            # Post-reboot desk
 ## Layout
 
 ```text
-templates/bare/    ~179-line auditable bare NixOS starter (`flake.templates.bare`)
-bricks/            11 standalone NixOS bricks (`flake.nixosModules.*`), 4 Disko layouts (`flake.diskoModules.*`) & 5 pure-data appliances (`flake.lib.brickCatalog`)
+templates/bare/    180-line auditable bare NixOS starter (`flake.templates.bare`)
+bricks/            11 standalone NixOS bricks (`flake.nixosModules.*`), 4 dual-mode Disko layouts (`flake.diskoModules.*`) & 5 pure-data appliances (`flake.lib.brickCatalog`)
 rust/              9 zero-crate static-PIE musl Rust tools (7 exported individually with `allowedReferences = []`)
 kikko.nix          Reference assembly config (storage, system, host, rootfs, appVms, vms)
 flake.nix          Flake exports (`templates`, `nixosModules`, `diskoModules`, `packages`, `lib`, `nixosConfigurations`)
 lib/ & guests/     Pure-Nix VM combinators, kernel/storage planners & 49 Guest/App VM blueprints
 modules/ & pkgs/   Reference workstation NixOS modules, overlays & pinned Rust/editor/AI packages
 resources/         Gomplate `.tmpl` dotfiles/etc/docs, 16 themes, 23 webdev starters & scripts
-scripts/ & tests/  5-stage verifier (`verify.janet`), pure-Nix assertions (`eval.nix`) & real-Nixpkgs flake matrix
+scripts/ & tests/  5-stage verifier (`verify.janet`), brick CLI prototype (`kikko-brick.janet`), pure-Nix assertions (`eval.nix`) & real-Nixpkgs flake matrix
 docs/              Brick catalog, roadmap, and deep-dive architecture guides
 ```
 
@@ -100,10 +104,10 @@ docs/              Brick catalog, roadmap, and deep-dive architecture guides
 # Ephemeral reviewer shell (x86_64-linux & aarch64-linux; or `nix profile add .#dev-tools`)
 nix --experimental-features "nix-command flakes" develop .#verify
 
-# Fast 5-stage suite (Janet, shellcheck, 9 static-PIE Rust builds/tests, nix-parse, nixdoc, 70 eval tests, gomplate, docs)
+# Fast 5-stage suite (19 Janet files + `kikko-brick.janet --self-test`, inline brick `shellcheck`, 9 static-PIE Rust builds/tests, nix-parse, nixdoc, 70 eval tests, gomplate, docs)
 just verify
 
-# Full real-Nixpkgs matrix (69 `.drvPath` closures: bare starter, 11 bricks, 5 appliances incl. Antigravity/Firefox App VMs, 4 Disko layouts, 7 Rust tools, workstation)
+# Full real-Nixpkgs matrix (69 `.drvPath` closures: bare starter, 11 bricks, 5 appliances incl. Antigravity/Firefox App VMs, 4 dual-mode Disko layouts, 7 Rust tools, workstation)
 janet ./scripts/verify.janet --flake
 ```
 
@@ -113,7 +117,7 @@ janet ./scripts/verify.janet --flake
 
 | Guide | Topic |
 | :--- | :--- |
-| **[docs/bricks.md](./docs/bricks.md)** | Full pick-n-pull catalog (`nixosModules.*`, `diskoModules.*`, static-PIE Rust tools) & glomming recipes |
+| **[docs/bricks.md](./docs/bricks.md)** | Full pick-n-pull catalog (`nixosModules.*`, `diskoModules.*`, static-PIE Rust tools), brick composition, vendoring CLI & residual threat model |
 | **[docs/roadmap.md](./docs/roadmap.md)** | Bare-starter + standalone-bricks architecture roadmap and KikkoScript sequencing |
 | **[docs/kernels.md](./docs/kernels.md)** | Pinned `anthraxx/linux-hardened` (`v6.18.63-hardened1`), `balanced` vs. stock `6.18`, 21-target binary cache |
 | **[docs/bootstrap.md](./docs/bootstrap.md)** | Reference workstation two-phase install, `kikko-hydrate`, offline ISOs, golden topologies |
@@ -122,6 +126,6 @@ janet ./scripts/verify.janet --flake
 | **[docs/nix-and-hjem.md](./docs/nix-and-hjem.md)** | NixOS vs. Hjem boundaries, pure XDG layout, Hyprland user services, PAM & Softpanorama mounts |
 | **[docs/cross-compilation.md](./docs/cross-compilation.md)** | `waypipe` over `AF_VSOCK`, headless screenshots, MinGW/MSVC `cargo-xwin`, Wine, `qemu-user-static` |
 | **[docs/wireguard.md](./docs/wireguard.md)** | Host/Guest WireGuard setup, airlock-preserving `nftables` & `dnscrypt-proxy` hooks |
-| **[docs/kikkoscript-migration.md](./docs/kikkoscript-migration.md)** | Inventory of all 18 Janet scripts + `kikko-install.sh` slated for KikkoScript (`kk`) replacement |
+| **[docs/kikkoscript-migration.md](./docs/kikkoscript-migration.md)** | Inventory of all 19 Janet scripts + `kikko-install.sh` slated for KikkoScript (`kk`) replacement |
 | **[docs/agentic-workflow.md](./docs/agentic-workflow.md)** | Verification harness, Antigravity hooks (`.agents/hooks.json`), and human review checklist |
 | **[AGENTS.md](./AGENTS.md)** | Engineering invariants, standalone brick rules, Host/Guest separation, and mandatory verification |

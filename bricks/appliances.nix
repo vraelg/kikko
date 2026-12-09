@@ -1,8 +1,8 @@
 # bricks/appliances.nix
 /**
   Pure-data, two-realm catalog exported as `flake.lib.brickCatalog` (`schemaVersion = 2`)
-  for external CLI bootstrappers (such as the planned KikkoScript `kk` installer)
-  and human auditors.
+  for external CLI bootstrappers (prototyped by `scripts/kikko-brick.janet` and
+  slated for the KikkoScript `kk` installer) and human auditors.
 
   Accentuates the architectural boundary between:
   1. **`foundation`**: bare-metal Host OS plumbing — Disko storage layouts with
@@ -190,7 +190,7 @@ let
       userOption           = null;
       implies              = [];
       conflicts            = [];
-      description          = "Local encrypted DNS (dnscrypt-proxy), client-only NTS chrony, loopback anti-spoofing, and composable table inet kikko_filter firewall.";
+      description          = "Local encrypted DNS (dnscrypt-proxy + fail-closed direct port-53 reject), client-only NTS chrony, Ethernet MAC randomization, loopback anti-spoofing, and composable table inet kikko_filter firewall.";
     };
     ssh-sftp-airlock = withProvenance {
       realm                = "foundation";
@@ -229,7 +229,7 @@ let
       userKnob             = "users";
       implies              = [];
       conflicts            = [];
-      description          = "Polkit-free seatd + Hyprland (no display manager, no UWSM) + PipeWire (rtkit off) + fnott + lean Wayland toolkit.";
+      description          = "Polkit-free seatd + Hyprland (no display manager, no UWSM) + PipeWire (rtkit off) + fnott + kikko-hyprland TTY session wrapper.";
     };
   };
 
@@ -258,7 +258,7 @@ let
       userKnob             = "users";
       implies              = [];
       conflicts            = [];
-      description          = "Host AF_VSOCK Wayland bridge (waypipe + kikko-wayland-relay --secctx + kikko-vsock-gate + optional audio/FIDO2/serialized URL gate).";
+      description          = "Host AF_VSOCK Wayland bridge (waypipe --no-gpu + kikko-wayland-relay --secctx + kikko-vsock-gate + kikko-gui-clip + optional audio/FIDO2/serialized SSRF-guarded URL gate).";
     };
     vm-app-guests = withProvenance {
       realm                = "isolation";
@@ -453,7 +453,7 @@ let
     kikko-fido2-broker  = mkRustTool "kikko-fido2-broker"  "Host CTAPHID/CBOR FIDO2 hardware-key broker over AF_VSOCK";
     kikko-fido2-guest   = mkRustTool "kikko-fido2-guest"   "Guest uhid virtual FIDO2/CTAPHID client over AF_VSOCK";
     kikko-wayland-relay = mkRustTool "kikko-wayland-relay" "Host Wayland wp_security_context_v1 / --no-clipboard relay";
-    kikko-vsock-gate    = mkRustTool "kikko-vsock-gate"    "Host CID-pinned AF_VSOCK socket/exec gate";
+    kikko-vsock-gate    = mkRustTool "kikko-vsock-gate"    "Host CID-pinned AF_VSOCK listener/exec gate and bounded --connect client";
     kikko-guest-ipc     = mkRustTool "kikko-guest-ipc"     "Guest AF_VSOCK IPC helper (URL opener, clipboard, audio proxy, app launch)";
     kikko-serial-hub    = mkRustTool "kikko-serial-hub"    "Multi-client Unix-socket serial console hub for VM ttyS0";
     kikko-mcast-join    = mkRustTool "kikko-mcast-join"    "Minimal multicast group join helper for isolated LAN discovery";
@@ -569,6 +569,7 @@ in
   bootstrapContract = {
     zeroCostAbstraction         = true;
     installedBootstrapperOnHost = false;
+    referenceCli                = "scripts/kikko-brick.janet";
     emitModes                   = [ "vendored" "flake-linked" ];
     defaultEmitMode             = "vendored";
     diskoInvocationPolicy       = "locked-flake-input-only";

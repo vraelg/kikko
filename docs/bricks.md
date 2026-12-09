@@ -1,15 +1,15 @@
 # Kikko Pick-n-Pull Brick & Appliance Catalog
 
-Kikko is organized as a collection of small, independent, auditable NixOS modules and transparent appliance recipes rather than a mandatory framework. Start with a plain ~179-line encrypted NixOS flake ([`templates/bare/`](../templates/bare/INSTALL.md)), read one module at a time, and either:
+Kikko is organized as a collection of small, independent, auditable NixOS modules and transparent appliance recipes rather than a mandatory framework. Start with a plain 180-line encrypted NixOS flake ([`templates/bare/`](../templates/bare/INSTALL.md)), read one module at a time, and either:
 
 1. **Import it from the flake**: `inputs.kikko.nixosModules.<brick>` (or `inputs.kikko.diskoModules.<layout>`), **or**
-2. **Steal the single file**: `cp bricks/<brick>.nix ./` into your own repository and delete Kikko from `flake.nix` altogether.
+2. **Vendor the file into your own repo**: `cp bricks/<brick>.nix ./bricks/` for the 8 fully self-contained bricks (or copy `kernel-hardened.nix` along with its 2 transitive kernel helper files; `vm-gui-wayland` and `vm-app-guests` consume Kikko's static-PIE Rust tools via `inputs.kikko` or a custom `packages.*` override) and delete Kikko from `flake.nix` when you no longer need it.
 
-Every brick uses **only standard NixOS module arguments** (`{ config, lib, pkgs, ... }:`), **zero `kikkoVars`**, **zero `specialArgs`**, **zero external templating engines**, and is verified on a bare `nixosSystem` in [`tests/flake-matrix.nix`](../tests/flake-matrix.nix).
+Every brick uses **only standard NixOS module arguments** (`{ config, lib, pkgs, ... }:`), **zero `kikkoVars`**, **zero `specialArgs`**, **zero external templating engines**, and is verified on a bare `nixpkgs.lib.nixosSystem` in [`tests/flake-matrix.nix`](../tests/flake-matrix.nix).
 
-### Normalized `# --- config.h ---` Copy-Paste & Patch Convention
+### Normalized `# --- config.h ---` Copy-Paste, Patch & `bodySha256` Verification
 
-Starter files (`templates/bare/*.nix`), Disko layouts (`bricks/disko/*.nix`), and normalized bricks place all scalar/list defaults inside a flat, single-line `# --- config.h ---` ... `# --- /config.h ---` table at the top of the file. When vendoring a brick into `/etc/nixos/bricks/`, either a human or a dumb line-based CLI patches that header directly — keeping `configuration.nix` free of remote `kikko.bricks.*` clutter and ensuring `./disko.nix` always carries the real target disk when running standalone `disko --mode mount ./disko.nix` from a LiveUSB.
+All **18** cataloged starter, Disko, and module files (3/3 `templates/bare/*.nix`, 4/4 `bricks/disko/*.nix`, and 11/11 `bricks/*.nix`) place every scalar/list default inside a single flat `# --- config.h ---` ... `# --- /config.h ---` table at the top of the file (`maxBlocksPerFile = 1`, pure single-line Nix literals only — zero `pkgs.*`, zero `${...}` interpolation). When vendoring into `/etc/nixos/bricks/`, either a human or the zero-dependency reference CLI ([`scripts/kikko-brick.janet`](../scripts/kikko-brick.janet)) patches only that header while leaving the body byte-identical so `bodySha256` remains verifiable offline — and `./disko.nix` always carries the real target disk when running locked `nix run .#disko -- --mode mount ./disko.nix` from a LiveUSB.
 
 ---
 
@@ -22,38 +22,38 @@ nix --experimental-features "nix-command flakes" flake init -t github:vraelg/kik
 
 | File | LoC | Contents |
 | :--- | ---: | :--- |
-| [`templates/bare/flake.nix`](../templates/bare/flake.nix) | 59 | Plain `nixpkgs` + `disko` + commented optional `kikko` input & brick slots |
-| [`templates/bare/disko.nix`](../templates/bare/disko.nix) | 70 | Plain 4K LUKS2 Argon2id + Btrfs (`--csum xxhash`) + GPT ESP |
-| [`templates/bare/configuration.nix`](../templates/bare/configuration.nix) | 50 | Stock Linux `6.18` LTS (`mkDefault`), GRUB2 EFI, TTY-only, `vim`, `git`, `admin` user, `sshd` off |
-| [`templates/bare/INSTALL.md`](../templates/bare/INSTALL.md) | 45 | Manual 3-step install (`lsblk` → `disko` → `nixos-install` → `reboot`) |
+| [`templates/bare/flake.nix`](../templates/bare/flake.nix) | 53 | Plain `nixpkgs` (`nixos-26.05`) + `disko`, locked `packages.${system}.disko`, `# --- config.h ---` (`hostName`, `system`, `bricks = []`), commented optional `kikko` input |
+| [`templates/bare/disko.nix`](../templates/bare/disko.nix) | 66 | Dual-mode 4K LUKS2 Argon2id + Btrfs (`--csum xxhash`, `@`/`@home`/`@nix`/`@var_log`/`@snapshots`) + `1G` `0077` `flush` GPT ESP |
+| [`templates/bare/configuration.nix`](../templates/bare/configuration.nix) | 61 | `# --- config.h ---` (`hostName`, `adminUser`, `timeZone`, `includeHardwareConfig = false`), stock Linux `6.18` LTS (`mkDefault`), GRUB2 EFI (`configurationLimit = 10`), TTY-only, `vim`, `git`, `sshd` off |
+| [`templates/bare/INSTALL.md`](../templates/bare/INSTALL.md) | 88 | 5-section manual install & offline LiveUSB rescue guide (UEFI preflight → locked `.#disko` → `nixos-install` → offline rescue → snap-on bricks) |
 
 ---
 
 ## 2. Standalone NixOS Utility Bricks (`flake.nixosModules.*`)
 
-Importing any brick enables its safe defaults (`enable = true` by default); configure or toggle it via plain `kikko.bricks.<camelName>.*` options.
+Importing any brick enables its safe defaults (`enable = true` by default); configure it either by patching `# --- config.h ---` in a vendored copy or via plain `kikko.bricks.<camelName>.*` options.
 
 | Flake Output (`nixosModules.*`) | File | LoC | Copy-Paste Standalone? | What It Provides |
 | :--- | :--- | ---: | :---: | :--- |
-| **`polkit-ban`** | [`bricks/polkit-ban.nix`](../bricks/polkit-ban.nix) | 46 | Yes | Disables `security.polkit` and bans `-polkit-` from the runtime system closure (`system.forbiddenDependenciesRegexes`). |
-| **`mounts-softpanorama`** | [`bricks/mounts-softpanorama.nix`](../bricks/mounts-softpanorama.nix) | 125 | Yes | `/proc` `hidepid=2,gid=proc`, `/dev/shm` & `/tmp` `noexec,nosuid,nodev`, plus build-time `input`/`proc` group-ban assertions. |
-| **`pam-hardening`** | [`bricks/pam-hardening.nix`](../bricks/pam-hardening.nix) | 216 | Yes | `pam_faillock`, `pam_faildelay`, `pam_securetty` (deny root console), `wheel`-only `su`, `umask 0027`, `yescrypt`/`sha512`, opt-in `pwquality`/`u2f`. |
-| **`wifi-iwd-impala`** | [`bricks/wifi-iwd-impala.nix`](../bricks/wifi-iwd-impala.nix) | 118 | Yes | Polkit-free `iwd` + `impala` TUI + least-privilege `kikko-wifi` D-Bus group (keeps desktop users out of `wheel`) + MAC randomization + hardened `dhcpcd`. |
-| **`net-dnscrypt-nftables`** | [`bricks/net-dnscrypt-nftables.nix`](../bricks/net-dnscrypt-nftables.nix) | 186 | Yes | Local encrypted DNS (`dnscrypt-proxy` on `127.0.0.1:53`), NTS `chrony`, composable `networking.nftables.tables.kikko_filter` default-deny firewall, optional IPv6 disable, Ethernet MAC randomization. |
-| **`ssh-sftp-airlock`** | [`bricks/ssh-sftp-airlock.nix`](../bricks/ssh-sftp-airlock.nix) | 202 | Yes | Closed-by-default hardened `sshd` (`wantedBy = []`, >=4096-bit filtered `/etc/ssh/moduli`, modern KEX/AEAD, `UsePAM no`) + opt-in mutually exclusive chrooted `sshd-sftp.service`. |
-| **`kernel-hardened`** | [`bricks/kernel-hardened.nix`](../bricks/kernel-hardened.nix) | 227 | Uses `lib/kernels.nix` + `kconfig.nix` | Pinned upstream `anthraxx/linux-hardened` (`v6.18.63-hardened1`) + PlagueOS/KSPP Kconfig whittling + Lockdown LSM + hardened sysctls (`perf_event_paranoid=3`, `unprivileged_userns_clone=0` default) + modprobe blacklists; byte-identical `.drvPath` to `packages.x86_64-linux.kernel-host-btrfs`. |
-| **`desktop-hyprland-seatd`** | [`bricks/desktop-hyprland-seatd.nix`](../bricks/desktop-hyprland-seatd.nix) | 125 | Yes | Polkit-free `seatd` + `Hyprland` (`withUWSM = false`, zero display manager) + `PipeWire` (`rtkit = false` default) + `xdg-desktop-portal-hyprland` + lean Wayland toolkit (`foot`, `fuzzel`, `waybar`, `fnott`, `swaybg`, `hyprlock`). |
-| **`vm-isolated-host`** | [`bricks/vm-isolated-host.nix`](../bricks/vm-isolated-host.nix) | 397 | Yes | Privilege-separated Host KVM primitives: static per-VM locked UIDs, namespace-sandboxed `virtiofsd --sandbox=namespace --seccomp=kill` (with userns UID/GID squashing), unprivileged `passt` (`--no-map-gw --map-host-loopback none`), `vhost-vsock-pci`, `PrivatePIDs`/`~io_uring_*`/offline `IPAddressDeny=any` QEMU units, and composable `networking.nftables.tables.kikko_vm_egress` RFC1918/loopback/CGNAT/multicast egress cage (preserving Host `127.0.0.1:53` DNS for `passt`). |
-| **`vm-gui-wayland`** | [`bricks/vm-gui-wayland.nix`](../bricks/vm-gui-wayland.nix) | 442 | Uses `pkgs/ipc-helpers.nix` (or `packages.*`) | Host-side CID-pinned `AF_VSOCK` GUI bridge (`systemd --user` units): `kikko-wayland-relay` (`--secctx` + `--no-clipboard` default) + `waypipe client` + `kikko-vsock-gate`, plus optional mediated PipeWire-Pulse audio, `kikko-fido2-broker` (CTAPHID/CBOR with Fuzzel touch confirmation), Deny-first `OPEN_URL` gate, and `kikko-gui-bridge`. |
-| **`vm-app-guests`** | [`bricks/vm-app-guests.nix`](../bricks/vm-app-guests.nix) | 637 | Composes `vm-isolated-host` + `vm-gui-wayland` | Declarative NixOS GUI App VMs built directly from standard `nixpkgs` (`guestPkgs.nixos` + zstd SquashFS `/nix/store`) with **per-App scoped `allowUnfree`** (Host stays 100% free while proprietary apps like Google Antigravity run in isolated KVM Guests), `waypipe --vsock` autostart, `kikko-guest-ipc`, `kikko-fido2-guest`, Fuzzel `.desktop` launchers, and narrow Polkit-free `kikko-app-launch`. |
+| **`polkit-ban`** | [`bricks/polkit-ban.nix`](../bricks/polkit-ban.nix) | 55 | Yes | Disables `security.polkit`, asserts `rtkit`/`udisks2` stay off, and bans `-polkit-[0-9]` from the runtime closure (`system.forbiddenDependenciesRegexes`). |
+| **`mounts-softpanorama`** | [`bricks/mounts-softpanorama.nix`](../bricks/mounts-softpanorama.nix) | 115 | Yes | `/proc` `hidepid=2,gid=proc`, `/dev/shm` + `/tmp` + `/var/tmp` `noexec,nosuid,nodev`, plus fail-closed `input` (`allowInputGroupUsers = []`) and `proc` group-ban assertions. |
+| **`pam-hardening`** | [`bricks/pam-hardening.nix`](../bricks/pam-hardening.nix) | 217 | Yes | `allowNullPassword = false`, `pam_faillock` (deduplicated on `su`), `pam_faildelay`, `pam_securetty` (deny root console), `wheel`-only `su`, `umask 0027`, `yescrypt`/`sha512`, `core = 0`, zero-timeout `use_pty` `sudo`, opt-in `pwquality`/`u2f`. |
+| **`wifi-iwd-impala`** | [`bricks/wifi-iwd-impala.nix`](../bricks/wifi-iwd-impala.nix) | 128 | Yes | Polkit-free `iwd` (`AddressRandomizationRange = "full"`) + `impala` TUI + least-privilege `kikko-wifi` D-Bus group (keeps desktop users out of `wheel`) + hardened `dhcpcd` (`ignoreDhcpDns`, `wait = background`, `setHostname = false`). |
+| **`net-dnscrypt-nftables`** | [`bricks/net-dnscrypt-nftables.nix`](../bricks/net-dnscrypt-nftables.nix) | 209 | Yes | Local encrypted DNS (`dnscrypt-proxy` on `127.0.0.1:53`, static UID `301` + fail-closed direct port-53 reject), client-only NTS `chrony` (`port 0`/`cmdport 0`), Ethernet MAC randomization, loopback anti-spoofing, composable `table inet kikko_filter` firewall, optional IPv6 disable. |
+| **`ssh-sftp-airlock`** | [`bricks/ssh-sftp-airlock.nix`](../bricks/ssh-sftp-airlock.nix) | 238 | Yes | Closed-by-default hardened `sshd` (`wantedBy = []`, `mlkem768x25519-sha256` / `sntrup761` PQ KEX, `DisableForwarding`, `UsePAM no`) + opt-in mutually exclusive sandboxed chrooted `sshd-sftp.service` (`-u 0077`, key-only `AuthorizedKeysFile`, `DenyUsers`). |
+| **`kernel-hardened`** | [`bricks/kernel-hardened.nix`](../bricks/kernel-hardened.nix) | 256 | Needs `lib/kernels.nix` + `modules/kernel/kconfig.nix` | Pinned upstream `anthraxx/linux-hardened` (`v6.18.63-hardened1`) + PlagueOS/KSPP Kconfig whittling + registered `security.lsm` Lockdown + post-udev fail-closed lockdown unit + IOMMU/DMA/coredump hardening + `mei*`/`msr` blacklists (`enableIntelMei = false`); byte-identical `.drvPath` to `packages.x86_64-linux.kernel-host-btrfs`. |
+| **`desktop-hyprland-seatd`** | [`bricks/desktop-hyprland-seatd.nix`](../bricks/desktop-hyprland-seatd.nix) | 221 | Yes | Polkit-free `seatd` + `Hyprland` (`withUWSM = false`, zero display manager, XWayland-free package closure) + `PipeWire` (`rtkit = false`) + `hyprlock` PAM + `fnott` + `kikko-hyprland` TTY session wrapper + shared monochrome fonts + lean Wayland toolkit (`foot`, `fuzzel`, `waybar`, `swaybg`). |
+| **`vm-isolated-host`** | [`bricks/vm-isolated-host.nix`](../bricks/vm-isolated-host.nix) | 455 | Yes | Privilege-separated Host KVM primitives (`x86_64-linux` + `aarch64-linux`): static per-VM locked UIDs, bounded `virtiofsd --sandbox=namespace --seccomp=kill` (with fail-closed `sharedDir` path assertions, `--inode-file-handles=never`, `--no-announce-submounts`), hardened rootless `passt` (`--no-map-gw --no-dhcp-search --map-host-loopback none`), `-nodefaults`/`-sandbox`/cgroups/`OOMPolicy=kill` QEMU units, and `table inet kikko_vm_egress` RFC1918/loopback/CGNAT/`fib daddr type` egress cage. |
+| **`vm-gui-wayland`** | [`bricks/vm-gui-wayland.nix`](../bricks/vm-gui-wayland.nix) | 578 | Uses `pkgs/ipc-helpers.nix` (or `packages.*`) | Host-side CID-pinned `AF_VSOCK` GUI bridge (`systemd --user` units): `kikko-wayland-relay` (`--secctx` + `--no-clipboard` default) + `waypipe --no-gpu client` + `kikko-vsock-gate` + explicit `kikko-gui-clip` (4 MiB push cap + C0/ESC/bidi pull sanitization), plus optional user-session PipeWire-Pulse audio, `kikko-fido2-broker` (sanitized Fuzzel touch prompt), serialized SSRF-guarded `Deny`-first `OPEN_URL` gate (2s denial cooldown), and `kikko-gui-bridge`. |
+| **`vm-app-guests`** | [`bricks/vm-app-guests.nix`](../bricks/vm-app-guests.nix) | 643 | Composes `vm-isolated-host` + `vm-gui-wayland` | Declarative NixOS GUI App VMs built directly from standard `nixpkgs` (`guestPkgs.nixos` + zstd SquashFS `/nix/store`) with **per-Guest `allowUnfreePackages` allowlists** (Host stays 100% free), hardened Guest kernel cmdline/sysctls, locked Guest root (`mutableUsers = false`), isolated `kikko-uhid` FIDO2 daemon user, `waypipe --no-gpu --vsock` autostart, `kikko-guest-ipc`, Fuzzel `.desktop` launchers, and narrow Polkit-free `kikko-app-launch`. |
 
 ---
 
 ## 3. Two-Realm Pure-JSON Catalog & Transparent Appliances (`flake.lib.brickCatalog`)
 
-[`bricks/appliances.nix`](../bricks/appliances.nix) (`schemaVersion = 2`) splits the catalog into two explicit architectural realms — **`foundation`** (bare-metal Host OS plumbing + Disko layouts with LiveUSB recovery specs) and **`isolation`** (VM containment bricks, static-PIE Rust tools, and an open **`containedApps`** Guest catalog) — plus **`bootstrapContract`** (`zeroCostAbstraction = true`, `installedBootstrapperOnHost = false`) and 5 transparent **appliance recipes**.
+[`bricks/appliances.nix`](../bricks/appliances.nix) (`schemaVersion = 2`) splits the catalog into two explicit architectural realms — **`foundation`** (bare-metal Host OS plumbing + Disko layouts with LiveUSB recovery specs) and **`isolation`** (VM containment bricks, static-PIE Rust tools, and an open **`containedApps`** Guest catalog) — plus **`bootstrapContract`** (`zeroCostAbstraction = true`, `installedBootstrapperOnHost = false`, `referenceCli = "scripts/kikko-brick.janet"`, `diskoInvocationPolicy = "locked-flake-input-only"`, `unfreePolicy = "guest-scoped-allowlist-only"`), pinned `flake.lock` provenance (`pinnedInputs`), per-file `sha256` / `bodySha256` digests, and 5 transparent **appliance recipes**.
 
-Appliances are **pure JSON-serializable data manifests** — never opaque NixOS meta-modules. A CLI bootstrapper (such as the planned KikkoScript `kk` wizard) reads `nix eval --json github:vraelg/kikko#lib.brickCatalog` and materializes flat, self-owned NixOS files (`flake.nix`, `disko.nix`, `configuration.nix`, `RECOVERY.md`) into `/mnt/etc/nixos/`, then disappears from the target Host.
+Appliances are **pure JSON-serializable data manifests** — never opaque NixOS meta-modules. A CLI bootstrapper (prototyped by [`scripts/kikko-brick.janet`](../scripts/kikko-brick.janet) and slated for KikkoScript `kk`) reads `nix eval --json github:vraelg/kikko#lib.brickCatalog` and materializes flat, self-owned NixOS files (`flake.nix`, `flake.lock`, `disko.nix`, `configuration.nix`, `hardware-configuration.nix`, `RECOVERY.md`, `PROVENANCE.json`, plus optional vendored `./bricks/`) into `/mnt/etc/nixos/`, then disappears from the target Host.
 
 ```bash
 nix eval --json github:vraelg/kikko#lib.brickCatalog \
@@ -64,12 +64,12 @@ nix eval --json github:vraelg/kikko#lib.brickCatalog \
 
 Ancillary applications live strictly in the `isolation` realm as declarative KVM Guest definitions — never bare-metal Host packages:
 
-| Contained App | UID / CID | Scoped `allowUnfree` | Network / Peripherals | Role |
+| Contained App | UID / CID | Scoped Unfree Allowlist | Network / Peripherals | Role |
 | :--- | :--- | :---: | :--- | :--- |
-| **`antigravity`** | `10200` / `200` | **Yes (Guest-only)** | `passt` + RFC1918 cage, `~/Projects` virtiofs, explicit clipboard | Google Antigravity agentic IDE over `AF_VSOCK` `waypipe` |
-| **`firefox`** | `10201` / `201` | No | `passt` + RFC1918 cage, mediated PipeWire audio + CTAPHID FIDO2 | Isolated Wayland browser with hardware security keys |
-| **`libreoffice`** | `10202` / `202` | No | **Offline** (`IPAddressDeny=any`, zero NIC), `~/Documents` virtiofs | Air-gapped document/spreadsheet suite |
-| **`dev-sandbox`** | `10203` / `203` | No | `passt` + RFC1918 cage, `~/workspaces/dev` virtiofs, `Deny`-first URL gate | Isolated terminal/editor (`foot`, `neovim`, `git`, `tmux`) Guest |
+| **`antigravity`** | `10200` / `200` | **`[ "antigravity" ]` (Guest-only)** | `passt` + RFC1918 cage, `~/Projects` virtiofs, explicit `kikko-gui-clip`, `Deny`-first URL gate | Google Antigravity agentic IDE over `AF_VSOCK` `waypipe --no-gpu` |
+| **`firefox`** | `10201` / `201` | None (100% Free) | `passt` + RFC1918 cage, user-session PipeWire audio + CTAPHID FIDO2 (`kikko-uhid`) | Isolated Wayland browser with hardware security keys |
+| **`libreoffice`** | `10202` / `202` | None (100% Free) | **Offline** (`IPAddressDeny=any`, zero NIC), `~/Documents` virtiofs | Air-gapped document/spreadsheet suite |
+| **`dev-sandbox`** | `10203` / `203` | None (100% Free) | `passt` + RFC1918 cage, `~/workspaces/dev` virtiofs, `Deny`-first URL gate | Isolated terminal/editor (`foot`, `neovim`, `git`, `tmux`) Guest |
 
 ### Transparent Appliance Recipes (`appliances.*`)
 
@@ -81,26 +81,26 @@ Ancillary applications live strictly in the `isolation` realm as declarative KVM
 | **`hypervisor-minimal`** | `btrfs-luks2` | `laptop-minimal` foundation | `vm-isolated-host` | *(none)* |
 | **`app-hypervisor`** | `btrfs-luks2` | `laptop-minimal` foundation | `vm-isolated-host`, `vm-gui-wayland`, `vm-app-guests` | `antigravity`, `firefox` |
 
-*(All 5 materialized appliances, all 4 `containedApps` package references, and all 4 Disko LiveUSB recovery mount specs are continuously verified against real Nixpkgs in [`tests/flake-matrix.nix`](../tests/flake-matrix.nix).)*
+*(All 5 materialized appliances, all 4 `containedApps` package references, and all 4 dual-mode Disko LiveUSB recovery mount specs are continuously verified against real Nixpkgs and real `disko/cli.nix` in [`tests/flake-matrix.nix`](../tests/flake-matrix.nix).)*
 
 ---
 
-## 4. Standalone Disko Storage Bricks & LiveUSB Recovery (`foundation.diskoModules.*`)
+## 4. Standalone Dual-Mode Disko Storage Bricks & LiveUSB Recovery (`foundation.diskoModules.*`)
 
-Drop any one of these alongside `disko.nixosModules.disko` and set `kikko.disko.disk = "/dev/...";`. Each entry in `flake.lib.brickCatalog.foundation.diskoModules.<name>.recovery` carries verified LiveUSB rescue commands (`disko --mode mount ./disko.nix` plus offline `cryptsetup`/`lvm`/`zpool` + `mount` sequences matching the real NixOS `fileSystems` configuration):
+Every Disko layout works in **both** standalone Disko CLI mode (`nix run .#disko -- --mode destroy,format,mount ./disko.nix` / `--mode mount`) and NixOS module mode (`disko.nixosModules.disko` + `kikko.disko.disk = "/dev/...";`). Every layout provisions a `1G` `0077` `nodev,nosuid,noexec,flush` GPT ESP (`disk-main-esp`) with `grub.configurationLimit = 10` and exports verified LiveUSB unlock/mount/teardown steps in `flake.lib.brickCatalog.foundation.diskoModules.<name>.recovery`:
 
 | Flake Output (`diskoModules.*`) | File | LoC | Layout & LiveUSB Unlock |
 | :--- | :--- | ---: | :--- |
-| **`btrfs-luks2`** | [`bricks/disko/btrfs-luks2.nix`](../bricks/disko/btrfs-luks2.nix) | 128 | 4K LUKS2 (`disk-main-luks` → `crypted-root`) + Btrfs (`--csum xxhash`, `zstd:3`) `@`/`@home`/`@nix`/`@var_log`/`@snapshots` + `0077` ESP (`disk-main-esp`). |
-| **`ext4-luks2`** | [`bricks/disko/ext4-luks2.nix`](../bricks/disko/ext4-luks2.nix) | 97 | Minimal 4K LUKS2 (`disk-main-luks` → `crypted-root`) + Ext4 `/` + `0077` ESP (`disk-main-esp`). |
-| **`xfs-thin-lvm`** | [`bricks/disko/xfs-thin-lvm.nix`](../bricks/disko/xfs-thin-lvm.nix) | 170 | 4K LUKS2 (`disk-main-luks` → `crypted-root`) + LVM2 `vg0`/`thinpool` (`vgchange -ay vg0`) + XFS `root`/`home`/`nix`/`var_log` LVs + `0077` ESP. |
-| **`zfs-native`** | [`bricks/disko/zfs-native.nix`](../bricks/disko/zfs-native.nix) | 150 | Native OpenZFS `rpool` (`zpool import -f -R /mnt -N rpool && zfs load-key rpool`, `aes-256-gcm`, `ashift=12`, `zstd`) `root`/`home`/`nix`/`var/log` + `0077` ESP. |
+| **`btrfs-luks2`** | [`bricks/disko/btrfs-luks2.nix`](../bricks/disko/btrfs-luks2.nix) | 106 | 4K LUKS2 (`disk-main-luks` → `crypted-root`) + Btrfs (`--csum xxhash`, `zstd:3`, monthly `autoScrub`) `@`/`@home`/`@nix`/`@var_log`/`@snapshots` + `1G` `0077` `flush` ESP. |
+| **`ext4-luks2`** | [`bricks/disko/ext4-luks2.nix`](../bricks/disko/ext4-luks2.nix) | 88 | Minimal 4K LUKS2 (`disk-main-luks` → `crypted-root`) + Ext4 `/` + `1G` `0077` `flush` ESP. |
+| **`xfs-thin-lvm`** | [`bricks/disko/xfs-thin-lvm.nix`](../bricks/disko/xfs-thin-lvm.nix) | 115 | 4K LUKS2 (`disk-main-luks` → `crypted-root`) + LVM2 `vg0`/`thinpool` (`90%FREE`, `dmeventd` 80%/20% autoextend, `thin_check_executable=""` for offline rescue, `vgchange -ay vg0`) + XFS `root`/`home`/`nix`/`var_log` LVs + `1G` `0077` `flush` ESP. |
+| **`zfs-native`** | [`bricks/disko/zfs-native.nix`](../bricks/disko/zfs-native.nix) | 112 | Native OpenZFS `rpool` (`canmount=noauto`, `devNodes = "/dev/disk/by-partlabel"`, `forceImportRoot = false`, `zfs_force=1` recovery note, `zpool import -f -R /mnt -N rpool && zfs load-key rpool`, `aes-256-gcm`, `ashift=12`, `zstd`) `root`/`home`/`nix`/`var/log` + `1G` `0077` `flush` ESP (`umount -R /mnt && zpool export rpool` teardown). |
 
 ---
 
 ## 5. Standalone Static-PIE Rust Boundary Tools (`flake.packages.<sys>.*`)
 
-Exported individually for both **`x86_64-linux`** and **`aarch64-linux`** with zero external crates and **`allowedReferences = []`** (a single static-PIE `musl` ELF binary with zero `/nix/store` runtime dependencies — usable on NixOS, Void, Alpine, or Debian alike):
+Exported individually for both **`x86_64-linux`** and **`aarch64-linux`** (`v0.3.0`, zero external crates, **`allowedReferences = []`**). Built with `-Wl,--build-id=none`, `CARGO_INCREMENTAL=0`, full path remapping, deterministic `share/kikko/SHA256SUMS`, and post-`remove-references-to` `doInstallCheck` verifying `GNU_RELRO`/`BIND_NOW`/non-exec `GNU_STACK`, zero `/nix/store/` references, and native `--self-test` — usable as standalone static binaries on NixOS, Void, Alpine, or Debian alike:
 
 ```bash
 nix build github:vraelg/kikko#kikko-fido2-broker
@@ -109,11 +109,11 @@ file ./result/bin/kikko-fido2-broker   # static-pie linked, zero shared librarie
 
 | Package | Source LoC | Role |
 | :--- | ---: | :--- |
-| **`kikko-fido2-broker`** | 2,165 | Host CTAPHID/CBOR FIDO2 hardware-key mediator over `AF_VSOCK` |
-| **`kikko-fido2-guest`** | 505 | Guest `uhid` virtual FIDO2/CTAPHID client over `AF_VSOCK` |
-| **`kikko-wayland-relay`** | 1,395 | Host Wayland `wp_security_context_v1` / `SCM_RIGHTS` relay for `waypipe` |
-| **`kikko-vsock-gate`** | 772 | Host `AF_VSOCK` CID-pinned socket/exec gate |
-| **`kikko-guest-ipc`** | 1,193 | Guest `AF_VSOCK` IPC helper (URL opener, clipboard bridge, audio proxy, app launch) |
+| **`kikko-fido2-broker`** | 2,171 | Host CTAPHID/CBOR FIDO2 hardware-key mediator over `AF_VSOCK` (RFC 1035/WebAuthn sanitized RP ID prompts) |
+| **`kikko-fido2-guest`** | 505 | Guest `uhid` virtual FIDO2/CTAPHID client over `AF_VSOCK` (runs under isolated `kikko-uhid` system user) |
+| **`kikko-wayland-relay`** | 1,395 | Host Wayland `wp_security_context_v1` / `SCM_RIGHTS` relay (`--no-clipboard` default) for `waypipe` |
+| **`kikko-vsock-gate`** | 845 | Host `AF_VSOCK` CID-pinned listener/exec gate and wall-clock-bounded `--connect <cid> <port> --timeout-ms` client |
+| **`kikko-guest-ipc`** | 1,196 | Guest `AF_VSOCK` IPC helper (URL opener, clipboard bridge, audio proxy, `LAUNCH` / `waypipe --no-gpu` supervisor) |
 | **`kikko-serial-hub`** | 480 | Multi-client Unix-socket serial console hub for VM `ttyS0` |
 | **`kikko-mcast-join`** | 336 | Minimal multicast group join helper for isolated LAN discovery |
 
@@ -121,7 +121,7 @@ file ./result/bin/kikko-fido2-broker   # static-pie linked, zero shared librarie
 
 ## 6. Progressive Composition Recipe (`app-hypervisor`: Hardened Host + Isolated Antigravity & Firefox App VMs)
 
-Start from `nix flake init -t github:vraelg/kikko#bare` and layer bricks strictly as your audit confidence grows. Note how `allowUnfree = true` is scoped **exclusively** to the `antigravity` Guest VM while the Host stays 100% free, Polkit-free, and compiler-free:
+Start from `nix flake init -t github:vraelg/kikko#bare` and layer bricks strictly as your audit confidence grows. Note how `allowUnfree = true` requires an explicit **`allowUnfreePackages`** allowlist scoped **exclusively** to the `antigravity` Guest VM while the Host stays 100% free, Polkit-free, and compiler-free. (`mountsSoftpanorama` already fails closed with `allowInputGroupUsers = []`, so no extra `input`-group ban option is needed.) Once booted, start Hyprland from TTY with `kikko-hyprland`, launch App VMs via `kikko-app-launch <name>`, and transfer clipboard data explicitly with `kikko-gui-clip <push|pull> <name>`:
 
 ```nix
 # Inside your own bare flake.nix `modules = [ ... ];`:
@@ -149,10 +149,9 @@ modules = [
 
   {
     kikko.disko.disk = "/dev/nvme0n1";
-    kikko.bricks.mountsSoftpanorama.banInputGroupUsers = [ "admin" ];
-    kikko.bricks.wifiIwdImpala.users                   = [ "admin" ];
-    kikko.bricks.desktopHyprlandSeatd.users            = [ "admin" ];
-    kikko.bricks.vmAppGuests.users                     = [ "admin" ];
+    kikko.bricks.wifiIwdImpala.users        = [ "admin" ];
+    kikko.bricks.desktopHyprlandSeatd.users = [ "admin" ];
+    kikko.bricks.vmAppGuests.users          = [ "admin" ];
 
     # Required when running unprivileged `virtiofsd --sandbox=namespace` / `passt`:
     kikko.bricks.kernelHardened.allowUnprivilegedUserns = true;
@@ -160,13 +159,15 @@ modules = [
     # Isolated GUI App VMs forwarding Wayland over AF_VSOCK (launch via `kikko-app-launch <name>`):
     kikko.bricks.vmAppGuests.apps = {
       antigravity = {
-        uid           = 10200;
-        cid           = 200;
-        allowUnfree   = true; # Scoped ONLY to this Guest VM — Host stays 100% free!
-        sharedDir     = "/home/admin/Projects";
-        clipboardMode = "explicit"; # Strips live Wayland clipboard via kikko-wayland-relay --no-clipboard
-        command       = "antigravity --enable-wayland-ime";
-        packages      = p: [ p.antigravity ];
+        uid                 = 10200;
+        cid                 = 200;
+        allowUnfree         = true;
+        allowUnfreePackages = [ "antigravity" ]; # Guest-scoped allowlist — Host stays 100% free!
+        sharedDir           = "/home/admin/Projects";
+        clipboardMode       = "explicit";        # Strips live Wayland clipboard via kikko-wayland-relay --no-clipboard
+        urlBroker           = true;
+        command             = "antigravity --enable-wayland-ime";
+        packages            = p: [ p.antigravity ];
       };
       firefox = {
         uid           = 10201;
@@ -174,7 +175,7 @@ modules = [
         clipboardMode = "explicit";
         audio         = true;
         fido2         = true;
-        urlBroker     = true;
+        urlBroker     = false;
         command       = "firefox";
         packages      = p: [ p.firefox ];
       };
@@ -184,3 +185,36 @@ modules = [
 ```
 
 *(This exact `app-hypervisor` composition — with real `pkgs.antigravity` and `pkgs.firefox` Guest VMs on `templates/bare` — is continuously verified against real Nixpkgs in [`tests/flake-matrix.nix`](../tests/flake-matrix.nix).)*
+
+---
+
+## 7. Reference Pick-n-Pull CLI (`scripts/kikko-brick.janet`)
+
+[`scripts/kikko-brick.janet`](../scripts/kikko-brick.janet) is the zero-dependency executable specification for the future KikkoScript (`kk`) bootstrapper. It vendors plain NixOS files directly from the catalog, edits only `# --- config.h ---` single-line literals, verifies `bodySha256` byte-for-byte, and emits `PROVENANCE.json` + `RECOVERY.md` without installing anything on the target Host:
+
+```bash
+janet ./scripts/kikko-brick.janet list
+janet ./scripts/kikko-brick.janet inspect bricks/polkit-ban.nix
+janet ./scripts/kikko-brick.janet patch ./disko.nix --set disk='"/dev/nvme0n1"' --in-place
+janet ./scripts/kikko-brick.janet emit --out /tmp/my-host --appliance server-airlock --host box --user admin --disk /dev/nvme0n1
+janet ./scripts/kikko-brick.janet verify /tmp/my-host
+# After locking flake.lock and building on the LiveUSB, seal install-time hashes:
+janet ./scripts/kikko-brick.janet seal /tmp/my-host --toplevel /nix/store/...-nixos-system --boot-sha256 <sha256>
+janet ./scripts/kikko-brick.janet verify /tmp/my-host --strict-sealed
+janet ./scripts/kikko-brick.janet --self-test
+```
+
+---
+
+## 8. Residual Threat Model & Explicit Trade-Offs
+
+Kikko prefers naming residual boundaries plainly rather than hiding them behind comforting prose:
+
+1. **Shared `/dev/vhost-vsock` CID-claiming race**: All QEMU VMs with `AF_VSOCK` share the Host `/dev/vhost-vsock` device node. A compromised QEMU VMM process (post-QEMU-escape) could race to claim an idle peer VM's CID before that peer starts. Mitigated by per-VM static UIDs, `-nodefaults`/`-sandbox`, seccomp, and `RestrictNamespaces=true`, but CIDs are not kernel-ACL-pinned per UID.
+2. **`sharedDir` repository poisoning**: Giving a Guest VM (e.g., `antigravity` or `dev-sandbox`) read-write `virtiofs` access to `~/Projects` allows a compromised Guest or agent to plant malicious `.git/hooks/`, `Makefile`s, `.envrc`, or editor configs. Never run untrusted Host `git` or build commands inside a VM-shared directory; `vm-isolated-host` blocks dangerous roots (`/`, `/etc`, `/home/<user>`, `~/.ssh`, `~/.gnupg`), but shared project subtrees remain a deliberate data channel.
+3. **Host `allowUnprivilegedUserns = true` when combining `kernel-hardened` + VM bricks**: Rootless `passt` and `virtiofsd --sandbox=namespace` require unprivileged user namespaces on the Host kernel, widening the Host kernel attack surface relative to an air-gapped non-VM Host (`allowUnprivilegedUserns = false`).
+4. **Custom kernel non-reproducibility (`MODULE_SIG_ALL=y`)**: `kernel-hardened` generates an ephemeral module-signing key inside each Nix build sandbox, so custom kernels are **not** bit-reproducible across independent builders (recorded in `bootstrapContract.substituterPolicy.customKernelCacheWarning`). Build locally or trust only a self-operated signed cache.
+5. **Unencrypted `1G` EFI System Partition**: GRUB2 UEFI requires an unencrypted FAT32 ESP (`/boot`). Evil-maid tampering against `/boot` is mitigated operationally by sealing `bootAssetSha256` into offline `PROVENANCE.json` / `RECOVERY.md` (`kikko-brick.janet seal`) and checking it on LiveUSB rescue, or pairing with hardware Secure Boot.
+6. **Plaintext `dnscrypt-proxy` bootstrap resolvers**: Before the first encrypted stamp resolution, `dnscrypt-proxy` queries its configured `dnscryptBootstrapResolvers` (configurable in `net-dnscrypt-nftables`).
+7. **User-session PipeWire audio (`audio = true`)**: Enabling audio for a Guest VM proxies it into the Host desktop user's PipeWire-Pulse session; keep `audio = false` for untrusted/agent VMs that do not need sound (note: PipeWire session policies determine whether a Pulse client can inspect mic/monitor streams).
+8. **Shared Host desktop UID for `waypipe` & compositor**: All `vm-gui-wayland` user bridges (`kikko-wayland-relay`, `waypipe --no-gpu client`, `kikko-vsock-gate`) run under the Host desktop user's `systemd --user` session. Wayland protocol boundaries (`wp_security_context_v1` + `--no-clipboard` + `--no-gpu`) isolate Guest apps from each other and from Host GPU drivers, but the Host compositor remains a shared trusted component.
