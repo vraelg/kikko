@@ -6699,13 +6699,49 @@ let
             && !(hasSubstr "storagePlan" s)
             && builtins.stringLength s < 7000
           ) diskoNames;
+          foundationBrickNames = builtins.attrNames (catalog.foundation.bricks or {});
+          isolationBrickNames  = builtins.attrNames (catalog.isolation.bricks or {});
+          containedAppNames    = builtins.attrNames (catalog.isolation.containedApps or {});
+          containedAppUids     = map (n: catalog.isolation.containedApps.${n}.uid) containedAppNames;
+          containedAppCids     = map (n: catalog.isolation.containedApps.${n}.cid) containedAppNames;
           appliancesIntegrity =
-            (catalog.schemaVersion or 0) == 1
+            (catalog.schemaVersion or 0) == 2
             && !(hasSubstr "kikkoVars" catalogSrc)
             && !(hasSubstr "gomplate" catalogSrc)
-            && builtins.stringLength catalogJson > 1000
+            && builtins.stringLength catalogJson > 2000
+            && (catalog.bootstrapContract.zeroCostAbstraction or false) == true
+            && (catalog.bootstrapContract.installedBootstrapperOnHost or true) == false
+            && builtins.elem "RECOVERY.md" (catalog.bootstrapContract.emittedFiles or [])
+            && builtins.length foundationBrickNames == 8
+            && builtins.length isolationBrickNames == 3
+            && builtins.all (b: !(builtins.elem b isolationBrickNames)) foundationBrickNames
+            && builtins.all (b: catalog.foundation.bricks.${b}.realm == "foundation") foundationBrickNames
+            && builtins.all (b: catalog.isolation.bricks.${b}.realm == "isolation") isolationBrickNames
             && builtins.attrNames catalog.bricks == brickNames
             && builtins.attrNames catalog.diskoModules == diskoNames
+            && builtins.attrNames catalog.foundation.diskoModules == diskoNames
+            && builtins.all (dn:
+              let r = catalog.foundation.diskoModules.${dn}.recovery or {}; in
+              builtins.isString (r.diskoMountCmd or null)
+              && builtins.isString (r.enterCmd or null)
+              && builtins.length (r.unlockSteps or []) >= 1
+              && builtins.length (r.mounts or []) >= 2
+              && (builtins.head r.mounts).target == "/mnt"
+              && builtins.any (m: m.target == "/mnt/boot") r.mounts
+              && builtins.length (r.teardownSteps or []) >= 2
+              && builtins.length (r.liveUsbPackages or []) >= 1
+            ) diskoNames
+            && builtins.length containedAppNames == 4
+            && builtins.elem "antigravity" containedAppNames
+            && builtins.elem "firefox" containedAppNames
+            && builtins.elem "libreoffice" containedAppNames
+            && builtins.elem "dev-sandbox" containedAppNames
+            && builtins.length (lib.unique containedAppUids) == builtins.length containedAppUids
+            && builtins.length (lib.unique containedAppCids) == builtins.length containedAppCids
+            && catalog.isolation.containedApps.antigravity.allowUnfree == true
+            && catalog.isolation.containedApps.firefox.fido2 == true
+            && catalog.isolation.containedApps.libreoffice.offline == true
+            && catalog.isolation.containedApps.dev-sandbox.urlBroker == true
             && builtins.length appNames == 5
             && builtins.elem "bare" appNames
             && builtins.elem "server-airlock" appNames
@@ -6714,12 +6750,15 @@ let
             && builtins.elem "app-hypervisor" appNames
             && builtins.all (an:
               let a = catalog.appliances.${an}; in
-              (catalog.diskoModules ? ${a.defaultDisko})
-              && builtins.all (b: catalog.bricks ? ${b}) a.bricks
+              (catalog.foundation.diskoModules ? ${a.defaultDisko})
+              && (a.foundationBricks ++ a.isolationBricks) == a.bricks
+              && builtins.all (b: catalog.foundation.bricks ? ${b}) a.foundationBricks
+              && builtins.all (b: catalog.isolation.bricks ? ${b}) a.isolationBricks
               && builtins.all (b: catalog.bricks ? ${b}) a.optionalBricks
+              && builtins.all (ca: catalog.isolation.containedApps ? ${ca}) a.defaultContainedApps
             ) appNames
-            && catalog.appliances.app-hypervisor.exampleApps.antigravity.allowUnfree == true
-            && catalog.appliances.app-hypervisor.exampleApps.firefox.fido2 == true
+            && builtins.elem "antigravity" catalog.appliances.app-hypervisor.defaultContainedApps
+            && builtins.elem "firefox" catalog.appliances.app-hypervisor.defaultContainedApps
             && hasSubstr "lib.brickCatalog          = import ./bricks/appliances.nix;" flakeSrc;
         in
         {

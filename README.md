@@ -55,7 +55,7 @@ Once you trust the bare base, snap on individual standalone modules (`kikko.nixo
 | `nixosModules.vm-isolated-host` | 397 LoC | Static per-VM UIDs + sandboxed `virtiofsd` + rootless `passt` + `PrivatePIDs`/`~io_uring_*` QEMU + VM egress cage |
 | `nixosModules.vm-gui-wayland` | 442 LoC | Host `AF_VSOCK` Wayland bridge (`kikko-wayland-relay --no-clipboard` + `waypipe` + `kikko-vsock-gate` + audio/FIDO2/URL gate) |
 | `nixosModules.vm-app-guests` | 637 LoC | Declarative NixOS GUI App VMs (Antigravity, Firefox) over `AF_VSOCK` with zstd SquashFS & per-Guest scoped `allowUnfree` |
-| `lib.brickCatalog` (`bricks/appliances.nix`) | Pure JSON | 5 transparent appliance recipes (`bare`, `server-airlock`, `laptop-minimal`, `hypervisor-minimal`, `app-hypervisor`) for CLI installers |
+| `lib.brickCatalog` (`bricks/appliances.nix`) | Pure JSON | Two-realm catalog (`foundation` + LiveUSB recovery specs, `isolation` + 4 `containedApps`) & 5 transparent appliances for zero-cost CLI bootstrap |
 | `diskoModules.{btrfs,ext4}-luks2`, `xfs-thin-lvm`, `zfs-native` | 97–170 LoC | Standalone 4K-aligned encrypted Disko partition layouts |
 | `packages.{x86_64,aarch64}-linux.kikko-{fido2-broker,fido2-guest,wayland-relay,vsock-gate,guest-ipc,serial-hub,mcast-join}` | 336–2,165 LoC | 7 zero-crate static-PIE `musl` Rust binaries (`allowedReferences = []` — steal onto any Linux distro) |
 
@@ -63,9 +63,9 @@ See **[docs/bricks.md](./docs/bricks.md)** for full options, transparent applian
 
 ---
 
-## 3. Reference Assembly (`kikko.nix` / `nixosConfigurations.workstation`)
+## 3. Frozen Reference Monolith (`kikko.nix` / `nixosConfigurations.workstation`)
 
-For those who want to see all the parts wired into one full pre-assembled hypervisor workstation (encrypted `btrfs` + 10 Softpanorama subvolumes, `linux-hardened` 6.18.63 + 21-target `kikko-kernel` cache matrix, monochrome `vim-preto` Hyprland + Hjem dotfiles, opt-in Polkit + `vmLib.hostPresets.{omarchyWifi,desktopConvenience}`, and 49 QEMU/KVM Guest & Wayland App VM blueprints with 48 languages, 41 LSPs, AOT Fennel Neovim, opt-in Steel Helix, and `gemini-cli`):
+Kept frozen and CI-verified as a salvageable reference showing a full pre-assembled hypervisor workstation (encrypted `btrfs` + 10 Softpanorama subvolumes, `linux-hardened` 6.18.63 + 21-target `kikko-kernel` cache matrix, monochrome `vim-preto` Hyprland + Hjem dotfiles, opt-in Polkit + `vmLib.hostPresets.{omarchyWifi,desktopConvenience}`, and 49 QEMU/KVM Guest & Wayland App VM blueprints with 48 languages, 41 LSPs, AOT Fennel Neovim, opt-in Steel Helix, and `gemini-cli`):
 
 ```bash
 vim kikko.nix                                                 # Set targetDisk & grubPasswordHash

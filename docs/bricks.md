@@ -45,36 +45,52 @@ Importing any brick enables its safe defaults (`enable = true` by default); conf
 
 ---
 
-## 3. Transparent Appliance Recipes (`flake.lib.brickCatalog`)
+## 3. Two-Realm Pure-JSON Catalog & Transparent Appliances (`flake.lib.brickCatalog`)
 
-Appliances in [`bricks/appliances.nix`](../bricks/appliances.nix) are **pure JSON-serializable data manifests** — never opaque NixOS meta-modules. A CLI installer (such as the planned KikkoScript `kk` wizard) reads `nix eval --json github:vraelg/kikko#lib.brickCatalog` and expands an appliance verbatim into explicit `imports = [ kikko.nixosModules.<brick> ... ];` lines inside the user's flat `flake.nix`.
+[`bricks/appliances.nix`](../bricks/appliances.nix) (`schemaVersion = 2`) splits the catalog into two explicit architectural realms — **`foundation`** (bare-metal Host OS plumbing + Disko layouts with LiveUSB recovery specs) and **`isolation`** (VM containment bricks, static-PIE Rust tools, and an open **`containedApps`** Guest catalog) — plus **`bootstrapContract`** (`zeroCostAbstraction = true`, `installedBootstrapperOnHost = false`) and 5 transparent **appliance recipes**.
+
+Appliances are **pure JSON-serializable data manifests** — never opaque NixOS meta-modules. A CLI bootstrapper (such as the planned KikkoScript `kk` wizard) reads `nix eval --json github:vraelg/kikko#lib.brickCatalog` and materializes flat, self-owned NixOS files (`flake.nix`, `disko.nix`, `configuration.nix`, `RECOVERY.md`) into `/mnt/etc/nixos/`, then disappears from the target Host.
 
 ```bash
-nix eval --json github:vraelg/kikko#lib.brickCatalog | jq '.appliances | keys'
+nix eval --json github:vraelg/kikko#lib.brickCatalog \
+  | jq '{foundation: (.foundation.bricks | keys), isolation: (.isolation.bricks | keys), apps: (.isolation.containedApps | keys), appliances: (.appliances | keys)}'
 ```
 
-| Appliance | Default Disko | Expanded Bricks (`nixosModules.*`) | Optional Toggles | Target Role |
-| :--- | :--- | :--- | :--- | :--- |
-| **`bare`** | `btrfs-luks2` | *(none)* | `polkit-ban`, `mounts-softpanorama`, `pam-hardening`, `ssh-sftp-airlock` | Minimal encrypted stock-6.18 TTY audit baseline |
-| **`server-airlock`** | `ext4-luks2` | `polkit-ban`, `mounts-softpanorama`, `pam-hardening`, `net-dnscrypt-nftables`, `ssh-sftp-airlock` | `kernel-hardened`, `vm-isolated-host` | Headless encrypted hardened server / jump host / build node |
-| **`laptop-minimal`** | `btrfs-luks2` | `polkit-ban`, `mounts-softpanorama`, `pam-hardening`, `net-dnscrypt-nftables`, `wifi-iwd-impala`, `desktop-hyprland-seatd` | `ssh-sftp-airlock`, `kernel-hardened` | Polkit-free encrypted Wayland daily driver (no VMs) |
-| **`hypervisor-minimal`** | `btrfs-luks2` | `laptop-minimal` + `vm-isolated-host` | `ssh-sftp-airlock`, `kernel-hardened`, `vm-gui-wayland`, `vm-app-guests` | Hardened Wayland laptop + isolated QEMU/KVM sandboxes |
-| **`app-hypervisor`** | `btrfs-luks2` | `hypervisor-minimal` + `vm-gui-wayland` + `vm-app-guests` | `ssh-sftp-airlock`, `kernel-hardened` | Complete hardened Wayland Host + declarative GUI App VMs (Antigravity, Firefox) over `AF_VSOCK` with scoped per-Guest `allowUnfree` |
+### Open Contained Application Catalog (`isolation.containedApps`)
 
-*(All 5 materialized appliances — including `app-hypervisor` running real `pkgs.antigravity` and `pkgs.firefox` Guest VMs on a free Host — are continuously verified against real Nixpkgs in [`tests/flake-matrix.nix`](../tests/flake-matrix.nix).)*
+Ancillary applications live strictly in the `isolation` realm as declarative KVM Guest definitions — never bare-metal Host packages:
+
+| Contained App | UID / CID | Scoped `allowUnfree` | Network / Peripherals | Role |
+| :--- | :--- | :---: | :--- | :--- |
+| **`antigravity`** | `10200` / `200` | **Yes (Guest-only)** | `passt` + RFC1918 cage, `~/Projects` virtiofs, explicit clipboard | Google Antigravity agentic IDE over `AF_VSOCK` `waypipe` |
+| **`firefox`** | `10201` / `201` | No | `passt` + RFC1918 cage, mediated PipeWire audio + CTAPHID FIDO2 | Isolated Wayland browser with hardware security keys |
+| **`libreoffice`** | `10202` / `202` | No | **Offline** (`IPAddressDeny=any`, zero NIC), `~/Documents` virtiofs | Air-gapped document/spreadsheet suite |
+| **`dev-sandbox`** | `10203` / `203` | No | `passt` + RFC1918 cage, `~/workspaces/dev` virtiofs, `Deny`-first URL gate | Isolated terminal/editor (`foot`, `neovim`, `git`, `tmux`) Guest |
+
+### Transparent Appliance Recipes (`appliances.*`)
+
+| Appliance | Default Disko | Foundation Bricks | Isolation Bricks | Default Contained Apps |
+| :--- | :--- | :--- | :--- | :--- |
+| **`bare`** | `btrfs-luks2` | *(none)* | *(none)* | *(none)* |
+| **`server-airlock`** | `ext4-luks2` | `polkit-ban`, `mounts-softpanorama`, `pam-hardening`, `net-dnscrypt-nftables`, `ssh-sftp-airlock` | *(none)* | *(none)* |
+| **`laptop-minimal`** | `btrfs-luks2` | `polkit-ban`, `mounts-softpanorama`, `pam-hardening`, `net-dnscrypt-nftables`, `wifi-iwd-impala`, `desktop-hyprland-seatd` | *(none)* | *(none)* |
+| **`hypervisor-minimal`** | `btrfs-luks2` | `laptop-minimal` foundation | `vm-isolated-host` | *(none)* |
+| **`app-hypervisor`** | `btrfs-luks2` | `laptop-minimal` foundation | `vm-isolated-host`, `vm-gui-wayland`, `vm-app-guests` | `antigravity`, `firefox` |
+
+*(All 5 materialized appliances, all 4 `containedApps` package references, and all 4 Disko LiveUSB recovery mount specs are continuously verified against real Nixpkgs in [`tests/flake-matrix.nix`](../tests/flake-matrix.nix).)*
 
 ---
 
-## 4. Standalone Disko Storage Bricks (`flake.diskoModules.*`)
+## 4. Standalone Disko Storage Bricks & LiveUSB Recovery (`foundation.diskoModules.*`)
 
-Drop any one of these alongside `disko.nixosModules.disko` and set `kikko.disko.disk = "/dev/...";`:
+Drop any one of these alongside `disko.nixosModules.disko` and set `kikko.disko.disk = "/dev/...";`. Each entry in `flake.lib.brickCatalog.foundation.diskoModules.<name>.recovery` carries verified LiveUSB rescue commands (`disko --mode mount ./disko.nix` plus offline `cryptsetup`/`lvm`/`zpool` + `mount` sequences matching the real NixOS `fileSystems` configuration):
 
-| Flake Output (`diskoModules.*`) | File | LoC | Layout |
+| Flake Output (`diskoModules.*`) | File | LoC | Layout & LiveUSB Unlock |
 | :--- | :--- | ---: | :--- |
-| **`btrfs-luks2`** | [`bricks/disko/btrfs-luks2.nix`](../bricks/disko/btrfs-luks2.nix) | 128 | 4K LUKS2 Argon2id + Btrfs (`--csum xxhash`, `zstd:3`) with `@`, `@home`, `@nix`, `@var_log`, `@snapshots` + `0077` ESP. |
-| **`ext4-luks2`** | [`bricks/disko/ext4-luks2.nix`](../bricks/disko/ext4-luks2.nix) | 97 | Minimal 4K LUKS2 Argon2id + Ext4 + `0077` ESP. |
-| **`xfs-thin-lvm`** | [`bricks/disko/xfs-thin-lvm.nix`](../bricks/disko/xfs-thin-lvm.nix) | 170 | 4K LUKS2 Argon2id + LVM2 thin-pool + `dmeventd` + XFS `root`/`home`/`nix`/`var_log` LVs. |
-| **`zfs-native`** | [`bricks/disko/zfs-native.nix`](../bricks/disko/zfs-native.nix) | 150 | Native OpenZFS `aes-256-gcm` (`ashift=12`, `zstd`, `forceImportRoot = false`) with `root`/`home`/`nix`/`var/log` datasets. |
+| **`btrfs-luks2`** | [`bricks/disko/btrfs-luks2.nix`](../bricks/disko/btrfs-luks2.nix) | 128 | 4K LUKS2 (`disk-main-luks` → `crypted-root`) + Btrfs (`--csum xxhash`, `zstd:3`) `@`/`@home`/`@nix`/`@var_log`/`@snapshots` + `0077` ESP (`disk-main-esp`). |
+| **`ext4-luks2`** | [`bricks/disko/ext4-luks2.nix`](../bricks/disko/ext4-luks2.nix) | 97 | Minimal 4K LUKS2 (`disk-main-luks` → `crypted-root`) + Ext4 `/` + `0077` ESP (`disk-main-esp`). |
+| **`xfs-thin-lvm`** | [`bricks/disko/xfs-thin-lvm.nix`](../bricks/disko/xfs-thin-lvm.nix) | 170 | 4K LUKS2 (`disk-main-luks` → `crypted-root`) + LVM2 `vg0`/`thinpool` (`vgchange -ay vg0`) + XFS `root`/`home`/`nix`/`var_log` LVs + `0077` ESP. |
+| **`zfs-native`** | [`bricks/disko/zfs-native.nix`](../bricks/disko/zfs-native.nix) | 150 | Native OpenZFS `rpool` (`zpool import -f -R /mnt -N rpool && zfs load-key rpool`, `aes-256-gcm`, `ashift=12`, `zstd`) `root`/`home`/`nix`/`var/log` + `0077` ESP. |
 
 ---
 

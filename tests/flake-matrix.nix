@@ -863,15 +863,32 @@ in
 
   standaloneDiskoModulesMatrix =
     let
+      lib = flake.inputs.nixpkgs.lib;
       mkDiskoSys = name:
-        (flake.inputs.nixpkgs.lib.nixosSystem {
-          system = "x86_64-linux";
-          modules = [
-            flake.inputs.disko.nixosModules.disko
-            flake.diskoModules.${name}
-            ../templates/bare/configuration.nix
-          ];
-        }).config.system.build.toplevel.drvPath;
+        let
+          sys = flake.inputs.nixpkgs.lib.nixosSystem {
+            system = "x86_64-linux";
+            modules = [
+              flake.inputs.disko.nixosModules.disko
+              flake.diskoModules.${name}
+              ../templates/bare/configuration.nix
+            ];
+          };
+          recMounts = flake.lib.brickCatalog.foundation.diskoModules.${name}.recovery.mounts;
+          fs        = sys.config.fileSystems;
+          mountsMatch = builtins.all (m:
+            let
+              mp = if m.target == "/mnt" then "/" else lib.removePrefix "/mnt" m.target;
+            in
+            (fs ? ${mp})
+            && fs.${mp}.device == m.device
+            && fs.${mp}.fsType == m.fsType
+          ) recMounts;
+        in
+        if !mountsMatch then
+          throw "brickCatalog recovery.mounts drifted from real Disko fileSystems for ${name}!"
+        else
+          sys.config.system.build.toplevel.drvPath;
       btrfsDrv = mkDiskoSys "btrfs-luks2";
       ext4Drv  = mkDiskoSys "ext4-luks2";
       xfsDrv   = mkDiskoSys "xfs-thin-lvm";
@@ -926,14 +943,25 @@ in
     let
       c   = flake.lib.brickCatalog;
       raw = builtins.toJSON c;
+      p   = flake.inputs.nixpkgs.legacyPackages.x86_64-linux;
+      freeContainedOk = builtins.all (name:
+        let ca = c.isolation.containedApps.${name}; in
+        ca.allowUnfree || builtins.all (pkgAttr: p ? ${pkgAttr}) ca.packages
+      ) (builtins.attrNames (c.isolation.containedApps or {}));
     in
-    if (c.schemaVersion or 0) != 1 then
-      throw "flake.lib.brickCatalog schemaVersion mismatch!"
-    else if builtins.length (builtins.attrNames (c.bricks or {})) != 11 then
-      throw "flake.lib.brickCatalog expected 11 standalone bricks!"
+    if (c.schemaVersion or 0) != 2 then
+      throw "flake.lib.brickCatalog schemaVersion mismatch (expected 2)!"
+    else if builtins.length (builtins.attrNames (c.foundation.bricks or {})) != 8 || builtins.length (builtins.attrNames (c.isolation.bricks or {})) != 3 then
+      throw "flake.lib.brickCatalog expected 8 foundation + 3 isolation bricks!"
+    else if builtins.length (builtins.attrNames (c.isolation.containedApps or {})) != 4 then
+      throw "flake.lib.brickCatalog expected 4 open containedApps!"
+    else if !freeContainedOk then
+      throw "flake.lib.brickCatalog containedApps referenced missing nixpkgs package attribute!"
+    else if (c.bootstrapContract.installedBootstrapperOnHost or true) != false then
+      throw "flake.lib.brickCatalog must preserve installedBootstrapperOnHost = false!"
     else if builtins.length (builtins.attrNames (c.appliances or {})) != 5 then
       throw "flake.lib.brickCatalog expected 5 transparent appliances!"
-    else if builtins.stringLength raw < 1000 then
+    else if builtins.stringLength raw < 2000 then
       throw "flake.lib.brickCatalog JSON unexpectedly empty!"
     else
       flake.packages.x86_64-linux.kikko-wayland-relay.drvPath;
