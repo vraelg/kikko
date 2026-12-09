@@ -959,9 +959,19 @@ in
       c   = flake.lib.brickCatalog;
       raw = builtins.toJSON c;
       p   = flake.inputs.nixpkgs.legacyPackages.x86_64-linux;
-      freeContainedOk = builtins.all (name:
-        let ca = c.isolation.containedApps.${name}; in
-        ca.allowUnfree || builtins.all (pkgAttr: p ? ${pkgAttr}) ca.packages
+      containedPackagesOk = builtins.all (name:
+        let
+          ca    = c.isolation.containedApps.${name};
+          aPkgs =
+            if (ca.allowUnfreePackages or []) != [] then
+              import flake.inputs.nixpkgs {
+                system = "x86_64-linux";
+                config.allowUnfreePredicate = pkg: builtins.elem (flake.inputs.nixpkgs.lib.getName pkg) ca.allowUnfreePackages;
+              }
+            else
+              p;
+        in
+        builtins.all (pkgAttr: (aPkgs ? ${pkgAttr}) && builtins.isString aPkgs.${pkgAttr}.drvPath) ca.packages
       ) (builtins.attrNames (c.isolation.containedApps or {}));
     in
     if (c.schemaVersion or 0) != 2 then
@@ -970,8 +980,8 @@ in
       throw "flake.lib.brickCatalog expected 8 foundation + 3 isolation bricks!"
     else if builtins.length (builtins.attrNames (c.isolation.containedApps or {})) != 4 then
       throw "flake.lib.brickCatalog expected 4 open containedApps!"
-    else if !freeContainedOk then
-      throw "flake.lib.brickCatalog containedApps referenced missing nixpkgs package attribute!"
+    else if !containedPackagesOk then
+      throw "flake.lib.brickCatalog containedApps referenced missing or disallowed nixpkgs package attribute!"
     else if (c.bootstrapContract.installedBootstrapperOnHost or true) != false then
       throw "flake.lib.brickCatalog must preserve installedBootstrapperOnHost = false!"
     else if builtins.length (builtins.attrNames (c.appliances or {})) != 5 then
@@ -1065,13 +1075,14 @@ in
         kikko.bricks.kernelHardened.allowUnprivilegedUserns = true;
         kikko.bricks.vmAppGuests.apps = {
           antigravity = {
-            uid           = 10200;
-            cid           = 200;
-            allowUnfree   = true;
-            sharedDir     = "/home/admin/Projects";
-            clipboardMode = "explicit";
-            command       = "antigravity --enable-wayland-ime";
-            packages      = p: [ p.antigravity ];
+            uid                 = 10200;
+            cid                 = 200;
+            allowUnfree         = true;
+            allowUnfreePackages = [ "antigravity" ];
+            sharedDir           = "/home/admin/Projects";
+            clipboardMode       = "explicit";
+            command             = "antigravity --enable-wayland-ime";
+            packages            = p: [ p.antigravity ];
           };
           firefox = {
             uid           = 10201;

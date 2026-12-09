@@ -312,6 +312,7 @@ let
       tag         = "v6.18.63-hardened1";
       extraSuffix = "-hardened1";
       url         = "https://github.com/anthraxx/linux-hardened/releases/download/v6.18.63-hardened1/linux-hardened-v6.18.63-hardened1.patch";
+      sigUrl      = "https://github.com/anthraxx/linux-hardened/releases/download/v6.18.63-hardened1/linux-hardened-v6.18.63-hardened1.patch.sig";
       hash        = "sha256-BvZ1Q4TNkaMqsxM3aHVDMDWOVDJeVilSO+uHLhMzgUQ=";
     };
   };

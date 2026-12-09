@@ -6734,6 +6734,42 @@ let
             && (catalog.bootstrapContract.installedBootstrapperOnHost or true) == false
             && (catalog.bootstrapContract.configHeader.startMarker or "") == "# --- config.h ---"
             && (catalog.bootstrapContract.configHeader.endMarker or "") == "# --- /config.h ---"
+            && (catalog.bootstrapContract.configHeader.maxBlocksPerFile or 0) == 1
+            && (catalog.bootstrapContract.configHeader.canonicalRedactionSentinel or "") == "# --- config.h (redacted) ---"
+            && (catalog.bootstrapContract.diskoInvocationPolicy or "") == "locked-flake-input-only"
+            && (catalog.bootstrapContract.unfreePolicy or "") == "guest-scoped-allowlist-only"
+            && (catalog.bootstrapContract.pinnedInputs.nixpkgs.rev or "") != ""
+            && (catalog.bootstrapContract.pinnedInputs.disko.narHash or "") != ""
+            && builtins.elem "flake.lock" (catalog.bootstrapContract.emittedFiles or [])
+            && builtins.elem "PROVENANCE.json" (catalog.bootstrapContract.emittedFiles or [])
+            && builtins.all (bn:
+              let b = catalog.bricks.${bn}; in
+              builtins.stringLength (b.sha256 or "") == 64
+              && builtins.stringLength (b.bodySha256 or "") == 64
+              && (b.bytes or 0) > 100
+              && (b.standaloneCopy || builtins.length (builtins.attrNames (b.transitiveFiles or {})) >= 2)
+            ) brickNames
+            && builtins.all (dn:
+              let d = catalog.foundation.diskoModules.${dn}; in
+              builtins.stringLength (d.sha256 or "") == 64
+              && builtins.stringLength (d.bodySha256 or "") == 64
+              && d.hasConfigHeader == true
+              && hasSubstr "run .#disko -- --mode mount ./disko.nix" (d.recovery.diskoMountCmd or "")
+            ) diskoNames
+            && builtins.all (tn:
+              let t = catalog.isolation.rustTools.${tn}; in
+              (t.version or "") == "0.3.0"
+              && (t.packageAttr or "") == tn
+              && builtins.stringLength (t.cargoLockSha256 or "") == 64
+            ) (builtins.attrNames (catalog.isolation.rustTools or {}))
+            && catalog.isolation.containedApps.antigravity.allowUnfreePackages == [ "antigravity" ]
+            && !(hasSubstr "config.allowUnfree = true" brickSrcs."vm-app-guests")
+            && hasSubstr "allowUnfreePredicate" brickSrcs."vm-app-guests"
+            && hasSubstr "packages.\${system}.disko" (builtins.readFile ../templates/bare/flake.nix)
+            && hasSubstr "nixos-26.05" (builtins.readFile ../templates/bare/flake.nix)
+            && hasSubstr "--build-id=none" ipcNixSrc
+            && hasSubstr "doInstallCheck = true;" ipcNixSrc
+            && hasSubstr "GNU_RELRO" ipcNixSrc
             && configHeaderNormalizedBricks
             && builtins.elem "RECOVERY.md" (catalog.bootstrapContract.emittedFiles or [])
             && builtins.length foundationBrickNames == 8

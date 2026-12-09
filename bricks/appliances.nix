@@ -12,13 +12,19 @@
   2. **`isolation`**: VM containment machinery (3 VM/Wayland/App-VM bricks + 7
      zero-crate static-PIE `musl` Rust boundary daemons) and an open catalog of
      VM-isolated ancillary applications (`containedApps`) quarantined strictly
-     inside KVM Guests.
+     inside KVM Guests with explicit per-Guest `allowUnfreePackages` allowlists.
+
+  Every cataloged brick, Disko layout, bare template file, and transitive
+  dependency carries deterministic SHA-256 digests (`sha256` and fail-closed
+  single-block `bodySha256` redacting `# --- config.h ---` to a fixed sentinel)
+  plus `pinnedInputs` parsed directly from `flake.lock`.
 
   Zero-cost abstraction contract: appliances and catalog entries are **never**
   opaque NixOS wrapper modules. The bootstrapper spelunks this JSON at install
-  time, materializes plain self-owned NixOS files (`flake.nix`, `disko.nix`,
-  `configuration.nix`, `RECOVERY.md`, plus optional vendored `./bricks/`) into
-  `/mnt/etc/nixos/`, and disappears from the target Host.
+  time, materializes plain self-owned NixOS files (`flake.nix`, `flake.lock`,
+  `disko.nix`, `configuration.nix`, `RECOVERY.md`, `PROVENANCE.json`, plus
+  optional vendored `./bricks/`) into `/mnt/etc/nixos/`, and disappears from
+  the target Host.
 
   # Type
 
@@ -33,8 +39,98 @@
   ```
 */
 let
+  configStartRe   = "[ \t]*# --- config\\.h ---[ \t]*";
+  configEndRe     = "[ \t]*# --- /config\\.h ---[ \t]*";
+  configSentinel  = "# --- config.h (redacted) ---";
+
+  # Pure-builtins fail-closed redactor for `# --- config.h ---` ... `# --- /config.h ---`.
+  # Throws on nested, unmatched, unterminated, or >1 config.h block to prevent
+  # dual-marker smuggling when auditing vendored brick logic via `bodySha256`.
+  fileProvenance = relPath:
+    let
+      raw   = builtins.readFile (../. + "/${relPath}");
+      lines = builtins.filter builtins.isString (builtins.split "\n" raw);
+      step  = state: line:
+        let
+          isStart = builtins.match configStartRe line != null;
+          isEnd   = builtins.match configEndRe line != null;
+        in
+        if isStart then
+          if state.inBlock then
+            throw "bricks/appliances.nix: nested # --- config.h --- marker in ${relPath}"
+          else if state.blocks >= 1 then
+            throw "bricks/appliances.nix: multiple # --- config.h --- blocks in ${relPath} (maxBlocksPerFile = 1)"
+          else
+            {
+              inBlock = true;
+              blocks  = state.blocks + 1;
+              out     = state.out ++ [ configSentinel ];
+            }
+        else if isEnd then
+          if !state.inBlock then
+            throw "bricks/appliances.nix: unmatched # --- /config.h --- marker in ${relPath}"
+          else
+            state // { inBlock = false; }
+        else if state.inBlock then
+          state
+        else
+          state // { out = state.out ++ [ line ]; };
+      final = builtins.foldl' step { inBlock = false; blocks = 0; out = []; } lines;
+    in
+    if final.inBlock then
+      throw "bricks/appliances.nix: unterminated # --- config.h --- block in ${relPath}"
+    else
+      {
+        sha256          = builtins.hashString "sha256" raw;
+        bodySha256      = builtins.hashString "sha256" (builtins.concatStringsSep "\n" final.out);
+        bytes           = builtins.stringLength raw;
+        hasConfigHeader = final.blocks == 1;
+      };
+
+  hashRelFile = relPath: builtins.hashString "sha256" (builtins.readFile (../. + "/${relPath}"));
+
+  hashRelFiles = relPaths:
+    builtins.listToAttrs (map (p: { name = p; value = hashRelFile p; }) relPaths);
+
+  withProvenance = spec:
+    let
+      prov  = fileProvenance spec.file;
+      tList = spec.transitiveFileList or [];
+      base  = builtins.removeAttrs spec [ "transitiveFileList" ];
+    in
+    base // prov // (if tList != [] then { transitiveFiles = hashRelFiles tList; } else { transitiveFiles = {}; });
+
+  flakeLock = builtins.fromJSON (builtins.readFile ../flake.lock);
+  extractPinnedInput = name:
+    let node = flakeLock.nodes.${name}; in
+    {
+      owner   = node.locked.owner;
+      repo    = node.locked.repo;
+      ref     = node.original.ref or null;
+      rev     = node.locked.rev;
+      narHash = node.locked.narHash;
+    };
+
+  pinnedInputs = {
+    nixpkgs = extractPinnedInput "nixpkgs";
+    disko   = extractPinnedInput "disko";
+  };
+
+  cargoLockSha256 = hashRelFile "rust/Cargo.lock";
+  rustToolsVer    = "0.3.0";
+
+  bareTemplateFiles = builtins.listToAttrs (map (rel: {
+    name  = rel;
+    value = fileProvenance rel;
+  }) [
+    "templates/bare/flake.nix"
+    "templates/bare/disko.nix"
+    "templates/bare/configuration.nix"
+    "templates/bare/INSTALL.md"
+  ]);
+
   foundationBricks = {
-    polkit-ban = {
+    polkit-ban = withProvenance {
       realm                = "foundation";
       file                 = "bricks/polkit-ban.nix";
       optionRoot           = "kikko.bricks.polkitBan";
@@ -44,9 +140,9 @@ let
       userOption           = null;
       implies              = [];
       conflicts            = [];
-      description          = "Disable security.polkit and ban -polkit- from the Host runtime closure.";
+      description          = "Disable security.polkit and ban -polkit-[0-9] from the Host runtime closure.";
     };
-    mounts-softpanorama = {
+    mounts-softpanorama = withProvenance {
       realm                = "foundation";
       file                 = "bricks/mounts-softpanorama.nix";
       optionRoot           = "kikko.bricks.mountsSoftpanorama";
@@ -57,9 +153,9 @@ let
       userKnob             = "banInputGroupUsers";
       implies              = [];
       conflicts            = [];
-      description          = "Harden /proc (hidepid=2), /dev/shm and /tmp (noexec,nosuid,nodev), and assert input/proc group bans.";
+      description          = "Harden /proc (hidepid=2), /dev/shm, /tmp, and /var/tmp (noexec,nosuid,nodev), with fail-closed input-group enforcement.";
     };
-    pam-hardening = {
+    pam-hardening = withProvenance {
       realm                = "foundation";
       file                 = "bricks/pam-hardening.nix";
       optionRoot           = "kikko.bricks.pamHardening";
@@ -69,9 +165,9 @@ let
       userOption           = null;
       implies              = [];
       conflicts            = [];
-      description          = "Configure pam_faillock, pam_faildelay, pam_securetty, wheel-only su, umask 0027, and yescrypt.";
+      description          = "Configure pam_faillock, pam_faildelay, allowNullPassword=false, pam_securetty, wheel-only su, umask 0027, core=0, sudo use_pty, and yescrypt.";
     };
-    wifi-iwd-impala = {
+    wifi-iwd-impala = withProvenance {
       realm                = "foundation";
       file                 = "bricks/wifi-iwd-impala.nix";
       optionRoot           = "kikko.bricks.wifiIwdImpala";
@@ -82,9 +178,9 @@ let
       userKnob             = "users";
       implies              = [];
       conflicts            = [];
-      description          = "Polkit-free iwd + impala TUI Wi-Fi with least-privilege kikko-wifi D-Bus policy and MAC randomization.";
+      description          = "Polkit-free iwd + impala TUI Wi-Fi with least-privilege kikko-wifi D-Bus policy and full per-SSID MAC randomization.";
     };
-    net-dnscrypt-nftables = {
+    net-dnscrypt-nftables = withProvenance {
       realm                = "foundation";
       file                 = "bricks/net-dnscrypt-nftables.nix";
       optionRoot           = "kikko.bricks.netDnscryptNftables";
@@ -94,9 +190,9 @@ let
       userOption           = null;
       implies              = [];
       conflicts            = [];
-      description          = "Local encrypted DNS (dnscrypt-proxy), NTS chrony, and composable table inet kikko_filter default-deny firewall.";
+      description          = "Local encrypted DNS (dnscrypt-proxy), client-only NTS chrony, loopback anti-spoofing, and composable table inet kikko_filter firewall.";
     };
-    ssh-sftp-airlock = {
+    ssh-sftp-airlock = withProvenance {
       realm                = "foundation";
       file                 = "bricks/ssh-sftp-airlock.nix";
       optionRoot           = "kikko.bricks.sshSftpAirlock";
@@ -107,21 +203,22 @@ let
       userKnob             = "allowedUsers";
       implies              = [];
       conflicts            = [];
-      description          = "Closed-by-default hardened sshd (>=4096-bit moduli, modern KEX/AEAD) + opt-in chrooted SFTP dropbox.";
+      description          = "Closed-by-default hardened sshd (ML-KEM-768/sntrup761 PQ KEX, AEAD, DisableForwarding) + opt-in sandboxed chrooted SFTP dropbox.";
     };
-    kernel-hardened = {
+    kernel-hardened = withProvenance {
       realm                = "foundation";
       file                 = "bricks/kernel-hardened.nix";
       optionRoot           = "kikko.bricks.kernelHardened";
       layer                = "kernel";
       standaloneCopy       = false;
+      transitiveFileList   = [ "lib/kernels.nix" "modules/kernel/kconfig.nix" ];
       requiresBuildOrCache = true;
       userOption           = null;
       implies              = [];
       conflicts            = [];
-      description          = "Pinned upstream anthraxx/linux-hardened (v6.18.63-hardened1) + KSPP/PlagueOS Kconfig whittling + Lockdown LSM.";
+      description          = "Pinned upstream anthraxx/linux-hardened (v6.18.63-hardened1) + KSPP/PlagueOS Kconfig whittling + security.lsm Lockdown + IOMMU/DMA hardening.";
     };
-    desktop-hyprland-seatd = {
+    desktop-hyprland-seatd = withProvenance {
       realm                = "foundation";
       file                 = "bricks/desktop-hyprland-seatd.nix";
       optionRoot           = "kikko.bricks.desktopHyprlandSeatd";
@@ -132,12 +229,12 @@ let
       userKnob             = "users";
       implies              = [];
       conflicts            = [];
-      description          = "Polkit-free seatd + Hyprland (no display manager, no UWSM) + PipeWire (rtkit off) + lean Wayland toolkit.";
+      description          = "Polkit-free seatd + Hyprland (no display manager, no UWSM) + PipeWire (rtkit off) + fnott + lean Wayland toolkit.";
     };
   };
 
   isolationBricks = {
-    vm-isolated-host = {
+    vm-isolated-host = withProvenance {
       realm                = "isolation";
       file                 = "bricks/vm-isolated-host.nix";
       optionRoot           = "kikko.bricks.vmIsolatedHost";
@@ -147,41 +244,44 @@ let
       userOption           = null;
       implies              = [];
       conflicts            = [];
-      description          = "Privilege-separated Host KVM/QEMU units, static UIDs, sandboxed virtiofsd, rootless passt, and RFC1918 egress cage.";
+      description          = "Privilege-separated Host KVM/QEMU units (-nodefaults, -sandbox, RestrictNamespaces), static UIDs, sandboxed virtiofsd, rootless passt, and RFC1918/0.0.0.0/8 egress cage.";
     };
-    vm-gui-wayland = {
+    vm-gui-wayland = withProvenance {
       realm                = "isolation";
       file                 = "bricks/vm-gui-wayland.nix";
       optionRoot           = "kikko.bricks.vmGuiWayland";
       layer                = "vm";
       standaloneCopy       = false;
+      transitiveFileList   = [ "pkgs/ipc-helpers.nix" "rust/Cargo.lock" ];
       requiresBuildOrCache = false;
       userOption           = "kikko.bricks.vmGuiWayland.users";
       userKnob             = "users";
       implies              = [];
       conflicts            = [];
-      description          = "Host AF_VSOCK Wayland bridge (waypipe + kikko-wayland-relay --no-clipboard + kikko-vsock-gate + optional audio/FIDO2/URL gate).";
+      description          = "Host AF_VSOCK Wayland bridge (waypipe + kikko-wayland-relay --secctx + kikko-vsock-gate + optional audio/FIDO2/serialized URL gate).";
     };
-    vm-app-guests = {
+    vm-app-guests = withProvenance {
       realm                = "isolation";
       file                 = "bricks/vm-app-guests.nix";
       optionRoot           = "kikko.bricks.vmAppGuests";
       layer                = "vm";
       standaloneCopy       = false;
+      transitiveFileList   = [ "bricks/vm-isolated-host.nix" "bricks/vm-gui-wayland.nix" "pkgs/ipc-helpers.nix" "rust/Cargo.lock" ];
       requiresBuildOrCache = false;
       userOption           = "kikko.bricks.vmAppGuests.users";
       userKnob             = "users";
       implies              = [ "vm-isolated-host" "vm-gui-wayland" ];
       conflicts            = [];
-      description          = "Declarative NixOS GUI App VMs (Antigravity, Firefox, LibreOffice, Dev Sandbox) with immutable SquashFS store, Wayland-over-VSOCK, and per-Guest scoped allowUnfree.";
+      description          = "Declarative NixOS GUI App VMs (Antigravity, Firefox, LibreOffice, Dev Sandbox) with immutable SquashFS store, Wayland-over-VSOCK, and per-Guest allowUnfreePackages allowlists.";
     };
   };
 
-  diskoMountCmd = "sudo nix --experimental-features 'nix-command flakes' run github:nix-community/disko -- --mode mount ./disko.nix";
+  # Always invoke Disko from the locked local flake input (`packages.${system}.disko`), never floating remote refs.
+  diskoMountCmd = "sudo nix --experimental-features 'nix-command flakes' run .#disko -- --mode mount ./disko.nix";
   enterCmd      = "sudo nixos-enter --root /mnt";
 
   foundationDiskoModules = {
-    btrfs-luks2 = {
+    btrfs-luks2 = withProvenance {
       realm       = "foundation";
       file        = "bricks/disko/btrfs-luks2.nix";
       filesystem  = "btrfs";
@@ -215,7 +315,7 @@ let
       };
     };
 
-    ext4-luks2 = {
+    ext4-luks2 = withProvenance {
       realm       = "foundation";
       file        = "bricks/disko/ext4-luks2.nix";
       filesystem  = "ext4";
@@ -245,7 +345,7 @@ let
       };
     };
 
-    xfs-thin-lvm = {
+    xfs-thin-lvm = withProvenance {
       realm       = "foundation";
       file        = "bricks/disko/xfs-thin-lvm.nix";
       filesystem  = "xfs";
@@ -280,7 +380,7 @@ let
       };
     };
 
-    zfs-native = {
+    zfs-native = withProvenance {
       realm       = "foundation";
       file        = "bricks/disko/zfs-native.nix";
       filesystem  = "zfs";
@@ -316,110 +416,122 @@ let
     };
   };
 
+  mkRustTool = packageAttr: role: {
+    realm             = "isolation";
+    inherit packageAttr role cargoLockSha256;
+    version           = rustToolsVer;
+    allowedReferences = [];
+  };
+
   isolationRustTools = {
-    kikko-fido2-broker  = { realm = "isolation"; role = "Host CTAPHID/CBOR FIDO2 hardware-key broker over AF_VSOCK"; allowedReferences = []; };
-    kikko-fido2-guest   = { realm = "isolation"; role = "Guest uhid virtual FIDO2/CTAPHID client over AF_VSOCK"; allowedReferences = []; };
-    kikko-wayland-relay = { realm = "isolation"; role = "Host Wayland wp_security_context_v1 / --no-clipboard relay"; allowedReferences = []; };
-    kikko-vsock-gate    = { realm = "isolation"; role = "Host CID-pinned AF_VSOCK socket/exec gate"; allowedReferences = []; };
-    kikko-guest-ipc     = { realm = "isolation"; role = "Guest AF_VSOCK IPC helper (URL opener, clipboard, audio proxy, app launch)"; allowedReferences = []; };
-    kikko-serial-hub    = { realm = "isolation"; role = "Multi-client Unix-socket serial console hub for VM ttyS0"; allowedReferences = []; };
-    kikko-mcast-join    = { realm = "isolation"; role = "Minimal multicast group join helper for isolated LAN discovery"; allowedReferences = []; };
+    kikko-fido2-broker  = mkRustTool "kikko-fido2-broker"  "Host CTAPHID/CBOR FIDO2 hardware-key broker over AF_VSOCK";
+    kikko-fido2-guest   = mkRustTool "kikko-fido2-guest"   "Guest uhid virtual FIDO2/CTAPHID client over AF_VSOCK";
+    kikko-wayland-relay = mkRustTool "kikko-wayland-relay" "Host Wayland wp_security_context_v1 / --no-clipboard relay";
+    kikko-vsock-gate    = mkRustTool "kikko-vsock-gate"    "Host CID-pinned AF_VSOCK socket/exec gate";
+    kikko-guest-ipc     = mkRustTool "kikko-guest-ipc"     "Guest AF_VSOCK IPC helper (URL opener, clipboard, audio proxy, app launch)";
+    kikko-serial-hub    = mkRustTool "kikko-serial-hub"    "Multi-client Unix-socket serial console hub for VM ttyS0";
+    kikko-mcast-join    = mkRustTool "kikko-mcast-join"    "Minimal multicast group join helper for isolated LAN discovery";
   };
 
   containedApps = {
     antigravity = {
-      realm            = "isolation";
-      category         = "ide";
-      trustBadge       = "UNFREE (Guest-only)";
-      clipboardNote    = "Explicit via kikko-gui-clip (strips Wayland wl_data_device_manager; switch to shared for live copy/drag-and-drop).";
-      uid              = 10200;
-      cid              = 200;
-      allowUnfree      = true;
-      offline          = false;
-      ephemeral        = false;
-      clipboardMode    = "explicit";
-      audio            = false;
-      fido2            = false;
-      urlBroker        = true;
-      memoryMiB        = 6144;
-      vcpus            = 4;
-      diskSizeGiB      = 32;
-      sharedDirDefault = "~/Projects";
-      command          = "antigravity --enable-wayland-ime";
-      packages         = [ "antigravity" ];
-      desktopName      = "Antigravity (App VM)";
-      description      = "Isolated Google Antigravity agentic IDE over AF_VSOCK waypipe (per-Guest scoped allowUnfree; Host remains 100% free).";
+      realm               = "isolation";
+      category            = "ide";
+      trustBadge          = "UNFREE (Guest-only allowlist)";
+      clipboardNote       = "Explicit via kikko-gui-clip (strips Wayland wl_data_device_manager; switch to shared for live copy/drag-and-drop).";
+      uid                 = 10200;
+      cid                 = 200;
+      allowUnfree         = true;
+      allowUnfreePackages = [ "antigravity" ];
+      offline             = false;
+      ephemeral           = false;
+      clipboardMode       = "explicit";
+      audio               = false;
+      fido2               = false;
+      urlBroker           = true;
+      memoryMiB           = 6144;
+      vcpus               = 4;
+      diskSizeGiB         = 32;
+      sharedDirDefault    = "~/Projects";
+      command             = "antigravity --enable-wayland-ime";
+      packages            = [ "antigravity" ];
+      desktopName         = "Antigravity (App VM)";
+      description         = "Isolated Google Antigravity agentic IDE over AF_VSOCK waypipe (per-Guest allowUnfreePackages allowlist; Host remains 100% free).";
     };
     firefox = {
-      realm            = "isolation";
-      category         = "browser";
-      trustBadge       = "FREE";
-      clipboardNote    = "Explicit via kikko-gui-clip (strips Wayland wl_data_device_manager; switch to shared for live copy/tab-drag).";
-      uid              = 10201;
-      cid              = 201;
-      allowUnfree      = false;
-      offline          = false;
-      ephemeral        = false;
-      clipboardMode    = "explicit";
-      audio            = true;
-      fido2            = true;
-      urlBroker        = false;
-      memoryMiB        = 4096;
-      vcpus            = 2;
-      diskSizeGiB      = 16;
-      sharedDirDefault = null;
-      command          = "firefox";
-      packages         = [ "firefox" ];
-      desktopName      = "Firefox (App VM)";
-      description      = "Isolated Firefox Wayland browser with mediated PipeWire audio and CTAPHID FIDO2 hardware keys.";
+      realm               = "isolation";
+      category            = "browser";
+      trustBadge          = "FREE";
+      clipboardNote       = "Explicit via kikko-gui-clip (strips Wayland wl_data_device_manager; switch to shared for live copy/tab-drag).";
+      uid                 = 10201;
+      cid                 = 201;
+      allowUnfree         = false;
+      allowUnfreePackages = [];
+      offline             = false;
+      ephemeral           = false;
+      clipboardMode       = "explicit";
+      audio               = true;
+      fido2               = true;
+      urlBroker           = false;
+      memoryMiB           = 4096;
+      vcpus               = 2;
+      diskSizeGiB         = 16;
+      sharedDirDefault    = null;
+      command             = "firefox";
+      packages            = [ "firefox" ];
+      desktopName         = "Firefox (App VM)";
+      description         = "Isolated Firefox Wayland browser with user-session PipeWire audio and CTAPHID FIDO2 hardware keys.";
     };
     libreoffice = {
-      realm            = "isolation";
-      category         = "office";
-      trustBadge       = "FREE • OFFLINE";
-      clipboardNote    = "Explicit via kikko-gui-clip.";
-      uid              = 10202;
-      cid              = 202;
-      allowUnfree      = false;
-      offline          = true;
-      ephemeral        = false;
-      clipboardMode    = "explicit";
-      audio            = false;
-      fido2            = false;
-      urlBroker        = false;
-      memoryMiB        = 2048;
-      vcpus            = 2;
-      diskSizeGiB      = 8;
-      sharedDirDefault = "~/Documents";
-      command          = "libreoffice";
-      packages         = [ "libreoffice-fresh" ];
-      desktopName      = "LibreOffice (Offline App VM)";
-      description      = "Air-gapped offline LibreOffice suite (zero NIC, IPAddressDeny=any, sandboxed virtiofs Documents share).";
+      realm               = "isolation";
+      category            = "office";
+      trustBadge          = "FREE • OFFLINE";
+      clipboardNote       = "Explicit via kikko-gui-clip.";
+      uid                 = 10202;
+      cid                 = 202;
+      allowUnfree         = false;
+      allowUnfreePackages = [];
+      offline             = true;
+      ephemeral           = false;
+      clipboardMode       = "explicit";
+      audio               = false;
+      fido2               = false;
+      urlBroker           = false;
+      memoryMiB           = 2048;
+      vcpus               = 2;
+      diskSizeGiB         = 8;
+      sharedDirDefault    = "~/Documents";
+      command             = "libreoffice";
+      packages            = [ "libreoffice-fresh" ];
+      desktopName         = "LibreOffice (Offline App VM)";
+      description         = "Air-gapped offline LibreOffice suite (zero NIC, IPAddressDeny=any, sandboxed virtiofs Documents share).";
     };
     dev-sandbox = {
-      realm            = "isolation";
-      category         = "dev";
-      trustBadge       = "FREE";
-      clipboardNote    = "Explicit via kikko-gui-clip / Guest kikko-clip copy.";
-      uid              = 10203;
-      cid              = 203;
-      allowUnfree      = false;
-      offline          = false;
-      ephemeral        = false;
-      clipboardMode    = "explicit";
-      audio            = false;
-      fido2            = false;
-      urlBroker        = true;
-      memoryMiB        = 4096;
-      vcpus            = 4;
-      diskSizeGiB      = 24;
-      sharedDirDefault = "~/workspaces/dev";
-      command          = "foot";
-      packages         = [ "foot" "git" "neovim" "ripgrep" "fd" "tmux" ];
-      desktopName      = "Dev Sandbox (App VM)";
-      description      = "Isolated terminal/editor development Guest forwarding Wayland foot over AF_VSOCK with Deny-first URL gate.";
+      realm               = "isolation";
+      category            = "dev";
+      trustBadge          = "FREE";
+      clipboardNote       = "Explicit via kikko-gui-clip / Guest kikko-clip copy.";
+      uid                 = 10203;
+      cid                 = 203;
+      allowUnfree         = false;
+      allowUnfreePackages = [];
+      offline             = false;
+      ephemeral           = false;
+      clipboardMode       = "explicit";
+      audio               = false;
+      fido2               = false;
+      urlBroker           = true;
+      memoryMiB           = 4096;
+      vcpus               = 4;
+      diskSizeGiB         = 24;
+      sharedDirDefault    = "~/workspaces/dev";
+      command             = "foot";
+      packages            = [ "foot" "git" "neovim" "ripgrep" "fd" "tmux" ];
+      desktopName         = "Dev Sandbox (App VM)";
+      description         = "Isolated terminal/editor development Guest forwarding Wayland foot over AF_VSOCK with Deny-first URL gate.";
     };
   };
+
   mkAppliance = spec:
     spec // {
       bricks = (spec.foundationBricks or []) ++ (spec.isolationBricks or []);
@@ -433,22 +545,47 @@ in
     installedBootstrapperOnHost = false;
     emitModes                   = [ "vendored" "flake-linked" ];
     defaultEmitMode             = "vendored";
+    diskoInvocationPolicy       = "locked-flake-input-only";
+    unfreePolicy                = "guest-scoped-allowlist-only";
     configHeader = {
-      startMarker  = "# --- config.h ---";
-      endMarker    = "# --- /config.h ---";
-      bindingStyle = "single-line-nix-literal";
+      startMarker                = "# --- config.h ---";
+      endMarker                  = "# --- /config.h ---";
+      bindingStyle               = "single-line-nix-literal";
+      maxBlocksPerFile           = 1;
+      canonicalRedactionSentinel = configSentinel;
     };
+    substituterPolicy = {
+      requireSignedPaths       = true;
+      defaultSubstituters      = [ "https://cache.nixos.org" ];
+      customKernelCacheWarning = "MODULE_SIG_ALL=y generates an ephemeral signing key inside each kernel build sandbox; custom kernels are not bit-reproducible across independent builders (build locally or trust only a self-operated signed cache).";
+    };
+    inherit pinnedInputs bareTemplateFiles;
     emittedFiles = [
       "flake.nix"
+      "flake.lock"
       "disko.nix"
       "configuration.nix"
       "hardware-configuration.nix"
       "RECOVERY.md"
+      "PROVENANCE.json"
+    ];
+    requiredRecoveryFields = [
+      "pinnedInputs"
+      "flakeLockSha256"
+      "toplevelStorePath"
+      "bootAssetSha256"
+      "vendoredBrickDigests"
+      "unlockSteps"
+      "mounts"
+      "diskoMountCmd"
+      "teardownSteps"
+      "luksOrZpoolMetadata"
+      "guestUnfreeAllowlists"
     ];
     commands = {
-      emit    = "Dry-run: spelunk brickCatalog, prompt user, and emit plain self-owned NixOS files + RECOVERY.md without touching disks.";
-      install = "Full LiveUSB bootstrap: emit config, run Disko destroy/format/mount, generate hardware-configuration.nix, run nixos-install, exit.";
-      recover = "LiveUSB rescue: unlock LUKS2/LVM/ZFS and remount target under /mnt using disk/recovery metadata or disko --mode mount, then nixos-enter.";
+      emit    = "Dry-run: spelunk brickCatalog, prompt user, and emit plain self-owned NixOS files + PROVENANCE.json + RECOVERY.md without touching disks.";
+      install = "Full LiveUSB bootstrap: emit config, lock flake.lock, run locked .#disko destroy/format/mount, generate hardware-configuration.nix, copy to /mnt/etc/nixos, run nixos-install, exit.";
+      recover = "LiveUSB rescue: unlock LUKS2/LVM/ZFS and remount target under /mnt using offline unlockSteps/mounts or locked .#disko --mode mount, verify bodySha256/boot hashes, then nixos-enter.";
     };
   };
 
@@ -493,7 +630,7 @@ in
 
   appliances = {
     bare = mkAppliance {
-      description          = "Minimal ~179-line encrypted NixOS starter (stock Linux 6.18 LTS, TTY-only, zero bricks).";
+      description          = "Minimal encrypted NixOS starter (stock Linux 6.18 LTS, TTY-only, zero bricks).";
       defaultDisko         = "btrfs-luks2";
       foundationBricks     = [];
       isolationBricks      = [];
@@ -572,7 +709,7 @@ in
     };
 
     app-hypervisor = mkAppliance {
-      description  = "Complete hardened Wayland Host + declarative GUI App VMs (Antigravity, Firefox, LibreOffice, Dev Sandbox) over AF_VSOCK waypipe/relay with per-Guest scoped allowUnfree.";
+      description  = "Complete hardened Wayland Host + declarative GUI App VMs (Antigravity, Firefox, LibreOffice, Dev Sandbox) over AF_VSOCK waypipe/relay with per-Guest allowUnfreePackages allowlists.";
       defaultDisko = "btrfs-luks2";
       foundationBricks = [
         "polkit-ban"

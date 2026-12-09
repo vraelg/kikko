@@ -29,12 +29,13 @@
   kikko.bricks.vmAppGuests = {
     users = [ "admin" ];
     apps.antigravity = {
-      uid         = 10200;
-      cid         = 200;
-      allowUnfree = true; # scoped ONLY to this Guest VM
-      sharedDir   = "/home/admin/Projects";
-      command     = "antigravity --enable-wayland-ime";
-      packages    = p: [ p.antigravity ];
+      uid                 = 10200;
+      cid                 = 200;
+      allowUnfree         = true;
+      allowUnfreePackages = [ "antigravity" ]; # scoped ONLY to this Guest VM
+      sharedDir           = "/home/admin/Projects";
+      command             = "antigravity --enable-wayland-ime";
+      packages            = p: [ p.antigravity ];
     };
     apps.firefox = {
       uid      = 10201;
@@ -67,7 +68,8 @@ let
       command           = lib.mkOption { type = lib.types.str; description = "GUI command executed inside the Guest VM over Wayland."; };
       desktopName       = mkOpt lib.types.str "${name} (App VM)" "Label displayed in Fuzzel / desktop application launchers.";
       packages          = mkOpt (lib.types.functionTo (lib.types.listOf lib.types.package)) (_p: []) "Function `guestPkgs -> [Package]` selecting packages installed inside this App VM.";
-      allowUnfree       = mkOpt lib.types.bool false "Permit unfree packages exclusively inside this Guest VM's `nixpkgs` evaluation (Host stays free).";
+      allowUnfree         = mkOpt lib.types.bool false "Require an explicit `allowUnfreePackages` allowlist for this Guest VM (blanket `allowUnfree = true` without package names is rejected).";
+      allowUnfreePackages = mkOpt (lib.types.listOf lib.types.str) [] "Explicit list of unfree Nixpkgs package names (`lib.getName`) permitted exclusively inside this Guest VM (e.g. `[ \"antigravity\" ]`).";
       memoryMiB         = mkOpt lib.types.int 4096 "Guest RAM in MiB.";
       vcpus             = mkOpt lib.types.int 2 "Guest vCPU count.";
       diskSizeGiB       = mkOpt lib.types.int 16 "Sparse persistent ext4 root disk size in GiB (ignored when `ephemeral = true`).";
@@ -96,18 +98,16 @@ let
   guestIpcBin   = "${guestIpcPkg}/bin/kikko-guest-ipc";
   fido2GuestBin = "${fido2GuestPkg}/bin/kikko-fido2-guest";
 
-  unfreeGuestPkgs =
-    if lib.any (a: a.allowUnfree) appList then
-      import pkgs.path {
-        system = pkgs.stdenv.hostPlatform.system;
-        config.allowUnfree = true;
-      }
-    else
-      pkgs;
-
   buildAppGuest = name: app:
     let
-      gPkgs    = if app.allowUnfree then unfreeGuestPkgs else pkgs;
+      gPkgs =
+        if app.allowUnfreePackages != [] then
+          import pkgs.path {
+            system = pkgs.stdenv.hostPlatform.system;
+            config.allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) app.allowUnfreePackages;
+          }
+        else
+          pkgs;
       hasShare = app.sharedDir != null;
       guestIpcShims = gPkgs.runCommand "kikko-guest-ipc-shims" {} ''
         mkdir -p "$out/bin"
@@ -496,6 +496,10 @@ in
       {
         assertion = builtins.all (a: a.cid >= 3 && a.cid <= 999) appList;
         message   = "kikko.bricks.vmAppGuests.apps: Guest AF_VSOCK CID must be in 3..999.";
+      }
+      {
+        assertion = builtins.all (a: !a.allowUnfree || a.allowUnfreePackages != []) appList;
+        message   = "kikko.bricks.vmAppGuests.apps: allowUnfree = true requires explicit allowUnfreePackages (blanket allowUnfree is forbidden).";
       }
     ];
 

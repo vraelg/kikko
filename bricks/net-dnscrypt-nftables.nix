@@ -30,9 +30,11 @@ let
     disableIpv6       = true;  # Disable IPv6 networking stack and block IPv6 DNS responses in dnscrypt-proxy
     dnscryptUid       = 301;   # Static system UID/GID pinned for dnscrypt-proxy fail-closed DNS egress filter
     blockDirectDns    = true;  # Reject non-loopback outbound TCP/UDP port 53 from all UIDs except dnscryptUid
-    dnscryptForceTcp  = true;  # Force upstream DNSCrypt/DoH queries over TCP
-    dnscryptCache     = false; # Enable in-memory DNS response cache inside dnscrypt-proxy
-    randomizeEtherMac = true;  # Randomize wired Ethernet MAC addresses while preserving predictable NIC names
+    dnscryptForceTcp           = true;  # Force upstream DNSCrypt/DoH queries over TCP
+    dnscryptCache              = false; # Enable in-memory DNS response cache inside dnscrypt-proxy
+    dnscryptBootstrapResolvers = [ "9.9.9.9:53" "1.1.1.1:53" ]; # Plaintext bootstrap resolvers for initial server-list fetch
+    dnscryptServerNames        = [];    # Optional explicit upstream resolver allowlist (empty = all DNSSEC/nolog/nofilter)
+    randomizeEtherMac          = true;  # Randomize wired Ethernet MAC addresses while preserving predictable NIC names
     allowedTcpPorts   = [];    # Inbound TCP ports explicitly permitted on Host input chain
     allowedUdpPorts   = [];    # Inbound UDP ports explicitly permitted on Host input chain
     extraInputRules   = "";    # Optional raw nftables statements appended to chain input
@@ -55,9 +57,11 @@ in
     disableIpv6       = mkOpt lib.types.bool                  "disableIpv6"       "Disable IPv6 networking stack and block IPv6 DNS responses in dnscrypt-proxy.";
     dnscryptUid       = mkOpt lib.types.int                   "dnscryptUid"       "Static system UID/GID pinned for `dnscrypt-proxy` (`1..999`, `!= 300`) so `nftables` can enforce fail-closed direct DNS egress blocking.";
     blockDirectDns    = mkOpt lib.types.bool                  "blockDirectDns"    "Reject non-loopback direct outbound TCP/UDP port 53 from all UIDs except `dnscrypt-proxy` (`dnscryptUid`).";
-    dnscryptForceTcp  = mkOpt lib.types.bool                  "dnscryptForceTcp"  "Force upstream DNSCrypt/DoH queries over TCP.";
-    dnscryptCache     = mkOpt lib.types.bool                  "dnscryptCache"     "Enable in-memory DNS response cache inside dnscrypt-proxy.";
-    randomizeEtherMac = mkOpt lib.types.bool                  "randomizeEtherMac" "Randomize wired Ethernet MAC addresses via `systemd.network.links` while preserving predictable NIC names.";
+    dnscryptForceTcp           = mkOpt lib.types.bool                    "dnscryptForceTcp"           "Force upstream DNSCrypt/DoH queries over TCP.";
+    dnscryptCache              = mkOpt lib.types.bool                    "dnscryptCache"              "Enable in-memory DNS response cache inside dnscrypt-proxy.";
+    dnscryptBootstrapResolvers = mkOpt (lib.types.listOf lib.types.str)  "dnscryptBootstrapResolvers" "Bootstrap resolver `host:port` list for initial `dnscrypt-proxy` server-list fetch.";
+    dnscryptServerNames        = mkOpt (lib.types.listOf lib.types.str)  "dnscryptServerNames"        "Optional explicit upstream `server_names` allowlist (empty selects any DNSSEC/nolog/nofilter resolver).";
+    randomizeEtherMac          = mkOpt lib.types.bool                    "randomizeEtherMac"          "Randomize wired Ethernet MAC addresses via `systemd.network.links` while preserving predictable NIC names.";
     allowedTcpPorts   = mkOpt (lib.types.listOf lib.types.port) "allowedTcpPorts" "Inbound TCP ports explicitly permitted on the Host `input` chain.";
     allowedUdpPorts   = mkOpt (lib.types.listOf lib.types.port) "allowedUdpPorts" "Inbound UDP ports explicitly permitted on the Host `input` chain.";
     extraInputRules   = mkOpt lib.types.lines                 "extraInputRules"   "Optional raw nftables statements appended to `chain input`.";
@@ -175,10 +179,12 @@ in
         dnscrypt_ephemeral_keys     = true;
         tls_disable_session_tickets = true;
         ignore_system_dns           = true;
-        bootstrap_resolvers         = [ "9.9.9.9:53" "1.1.1.1:53" ];
+        bootstrap_resolvers         = cfg.dnscryptBootstrapResolvers;
         cache                       = cfg.dnscryptCache;
         block_ipv6                  = cfg.disableIpv6;
         skip_incompatible           = true;
+      } // lib.optionalAttrs (cfg.dnscryptServerNames != []) {
+        server_names = cfg.dnscryptServerNames;
       };
     };
 

@@ -70,6 +70,7 @@ in
       dontUnpack = true;
       strictDeps = true;
       doCheck = true;
+      doInstallCheck = true;
       allowedReferences = [];
       nativeBuildInputs = [
         rustcStatic
@@ -117,7 +118,8 @@ in
         export "CARGO_TARGET_''${CARGO_TARGET_UPPER}_LINKER=$PWD/build/static-pie-cc"
         export CARGO_HOME="$PWD/build/cargo-home"
         export CARGO_TARGET_DIR="$PWD/build/rust-target"
-        export RUSTFLAGS="-D warnings -C target-feature=-crt-static -C relocation-model=pie -C link-arg=-Wl,-z,relro,-z,now --remap-path-prefix=${rustSrc}=src"
+        export CARGO_INCREMENTAL=0
+        export RUSTFLAGS="-D warnings -C target-feature=-crt-static -C relocation-model=pie -C link-arg=-Wl,-z,relro,-z,now -C link-arg=-Wl,--build-id=none --remap-path-prefix=${rustSrc}=src --remap-path-prefix=$PWD=/build --remap-path-prefix=${staticPkgs.musl}=/musl --remap-path-prefix=${rustcStatic}=/rustc"
 
         cargo build \
           --offline \
@@ -129,7 +131,7 @@ in
 
         for name in kikko-wayland-relay kikko-serial-hub kikko-vsock-gate kikko-fido2-guest kikko-mcast-join kikko-fido2-broker kikko-guest-ipc kikko-sys-cli kikko-vm-cli; do
           cp "build/rust-target/''${RUST_TARGET}/release/''${name}" "build/''${name}"
-          "$STRIP" --strip-all -R .comment "build/''${name}"
+          "$STRIP" --strip-all -R .comment -R .note.gnu.build-id "build/''${name}"
         done
         runHook postBuild
       '';
@@ -253,7 +255,7 @@ in
       '';
       installPhase = ''
         runHook preInstall
-        mkdir -p "$out/bin"
+        mkdir -p "$out/bin" "$out/share/kikko"
         for name in kikko-wayland-relay kikko-serial-hub kikko-vsock-gate kikko-fido2-guest kikko-mcast-join kikko-fido2-broker kikko-sys-cli kikko-vm-cli kikko-guest-ipc; do
           install -Dm0755 "build/''${name}" "$out/bin/''${name}"
           remove-references-to \
@@ -263,7 +265,55 @@ in
             -t "${staticCc}" \
             "$out/bin/''${name}"
         done
+        (cd "$out" && LC_ALL=C sha256sum bin/kikko-fido2-broker bin/kikko-fido2-guest bin/kikko-guest-ipc bin/kikko-mcast-join bin/kikko-serial-hub bin/kikko-sys-cli bin/kikko-vm-cli bin/kikko-vsock-gate bin/kikko-wayland-relay > share/kikko/SHA256SUMS)
         runHook postInstall
+      '';
+      installCheckPhase = ''
+        runHook preInstallCheck
+        # Post-scrub ELF hardening, zero-store-reference, checksum, and live self-test gate
+        # running AFTER `remove-references-to` mutates `$out/bin/*`.
+        (cd "$out" && sha256sum -c share/kikko/SHA256SUMS)
+        for name in kikko-wayland-relay kikko-serial-hub kikko-vsock-gate kikko-fido2-guest kikko-mcast-join kikko-fido2-broker kikko-sys-cli kikko-vm-cli kikko-guest-ipc; do
+          bin="$out/bin/''${name}"
+          if readelf -l "$bin" | grep -q 'INTERP'; then
+            echo "FAIL: installed ''${name} contains PT_INTERP" >&2
+            exit 1
+          fi
+          if readelf -d "$bin" 2>/dev/null | grep -q 'NEEDED'; then
+            echo "FAIL: installed ''${name} contains DT_NEEDED" >&2
+            exit 1
+          fi
+          if ! readelf -h "$bin" | grep -Eq 'Type:[[:space:]]+DYN'; then
+            echo "FAIL: installed ''${name} is not PIE (ET_DYN)" >&2
+            exit 1
+          fi
+          if ! readelf -l "$bin" | grep -q 'GNU_RELRO'; then
+            echo "FAIL: installed ''${name} missing GNU_RELRO" >&2
+            exit 1
+          fi
+          if ! readelf -d "$bin" 2>/dev/null | grep -Eq 'BIND_NOW|NOW'; then
+            echo "FAIL: installed ''${name} missing BIND_NOW (full RELRO)" >&2
+            exit 1
+          fi
+          if readelf -l "$bin" | grep 'GNU_STACK' | grep -q 'RWE'; then
+            echo "FAIL: installed ''${name} has executable GNU_STACK" >&2
+            exit 1
+          fi
+          if grep -aFq '/nix/store/' "$bin"; then
+            echo "FAIL: installed ''${name} retains /nix/store/ string residue" >&2
+            exit 1
+          fi
+          ${prev.lib.optionalString (staticPkgs.stdenv.buildPlatform.canExecute staticPkgs.stdenv.hostPlatform) ''
+            if [ "$name" = "kikko-fido2-broker" ]; then
+              "$bin" --self-test --require-sys
+            elif [ "$name" = "kikko-sys-cli" ] || [ "$name" = "kikko-vm-cli" ] || [ "$name" = "kikko-guest-ipc" ]; then
+              "$bin" --self-test-all
+            else
+              "$bin" --self-test
+            fi
+          ''}
+        done
+        runHook postInstallCheck
       '';
       postFixup = ''
         rm -rf "$out/nix-support"

@@ -2,7 +2,8 @@
   Radically simple, auditable bare NixOS starter flake (`nix flake init -t github:vraelg/kikko#bare`).
 
   Zero custom DSL, zero wrapper installers — edit `# --- config.h ---` below
-  directly (or let a CLI/TUI patch it), then run Disko and `nixos-install`.
+  directly (or let a CLI/TUI patch it), lock inputs (`nix flake lock`), run the
+  locked `.#disko` package, and run `nixos-install`.
 
   # Type
 
@@ -14,7 +15,7 @@
   description = "Bare encrypted NixOS starter (manual, auditable)";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
     disko = {
       url = "github:nix-community/disko";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -36,6 +37,9 @@
       # --- /config.h ---
     in
     {
+      # Locked Disko CLI using this flake's pinned `disko` + `nixpkgs` inputs.
+      packages.${system}.disko = disko.packages.${system}.disko;
+
       nixosConfigurations.${hostName} = nixpkgs.lib.nixosSystem {
         inherit system;
         modules = [
