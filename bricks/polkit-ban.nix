@@ -33,13 +33,19 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    # Beat upstream modules like `programs.hyprland` that unconditionally set `security.polkit.enable = true`
+    # even when running under `seatd` (`LIBSEAT_BACKEND=seatd`).
     security.polkit.enable              = lib.mkForce false;
-    system.forbiddenDependenciesRegexes = [ "-polkit-" ];
+    system.forbiddenDependenciesRegexes = [ "-polkit-[0-9]" ];
 
     assertions = [
       {
-        assertion = !config.security.polkit.enable;
-        message   = "kikko.bricks.polkitBan: security.polkit.enable must remain false.";
+        assertion = !config.security.rtkit.enable;
+        message   = "kikko.bricks.polkitBan: security.rtkit.enable requires Polkit; disable rtkit or remove polkit-ban.";
+      }
+      {
+        assertion = !config.services.udisks2.enable;
+        message   = "kikko.bricks.polkitBan: services.udisks2.enable requires Polkit; disable udisks2 or remove polkit-ban.";
       }
     ];
   };

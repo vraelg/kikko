@@ -37,7 +37,9 @@
   users.users.admin = {
     isNormalUser = true;
     extraGroups  = [ "wheel" ];
-    # Set password during install (`nixos-install`) or replace with `mkpasswd -m yescrypt`.
+    # NOTE: `nixos-install` sets ONLY `root`'s password. Set `initialHashedPassword`
+    # via `mkpasswd -m yescrypt`, or run `sudo nixos-enter --root /mnt -c 'passwd admin'`
+    # before rebooting (required when `pam-hardening` disables root console login).
   };
 
   environment.systemPackages = with pkgs; [

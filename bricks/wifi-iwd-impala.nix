@@ -1,8 +1,8 @@
 # bricks/wifi-iwd-impala.nix
 /**
-  Standalone Kikko utility brick: Polkit-free Omarchy-style Wi-Fi stack using
-  `iwd` + `impala` TUI + `dhcpcd` + a least-privilege `kikko-wifi` D-Bus group
-  so non-`wheel` desktop users can manage Wi-Fi without `sudo` or Polkit.
+  Standalone Kikko utility brick: Polkit-free Wi-Fi stack using `iwd` +
+  `impala` TUI + `dhcpcd` + a least-privilege `kikko-wifi` D-Bus group so
+  non-`wheel` desktop users can manage Wi-Fi without `sudo` or Polkit.
 
   Zero custom DSL, zero `specialArgs`, zero coupling to any other Kikko file.
   Import as `kikko.nixosModules.wifi-iwd-impala` or copy this single file
@@ -64,16 +64,32 @@ in
     enableDhcpcd = lib.mkOption {
       type        = lib.types.bool;
       default     = true;
-      description = "Run hardened `dhcpcd` (`nohook resolv.conf`, `anonymous`) as the single DHCP client.";
+      description = "Run hardened `dhcpcd` (`wait = background`, `setHostname = false`, `anonymous`) as the single DHCP client.";
+    };
+    ignoreDhcpDns = lib.mkOption {
+      type        = lib.types.bool;
+      default     = config.networking.resolvconf.useLocalResolver;
+      description = "Pass `nohook resolv.conf` to `dhcpcd`; auto-enabled when a local resolver (`dnscrypt-proxy`) is configured, off standalone so bare Wi-Fi keeps working DNS.";
     };
     disableIpv6 = lib.mkOption {
       type        = lib.types.bool;
-      default     = true;
-      description = "Pass `ipv4only` / `noipv6` / `noipv6rs` to `dhcpcd`.";
+      default     = !config.networking.enableIPv6;
+      description = "Disable IPv6 in `iwd` and `dhcpcd`; defaults from `!config.networking.enableIPv6`.";
     };
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = builtins.match "[a-z_][a-z0-9_-]*" cfg.group != null;
+        message   = "kikko.bricks.wifiIwdImpala.group must be a valid POSIX group name ([a-z_][a-z0-9_-]*).";
+      }
+      {
+        assertion = !config.networking.networkmanager.enable;
+        message   = "kikko.bricks.wifiIwdImpala conflicts with networking.networkmanager.enable = true.";
+      }
+    ];
+
     networking.wireless.enable = false;
     networking.wireless.iwd = {
       enable = true;
@@ -84,18 +100,22 @@ in
           AddressRandomization      = "network";
           AddressRandomizationRange = "nic";
         };
+        Network.EnableIPv6   = !cfg.disableIpv6;
         Settings.AutoConnect = true;
       };
     };
 
     networking.dhcpcd = lib.mkIf cfg.enableDhcpcd {
-      enable = true;
-      IPv6rs = !cfg.disableIpv6;
+      enable      = true;
+      wait        = lib.mkDefault "background";
+      setHostname = false;
+      IPv6rs      = !cfg.disableIpv6;
       extraConfig = ''
         noarp
-        nohook resolv.conf
         nooption host_name
         anonymous
+      '' + lib.optionalString cfg.ignoreDhcpDns ''
+        nohook resolv.conf
       '' + lib.optionalString cfg.disableIpv6 ''
         ipv4only
         noipv6
@@ -104,7 +124,7 @@ in
     };
 
     users.groups.${cfg.group} = {};
-    users.users = lib.genAttrs cfg.users (_: {
+    users.users = lib.genAttrs (lib.unique cfg.users) (_: {
       extraGroups = [ cfg.group ];
     });
 

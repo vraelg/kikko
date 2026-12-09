@@ -827,8 +827,9 @@ in
             kikko.bricks.desktopHyprlandSeatd.users            = [ "admin" ];
             kikko.bricks.kernelHardened.allowUnprivilegedUserns = true;
             kikko.bricks.sshSftpAirlock = {
-              allowedUsers      = [ "admin" ];
-              enableSftpDropbox = true;
+              allowedUsers       = [ "admin" ];
+              enableSftpDropbox  = true;
+              sftpAuthorizedKeys = [ "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockTestKeyForFlakeMatrixEvalOnly000000000 test@kikko" ];
             };
             kikko.bricks.vmIsolatedHost.vms.sandbox = {
               uid       = 10100;
@@ -840,7 +841,7 @@ in
       };
       cfg = sys.config;
     in
-    if cfg.security.polkit.enable != false || !(builtins.elem "-polkit-" (cfg.system.forbiddenDependenciesRegexes or [])) then
+    if cfg.security.polkit.enable != false || !(builtins.elem "-polkit-[0-9]" (cfg.system.forbiddenDependenciesRegexes or [])) then
       throw "polkit-ban brick did not enforce Polkit ban on bare host!"
     else if cfg.networking.wireless.iwd.enable != true || cfg.networking.nftables.enable != true then
       throw "wifi-iwd-impala / net-dnscrypt-nftables bricks did not activate cleanly!"
@@ -850,6 +851,10 @@ in
       throw "net-dnscrypt-nftables did not enable dnscrypt-proxy + chrony!"
     else if cfg.systemd.services.sshd.wantedBy != [] then
       throw "ssh-sftp-airlock must keep sshd closed by default (wantedBy == [])!"
+    else if (cfg.services.openssh.settings.DisableForwarding or false) != true || (cfg.users.users.sftp.hashedPassword or "") != "*" then
+      throw "ssh-sftp-airlock missing DisableForwarding = true or sftp hashedPassword = *!"
+    else if !(cfg.systemd.network.links ? "10-kikko-ether-mac") || !(flake.inputs.nixpkgs.lib.hasInfix "th dport 53 reject" (cfg.networking.nftables.tables.kikko_filter.content or "")) then
+      throw "net-dnscrypt-nftables missing systemd.network.links MAC policy or fail-closed direct DNS egress block!"
     else if cfg.programs.hyprland.enable != true || cfg.services.seatd.enable != true then
       throw "desktop-hyprland-seatd brick did not enable Polkit-free Hyprland + seatd!"
     else if !(cfg.systemd.services ? kikko-vm-sandbox) || !(cfg.systemd.services ? kikko-virtiofs-sandbox) then
@@ -1080,7 +1085,7 @@ in
     in
     if (ahCfg.nixpkgs.config.allowUnfree or false) != false then
       throw "app-hypervisor leaked allowUnfree = true onto the Host!"
-    else if ahCfg.security.polkit.enable != false || !(builtins.elem "-polkit-" (ahCfg.system.forbiddenDependenciesRegexes or [])) then
+    else if ahCfg.security.polkit.enable != false || !(builtins.elem "-polkit-[0-9]" (ahCfg.system.forbiddenDependenciesRegexes or [])) then
       throw "app-hypervisor broke the Host Polkit ban!"
     else if !(builtins.elem "antigravity" agPkgs) || !(builtins.elem "firefox" ffPkgs) then
       throw "app-hypervisor Guest VMs missing antigravity or firefox packages!"

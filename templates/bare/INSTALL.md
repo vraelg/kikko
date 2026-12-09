@@ -25,6 +25,7 @@ cp /mnt/etc/nixos/hardware-configuration.nix ./hardware-configuration.nix
 # Uncomment `./hardware-configuration.nix` in `configuration.nix`, then:
 git init && git add -A
 sudo nixos-install --flake .#myhost
+sudo nixos-enter --root /mnt -c 'passwd admin'
 sudo reboot
 ```
 

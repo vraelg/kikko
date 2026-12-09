@@ -1,9 +1,9 @@
 # bricks/ssh-sftp-airlock.nix
 /**
   Standalone Kikko utility brick: closed-by-default hardened OpenSSH daemon
-  (>= 4096-bit filtered `/etc/ssh/moduli`, modern PQ/Curve25519 KEX, AEAD ciphers,
-  `UsePAM no`, zero forwarding) plus an optional mutually exclusive chrooted
-  SFTP-only dropbox unit (`sshd-sftp.service`).
+  (modern PQ/Curve25519 KEX, AEAD ciphers, `UsePAM no`, `DisableForwarding yes`,
+  `PermitUserRC no`) plus an optional mutually exclusive chrooted SFTP-only
+  dropbox unit (`sshd-sftp.service`).
 
   Zero custom DSL, zero `specialArgs`, zero coupling to any other Kikko file.
   Import as `kikko.nixosModules.ssh-sftp-airlock` or copy this single file
@@ -29,24 +29,38 @@
 let
   cfg = config.kikko.bricks.sshSftpAirlock;
 
-  filteredModuli = pkgs.runCommand "kikko-ssh-moduli" {} ''
-    ${pkgs.gawk}/bin/awk '$5 > 4095' "${pkgs.openssh}/etc/ssh/moduli" > "$out"
-    test -s "$out"
-  '';
+  kexAlgorithms = [
+    "sntrup761x25519-sha512@openssh.com"
+    "curve25519-sha256"
+    "curve25519-sha256@libssh.org"
+    "diffie-hellman-group16-sha512"
+    "diffie-hellman-group18-sha512"
+  ];
+  ciphers = [
+    "chacha20-poly1305@openssh.com"
+    "aes256-gcm@openssh.com"
+    "aes128-gcm@openssh.com"
+  ];
+  macs = [
+    "hmac-sha2-512-etm@openssh.com"
+    "hmac-sha2-256-etm@openssh.com"
+    "umac-128-etm@openssh.com"
+  ];
+  listenAddrs = [ "0.0.0.0" ] ++ lib.optional (!cfg.disableIpv6) "::";
 
   sshdConfigSftp = pkgs.writeText "sshd_config_sftp" ''
     Port ${toString cfg.port}
     AddressFamily ${if cfg.disableIpv6 then "inet" else "any"}
-    ListenAddress 0.0.0.0
-    ${lib.optionalString (!cfg.disableIpv6) "ListenAddress ::"}
+    ${lib.concatMapStringsSep "\n" (a: "ListenAddress ${a}") listenAddrs}
 
     HostKey /etc/ssh/ssh_host_ed25519_key
     HostKey /etc/ssh/ssh_host_rsa_key
 
-    KexAlgorithms sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512
-    Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com
-    MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,umac-128-etm@openssh.com
+    KexAlgorithms ${lib.concatStringsSep "," kexAlgorithms}
+    Ciphers ${lib.concatStringsSep "," ciphers}
+    MACs ${lib.concatStringsSep "," macs}
 
+    AuthorizedKeysFile /etc/ssh/authorized_keys.d/%u
     PermitRootLogin no
     MaxAuthTries 3
     MaxSessions 2
@@ -55,10 +69,8 @@ let
     PermitEmptyPasswords no
     KbdInteractiveAuthentication no
     UsePAM no
-    AllowAgentForwarding no
-    AllowTcpForwarding no
-    X11Forwarding no
-    PermitTunnel no
+    DisableForwarding yes
+    PermitUserRC no
     PermitTTY no
     AllowUsers ${cfg.sftpUser}
     Subsystem sftp internal-sftp
@@ -85,8 +97,8 @@ in
     };
     disableIpv6 = lib.mkOption {
       type        = lib.types.bool;
-      default     = true;
-      description = "Bind OpenSSH strictly to IPv4 (`AddressFamily inet`).";
+      default     = !config.networking.enableIPv6;
+      description = "Bind OpenSSH strictly to IPv4 (`AddressFamily inet`); defaults from `!config.networking.enableIPv6`.";
     };
     passwordAuth = lib.mkOption {
       type        = lib.types.bool;
@@ -96,7 +108,7 @@ in
     allowedUsers = lib.mkOption {
       type        = lib.types.listOf lib.types.str;
       default     = [];
-      description = "Optional `AllowUsers` allowlist for `sshd` (empty leaves NixOS default).";
+      description = "Optional `AllowUsers` allowlist for `sshd` (empty leaves NixOS default minus `sftpUser`).";
     };
     enableSftpDropbox = lib.mkOption {
       type        = lib.types.bool;
@@ -121,47 +133,34 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    warnings = lib.optional (cfg.enableSftpDropbox && cfg.sftpAuthorizedKeys == [] && !cfg.passwordAuth)
+      "kikko.bricks.sshSftpAirlock: enableSftpDropbox = true with empty sftpAuthorizedKeys and passwordAuth = false; sshd-sftp will reject all logins until keys are added.";
+
     services.openssh = {
-      enable               = true;
-      startWhenNeeded      = false;
-      openFirewall         = false;
-      moduliFile           = filteredModuli;
-      ports                = [ cfg.port ];
-      listenAddresses =
-        [ { addr = "0.0.0.0"; inherit (cfg) port; } ]
-        ++ lib.optional (!cfg.disableIpv6) { addr = "::"; inherit (cfg) port; };
+      enable          = true;
+      startWhenNeeded = false;
+      openFirewall    = false;
+      ports           = [ cfg.port ];
+      listenAddresses = map (addr: { inherit addr; inherit (cfg) port; }) listenAddrs;
       hostKeys = [
         { path = "/etc/ssh/ssh_host_ed25519_key"; type = "ed25519"; }
         { path = "/etc/ssh/ssh_host_rsa_key"; type = "rsa"; bits = 4096; }
       ];
       settings = {
-        KexAlgorithms = [
-          "sntrup761x25519-sha512@openssh.com"
-          "curve25519-sha256"
-          "curve25519-sha256@libssh.org"
-          "diffie-hellman-group16-sha512"
-          "diffie-hellman-group18-sha512"
-        ];
-        Ciphers = [
-          "chacha20-poly1305@openssh.com"
-          "aes256-gcm@openssh.com"
-          "aes128-gcm@openssh.com"
-        ];
-        Macs = [
-          "hmac-sha2-512-etm@openssh.com"
-          "hmac-sha2-256-etm@openssh.com"
-          "umac-128-etm@openssh.com"
-        ];
-        PermitRootLogin             = "no";
-        PasswordAuthentication      = cfg.passwordAuth;
+        KexAlgorithms                = kexAlgorithms;
+        Ciphers                      = ciphers;
+        Macs                         = macs;
+        PermitRootLogin              = "no";
+        PasswordAuthentication       = cfg.passwordAuth;
         KbdInteractiveAuthentication = false;
-        UsePAM                      = false;
-        AllowAgentForwarding        = "no";
-        AllowTcpForwarding          = "no";
-        X11Forwarding               = false;
-        MaxAuthTries                = 3;
+        UsePAM                       = false;
+        DisableForwarding            = true;
+        PermitUserRC                 = false;
+        MaxAuthTries                 = 3;
       } // lib.optionalAttrs (cfg.allowedUsers != []) {
         AllowUsers = cfg.allowedUsers;
+      } // lib.optionalAttrs cfg.enableSftpDropbox {
+        DenyUsers = [ cfg.sftpUser ];
       };
     };
 
@@ -179,6 +178,8 @@ in
         group                       = cfg.sftpUser;
         home                        = "/upload";
         createHome                  = false;
+        # `*` disables password auth without tripping Linux OpenSSH's `!` locked-account rejection under UsePAM=no.
+        hashedPassword              = "*";
         shell                       = "${pkgs.shadow}/bin/nologin";
         openssh.authorizedKeys.keys = cfg.sftpAuthorizedKeys;
       };
@@ -190,12 +191,16 @@ in
     ];
 
     systemd.services.sshd-sftp = lib.mkIf cfg.enableSftpDropbox {
-      description = "Chrooted SFTP-Only Dropbox Daemon";
-      after       = [ "network.target" "sshd-keygen.service" ];
-      conflicts   = [ "sshd.service" ];
+      description     = "Chrooted SFTP-Only Dropbox Daemon";
+      wants           = [ "sshd-keygen.service" ];
+      after           = [ "network.target" "sshd-keygen.service" ];
+      conflicts       = [ "sshd.service" ];
+      restartTriggers = [ sshdConfigSftp ];
       serviceConfig = {
-        ExecStart = "${pkgs.openssh}/bin/sshd -D -f ${sshdConfigSftp}";
-        Restart   = "on-failure";
+        ExecStartPre           = "${pkgs.openssh}/bin/sshd -t -f ${sshdConfigSftp}";
+        ExecStart              = "${pkgs.openssh}/bin/sshd -D -f ${sshdConfigSftp}";
+        Restart                = "on-failure";
+        RestartPreventExitStatus = 255;
       };
     };
   };
