@@ -1,6 +1,6 @@
 # Manual Install (Clunky, Boring, Auditable)
 
-No wrapper installer, no phase-projection magic, no hidden state. Read `flake.nix`, `disko.nix`, and `configuration.nix` line-by-line (under 160 lines combined), then run three standard commands from a NixOS Minimal LiveUSB.
+No wrapper installer, no phase-projection magic, no hidden state. Read `flake.nix`, `disko.nix`, and `configuration.nix` line-by-line (~179 lines combined), then run three standard commands from a NixOS Minimal LiveUSB.
 
 ## 1. Check Your Target Disk & Edit `disko.nix`
 
@@ -40,4 +40,6 @@ Once booted into your boring encrypted TTY, pick individual bricks from Kikko (e
 - `ssh-sftp-airlock` — closed-by-default hardened `sshd` + chrooted `sshd-sftp`
 - `kernel-hardened` — pinned `anthraxx/linux-hardened` + PlagueOS/KSPP Kconfig + Lockdown LSM
 - `desktop-hyprland-seatd` — Polkit-free `seatd` + Hyprland + PipeWire
-- `vm-isolated-host` — per-VM static UIDs + sandboxed `virtiofsd` + QEMU isolation template
+- `vm-isolated-host` — per-VM static UIDs + sandboxed `virtiofsd` + rootless `passt` + QEMU isolation template
+- `vm-gui-wayland` — Host `AF_VSOCK` Wayland bridge (`kikko-wayland-relay --no-clipboard` + `waypipe` + `kikko-vsock-gate` + audio/FIDO2/URL gate)
+- `vm-app-guests` — declarative NixOS GUI App VMs (Antigravity, Firefox) over `AF_VSOCK` with scoped per-Guest `allowUnfree`

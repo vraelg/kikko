@@ -922,6 +922,165 @@ in
     else
       flake.packages.x86_64-linux.kikko-ipc-helpers.drvPath;
 
+  brickCatalogJsonExport =
+    let
+      c   = flake.lib.brickCatalog;
+      raw = builtins.toJSON c;
+    in
+    if (c.schemaVersion or 0) != 1 then
+      throw "flake.lib.brickCatalog schemaVersion mismatch!"
+    else if builtins.length (builtins.attrNames (c.bricks or {})) != 11 then
+      throw "flake.lib.brickCatalog expected 11 standalone bricks!"
+    else if builtins.length (builtins.attrNames (c.appliances or {})) != 5 then
+      throw "flake.lib.brickCatalog expected 5 transparent appliances!"
+    else if builtins.stringLength raw < 1000 then
+      throw "flake.lib.brickCatalog JSON unexpectedly empty!"
+    else
+      flake.packages.x86_64-linux.kikko-wayland-relay.drvPath;
+
+  vmGuiWaylandStandaloneBrick =
+    let
+      sys = flake.inputs.nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          flake.inputs.disko.nixosModules.disko
+          ../templates/bare/disko.nix
+          ../templates/bare/configuration.nix
+          flake.nixosModules.polkit-ban
+          flake.nixosModules.vm-gui-wayland
+          {
+            kikko.bricks.vmGuiWayland = {
+              users = [ "admin" ];
+              vms.dev = {
+                cid              = 210;
+                waylandPort      = 5210;
+                clipboardMode    = "explicit";
+                audio            = { enable = true; port = 6210; };
+                fido2            = { enable = true; port = 7210; };
+                urlBroker        = { enable = true; port = 9210; };
+              };
+            };
+          }
+        ];
+      };
+      cfg = sys.config;
+      us  = cfg.systemd.user.services;
+    in
+    if cfg.security.polkit.enable != false then
+      throw "vm-gui-wayland unexpectedly enabled Polkit!"
+    else if !(us ? kikko-vm-wayland-dev) || !(us ? kikko-vm-audio-dev) || !(us ? kikko-vm-fido2-dev) || !(us ? kikko-vm-url-gate-dev) then
+      throw "vm-gui-wayland did not create expected Wayland/audio/FIDO2/URL systemd user units!"
+    else if !(builtins.elem "fido" cfg.users.users.admin.extraGroups) then
+      throw "vm-gui-wayland did not add desktop user to fido group!"
+    else if cfg.kikko.bricks.vmGuiWayland.packages.waylandRelay.drvPath != flake.packages.x86_64-linux.kikko-wayland-relay.drvPath then
+      throw "vm-gui-wayland kikko-wayland-relay drifted from flake.packages.x86_64-linux.kikko-wayland-relay!"
+    else
+      cfg.system.build.toplevel.drvPath;
+
+  appliancesMaterializedMatrix =
+    let
+      catalog = flake.lib.brickCatalog;
+      lib     = flake.inputs.nixpkgs.lib;
+      nm      = flake.nixosModules;
+      dm      = flake.diskoModules;
+
+      basePkgs = flake.inputs.nixpkgs.legacyPackages.x86_64-linux;
+
+      materializeAppliance = name: reusePkgs: extraMod:
+        let
+          app       = catalog.appliances.${name};
+          userAttrs = lib.foldl' lib.recursiveUpdate {} (
+            map (optPath: lib.setAttrByPath (lib.splitString "." optPath) [ "admin" ]) app.userOptions
+          );
+        in
+        flake.inputs.nixpkgs.lib.nixosSystem (
+          (if reusePkgs then { pkgs = basePkgs; } else { system = "x86_64-linux"; })
+          // {
+            modules = [
+              flake.inputs.disko.nixosModules.disko
+              dm.${app.defaultDisko}
+              ../templates/bare/configuration.nix
+            ]
+            ++ map (b: nm.${b}) app.bricks
+            ++ [ userAttrs extraMod ];
+          }
+        );
+
+      bareSys   = materializeAppliance "bare" true {};
+      serverSys = materializeAppliance "server-airlock" true {};
+      laptopSys = materializeAppliance "laptop-minimal" true {};
+      hvSys     = materializeAppliance "hypervisor-minimal" true {
+        kikko.bricks.vmIsolatedHost.vms.sandbox = {
+          uid       = 10100;
+          cid       = 100;
+          sharedDir = "/home/admin/workspaces/sandbox";
+          offline   = true;
+        };
+      };
+      appHvSys  = materializeAppliance "app-hypervisor" false {
+        imports = [ nm.kernel-hardened ];
+        kikko.bricks.kernelHardened.allowUnprivilegedUserns = true;
+        kikko.bricks.vmAppGuests.apps = {
+          antigravity = {
+            uid           = 10200;
+            cid           = 200;
+            allowUnfree   = true;
+            sharedDir     = "/home/admin/Projects";
+            clipboardMode = "explicit";
+            command       = "antigravity --enable-wayland-ime";
+            packages      = p: [ p.antigravity ];
+          };
+          firefox = {
+            uid           = 10201;
+            cid           = 201;
+            allowUnfree   = false;
+            clipboardMode = "explicit";
+            audio         = true;
+            fido2         = true;
+            urlBroker     = true;
+            command       = "firefox";
+            packages      = p: [ p.firefox ];
+          };
+        };
+      };
+
+      ahCfg   = appHvSys.config;
+      agBuilt = ahCfg.kikko.bricks.vmAppGuests.builtApps.antigravity;
+      ffBuilt = ahCfg.kikko.bricks.vmAppGuests.builtApps.firefox;
+      agPkgs  = map (p: p.pname or p.name or "") (agBuilt.guestConfig.environment.systemPackages or []);
+      ffPkgs  = map (p: p.pname or p.name or "") (ffBuilt.guestConfig.environment.systemPackages or []);
+    in
+    if (ahCfg.nixpkgs.config.allowUnfree or false) != false then
+      throw "app-hypervisor leaked allowUnfree = true onto the Host!"
+    else if ahCfg.security.polkit.enable != false || !(builtins.elem "-polkit-" (ahCfg.system.forbiddenDependenciesRegexes or [])) then
+      throw "app-hypervisor broke the Host Polkit ban!"
+    else if !(builtins.elem "antigravity" agPkgs) || !(builtins.elem "firefox" ffPkgs) then
+      throw "app-hypervisor Guest VMs missing antigravity or firefox packages!"
+    else if agBuilt.guestConfig.security.polkit.enable != false || agBuilt.guestConfig.virtualisation.mountHostNixStore != false then
+      throw "app-hypervisor Antigravity Guest violated Polkit or mountHostNixStore containment!"
+    else if !(ffBuilt.guestConfig.systemd.services ? kikko-guest-audio) || !(ffBuilt.guestConfig.systemd.services ? kikko-guest-fido2) then
+      throw "app-hypervisor Firefox Guest missing audio/FIDO2 AF_VSOCK services!"
+    else if !(lib.hasInfix "hidraw" (ffBuilt.guestConfig.services.udev.extraRules or "")) then
+      throw "app-hypervisor Firefox Guest missing /dev/hidraw* udev rule for FIDO2!"
+    else if !(ahCfg.systemd.services ? kikko-vm-app-antigravity) || !(ahCfg.systemd.services ? kikko-virtiofs-app-antigravity) || !(ahCfg.systemd.services ? kikko-passt-app-antigravity) then
+      throw "app-hypervisor missing Host QEMU/virtiofsd/passt units for Antigravity!"
+    else if !(lib.hasInfix "--translate-uid=squash-host:" (ahCfg.systemd.services.kikko-virtiofs-app-antigravity.serviceConfig.ExecStart or "")) then
+      throw "app-hypervisor virtiofsd missing userns --translate-uid mapping!"
+    else if !(ahCfg.systemd.user.services ? kikko-vm-wayland-antigravity) || !(ahCfg.systemd.user.services ? kikko-vm-wayland-firefox) || !(ahCfg.systemd.user.services ? kikko-vm-fido2-firefox) || !(ahCfg.systemd.user.services ? kikko-vm-audio-firefox) then
+      throw "app-hypervisor missing Host Wayland/FIDO2/audio user sidecar units!"
+    else if !(ahCfg.networking.nftables.tables ? kikko_filter) || !(ahCfg.networking.nftables.tables ? kikko_vm_egress) then
+      throw "app-hypervisor missing composable nftables kikko_filter / kikko_vm_egress tables!"
+    else if !(lib.hasInfix "ip daddr 127.0.0.1 meta l4proto { tcp, udp } th dport 53 accept" (ahCfg.networking.nftables.tables.kikko_vm_egress.content or "")) then
+      throw "app-hypervisor kikko_vm_egress missing loopback port-53 DNS allow rule for passt!"
+    else
+      builtins.seq bareSys.config.system.build.toplevel.drvPath
+        (builtins.seq serverSys.config.system.build.toplevel.drvPath
+          (builtins.seq laptopSys.config.system.build.toplevel.drvPath
+            (builtins.seq hvSys.config.system.build.toplevel.drvPath
+              (builtins.seq agBuilt.guestStoreImg.drvPath
+                (builtins.seq ffBuilt.guestStoreImg.drvPath
+                  ahCfg.system.build.toplevel.drvPath)))));
+
   defaultWorkstationGuard =
     let
       wCfg = flake.nixosConfigurations.workstation.config;

@@ -208,7 +208,8 @@
   (var inline-sh-count 0)
   (each nix-rel ["modules/cli/desktop.nix" "modules/cli/admin.nix" "modules/cli/vm-runtime.nix"
                  "modules/cli/vm-tools.nix" "modules/host/vms.nix" "modules/host/desktop.nix"
-                 "modules/microvm/default.nix" "modules/guest/brokers.nix"]
+                 "modules/microvm/default.nix" "modules/guest/brokers.nix"
+                 "bricks/vm-isolated-host.nix" "bricks/vm-gui-wayland.nix" "bricks/vm-app-guests.nix"]
     (def abs (common/path-join repo-root nix-rel))
     (when (common/file-exists? abs)
       (each [sname body] (extract-inline-nix-shell-scripts (slurp abs))
@@ -497,68 +498,85 @@
     (each err (get hypr-res :errors)
       (array/push failures (string "hypr: " err))))
 
-  # Optional full Nixpkgs 6-topology + packages/checks `.drvPath` matrix when `--flake` is requested
+  # Optional full Nixpkgs topology, brick, appliance & package `.drvPath` matrix when `--flake` is requested
+  # Evaluated in bounded batches so a single `nix eval` process never thrashes Boehm GC across 69+ NixOS closures.
   (when (and run-flake? (common/file-exists? (common/path-join repo-root "flake.lock")))
     (def offline-args
       (if (or (> (length store-args) 0) (truthy? (os/getenv "KIKKO_OFFLINE")))
         @["--offline"]
         @[]))
-    (def matrix-res
-      (common/run-proc
-        (array/concat @["nix" "--extra-experimental-features" "nix-command flakes"]
-                      store-args
-                      offline-args
-                      @["eval" "--impure" "--json" "--expr" "import ./tests/flake-matrix.nix {}"])
-        :cwd repo-root))
-    (if (not= (get matrix-res :exit-code) 0)
-      (array/push failures
-        (string "tests/flake-matrix.nix:\n" (string/trim (get matrix-res :stderr))))
-      (do
-        (def mparsed (json/decode (get matrix-res :stdout)))
-        (def expected-drv-keys
-          ["btrfsGrub" "bcachefsGrub" "limineSecBoot" "zfsNative" "xfsThinLvmCryptenroll"
-           "detachedHeaderDualDisk" "omniRoboticsAndCrosvmGpu"
-           "ext4LvmDoasPamWindowsKvm" "lanAppVms" "airgapCustomCacheAndMapper"
-           "minimalHostNoVms" "minimalHostHypervisor"
-           "sourceOnlyWorkstation" "sourceOverlayBundle"
-           "guestSourceBundle" "fastBootstrapFallback"
-           "portableAutoCpuNvidiaOpenBalanced" "kernelMatrixCacheHitParity"
-           "kernelHostBalancedBtrfs" "kernelHostBtrfsBundle" "kernelHostBtrfsNoWifi"
-           "kernelHostBalancedBcachefs" "kernelHostBcachefsBundle"
-           "kernelHostBcachefsNoWifi" "kernelHostXfsLvm"
-           "kernelGuestCan" "kernelGuestGpu"
-           "kikkoKernelX86" "kikkoKernelAarch64"
-           "kikkoSyncBundleX86" "kikkoSyncBundleAarch64"
-           "kikkoHydrateX86" "kikkoHydrateAarch64"
-           "workstationPhase1" "workstationHostStock" "workstationHostFull"
-           "installIso" "installIsoPhase1" "installIsoOffline" "kikkoInstaller" "disko"
-           "nvimConfigCheck" "helixConfigCheck"
-           "devToolsX86" "verifyToolsX86" "devToolsAarch64" "verifyToolsAarch64"
-           "devShellX86" "verifyShellX86" "devShellAarch64" "verifyShellAarch64"
-           "clangCfiHost" "ephemeralDispVmAndMachineId" "antigravityAppVmUnfree"
-           "pentestHwReHardware" "wave5FUsbGuardIntelMeiAndVirtiofsOptIn"
-           "defaultHostPolkitClosureGuard" "polkitEnabledWorkstation"
-           "omarchyIwdPolkitFree" "desktopConveniencePreset"
-           "unpatchedEscapeHatchHost" "bareTemplateWorkstation"
-           "barePlusAllPhase2ABricks" "standaloneDiskoModulesMatrix"
-           "standaloneRustStaticTools" "tuiContractJsonExport"])
-        (var matrix-ok true)
-        (each k expected-drv-keys
-          (def v (get mparsed k))
-          (when (not (and (string? v)
-                          (string/has-prefix? "/nix/store/" v)
-                          (string/has-suffix? ".drv" v)))
-            (set matrix-ok false)
-            (array/push failures
-              (string "tests/flake-matrix.nix [" k "]: expected /nix/store/*.drv, got " (describe v)))))
-        (def guard-v (get mparsed "defaultWorkstationGuard"))
-        (when (not (and (string? guard-v) (> (length guard-v) 0)))
+    (def expected-drv-keys
+      ["btrfsGrub" "bcachefsGrub" "limineSecBoot" "zfsNative" "xfsThinLvmCryptenroll"
+       "detachedHeaderDualDisk" "omniRoboticsAndCrosvmGpu"
+       "ext4LvmDoasPamWindowsKvm" "lanAppVms" "airgapCustomCacheAndMapper"
+       "minimalHostNoVms" "minimalHostHypervisor"
+       "sourceOnlyWorkstation" "sourceOverlayBundle"
+       "guestSourceBundle" "fastBootstrapFallback"
+       "portableAutoCpuNvidiaOpenBalanced" "kernelMatrixCacheHitParity"
+       "kernelHostBalancedBtrfs" "kernelHostBtrfsBundle" "kernelHostBtrfsNoWifi"
+       "kernelHostBalancedBcachefs" "kernelHostBcachefsBundle"
+       "kernelHostBcachefsNoWifi" "kernelHostXfsLvm"
+       "kernelGuestCan" "kernelGuestGpu"
+       "kikkoKernelX86" "kikkoKernelAarch64"
+       "kikkoSyncBundleX86" "kikkoSyncBundleAarch64"
+       "kikkoHydrateX86" "kikkoHydrateAarch64"
+       "workstationPhase1" "workstationHostStock" "workstationHostFull"
+       "installIso" "installIsoPhase1" "installIsoOffline" "kikkoInstaller" "disko"
+       "nvimConfigCheck" "helixConfigCheck"
+       "devToolsX86" "verifyToolsX86" "devToolsAarch64" "verifyToolsAarch64"
+       "devShellX86" "verifyShellX86" "devShellAarch64" "verifyShellAarch64"
+       "clangCfiHost" "ephemeralDispVmAndMachineId" "antigravityAppVmUnfree"
+       "pentestHwReHardware" "wave5FUsbGuardIntelMeiAndVirtiofsOptIn"
+       "defaultHostPolkitClosureGuard" "polkitEnabledWorkstation"
+       "omarchyIwdPolkitFree" "desktopConveniencePreset"
+       "unpatchedEscapeHatchHost" "bareTemplateWorkstation"
+       "barePlusAllPhase2ABricks" "standaloneDiskoModulesMatrix"
+       "standaloneRustStaticTools" "tuiContractJsonExport"
+       "brickCatalogJsonExport" "vmGuiWaylandStandaloneBrick"
+       "appliancesMaterializedMatrix"])
+    (def all-matrix-keys (array/concat @[] expected-drv-keys @["defaultWorkstationGuard"]))
+    (def batch-size 20)
+    (def mparsed @{})
+    (var batch-failed? false)
+    (var idx 0)
+    (while (and (< idx (length all-matrix-keys)) (not batch-failed?))
+      (def end-idx (min (+ idx batch-size) (length all-matrix-keys)))
+      (def slice (array/slice all-matrix-keys idx end-idx))
+      (def expr (string "let m = import ./tests/flake-matrix.nix {}; in { inherit (m) "
+                        (string/join slice " ") "; }"))
+      (def matrix-res
+        (common/run-proc
+          (array/concat @["nix" "--extra-experimental-features" "nix-command flakes"]
+                        store-args
+                        offline-args
+                        @["eval" "--impure" "--json" "--expr" expr])
+          :cwd repo-root))
+      (if (not= (get matrix-res :exit-code) 0)
+        (do
+          (set batch-failed? true)
+          (array/push failures
+            (string "tests/flake-matrix.nix:\n" (string/trim (get matrix-res :stderr)))))
+        (eachp [k v] (json/decode (get matrix-res :stdout))
+          (put mparsed k v)))
+      (set idx end-idx))
+    (when (not batch-failed?)
+      (var matrix-ok true)
+      (each k expected-drv-keys
+        (def v (get mparsed k))
+        (when (not (and (string? v)
+                        (string/has-prefix? "/nix/store/" v)
+                        (string/has-suffix? ".drv" v)))
           (set matrix-ok false)
           (array/push failures
-            (string "tests/flake-matrix.nix [defaultWorkstationGuard]: unexpected " (describe guard-v))))
-        (when matrix-ok
-          (log (string "[PASS] [flake] tests/flake-matrix.nix verified "
-                       (length expected-drv-keys) " real-Nixpkgs .drvPath closures + workstation guard."))))))
+            (string "tests/flake-matrix.nix [" k "]: expected /nix/store/*.drv, got " (describe v)))))
+      (def guard-v (get mparsed "defaultWorkstationGuard"))
+      (when (not (and (string? guard-v) (> (length guard-v) 0)))
+        (set matrix-ok false)
+        (array/push failures
+          (string "tests/flake-matrix.nix [defaultWorkstationGuard]: unexpected " (describe guard-v))))
+      (when matrix-ok
+        (log (string "[PASS] [flake] tests/flake-matrix.nix verified "
+                     (length expected-drv-keys) " real-Nixpkgs .drvPath closures + workstation guard.")))))
 
   (if (and eval-ok (get gomplate-res :ok) (get docs-res :ok) (get nvim-res :ok) (get helix-res :ok) (get hypr-res :ok))
     (log (string "[PASS] [5/5] eval, gomplate, docs, nvim, helix & hypr: " eval-passed-count "/" eval-passed-count

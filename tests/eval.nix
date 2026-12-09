@@ -6674,6 +6674,10 @@ let
           diskoIndex  = import ../bricks/disko;
           diskoNames  = builtins.attrNames diskoIndex;
           diskoSrcs   = lib.genAttrs diskoNames (n: builtins.readFile diskoIndex.${n});
+          catalog     = import ../bricks/appliances.nix;
+          catalogSrc  = builtins.readFile ../bricks/appliances.nix;
+          catalogJson = builtins.toJSON catalog;
+          appNames    = builtins.attrNames catalog.appliances;
           flakeSrc    = builtins.readFile ../flake.nix;
           ipcNixSrc   = builtins.readFile ../pkgs/ipc-helpers.nix;
           # Every standalone brick MUST avoid kikkoVars, gomplate, and specialArgs coupling
@@ -6681,17 +6685,45 @@ let
             let s = brickSrcs.${n}; in
             !(hasSubstr "kikkoVars" s)
             && !(hasSubstr "gomplate" s)
-            && builtins.stringLength s < 12000
+            && builtins.stringLength s < 28000
           ) brickNames;
+          criticalBrickRegressionsGuarded =
+            hasSubstr "ip daddr 127.0.0.1 meta l4proto { tcp, udp } th dport 53 accept" brickSrcs."vm-isolated-host"
+            && hasSubstr "--translate-uid=squash-host:" brickSrcs."vm-isolated-host"
+            && hasSubstr "OPEN_URL" brickSrcs."vm-gui-wayland"
+            && hasSubstr "Deny\\nCopy URL\\nOpen URL" brickSrcs."vm-gui-wayland"
+            && hasSubstr "SUBSYSTEM==\"hidraw\", GROUP=\"fido\"" brickSrcs."vm-app-guests";
           allDiskoBricksPureAndSmall = builtins.all (n:
             let s = diskoSrcs.${n}; in
             !(hasSubstr "kikkoVars" s)
             && !(hasSubstr "storagePlan" s)
             && builtins.stringLength s < 7000
           ) diskoNames;
+          appliancesIntegrity =
+            (catalog.schemaVersion or 0) == 1
+            && !(hasSubstr "kikkoVars" catalogSrc)
+            && !(hasSubstr "gomplate" catalogSrc)
+            && builtins.stringLength catalogJson > 1000
+            && builtins.attrNames catalog.bricks == brickNames
+            && builtins.attrNames catalog.diskoModules == diskoNames
+            && builtins.length appNames == 5
+            && builtins.elem "bare" appNames
+            && builtins.elem "server-airlock" appNames
+            && builtins.elem "laptop-minimal" appNames
+            && builtins.elem "hypervisor-minimal" appNames
+            && builtins.elem "app-hypervisor" appNames
+            && builtins.all (an:
+              let a = catalog.appliances.${an}; in
+              (catalog.diskoModules ? ${a.defaultDisko})
+              && builtins.all (b: catalog.bricks ? ${b}) a.bricks
+              && builtins.all (b: catalog.bricks ? ${b}) a.optionalBricks
+            ) appNames
+            && catalog.appliances.app-hypervisor.exampleApps.antigravity.allowUnfree == true
+            && catalog.appliances.app-hypervisor.exampleApps.firefox.fido2 == true
+            && hasSubstr "lib.brickCatalog          = import ./bricks/appliances.nix;" flakeSrc;
         in
         {
-          allNineBricksExportedAndZeroKikkoVars =
+          allElevenBricksExportedAndZeroKikkoVars =
             builtins.elem "polkit-ban" brickNames
             && builtins.elem "mounts-softpanorama" brickNames
             && builtins.elem "pam-hardening" brickNames
@@ -6701,8 +6733,11 @@ let
             && builtins.elem "kernel-hardened" brickNames
             && builtins.elem "desktop-hyprland-seatd" brickNames
             && builtins.elem "vm-isolated-host" brickNames
-            && builtins.length brickNames == 9
-            && allBricksPureAndSmall;
+            && builtins.elem "vm-gui-wayland" brickNames
+            && builtins.elem "vm-app-guests" brickNames
+            && builtins.length brickNames == 11
+            && allBricksPureAndSmall
+            && criticalBrickRegressionsGuarded;
 
           diskoModulesAndStandaloneRustToolsExported =
             builtins.elem "btrfs-luks2" diskoNames
@@ -6716,10 +6751,13 @@ let
             && hasSubstr "standaloneRustPkgsAarch64" flakeSrc
             && hasSubstr "allowedReferences = [];" ipcNixSrc
             && hasSubstr "kikko-fido2-broker  = mkStandaloneStaticBin" ipcNixSrc;
+
+          pureDataAppliancesAndBrickCatalogValid = appliancesIntegrity;
         };
       expected = {
-        allNineBricksExportedAndZeroKikkoVars      = true;
+        allElevenBricksExportedAndZeroKikkoVars    = true;
         diskoModulesAndStandaloneRustToolsExported = true;
+        pureDataAppliancesAndBrickCatalogValid     = true;
       };
     };
   };

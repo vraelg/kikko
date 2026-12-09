@@ -10,7 +10,7 @@ This roadmap puts **minimal, manual, auditable foundations first; small, orthogo
 
 ## Design Rules for Every Kikko Brick
 
-1. **Single-File Stealability**: Every brick under `./bricks/` stays small (~35–250 lines) so an untrusting human can audit the entire file in minutes and either import `kikko.nixosModules.<brick>` or `cp` the file into their own repository and drop Kikko as a flake input.
+1. **Single-File Auditability**: Every brick under `./bricks/` stays focused and readable (~45–230 lines for Host hardening/network/desktop/kernel bricks; ~400–640 lines for full KVM/Wayland/App-VM bricks) so an untrusting human can audit the entire file and either import `kikko.nixosModules.<brick>` or `cp` the file into their own repository.
 2. **Zero `kikkoVars` / Zero `specialArgs`**: Bricks take only standard NixOS module arguments (`{ config, lib, pkgs, ... }:`) and expose plain `options.kikko.bricks.<name>.*` (or `options.kikko.disko.*`).
 3. **Zero Implicit Coupling**: Importing one brick never silently reconfigures unrelated subsystems. Composition happens explicitly in the user's `imports = [ ... ];`.
 4. **Standalone Verification**: Every brick must evaluate cleanly on a bare `nixpkgs.lib.nixosSystem` with zero other Kikko modules imported (enforced in [`tests/flake-matrix.nix`](../tests/flake-matrix.nix)).
@@ -34,12 +34,15 @@ This roadmap puts **minimal, manual, auditable foundations first; small, orthogo
   - `kernel-hardened` — pinned `anthraxx/linux-hardened` (`v6.18.63-hardened1`) + PlagueOS/KSPP Kconfig whittling + Lockdown LSM + sysctls + modprobe blacklists
 - **Phase 2B (Desktop & VM Containment)**:
   - `desktop-hyprland-seatd` — Polkit-free `seatd` + Hyprland + PipeWire + monochrome terminal/launcher baseline (zero Hjem/gomplate required)
-  - `vm-isolated-host` — Host-side VM containment primitives (static per-VM UIDs, namespace-sandboxed `virtiofsd`, `PrivatePIDs`/`~io_uring_*` QEMU template, `nftables` VM LAN/loopback egress cage)
+  - `vm-isolated-host` — Host-side VM containment primitives (static per-VM UIDs, namespace-sandboxed `virtiofsd`, rootless `passt`, `vhost-vsock-pci`, `PrivatePIDs`/`~io_uring_*` QEMU units, `nftables` VM LAN/loopback egress cage)
+  - `vm-gui-wayland` — Host-side CID-pinned `AF_VSOCK` Wayland bridge (`kikko-wayland-relay` `--secctx`/`--no-clipboard` + `waypipe client` + `kikko-vsock-gate`, optional PipeWire audio, `kikko-fido2-broker`, and URL gate)
+  - `vm-app-guests` — declarative NixOS GUI App VMs (Antigravity, Firefox) built directly from `nixpkgs` with zstd SquashFS `/nix/store`, Wayland-over-`AF_VSOCK`, and per-App scoped `allowUnfree`
 
-### Phase 3 — Individual Static-PIE Rust Tools & Standalone Disko Bricks
+### Phase 3 — Individual Static-PIE Rust Tools, Standalone Disko Bricks & Transparent Appliances
 - Export each of the 7 single-purpose zero-crate `musl` Rust boundary daemons individually under `flake.packages.{x86_64-linux,aarch64-linux}.<tool>` (`kikko-fido2-broker`, `kikko-fido2-guest`, `kikko-wayland-relay`, `kikko-vsock-gate`, `kikko-guest-ipc`, `kikko-serial-hub`, `kikko-mcast-join`) with `allowedReferences = []`.
 - Export standalone Disko layout modules (`flake.diskoModules.{btrfs-luks2,ext4-luks2,xfs-thin-lvm,zfs-native}`) under `./bricks/disko/` with plain `options.kikko.disko.*`.
+- Export pure-data **appliance recipes** (`bricks/appliances.nix` -> `flake.lib.brickCatalog`: `bare`, `server-airlock`, `laptop-minimal`, `hypervisor-minimal`, `app-hypervisor`) that external CLI installers expand verbatim into explicit brick `imports` rather than wrapping in opaque meta-modules.
 
 ### Phase 4 — Brick Catalog & Reframed Entry Point
-- Publish `docs/bricks.md` cataloging every brick, its exact LoC, copy-paste steal path, and step-by-step glomming recipes.
-- Lead [`README.md`](../README.md) with the Bare Starter and Lego Brick Catalog, clearly framing `kikko.nix` / `nixosConfigurations.workstation` as an optional **Reference Assembly**.
+- Publish [`docs/bricks.md`](./bricks.md) cataloging every brick, transparent appliance recipe, exact LoC, copy-paste steal path, and step-by-step glomming recipes.
+- Lead [`README.md`](../README.md) with the Bare Starter, Brick Catalog, and Transparent Appliances, clearly framing `kikko.nix` / `nixosConfigurations.workstation` as an optional **Reference Assembly**.

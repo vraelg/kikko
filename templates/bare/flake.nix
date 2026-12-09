@@ -41,7 +41,7 @@
           disko.nixosModules.disko
           ./disko.nix
           ./configuration.nix
-          # Snap on standalone Kikko bricks here (each is 35–200 LoC, plain NixOS options):
+          # Snap on standalone Kikko bricks here (see `docs/bricks.md` & `lib.brickCatalog`):
           # inputs.kikko.nixosModules.polkit-ban
           # inputs.kikko.nixosModules.mounts-softpanorama
           # inputs.kikko.nixosModules.pam-hardening
@@ -50,6 +50,9 @@
           # inputs.kikko.nixosModules.ssh-sftp-airlock
           # inputs.kikko.nixosModules.kernel-hardened
           # inputs.kikko.nixosModules.desktop-hyprland-seatd
+          # inputs.kikko.nixosModules.vm-isolated-host
+          # inputs.kikko.nixosModules.vm-gui-wayland
+          # inputs.kikko.nixosModules.vm-app-guests
         ];
       };
     };

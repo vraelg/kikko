@@ -24,4 +24,6 @@
   kernel-hardened        = ./kernel-hardened.nix;
   desktop-hyprland-seatd = ./desktop-hyprland-seatd.nix;
   vm-isolated-host       = ./vm-isolated-host.nix;
+  vm-gui-wayland         = ./vm-gui-wayland.nix;
+  vm-app-guests          = ./vm-app-guests.nix;
 }
