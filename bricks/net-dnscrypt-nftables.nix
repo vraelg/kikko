@@ -2,13 +2,12 @@
 /**
   Standalone Kikko utility brick: hardened Host networking with local encrypted
   DNS (`dnscrypt-proxy` on `127.0.0.1:53`, fail-closed direct port-53 egress
-  block), NTS-authenticated `chrony` NTP, minimal default-deny `nftables`
-  firewall (pure Nix — zero external template engine), optional IPv6 disable,
-  and systemd-udevd Ethernet MAC randomization preserving predictable NIC names.
+  block), NTS-authenticated client-only `chrony` NTP (`port 0`, `cmdport 0`),
+  minimal default-deny `nftables` firewall with loopback anti-spoofing (pure
+  Nix — zero external template engine), optional IPv6 disable, and
+  `systemd.network.links` Ethernet MAC randomization preserving NIC names.
 
-  Zero custom DSL, zero `specialArgs`, zero coupling to any other Kikko file.
-  Import as `kikko.nixosModules.net-dnscrypt-nftables` or copy this single file
-  straight into your own NixOS repository.
+  Edit `# --- config.h ---` directly when vendored into `./bricks/`.
 
   # Type
 
@@ -25,7 +24,26 @@
 */
 { config, lib, ... }:
 let
-  cfg = config.kikko.bricks.netDnscryptNftables;
+  # --- config.h ---
+  defaults = {
+    enable            = true;  # Enable dnscrypt-proxy (127.0.0.1:53), NTS chrony, and default-deny nftables
+    disableIpv6       = true;  # Disable IPv6 networking stack and block IPv6 DNS responses in dnscrypt-proxy
+    dnscryptUid       = 301;   # Static system UID/GID pinned for dnscrypt-proxy fail-closed DNS egress filter
+    blockDirectDns    = true;  # Reject non-loopback outbound TCP/UDP port 53 from all UIDs except dnscryptUid
+    dnscryptForceTcp  = true;  # Force upstream DNSCrypt/DoH queries over TCP
+    dnscryptCache     = false; # Enable in-memory DNS response cache inside dnscrypt-proxy
+    randomizeEtherMac = true;  # Randomize wired Ethernet MAC addresses while preserving predictable NIC names
+    allowedTcpPorts   = [];    # Inbound TCP ports explicitly permitted on Host input chain
+    allowedUdpPorts   = [];    # Inbound UDP ports explicitly permitted on Host input chain
+    extraInputRules   = "";    # Optional raw nftables statements appended to chain input
+    extraForwardRules = "";    # Optional raw nftables statements appended to chain forward
+    extraOutputRules  = "";    # Optional raw nftables statements appended to chain output
+  };
+  # --- /config.h ---
+
+  cfg   = config.kikko.bricks.netDnscryptNftables;
+  mkOpt = type: name: description: lib.mkOption { inherit type description; default = defaults.${name}; };
+
   tcpPortRule = lib.optionalString (cfg.allowedTcpPorts != [])
     "tcp dport { ${lib.concatMapStringsSep ", " toString cfg.allowedTcpPorts} } ct state new accept";
   udpPortRule = lib.optionalString (cfg.allowedUdpPorts != [])
@@ -33,69 +51,28 @@ let
 in
 {
   options.kikko.bricks.netDnscryptNftables = {
-    enable = lib.mkOption {
-      type        = lib.types.bool;
-      default     = true;
-      description = "Enable dnscrypt-proxy (127.0.0.1:53), NTS chrony, and default-deny nftables.";
-    };
-    disableIpv6 = lib.mkOption {
-      type        = lib.types.bool;
-      default     = true;
-      description = "Disable IPv6 networking stack and block IPv6 DNS responses in dnscrypt-proxy.";
-    };
-    dnscryptUid = lib.mkOption {
-      type        = lib.types.int;
-      default     = 301;
-      description = "Static system UID/GID pinned for `dnscrypt-proxy` so `nftables` can enforce fail-closed direct DNS egress blocking.";
-    };
-    blockDirectDns = lib.mkOption {
-      type        = lib.types.bool;
-      default     = true;
-      description = "Reject non-loopback direct outbound TCP/UDP port 53 from all UIDs except `dnscrypt-proxy` (`dnscryptUid`).";
-    };
-    dnscryptForceTcp = lib.mkOption {
-      type        = lib.types.bool;
-      default     = true;
-      description = "Force upstream DNSCrypt/DoH queries over TCP.";
-    };
-    dnscryptCache = lib.mkOption {
-      type        = lib.types.bool;
-      default     = false;
-      description = "Enable in-memory DNS response cache inside dnscrypt-proxy.";
-    };
-    randomizeEtherMac = lib.mkOption {
-      type        = lib.types.bool;
-      default     = true;
-      description = "Randomize wired Ethernet MAC addresses via `systemd.network.links` while preserving predictable NIC names.";
-    };
-    allowedTcpPorts = lib.mkOption {
-      type        = lib.types.listOf lib.types.port;
-      default     = [];
-      description = "Inbound TCP ports explicitly permitted on the Host `input` chain.";
-    };
-    allowedUdpPorts = lib.mkOption {
-      type        = lib.types.listOf lib.types.port;
-      default     = [];
-      description = "Inbound UDP ports explicitly permitted on the Host `input` chain.";
-    };
-    extraInputRules = lib.mkOption {
-      type        = lib.types.lines;
-      default     = "";
-      description = "Optional raw nftables statements appended to `chain input`.";
-    };
-    extraForwardRules = lib.mkOption {
-      type        = lib.types.lines;
-      default     = "";
-      description = "Optional raw nftables statements appended to `chain forward`.";
-    };
-    extraOutputRules = lib.mkOption {
-      type        = lib.types.lines;
-      default     = "";
-      description = "Optional raw nftables statements appended to `chain output`.";
-    };
+    enable            = mkOpt lib.types.bool                  "enable"            "Enable dnscrypt-proxy (127.0.0.1:53), NTS chrony, and default-deny nftables.";
+    disableIpv6       = mkOpt lib.types.bool                  "disableIpv6"       "Disable IPv6 networking stack and block IPv6 DNS responses in dnscrypt-proxy.";
+    dnscryptUid       = mkOpt lib.types.int                   "dnscryptUid"       "Static system UID/GID pinned for `dnscrypt-proxy` (`1..999`, `!= 300`) so `nftables` can enforce fail-closed direct DNS egress blocking.";
+    blockDirectDns    = mkOpt lib.types.bool                  "blockDirectDns"    "Reject non-loopback direct outbound TCP/UDP port 53 from all UIDs except `dnscrypt-proxy` (`dnscryptUid`).";
+    dnscryptForceTcp  = mkOpt lib.types.bool                  "dnscryptForceTcp"  "Force upstream DNSCrypt/DoH queries over TCP.";
+    dnscryptCache     = mkOpt lib.types.bool                  "dnscryptCache"     "Enable in-memory DNS response cache inside dnscrypt-proxy.";
+    randomizeEtherMac = mkOpt lib.types.bool                  "randomizeEtherMac" "Randomize wired Ethernet MAC addresses via `systemd.network.links` while preserving predictable NIC names.";
+    allowedTcpPorts   = mkOpt (lib.types.listOf lib.types.port) "allowedTcpPorts" "Inbound TCP ports explicitly permitted on the Host `input` chain.";
+    allowedUdpPorts   = mkOpt (lib.types.listOf lib.types.port) "allowedUdpPorts" "Inbound UDP ports explicitly permitted on the Host `input` chain.";
+    extraInputRules   = mkOpt lib.types.lines                 "extraInputRules"   "Optional raw nftables statements appended to `chain input`.";
+    extraForwardRules = mkOpt lib.types.lines                 "extraForwardRules" "Optional raw nftables statements appended to `chain forward`.";
+    extraOutputRules  = mkOpt lib.types.lines                 "extraOutputRules"  "Optional raw nftables statements appended to `chain output`.";
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = cfg.dnscryptUid > 0 && cfg.dnscryptUid < 1000 && cfg.dnscryptUid != 300;
+        message   = "kikko.bricks.netDnscryptNftables.dnscryptUid must be a system UID in 1..999 (and != 300 reserved for proc).";
+      }
+    ];
+
     networking = {
       enableIPv6  = lib.mkDefault (!cfg.disableIpv6);
       nameservers = [ "127.0.0.1" ] ++ lib.optional (!cfg.disableIpv6) "::1";
@@ -118,6 +95,10 @@ in
             chain input {
               type filter hook input priority filter; policy drop;
               iifname "lo" accept
+              iifname != "lo" ip saddr 127.0.0.0/8 drop
+          ${lib.optionalString (!cfg.disableIpv6) ''
+              iifname != "lo" ip6 saddr ::1/128 drop
+          ''}
               ct state invalid drop
               ct state established,related accept
               ip protocol icmp icmp type { destination-unreachable, time-exceeded } accept
@@ -164,6 +145,10 @@ in
         threshold = 1.0;
         limit     = 3;
       };
+      extraConfig = ''
+        port 0
+        cmdport 0
+      '';
       extraFlags = lib.optional cfg.disableIpv6 "-4";
     };
 

@@ -1,11 +1,13 @@
 # bricks/vm-isolated-host.nix
 /**
   Standalone Kikko utility brick: privilege-separated QEMU/KVM Host containment
-  primitives — static per-VM locked UIDs, namespace-sandboxed `virtiofsd`
-  (`--sandbox=namespace --seccomp=kill`), hardened systemd QEMU units
-  (`PrivatePIDs=true`, `ProtectKernelTunables=true`, `ProtectProc=invisible`,
-  `~io_uring_*`, offline `IPAddressDeny=any` + `AF_UNIX`/`AF_VSOCK` cage), and
-  an independent `table inet kikko_vm_egress` nftables RFC1918/loopback/CGNAT
+  primitives — static per-VM locked UIDs (`>= 10000`), namespace-sandboxed
+  `virtiofsd` (`--sandbox=namespace --seccomp=kill`), hardened systemd QEMU
+  units (`-nodefaults`, `-sandbox`, `RestrictNamespaces=true`,
+  `PrivatePIDs=true`, `ProtectKernelTunables=true`, `ProtectProc=invisible`,
+  `~io_uring_*`, `UMask=0077`, `IPAddressDeny=any` + `AF_UNIX`/`AF_VSOCK` +
+  `~@mount` cage for both offline and `passt`-bridged VMs), and an independent
+  `table inet kikko_vm_egress` nftables RFC1918/loopback/`0.0.0.0/8`/CGNAT
   egress filter.
 
   Zero custom DSL, zero `specialArgs`, zero coupling to any other Kikko file.
@@ -38,7 +40,7 @@ let
     options = {
       uid = lib.mkOption {
         type        = lib.types.int;
-        description = "Dedicated static Host UID/GID (e.g. `10100`) isolating this VM from other VMs and Host users.";
+        description = "Dedicated static Host UID/GID (`>= 10000`, e.g. `10100`) isolating this VM from other VMs and Host users.";
       };
       memoryMiB = lib.mkOption {
         type        = lib.types.int;
@@ -73,17 +75,17 @@ let
       offline = lib.mkOption {
         type        = lib.types.bool;
         default     = true;
-        description = "Cage the VMM with `IPAddressDeny=any`, `RestrictAddressFamilies=[AF_UNIX AF_VSOCK]`, and `~@mount`.";
+        description = "Disable VM networking; QEMU is caged with `IPAddressDeny=any`, `RestrictAddressFamilies=[AF_UNIX AF_VSOCK]`, and `~@mount`.";
       };
       cid = lib.mkOption {
         type        = lib.types.nullOr lib.types.int;
         default     = null;
-        description = "Optional Guest `AF_VSOCK` CID (`>= 3`) attached via `vhost-vsock-pci`.";
+        description = "Optional Guest `AF_VSOCK` CID (`>= 3`) attached via `vhost-vsock-pci` (`/dev/vhost-vsock` is granted only when non-null).";
       };
       enablePasst = lib.mkOption {
         type        = lib.types.bool;
         default     = false;
-        description = "Spawn an unprivileged `passt` network bridge (`--no-map-gw --map-host-loopback none`) when `offline = false`.";
+        description = "Spawn an unprivileged `passt` network bridge (`--no-map-gw --map-host-loopback none`) when `offline = false`; QEMU itself stays network-caged over `AF_UNIX`.";
       };
       execStart = lib.mkOption {
         type        = lib.types.nullOr (lib.types.either lib.types.str lib.types.path);
@@ -102,6 +104,21 @@ let
   vmNames   = builtins.attrNames cfg.vms;
   vmUids    = lib.mapAttrsToList (_: vm: toString vm.uid) cfg.vms;
   vmUidInts = lib.mapAttrsToList (_: vm: vm.uid) cfg.vms;
+  vmCids    = builtins.filter (c: c != null) (lib.mapAttrsToList (_: vm: vm.cid) cfg.vms);
+
+  commonSyscallDeny = [
+    "~io_uring_setup"
+    "~io_uring_enter"
+    "~io_uring_register"
+    "~@clock"
+    "~@cpu-emulation"
+    "~@debug"
+    "~@module"
+    "~@obsolete"
+    "~@raw-io"
+    "~@reboot"
+    "~@swap"
+  ];
 
   mkWaitSock = label: sock:
     pkgs.writeShellScript "kikko-wait-sock-${label}" ''
@@ -143,7 +160,7 @@ in
     blockVmLanEgress = lib.mkOption {
       type        = lib.types.bool;
       default     = true;
-      description = "Install an independent `table inet kikko_vm_egress` nftables rule dropping VM UID egress to RFC1918, loopback, link-local, CGNAT, and IPv6 multicast.";
+      description = "Install an independent `table inet kikko_vm_egress` nftables rule dropping VM UID egress to RFC1918, `0.0.0.0/8`, loopback, link-local, CGNAT, IPv4-mapped IPv6, and multicast.";
     };
     disableIpv6 = lib.mkOption {
       type        = lib.types.bool;
@@ -164,8 +181,20 @@ in
         message   = "kikko.bricks.vmIsolatedHost.vms: VM names must match [A-Za-z0-9._-]+.";
       }
       {
+        assertion = builtins.all (u: u >= 10000) vmUidInts;
+        message   = "kikko.bricks.vmIsolatedHost.vms: static Host UID must be >= 10000 (isolated from root/system/human UIDs).";
+      }
+      {
         assertion = builtins.length (lib.unique vmUidInts) == builtins.length vmUidInts;
         message   = "kikko.bricks.vmIsolatedHost.vms: duplicate static Host UID across VMs.";
+      }
+      {
+        assertion = builtins.all (c: c >= 3) vmCids;
+        message   = "kikko.bricks.vmIsolatedHost.vms: Guest AF_VSOCK CID must be >= 3.";
+      }
+      {
+        assertion = builtins.length (lib.unique vmCids) == builtins.length vmCids;
+        message   = "kikko.bricks.vmIsolatedHost.vms: duplicate Guest AF_VSOCK CID across VMs.";
       }
     ];
 
@@ -208,28 +237,32 @@ in
       [ "d ${cfg.stateDir} 0711 root kvm -" ]
       ++ lib.concatLists (lib.mapAttrsToList (name: vm:
         let u = vmUserOf name vm; in
-        [ "d ${cfg.stateDir}/${name} 0750 ${u} ${u} -" ]
-        ++ lib.optional (vm.sharedDir != null) "d /run/kikko-vfs-${name} 0750 ${u} ${u} -"
-        ++ lib.optional (vm.enablePasst && !vm.offline) "d /run/kikko-net-${name} 0750 ${u} ${u} -"
+        [ "d ${cfg.stateDir}/${name} 0700 ${u} ${u} -" ]
+        ++ lib.optional (vm.sharedDir != null) "d /run/kikko-vfs-${name} 0700 ${u} ${u} -"
+        ++ lib.optional (vm.enablePasst && !vm.offline) "d /run/kikko-net-${name} 0700 ${u} ${u} -"
       ) cfg.vms);
 
     systemd.services =
       (lib.mapAttrs' (name: vm:
         let
-          u         = vmUserOf name vm;
-          hasVfs    = vm.sharedDir != null;
-          hasPasst  = vm.enablePasst && !vm.offline;
-          vfsSock   = "/run/kikko-vfs-${name}/workspace.sock";
-          netSock   = "/run/kikko-net-${name}/passt.sock";
-          deps      = lib.optional hasVfs "kikko-virtiofs-${name}.service"
-                   ++ lib.optional hasPasst "kikko-passt-${name}.service";
-          qemuArgs  = [
+          u          = vmUserOf name vm;
+          hasVfs     = vm.sharedDir != null;
+          hasPasst   = vm.enablePasst && !vm.offline;
+          isNetCaged = vm.offline || hasPasst;
+          vfsSock    = "/run/kikko-vfs-${name}/workspace.sock";
+          netSock    = "/run/kikko-net-${name}/passt.sock";
+          deps       = lib.optional hasVfs "kikko-virtiofs-${name}.service"
+                    ++ lib.optional hasPasst "kikko-passt-${name}.service";
+          qemuArgs   = [
             "${pkgs.qemu_kvm}/bin/qemu-system-x86_64"
             "-machine" (if hasVfs then "q35,accel=kvm,memory-backend=mem" else "q35,accel=kvm")
             "-cpu" "host"
             "-m" (toString vm.memoryMiB)
             "-smp" (toString vm.vcpus)
             "-nographic"
+            "-nodefaults"
+            "-sandbox" "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny"
+            "-serial" "stdio"
             "-drive" "file=${vm.diskImage},if=virtio,cache=none,aio=threads"
           ]
           ++ lib.optionals (vm.cid != null) [
@@ -255,30 +288,36 @@ in
             User                    = u;
             Group                   = u;
             SupplementaryGroups     = [ "kvm" ];
+            UMask                   = "0077";
             ExecStart               = if vm.execStart != null then "${vm.execStart}" else lib.escapeShellArgs qemuArgs;
+            CapabilityBoundingSet   = "";
             NoNewPrivileges         = true;
             PrivateTmp              = true;
             PrivatePIDs             = true;
             ProtectSystem           = "strict";
             ProtectHome             = "tmpfs";
+            ProtectHostname         = true;
+            ProtectClock            = true;
             ProtectKernelTunables   = true;
             ProtectKernelModules    = true;
             ProtectKernelLogs       = true;
             ProtectControlGroups    = true;
             ProtectProc             = "invisible";
             LockPersonality         = true;
+            RestrictNamespaces      = true;
             RestrictRealtime        = true;
             RestrictSUIDSGID        = true;
             SystemCallArchitectures = "native";
-            SystemCallFilter =
-              [ "~io_uring_setup" "~io_uring_enter" "~io_uring_register" ]
-              ++ lib.optional vm.offline "~@mount";
+            SystemCallFilter        = commonSyscallDeny ++ lib.optional isNetCaged "~@mount";
             ReadWritePaths = [ "${cfg.stateDir}/${name}" ]
               ++ lib.optional hasVfs "/run/kikko-vfs-${name}"
               ++ lib.optional hasPasst "/run/kikko-net-${name}";
             DevicePolicy   = "closed";
-            DeviceAllow    = [ "/dev/kvm rw" "/dev/vhost-vsock rw" ];
-          } // lib.optionalAttrs vm.offline {
+            # Grant /dev/vhost-vsock strictly to VMs with an assigned CID.
+            # Threat note: Linux's shared /dev/vhost-vsock device still lets a compromised
+            # QEMU process with device access claim an idle peer VM's CID via ioctl.
+            DeviceAllow    = [ "/dev/kvm rw" ] ++ lib.optional (vm.cid != null) "/dev/vhost-vsock rw";
+          } // lib.optionalAttrs isNetCaged {
             IPAddressDeny           = "any";
             RestrictAddressFamilies = [ "AF_UNIX" "AF_VSOCK" ];
           };
@@ -297,8 +336,9 @@ in
                 Slice                    = "kikko-vm.slice";
                 User                     = u;
                 Group                    = u;
+                UMask                    = "0077";
                 RuntimeDirectory         = "kikko-vfs-${name}";
-                RuntimeDirectoryMode     = "0750";
+                RuntimeDirectoryMode     = "0700";
                 RuntimeDirectoryPreserve = "yes";
                 ExecStartPre             = "${pkgs.coreutils}/bin/rm -f ${vfsSock}";
                 ExecStart                = lib.escapeShellArgs [
@@ -316,6 +356,7 @@ in
                   "--translate-gid=squash-guest:0:0:4294967295"
                 ];
                 ExecStartPost           = "${mkWaitSock "vfs-${name}" vfsSock}";
+                CapabilityBoundingSet   = "";
                 NoNewPrivileges         = true;
                 PrivateTmp              = true;
                 PrivatePIDs             = true;
@@ -323,12 +364,16 @@ in
                 DevicePolicy            = "closed";
                 ProtectSystem           = "strict";
                 ProtectHome             = "tmpfs";
+                ProtectHostname         = true;
+                ProtectClock            = true;
+                ProtectKernelModules    = true;
+                ProtectControlGroups    = true;
                 BindPaths               = [ vm.sharedDir ];
                 LockPersonality         = true;
                 RestrictRealtime        = true;
                 RestrictSUIDSGID        = true;
                 SystemCallArchitectures = "native";
-                SystemCallFilter        = [ "~io_uring_setup" "~io_uring_enter" "~io_uring_register" ];
+                SystemCallFilter        = commonSyscallDeny;
               };
             };
         }
@@ -346,8 +391,9 @@ in
                 Slice                    = "kikko-vm.slice";
                 User                     = u;
                 Group                    = u;
+                UMask                    = "0077";
                 RuntimeDirectory         = "kikko-net-${name}";
-                RuntimeDirectoryMode     = "0750";
+                RuntimeDirectoryMode     = "0700";
                 RuntimeDirectoryPreserve = "yes";
                 ExecStartPre             = "${pkgs.coreutils}/bin/rm -f ${netSock}";
                 ExecStart                = lib.escapeShellArgs (
@@ -360,14 +406,23 @@ in
                   ++ [ "--socket" netSock ]
                 );
                 ExecStartPost           = "${mkWaitSock "net-${name}" netSock}";
+                CapabilityBoundingSet   = "";
                 NoNewPrivileges         = true;
                 PrivateTmp              = true;
+                PrivatePIDs             = true;
                 ProtectSystem           = "strict";
                 ProtectHome             = "tmpfs";
+                ProtectHostname         = true;
+                ProtectClock            = true;
+                ProtectKernelModules    = true;
+                ProtectControlGroups    = true;
                 DevicePolicy            = "closed";
                 LockPersonality         = true;
+                RestrictRealtime        = true;
                 RestrictSUIDSGID        = true;
+                RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_NETLINK" ] ++ lib.optional (!cfg.disableIpv6) "AF_INET6";
                 SystemCallArchitectures = "native";
+                SystemCallFilter        = commonSyscallDeny;
               };
             };
         }
@@ -381,8 +436,11 @@ in
           chain output {
             type filter hook output priority 10; policy accept;
             oifname "lo" meta skuid { ${lib.concatStringsSep ", " vmUids} } ip daddr 127.0.0.1 meta l4proto { tcp, udp } th dport 53 accept
-            meta skuid { ${lib.concatStringsSep ", " vmUids} } ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10, 224.0.0.0/4, 255.255.255.255 } reject
-            meta skuid { ${lib.concatStringsSep ", " vmUids} } ip6 daddr { ::1/128, fc00::/7, fe80::/10, ff00::/8 } reject
+          ${lib.optionalString (!cfg.disableIpv6) ''
+            oifname "lo" meta skuid { ${lib.concatStringsSep ", " vmUids} } ip6 daddr ::1 meta l4proto { tcp, udp } th dport 53 accept
+          ''}
+            meta skuid { ${lib.concatStringsSep ", " vmUids} } ip daddr { 0.0.0.0/8, 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10, 224.0.0.0/4, 255.255.255.255 } reject
+            meta skuid { ${lib.concatStringsSep ", " vmUids} } ip6 daddr { ::/128, ::1/128, ::ffff:0:0/96, fc00::/7, fe80::/10, ff00::/8 } reject
           }
         '';
       };

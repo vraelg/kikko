@@ -2,12 +2,14 @@
 /**
   Standalone Kikko utility brick: Linux 6.18.63 LTS patched with pinned upstream
   `anthraxx/linux-hardened` (`v6.18.63-hardened1`) + PlagueOS/KSPP compile-time
-  driver/subsystem whittling + Lockdown LSM + hardened sysctls + modprobe
-  blacklists.
+  driver/subsystem whittling + Lockdown LSM (`security.lsm` + early or post-udev
+  fail-closed latch) + IOMMU/DMA/CPU mitigations + coredump disable + hardened
+  sysctls + modprobe blacklists.
 
   Shares `lib/kernels.nix` and `modules/kernel/kconfig.nix` so default settings
   yield a byte-identical `.drvPath` to `packages.x86_64-linux.kernel-host-btrfs`
   for Nix binary-cache hits — while requiring zero `specialArgs` or custom DSL.
+  Edit `# --- config.h ---` directly when vendored into `./bricks/`.
 
   # Type
 
@@ -27,14 +29,36 @@
 */
 { config, lib, pkgs, ... }:
 let
+  # --- config.h ---
+  defaults = {
+    enable                  = true;     # Enable hardened Linux 6.18 LTS kernel, Lockdown LSM, sysctls, and blacklists
+    tier                    = "strict"; # "strict" | "balanced" | "stock-6.18"
+    toolchain               = "gcc";    # "gcc" | "clang-cfi" (LLVM KCFI; incompatible with out-of-tree kmods)
+    enableHardenedPatchset  = true;     # Apply pinned upstream anthraxx/linux-hardened v6.18.63-hardened1
+    filesystem              = "btrfs";  # Root FS compiled into whittled kernel ("btrfs"|"ext4"|"xfs"|"bcachefs"|"zfs")
+    enableLvm               = false;    # Retain LVM2 / dm-thin kernel support
+    enableWifi              = true;     # Retain Wi-Fi (cfg80211/mac80211) kernel drivers
+    enableWebcam            = false;    # Opt-in USB UVC webcam support on strict tier
+    enableIntelMei          = false;    # Opt-in Intel Management Engine Interface (permanently opt-in)
+    disableBluetooth        = true;     # Compile out and blacklist Bluetooth kernel drivers
+    disableThunderbolt      = false;    # Compile out and blacklist Thunderbolt/USB4 DMA modules
+    disableSmt              = false;    # Disable CPU SMT (nosmt=force, l1tf=full,force)
+    disableIpv6             = true;     # Pass ipv6.disable=1 and suppress unprefixed NixOS IPv6 sysctls
+    allowUnprivilegedUserns = false;    # Set kernel.unprivileged_userns_clone=1 (needed for virtiofsd/passt)
+    hasOutOfTreeKmods       = false;    # Defer Lockdown latch to post-udev service when out-of-tree kmods load
+  };
+  # --- /config.h ---
+
   cfg        = config.kikko.bricks.kernelHardened;
+  mkOpt      = type: name: description: lib.mkOption { inherit type description; default = defaults.${name}; };
   kconfig    = import ../modules/kernel/kconfig.nix { inherit lib; };
   kernelsLib = import ../lib/kernels.nix { inherit lib; };
 
-  isStrict   = cfg.tier == "strict";
-  isBalanced = cfg.tier == "balanced";
-  isStock    = cfg.tier == "stock-6.18";
-  usesPatch  = (!isStock) && cfg.enableHardenedPatchset;
+  isStrict       = cfg.tier == "strict";
+  isBalanced     = cfg.tier == "balanced";
+  isStock        = cfg.tier == "stock-6.18";
+  usesPatch      = (!isStock) && cfg.enableHardenedPatchset;
+  targetLockdown = if isBalanced then "integrity" else "confidentiality";
 
   kconfigInput = {
     filesystem         = cfg.filesystem;
@@ -71,85 +95,31 @@ let
 in
 {
   options.kikko.bricks.kernelHardened = {
-    enable = lib.mkOption {
-      type        = lib.types.bool;
-      default     = true;
-      description = "Enable Kikko's hardened Linux 6.18 LTS kernel, sysctls, and modprobe blacklists.";
-    };
-    tier = lib.mkOption {
-      type        = lib.types.enum [ "strict" "balanced" "stock-6.18" ];
-      default     = "strict";
-      description = "Kernel tier: `strict` (PlagueOS/KSPP + linux-hardened), `balanced` (+ perf/debugfs/webcams), or `stock-6.18` (100% cache.nixos.org).";
-    };
-    toolchain = lib.mkOption {
-      type        = lib.types.enum [ "gcc" "clang-cfi" ];
-      default     = "gcc";
-      description = "Compiler toolchain for custom kernels (`gcc` default, or opt-in `clang-cfi` LLVM KCFI).";
-    };
-    enableHardenedPatchset = lib.mkOption {
-      type        = lib.types.bool;
-      default     = true;
-      description = "Apply Kikko's pinned upstream `anthraxx/linux-hardened` patchset (`v6.18.63-hardened1`).";
-    };
-    filesystem = lib.mkOption {
-      type        = lib.types.enum [ "btrfs" "ext4" "xfs" "bcachefs" "zfs" ];
-      default     = "btrfs";
-      description = "Root filesystem driver compiled into the whittled kernel.";
-    };
-    enableLvm = lib.mkOption {
-      type        = lib.types.bool;
-      default     = false;
-      description = "Retain LVM2 / dm-thin kernel support.";
-    };
-    enableWifi = lib.mkOption {
-      type        = lib.types.bool;
-      default     = true;
-      description = "Retain Wi-Fi (`cfg80211`/`mac80211`) kernel drivers.";
-    };
-    enableWebcam = lib.mkOption {
-      type        = lib.types.bool;
-      default     = false;
-      description = "Opt-in USB UVC webcam support on the `strict` tier.";
-    };
-    enableIntelMei = lib.mkOption {
-      type        = lib.types.bool;
-      default     = false;
-      description = "Opt-in Intel Management Engine Interface (`INTEL_MEI`) — disabled by default.";
-    };
-    disableBluetooth = lib.mkOption {
-      type        = lib.types.bool;
-      default     = true;
-      description = "Compile out and blacklist Bluetooth kernel drivers.";
-    };
-    disableThunderbolt = lib.mkOption {
-      type        = lib.types.bool;
-      default     = false;
-      description = "Compile out and blacklist Thunderbolt/USB4 DMA modules.";
-    };
-    disableSmt = lib.mkOption {
-      type        = lib.types.bool;
-      default     = false;
-      description = "Disable CPU Simultaneous Multi-Threading (`nosmt=force`, `l1tf=full,force`).";
-    };
-    disableIpv6 = lib.mkOption {
-      type        = lib.types.bool;
-      default     = true;
-      description = "Pass `ipv6.disable=1` at boot.";
-    };
-    allowUnprivilegedUserns = lib.mkOption {
-      type        = lib.types.bool;
-      default     = false;
-      description = "Set `kernel.unprivileged_userns_clone=1` when running unprivileged userns helpers (`virtiofsd`/`passt`/browsers); default `false` locks it to `0`.";
-    };
-    hasOutOfTreeKmods = lib.mkOption {
-      type        = lib.types.bool;
-      default     = false;
-      description = "Defer Lockdown LSM latching when out-of-tree kernel modules (e.g. `nvidia`) must load at boot.";
-    };
+    enable                  = mkOpt lib.types.bool "enable" "Enable Kikko's hardened Linux 6.18 LTS kernel, Lockdown LSM, sysctls, and modprobe blacklists.";
+    tier                    = mkOpt (lib.types.enum [ "strict" "balanced" "stock-6.18" ]) "tier" "Kernel tier: `strict` (PlagueOS/KSPP + linux-hardened), `balanced` (+ perf/debugfs/webcams), or `stock-6.18` (100% cache.nixos.org).";
+    toolchain               = mkOpt (lib.types.enum [ "gcc" "clang-cfi" ]) "toolchain" "Compiler toolchain for custom kernels (`gcc` default, or opt-in `clang-cfi` LLVM KCFI).";
+    enableHardenedPatchset  = mkOpt lib.types.bool "enableHardenedPatchset" "Apply Kikko's pinned upstream `anthraxx/linux-hardened` patchset (`v6.18.63-hardened1`).";
+    filesystem              = mkOpt (lib.types.enum [ "btrfs" "ext4" "xfs" "bcachefs" "zfs" ]) "filesystem" "Root filesystem driver compiled into the whittled kernel.";
+    enableLvm               = mkOpt lib.types.bool "enableLvm" "Retain LVM2 / dm-thin kernel support.";
+    enableWifi              = mkOpt lib.types.bool "enableWifi" "Retain Wi-Fi (`cfg80211`/`mac80211`) kernel drivers.";
+    enableWebcam            = mkOpt lib.types.bool "enableWebcam" "Opt-in USB UVC webcam support on the `strict` tier.";
+    enableIntelMei          = mkOpt lib.types.bool "enableIntelMei" "Opt-in Intel Management Engine Interface (`INTEL_MEI`) — disabled by default.";
+    disableBluetooth        = mkOpt lib.types.bool "disableBluetooth" "Compile out and blacklist Bluetooth kernel drivers.";
+    disableThunderbolt      = mkOpt lib.types.bool "disableThunderbolt" "Compile out and blacklist Thunderbolt/USB4 DMA modules.";
+    disableSmt              = mkOpt lib.types.bool "disableSmt" "Disable CPU Simultaneous Multi-Threading (`nosmt=force`, `l1tf=full,force`).";
+    disableIpv6             = mkOpt lib.types.bool "disableIpv6" "Pass `ipv6.disable=1` at boot and suppress unprefixed NixOS IPv6 sysctls.";
+    allowUnprivilegedUserns = mkOpt lib.types.bool "allowUnprivilegedUserns" "Set `kernel.unprivileged_userns_clone=1` when running unprivileged userns helpers (`virtiofsd`/`passt`/browsers); default `false` locks it to `0`.";
+    hasOutOfTreeKmods       = mkOpt lib.types.bool "hasOutOfTreeKmods" "Defer Lockdown LSM latching to a post-udev systemd oneshot when out-of-tree kernel modules must load at boot.";
   };
 
   config = lib.mkIf cfg.enable {
     boot.kernelPackages = selectedKernelPackages;
+
+    # NixOS 26.05 emits `lsm=` from `security.lsm` AFTER raw `boot.kernelParams`;
+    # register Lockdown and Integrity via `security.lsm` so they are never clobbered.
+    security.lsm = lib.mkIf (!isStock) [ "lockdown" "integrity" ];
+
+    systemd.coredump.enable = lib.mkDefault false;
 
     boot.kernelParams =
       [
@@ -159,52 +129,101 @@ in
         "pti=on"
         "vsyscall=none"
         "randomize_kstack_offset=on"
+        "iommu=force"
+        "iommu.passthrough=0"
+        "iommu.strict=1"
+        "efi=disable_early_pci_dma"
+        "kvm.nx_huge_pages=force"
+        "spectre_v2=on"
+        "spec_store_bypass_disable=on"
+        "tsx=off"
+        "random.trust_cpu=off"
+        "random.trust_bootloader=off"
       ]
+      ++ lib.optional isStrict "debugfs=off"
       ++ lib.optional cfg.disableIpv6 "ipv6.disable=1"
-      ++ lib.optionals (!isStock) [
-        "lsm=landlock,lockdown,yama,integrity,apparmor,bpf"
-      ]
-      ++ lib.optionals cfg.disableSmt [
+      ++ lib.optional ((!isStock) && !kconfigInput.hasOutOfTreeKmods) "lockdown=${targetLockdown}"
+      ++ (if cfg.disableSmt then [
         "nosmt=force"
         "mds=full,nosmt"
         "tsx_async_abort=full,nosmt"
         "l1tf=full,force"
-      ];
+      ] else [
+        "l1tf=flush"
+        "mds=full"
+      ]);
+
+    systemd.services.kikko-kernel-lockdown = lib.mkIf ((!isStock) && kconfigInput.hasOutOfTreeKmods) {
+      description = "Enforce Kernel ${targetLockdown} Lockdown Post-Module Load";
+      wantedBy    = [ "multi-user.target" ];
+      after       = [ "systemd-modules-load.service" "systemd-udev-trigger.service" "local-fs.target" ];
+      serviceConfig = {
+        Type            = "oneshot";
+        RemainAfterExit = true;
+      };
+      script = ''
+        set -euo pipefail
+        if [ ! -e /sys/kernel/security/lockdown ]; then
+          echo "kikko-kernel-lockdown: /sys/kernel/security/lockdown absent" >&2
+          exit 1
+        fi
+        if ${pkgs.gnugrep}/bin/grep -q '\[${targetLockdown}\]' /sys/kernel/security/lockdown; then
+          exit 0
+        fi
+        ${pkgs.systemd}/bin/udevadm settle --timeout=15 || true
+        printf '%s\n' "${targetLockdown}" > /sys/kernel/security/lockdown
+        ${pkgs.gnugrep}/bin/grep -q '\[${targetLockdown}\]' /sys/kernel/security/lockdown
+      '';
+    };
 
     boot.kernel.sysctl =
       {
-        "dev.tty.ldisc_autoload"                   = 0;
-        "fs.suid_dumpable"                         = 0;
-        "fs.protected_hardlinks"                   = 1;
-        "fs.protected_symlinks"                    = 1;
-        "fs.protected_fifos"                       = 2;
-        "fs.protected_regular"                     = 2;
-        "kernel.kptr_restrict"                     = if isBalanced then 1 else 2;
-        "kernel.dmesg_restrict"                    = 1;
-        "-kernel.io_uring_disabled"                = 2;
-        "kernel.unprivileged_bpf_disabled"         = 1;
-        "-kernel.perf_event_paranoid"              = if isBalanced then 1 else if usesPatch then 3 else 2;
-        "kernel.yama.ptrace_scope"                 = 1;
-        "-kernel.kexec_load_disabled"              = 1;
-        "net.core.bpf_jit_harden"                  = 2;
-        "net.ipv4.tcp_syncookies"                  = 1;
-        "net.ipv4.tcp_rfc1337"                     = 1;
-        "net.ipv4.conf.all.rp_filter"              = 1;
-        "net.ipv4.conf.default.rp_filter"          = 1;
-        "net.ipv4.conf.all.accept_redirects"       = 0;
-        "net.ipv4.conf.default.accept_redirects"   = 0;
-        "net.ipv4.conf.all.send_redirects"         = 0;
-        "net.ipv4.conf.default.send_redirects"     = 0;
-        "vm.mmap_min_addr"                         = 65536;
-        "vm.mmap_rnd_bits"                         = 32;
-        "vm.mmap_rnd_compat_bits"                  = 16;
-        "-vm.unprivileged_userfaultfd"             = 0;
+        "dev.tty.ldisc_autoload"                    = 0;
+        "fs.suid_dumpable"                          = 0;
+        "fs.protected_hardlinks"                    = 1;
+        "fs.protected_symlinks"                     = 1;
+        "fs.protected_fifos"                        = 2;
+        "fs.protected_regular"                      = 2;
+        "-kernel.core_pattern"                      = "|/bin/false";
+        "kernel.kptr_restrict"                      = if isBalanced then 1 else 2;
+        "kernel.dmesg_restrict"                     = 1;
+        "kernel.sysrq"                              = 0;
+        "-kernel.io_uring_disabled"                 = 2;
+        "kernel.unprivileged_bpf_disabled"          = 1;
+        "-kernel.perf_event_paranoid"               = if isBalanced then 1 else if usesPatch then 3 else 2;
+        "kernel.yama.ptrace_scope"                  = 1;
+        "-kernel.kexec_load_disabled"               = 1;
+        "net.core.bpf_jit_harden"                   = 2;
+        "net.ipv4.tcp_syncookies"                   = 1;
+        "net.ipv4.tcp_rfc1337"                      = 1;
+        "net.ipv4.conf.all.rp_filter"               = 1;
+        "net.ipv4.conf.default.rp_filter"           = 1;
+        "net.ipv4.conf.all.accept_redirects"        = 0;
+        "net.ipv4.conf.default.accept_redirects"    = 0;
+        "net.ipv4.conf.all.secure_redirects"        = 0;
+        "net.ipv4.conf.default.secure_redirects"    = 0;
+        "net.ipv4.conf.all.send_redirects"          = 0;
+        "net.ipv4.conf.default.send_redirects"      = 0;
+        "net.ipv4.conf.all.accept_source_route"     = 0;
+        "net.ipv4.conf.default.accept_source_route" = 0;
+        "net.ipv4.conf.all.log_martians"            = 1;
+        "net.ipv4.conf.default.log_martians"        = 1;
+        "vm.mmap_min_addr"                          = 65536;
+        "vm.mmap_rnd_bits"                          = 32;
+        "vm.mmap_rnd_compat_bits"                   = 16;
+        "-vm.unprivileged_userfaultfd"              = 0;
+      }
+      // lib.optionalAttrs cfg.disableIpv6 {
+        # Suppress unprefixed NixOS IPv6 sysctls that fail systemd-sysctl with ENOENT under ipv6.disable=1.
+        "net.ipv6.conf.all.disable_ipv6"            = lib.mkForce null;
+        "net.ipv6.conf.default.disable_ipv6"        = lib.mkForce null;
+        "net.ipv6.conf.default.use_tempaddr"        = lib.mkForce null;
       }
       // lib.optionalAttrs usesPatch {
-        "-kernel.unprivileged_userns_clone"        = if cfg.allowUnprivilegedUserns then 1 else 0;
-        "-kernel.tiocsti_restrict"                 = 1;
-        "-kernel.device_sidechannel_restrict"      = 1;
-        "-net.ipv4.tcp_simult_connect"             = 0;
+        "-kernel.unprivileged_userns_clone"         = if cfg.allowUnprivilegedUserns then 1 else 0;
+        "-kernel.tiocsti_restrict"                  = 1;
+        "-kernel.device_sidechannel_restrict"       = 1;
+        "-net.ipv4.tcp_simult_connect"              = 0;
       };
 
     boot.extraModprobeConfig = lib.concatStringsSep "\n\n" (
@@ -212,6 +231,8 @@ in
         "options nf_conntrack nf_conntrack_helper=0\noptions ohci1394 phys_dma=0"
         (mkBlacklist [ "firewire-core" "firewire-ohci" "firewire-sbp2" "dccp" "sctp" "rds" "tipc" "cramfs" "freevxfs" "jffs2" "hfs" "hfsplus" "udf" ])
       ]
+      ++ lib.optional (!cfg.enableIntelMei) (mkBlacklist [ "mei" "mei_me" "mei_hdcp" "mei_pxp" ])
+      ++ lib.optional isStrict (mkBlacklist [ "msr" ])
       ++ lib.optional (isStrict && !cfg.enableWebcam) (mkBlacklist [ "uvcvideo" ])
       ++ lib.optional cfg.disableBluetooth (mkBlacklist [ "bluetooth" "btusb" "btrtl" "btbcm" "btintel" "btmtk" ])
       ++ lib.optional cfg.disableThunderbolt (mkBlacklist [ "thunderbolt" ])
@@ -221,6 +242,10 @@ in
       {
         assertion = cfg.toolchain != "clang-cfi" || !isStock;
         message   = "kikko.bricks.kernelHardened: toolchain = \"clang-cfi\" requires tier = \"strict\" or \"balanced\".";
+      }
+      {
+        assertion = cfg.toolchain != "clang-cfi" || !kconfigInput.hasOutOfTreeKmods;
+        message   = "kikko.bricks.kernelHardened: toolchain = \"clang-cfi\" is incompatible with out-of-tree kernel modules (zfs, bcachefs, or hasOutOfTreeKmods = true).";
       }
     ];
   };

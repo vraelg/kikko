@@ -1,13 +1,15 @@
 # bricks/vm-gui-wayland.nix
 /**
   Standalone Kikko utility brick: Host-side Wayland-over-`AF_VSOCK` GUI bridge
-  and mediated peripheral sidecars for isolated KVM Guest VMs.
+  and peripheral sidecars for isolated KVM Guest VMs.
 
   Wires `waypipe --vsock` (via `kikko-vsock-gate` CID-pinned listeners) behind
-  `kikko-wayland-relay` (`--secctx` `wp_security_context_v1` + `--no-clipboard`
-  isolation by default), plus optional per-VM mediated PipeWire-Pulse audio,
-  CTAPHID FIDO2 hardware-key brokering (`kikko-fido2-broker`), and a strict
-  `http(s)://` URL gate — all as clean unprivileged `systemd --user` units.
+  `kikko-wayland-relay` (`--secctx` `wp_security_context_v1` always enforced,
+  plus `--no-clipboard` by default), alongside optional user-session
+  PipeWire-Pulse audio forwarding, CTAPHID FIDO2 hardware-key brokering
+  (`kikko-fido2-broker`), and a serialized `http(s)://` URL gate (rejecting
+  `@` authority userinfo and right-aligning authority previews) — all as
+  hardened unprivileged `systemd --user` units.
 
   Zero custom DSL, zero `specialArgs`, zero Polkit. Import as
   `kikko.nixosModules.vm-gui-wayland` (auto-resolves Kikko's static-PIE Rust
@@ -65,7 +67,7 @@ let
       clipboardMode = lib.mkOption {
         type        = lib.types.enum [ "explicit" "shared" ];
         default     = "explicit";
-        description = "`explicit` strips all Wayland clipboard/selection globals via `kikko-wayland-relay --no-clipboard`; `shared` permits live clipboard sharing.";
+        description = "`explicit` strips all Wayland clipboard/selection globals via `kikko-wayland-relay --no-clipboard`; `shared` still enforces `kikko-wayland-relay --secctx` while allowing live clipboard sharing.";
       };
       titlePrefix = lib.mkOption {
         type        = lib.types.str;
@@ -76,12 +78,12 @@ let
         enable = lib.mkOption {
           type        = lib.types.bool;
           default     = false;
-          description = "Expose Host PipeWire-Pulse socket to this Guest CID over `AF_VSOCK`.";
+          description = "Forward the desktop user's PipeWire-Pulse socket (`%t/pulse/native`) to this Guest CID over `AF_VSOCK` (note: grants user-session Pulse access including mic/monitors; keep disabled unless needed).";
         };
         port = lib.mkOption {
           type        = lib.types.int;
           default     = 6200;
-          description = "Host `AF_VSOCK` port for mediated PipeWire-Pulse audio.";
+          description = "Host `AF_VSOCK` port for user-session PipeWire-Pulse audio forwarding.";
         };
       };
       fido2 = {
@@ -105,7 +107,7 @@ let
         enable = lib.mkOption {
           type        = lib.types.bool;
           default     = false;
-          description = "Accept `http(s)://` URL open requests from this Guest CID over `AF_VSOCK` with interactive approval.";
+          description = "Accept `http(s)://` URL open requests from this Guest CID over `AF_VSOCK` with serialized interactive approval.";
         };
         port = lib.mkOption {
           type        = lib.types.int;
@@ -133,6 +135,13 @@ let
   urlPorts  = map (v: v.urlBroker.port) (builtins.filter (v: v.urlBroker.enable) vmList);
   allPorts  = wlPorts ++ audPorts ++ fidoPorts ++ urlPorts;
 
+  userHardening = {
+    UMask                   = "0077";
+    NoNewPrivileges         = true;
+    LockPersonality         = true;
+    SystemCallArchitectures = "native";
+  };
+
   detectWaylandEnv = ''
     XDG_DIR="''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
     export XDG_RUNTIME_DIR="$XDG_DIR"
@@ -151,6 +160,9 @@ let
   '';
 
   mkWaylandSupervisor = name: vm:
+    let
+      relayClipFlag = lib.optionalString (vm.clipboardMode == "explicit") "--no-clipboard ";
+    in
     pkgs.writeShellScript "kikko-vm-wayland-${name}" ''
       set -euo pipefail
       ${detectWaylandEnv}
@@ -173,32 +185,27 @@ let
       }
       trap cleanup EXIT INT TERM
 
-      WP_DISP="$WL_DISP"
-      WP_EXTRA=()
-      ${if vm.clipboardMode == "explicit" then ''
-        RELAY_NAME=".kikko-relay-${name}.sock"
-        RELAY_SOCK="$XDG_DIR/$RELAY_NAME"
-        rm -f "$RELAY_SOCK"
-        CLEANUP+=("$RELAY_SOCK")
-        ${relayBin} --mode 0600 --secctx ${lib.escapeShellArg "kikko:kikko.${name}:${name}"} --no-clipboard "$RELAY_SOCK" "$UPSTREAM" &
-        PIDS+=("$!")
-        for _ in $(${pkgs.coreutils}/bin/seq 1 60); do
-          [ -S "$RELAY_SOCK" ] && break
-          ${pkgs.coreutils}/bin/sleep 0.05
-        done
-        if [ ! -S "$RELAY_SOCK" ]; then
-          echo "kikko-vm-wayland-${name}: kikko-wayland-relay failed to bind $RELAY_SOCK (refusing fail-open)" >&2
-          exit 1
-        fi
-        WP_DISP="$RELAY_NAME"
-      '' else ''
-        WP_EXTRA=(--secctx ${lib.escapeShellArg "kikko.${name}"})
-      ''}
+      # Always route through kikko-wayland-relay --secctx (fail-closed); only clipboard
+      # stripping toggles between explicit (--no-clipboard) and shared modes.
+      RELAY_NAME=".kikko-relay-${name}.sock"
+      RELAY_SOCK="$XDG_DIR/$RELAY_NAME"
+      rm -f "$RELAY_SOCK"
+      CLEANUP+=("$RELAY_SOCK")
+      ${relayBin} --mode 0600 --secctx ${lib.escapeShellArg "kikko:kikko.${name}:${name}"} ${relayClipFlag}"$RELAY_SOCK" "$UPSTREAM" &
+      PIDS+=("$!")
+      for _ in $(${pkgs.coreutils}/bin/seq 1 60); do
+        [ -S "$RELAY_SOCK" ] && break
+        ${pkgs.coreutils}/bin/sleep 0.05
+      done
+      if [ ! -S "$RELAY_SOCK" ]; then
+        echo "kikko-vm-wayland-${name}: kikko-wayland-relay failed to bind $RELAY_SOCK (refusing fail-open)" >&2
+        exit 1
+      fi
 
       WP_SOCK="$XDG_DIR/.kikko-waypipe-${name}.sock"
       rm -f "$WP_SOCK"
       CLEANUP+=("$WP_SOCK")
-      WAYLAND_DISPLAY="$WP_DISP" ${pkgs.waypipe}/bin/waypipe -s "$WP_SOCK" --title-prefix ${lib.escapeShellArg vm.titlePrefix} "''${WP_EXTRA[@]}" client &
+      WAYLAND_DISPLAY="$RELAY_NAME" ${pkgs.waypipe}/bin/waypipe -s "$WP_SOCK" --title-prefix ${lib.escapeShellArg vm.titlePrefix} client &
       PIDS+=("$!")
       for _ in $(${pkgs.coreutils}/bin/seq 1 100); do
         [ -S "$WP_SOCK" ] && break
@@ -226,6 +233,12 @@ let
     pkgs.writeShellScript "kikko-vm-url-handler-${name}" ''
       set -euo pipefail
       ${detectWaylandEnv}
+      LOCK_FILE="$XDG_DIR/.kikko-url-gate-${name}.lock"
+      exec 9>"$LOCK_FILE"
+      if ! ${pkgs.util-linux}/bin/flock -n 9; then
+        printf 'DENIED\n'
+        exit 0
+      fi
       TAB="$(printf '\t')"
       RAW="$(${pkgs.coreutils}/bin/head -c 2560 | ${pkgs.coreutils}/bin/tr -d '\r' | ${pkgs.coreutils}/bin/head -n 1)"
       case "$RAW" in
@@ -241,12 +254,18 @@ let
           exit 0
           ;;
       esac
-      if [ "''${#URL}" -gt 2048 ] || ! printf '%s' "$URL" | LC_ALL=C ${pkgs.gnugrep}/bin/grep -Eq '^https?://[A-Za-z0-9._~:/?#\[\]@!$&'"'"'()*+,;=%-]+$'; then
+      # Reject `@` userinfo in authority (prevents https://trusted.tld...@evil.tld spoofing).
+      if [ "''${#URL}" -gt 2048 ] || ! printf '%s' "$URL" | LC_ALL=C ${pkgs.gnugrep}/bin/grep -Eq '^https?://[A-Za-z0-9._~:\[\]-]+([/?#][A-Za-z0-9._~:/?#\[\]@!$&'"'"'()*+,;=%-]*)?$'; then
         printf 'DENIED\n'
         exit 0
       fi
       HOST_PART="$(printf '%s' "$URL" | ${pkgs.gnused}/bin/sed -E 's|^([a-zA-Z]+://[^/?#]+).*|\1|')"
-      PREVIEW="$(printf '%.72s' "$HOST_PART")"
+      # Right-align long origins so registrable domain + TLD are never truncated off-screen.
+      if [ "''${#HOST_PART}" -gt 72 ]; then
+        PREVIEW="...''${HOST_PART: -69}"
+      else
+        PREVIEW="$HOST_PART"
+      fi
       ${if vm.urlBroker.openCommand != "" then ''
         CHOICE="$(printf 'Deny\nCopy URL\nOpen URL\n' | ${pkgs.fuzzel}/bin/fuzzel --dmenu --width 84 --lines 3 -p "[${name}] ''${PREVIEW} > " 2>/dev/null || true)"
       '' else ''
@@ -254,7 +273,7 @@ let
       ''}
       case "$CHOICE" in
         "Copy URL")
-          printf '%s' "$URL" | ${pkgs.wl-clipboard}/bin/wl-copy >/dev/null 2>&1
+          printf '%s' "$URL" | ${pkgs.wl-clipboard}/bin/wl-copy --type 'text/plain;charset=utf-8' >/dev/null 2>&1
           ${pkgs.libnotify}/bin/notify-send "Kikko URL Gate [${name}]" "Copied: ''${PREVIEW}" >/dev/null 2>&1 || true
           printf 'OK\n'
           ;;
@@ -300,7 +319,7 @@ let
     PORT="$(printf '%s' "$ROW" | ${pkgs.coreutils}/bin/cut -f2)"
     case "$MODE" in
       push)
-        RESP="$({ printf 'PUSH text/plain;charset=utf-8\n'; ${pkgs.wl-clipboard}/bin/wl-paste --no-newline 2>/dev/null || true; } | ${gateBin} --connect "$CID" "$PORT")"
+        RESP="$({ printf 'PUSH text/plain;charset=utf-8\n'; ${pkgs.wl-clipboard}/bin/wl-paste --no-newline 2>/dev/null || true; } | ${gateBin} --connect "$CID" "$PORT" | ${pkgs.coreutils}/bin/head -c 64 | ${pkgs.coreutils}/bin/tr -d '\r\n')"
         if [ "$RESP" != "OK" ]; then
           echo "kikko-gui-clip: push to $NAME (CID $CID:$PORT) failed ($RESP)" >&2
           exit 1
@@ -308,12 +327,12 @@ let
         ${pkgs.libnotify}/bin/notify-send "Kikko Clipboard" "Pushed Host clipboard -> [$NAME]" >/dev/null 2>&1 || true
         ;;
       pull)
-        DATA="$(printf 'PULL\n' | ${gateBin} --connect "$CID" "$PORT")"
+        DATA="$(printf 'PULL\n' | ${gateBin} --connect "$CID" "$PORT" | ${pkgs.coreutils}/bin/head -c 4194304)"
         if [ -z "$DATA" ]; then
           echo "kikko-gui-clip: empty Guest clipboard in $NAME" >&2
           exit 1
         fi
-        printf '%s' "$DATA" | ${pkgs.wl-clipboard}/bin/wl-copy
+        printf '%s' "$DATA" | ${pkgs.wl-clipboard}/bin/wl-copy --type 'text/plain;charset=utf-8'
         ${pkgs.libnotify}/bin/notify-send "Kikko Clipboard" "Pulled [$NAME] -> Host clipboard" >/dev/null 2>&1 || true
         ;;
       *)
@@ -435,26 +454,24 @@ in
           description = "Kikko Wayland/Waypipe AF_VSOCK Bridge (${name}, CID ${toString vm.cid})";
           partOf      = [ "graphical-session.target" ];
           unitConfig.StartLimitIntervalSec = 0;
-          serviceConfig = {
-            Type            = "simple";
-            ExecStart       = "${mkWaylandSupervisor name vm}";
-            KillMode        = "control-group";
-            Restart         = "on-failure";
-            RestartSec      = 2;
-            NoNewPrivileges = true;
+          serviceConfig = userHardening // {
+            Type       = "simple";
+            ExecStart  = "${mkWaylandSupervisor name vm}";
+            KillMode   = "control-group";
+            Restart    = "on-failure";
+            RestartSec = 2;
           };
         };
       }
       // lib.optionalAttrs vm.audio.enable {
         "kikko-vm-audio-${name}" = {
-          description = "Kikko Mediated PipeWire-Pulse AF_VSOCK Bridge (${name})";
+          description = "Kikko User-Session PipeWire-Pulse AF_VSOCK Bridge (${name})";
           partOf      = [ "graphical-session.target" ];
-          serviceConfig = {
-            Type            = "simple";
-            ExecStart       = "${gateBin} --listen ${toString vm.audio.port} ${toString vm.cid} --unix %t/pulse/native";
-            Restart         = "on-failure";
-            RestartSec      = 2;
-            NoNewPrivileges = true;
+          serviceConfig = userHardening // {
+            Type       = "simple";
+            ExecStart  = "${gateBin} --listen ${toString vm.audio.port} ${toString vm.cid} --unix %t/pulse/native";
+            Restart    = "on-failure";
+            RestartSec = 2;
           };
         };
       }
@@ -469,25 +486,23 @@ in
             KIKKO_FUZZEL_BIN    = "${pkgs.fuzzel}/bin/fuzzel";
             KIKKO_NOTIFY_BIN    = "${pkgs.libnotify}/bin/notify-send";
           };
-          serviceConfig = {
-            Type            = "simple";
-            ExecStart       = "${gateBin} --listen ${toString vm.fido2.port} ${toString vm.cid} --exec ${mkFido2Exec name}";
-            Restart         = "on-failure";
-            RestartSec      = 2;
-            NoNewPrivileges = true;
+          serviceConfig = userHardening // {
+            Type       = "simple";
+            ExecStart  = "${gateBin} --listen ${toString vm.fido2.port} ${toString vm.cid} --exec ${mkFido2Exec name}";
+            Restart    = "on-failure";
+            RestartSec = 2;
           };
         };
       }
       // lib.optionalAttrs vm.urlBroker.enable {
         "kikko-vm-url-gate-${name}" = {
-          description = "Kikko Mediated URL Gate over AF_VSOCK (${name})";
+          description = "Kikko Serialized URL Gate over AF_VSOCK (${name})";
           partOf      = [ "graphical-session.target" ];
-          serviceConfig = {
-            Type            = "simple";
-            ExecStart       = "${gateBin} --listen ${toString vm.urlBroker.port} ${toString vm.cid} --exec ${mkUrlHandler name vm}";
-            Restart         = "on-failure";
-            RestartSec      = 2;
-            NoNewPrivileges = true;
+          serviceConfig = userHardening // {
+            Type       = "simple";
+            ExecStart  = "${gateBin} --listen ${toString vm.urlBroker.port} ${toString vm.cid} --exec ${mkUrlHandler name vm}";
+            Restart    = "on-failure";
+            RestartSec = 2;
           };
         };
       }

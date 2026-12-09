@@ -6711,7 +6711,15 @@ let
           configHeaderNormalizedBricks = builtins.all (n:
             let s = brickSrcs.${n}; in
             hasSubstr "# --- config.h ---" s && hasSubstr "# --- /config.h ---" s
-          ) [ "polkit-ban" "mounts-softpanorama" "pam-hardening" ];
+          ) [
+            "polkit-ban"
+            "mounts-softpanorama"
+            "pam-hardening"
+            "kernel-hardened"
+            "net-dnscrypt-nftables"
+            "wifi-iwd-impala"
+            "ssh-sftp-airlock"
+          ];
           foundationBrickNames = builtins.attrNames (catalog.foundation.bricks or {});
           isolationBrickNames  = builtins.attrNames (catalog.isolation.bricks or {});
           containedAppNames    = builtins.attrNames (catalog.isolation.containedApps or {});

@@ -861,6 +861,16 @@ in
       throw "vm-isolated-host brick did not synthesize isolated QEMU + virtiofsd units!"
     else if cfg.boot.kernelPackages.kernel.drvPath != flake.packages.x86_64-linux.kernel-host-btrfs.drvPath then
       throw "kernel-hardened brick drifted from packages.x86_64-linux.kernel-host-btrfs!"
+    else if !(builtins.elem "lockdown" (cfg.security.lsm or [])) || !(builtins.elem "lockdown=confidentiality" (cfg.boot.kernelParams or [])) then
+      throw "kernel-hardened brick did not wire security.lsm + lockdown=confidentiality cleanly!"
+    else if (cfg.systemd.coredump.enable or true) != false || flake.inputs.nixpkgs.lib.hasInfix "net.ipv6.conf" (cfg.environment.etc."sysctl.d/60-nixos.conf".text or "") then
+      throw "kernel-hardened brick left coredumps enabled or leaked unprefixed IPv6 sysctls under ipv6.disable=1!"
+    else if (cfg.security.pam.services.login.allowNullPassword or true) != false || (cfg.security.pam.services.su.logFailures or true) != false then
+      throw "pam-hardening brick left nullok on login or duplicate pam_faillock on su!"
+    else if (cfg.systemd.services.kikko-vm-sandbox.serviceConfig.RestrictNamespaces or false) != true || (builtins.elem "/dev/vhost-vsock rw" (cfg.systemd.services.kikko-vm-sandbox.serviceConfig.DeviceAllow or [])) then
+      throw "vm-isolated-host brick leaked RestrictNamespaces or ambient /dev/vhost-vsock on cid=null VM!"
+    else if !(flake.inputs.nixpkgs.lib.hasInfix "0.0.0.0/8" (cfg.networking.nftables.tables.kikko_vm_egress.content or "")) then
+      throw "vm-isolated-host brick missing 0.0.0.0/8 loopback reject in kikko_vm_egress!"
     else if cfg.boot.kernel.sysctl."-kernel.unprivileged_userns_clone" != 1 then
       throw "kernel-hardened brick did not honor allowUnprivilegedUserns = true!"
     else
@@ -1091,6 +1101,12 @@ in
       throw "app-hypervisor Guest VMs missing antigravity or firefox packages!"
     else if agBuilt.guestConfig.security.polkit.enable != false || agBuilt.guestConfig.virtualisation.mountHostNixStore != false then
       throw "app-hypervisor Antigravity Guest violated Polkit or mountHostNixStore containment!"
+    else if agBuilt.guestConfig.nix.enable != false || agBuilt.guestConfig.security.sudo.enable != false || (agBuilt.guestConfig.systemd.coredump.enable or true) != false then
+      throw "app-hypervisor Antigravity Guest left nix-daemon, sudo, or coredumps enabled!"
+    else if (ahCfg.systemd.services.kikko-vm-app-antigravity.serviceConfig.IPAddressDeny or "") != "any" || (ahCfg.systemd.services.kikko-vm-app-antigravity.serviceConfig.RestrictNamespaces or false) != true then
+      throw "app-hypervisor passt-bridged Antigravity QEMU unit missing IPAddressDeny=any or RestrictNamespaces=true!"
+    else if !(builtins.all (r: (r.runAs or "") == "root") (builtins.filter (r: builtins.elem "admin" (r.users or [])) (ahCfg.security.sudo.extraRules or []))) then
+      throw "app-hypervisor sudo launch rules missing explicit runAs = root!"
     else if !(ffBuilt.guestConfig.systemd.services ? kikko-guest-audio) || !(ffBuilt.guestConfig.systemd.services ? kikko-guest-fido2) then
       throw "app-hypervisor Firefox Guest missing audio/FIDO2 AF_VSOCK services!"
     else if !(lib.hasInfix "hidraw" (ffBuilt.guestConfig.services.udev.extraRules or "")) then
