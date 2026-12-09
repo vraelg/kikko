@@ -44,33 +44,68 @@ let
   # XWayland never leaks an XWayland-enabled second Hyprland derivation into the closure.
   hyprlandPkg = config.programs.hyprland.package;
 
-  # Clean TTY session wrapper so bare `withUWSM = false` sessions still propagate
-  # WAYLAND_DISPLAY to xdg-desktop-portal and cleanly start/stop graphical-session.target
-  # (tearing down fnott and vm-gui-wayland sidecars on compositor exit).
+  # Clean TTY session wrapper: runs Hyprland in the foreground (preventing POSIX
+  # background `SIG_IGN` inheritance across the desktop session), watches for its
+  # new Wayland socket in a short-lived helper to propagate env & start
+  # `graphical-session.target`, and cleanly tears down user units on exit.
   kikkoHyprlandCli = pkgs.writeShellScriptBin "kikko-hyprland" ''
     set -euo pipefail
+    shopt -s nullglob
     export LIBSEAT_BACKEND="seatd"
     export XDG_SESSION_TYPE="wayland"
     export XDG_CURRENT_DESKTOP="Hyprland"
-    trap '${pkgs.systemd}/bin/systemctl --user stop graphical-session.target 2>/dev/null || true' EXIT INT TERM
-    ${hyprlandPkg}/bin/Hyprland "$@" &
-    HPID="$!"
-    XDG_DIR="''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-    for _ in $(${pkgs.coreutils}/bin/seq 1 100); do
-      if ! kill -0 "$HPID" 2>/dev/null; then
-        break
+    export XDG_RUNTIME_DIR="''${XDG_RUNTIME_DIR:-/run/user/$UID}"
+
+    WPID=""
+    cleanup() {
+      if [ -n "$WPID" ]; then
+        kill "$WPID" 2>/dev/null || true
+        wait "$WPID" 2>/dev/null || true
       fi
-      for cand in "$XDG_DIR"/wayland-[0-9]*; do
-        if [ -S "$cand" ]; then
-          export WAYLAND_DISPLAY="$(${pkgs.coreutils}/bin/basename "$cand")"
-          ${pkgs.dbus}/bin/dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_RUNTIME_DIR 2>/dev/null || true
-          ${pkgs.systemd}/bin/systemctl --user start graphical-session.target 2>/dev/null || true
-          break 2
-        fi
-      done
-      ${pkgs.coreutils}/bin/sleep 0.1
+      ${pkgs.systemd}/bin/systemctl --user stop graphical-session.target 2>/dev/null || true
+      ${pkgs.systemd}/bin/systemctl --user unset-environment WAYLAND_DISPLAY 2>/dev/null || true
+    }
+    trap cleanup EXIT
+
+    # Snapshot any stale pre-existing wayland-* sockets so we latch onto the live one.
+    declare -A PRE_SOCKS=()
+    for cand in "$XDG_RUNTIME_DIR"/wayland-[0-9]*; do
+      [ -S "$cand" ] && PRE_SOCKS["$cand"]=1
     done
-    wait "$HPID"
+
+    watch_wayland() {
+      local i cand base found=""
+      for ((i = 0; i < 100; i++)); do
+        for cand in "$XDG_RUNTIME_DIR"/wayland-[0-9]*; do
+          base="''${cand##*/}"
+          if [[ "$base" =~ ^wayland-[0-9]+$ ]] && [ -S "$cand" ] && [ -z "''${PRE_SOCKS[$cand]+x}" ]; then
+            found="$base"
+            break 2
+          fi
+        done
+        ${pkgs.coreutils}/bin/sleep 0.1
+      done
+      if [ -z "$found" ]; then
+        for cand in "$XDG_RUNTIME_DIR"/wayland-[0-9]*; do
+          base="''${cand##*/}"
+          if [[ "$base" =~ ^wayland-[0-9]+$ ]] && [ -S "$cand" ]; then
+            found="$base"
+            break
+          fi
+        done
+      fi
+      if [ -n "$found" ]; then
+        export WAYLAND_DISPLAY="$found"
+        ${pkgs.dbus}/bin/dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_RUNTIME_DIR 2>/dev/null || true
+        ${pkgs.systemd}/bin/systemctl --user start graphical-session.target 2>/dev/null || true
+      fi
+    }
+
+    watch_wayland &
+    WPID="$!"
+    rc=0
+    ${hyprlandPkg}/bin/Hyprland "$@" || rc=$?
+    exit "$rc"
   '';
 in
 {

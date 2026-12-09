@@ -156,6 +156,7 @@ in
     systemd.services.kikko-kernel-lockdown = lib.mkIf ((!isStock) && kconfigInput.hasOutOfTreeKmods) {
       description = "Enforce Kernel ${targetLockdown} Lockdown Post-Module Load";
       wantedBy    = [ "multi-user.target" ];
+      before      = [ "multi-user.target" ];
       after       = [ "systemd-modules-load.service" "systemd-udev-trigger.service" "local-fs.target" ];
       serviceConfig = {
         Type            = "oneshot";
@@ -167,12 +168,15 @@ in
           echo "kikko-kernel-lockdown: /sys/kernel/security/lockdown absent" >&2
           exit 1
         fi
-        if ${pkgs.gnugrep}/bin/grep -q '\[${targetLockdown}\]' /sys/kernel/security/lockdown; then
+        # Kernel lockdown is monotonic: `[confidentiality]` already satisfies `integrity`.
+        if ${pkgs.gnugrep}/bin/grep -Eq '\[(${targetLockdown}|confidentiality)\]' /sys/kernel/security/lockdown; then
           exit 0
         fi
-        ${pkgs.systemd}/bin/udevadm settle --timeout=15 || true
+        if ! ${pkgs.systemd}/bin/udevadm settle --timeout=15; then
+          echo "kikko-kernel-lockdown: warning: udevadm settle timed out before latching ${targetLockdown}" >&2
+        fi
         printf '%s\n' "${targetLockdown}" > /sys/kernel/security/lockdown
-        ${pkgs.gnugrep}/bin/grep -q '\[${targetLockdown}\]' /sys/kernel/security/lockdown
+        ${pkgs.gnugrep}/bin/grep -Eq '\[(${targetLockdown}|confidentiality)\]' /sys/kernel/security/lockdown
       '';
     };
 

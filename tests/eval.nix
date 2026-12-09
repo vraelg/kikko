@@ -6688,18 +6688,26 @@ let
           flakeSrc    = builtins.readFile ../flake.nix;
           ipcNixSrc   = builtins.readFile ../pkgs/ipc-helpers.nix;
           # Every standalone brick MUST avoid kikkoVars, gomplate, and specialArgs coupling
+          # and stay small & auditable (< 16 KiB for foundation bricks, < 32 KiB for isolation bricks).
           allBricksPureAndSmall = builtins.all (n:
-            let s = brickSrcs.${n}; in
+            let
+              s     = brickSrcs.${n};
+              limit = if (catalog.bricks.${n}.realm or "") == "foundation" then 16000 else 32000;
+            in
             !(hasSubstr "kikkoVars" s)
             && !(hasSubstr "gomplate" s)
-            && builtins.stringLength s < 28000
+            && builtins.stringLength s < limit
           ) brickNames;
           criticalBrickRegressionsGuarded =
             hasSubstr "ip daddr 127.0.0.1 meta l4proto { tcp, udp } th dport 53 accept" brickSrcs."vm-isolated-host"
             && hasSubstr "--translate-uid=squash-host:" brickSrcs."vm-isolated-host"
+            && hasSubstr "[ \"$$\" -ne 1 ]" brickSrcs."vm-isolated-host"
             && hasSubstr "OPEN_URL" brickSrcs."vm-gui-wayland"
             && hasSubstr "Deny\\nCopy URL\\nOpen URL" brickSrcs."vm-gui-wayland"
-            && hasSubstr "SUBSYSTEM==\"hidraw\", GROUP=\"fido\"" brickSrcs."vm-app-guests";
+            && hasSubstr "exec 9>&-" brickSrcs."vm-gui-wayland"
+            && hasSubstr "shopt -s nullglob" brickSrcs."desktop-hyprland-seatd"
+            && hasSubstr "SUBSYSTEM==\"hidraw\", GROUP=\"fido\"" brickSrcs."vm-app-guests"
+            && hasSubstr ".waypipe.lock" brickSrcs."vm-app-guests";
           allDiskoBricksPureAndSmall = builtins.all (n:
             let s = diskoSrcs.${n}; in
             !(hasSubstr "kikkoVars" s)

@@ -71,69 +71,82 @@
   (string out))
 
 (defn- extract-inline-nix-shell-scripts
-  "Extract `(writeShellScriptBin|writeShellScript) \"name\" '' ... ''` bodies from Nix modules for `bash -n` syntax verification."
-  [src]
+  "Extract `writeShellScriptBin`, `writeShellScript`, and (when `include-systemd?` is true) `script = '' ... ''` bodies from Nix modules."
+  [src &opt include-systemd?]
   (def out @[])
   (def n (length src))
+  (defn skip-indented [start-k]
+    (var j (+ start-k 2))
+    (var end-pos nil)
+    (while (< (+ j 1) n)
+      (cond
+        (and (= (get src j) (chr "$")) (= (get src (+ j 1)) (chr "{"))
+             (or (= j 0) (not= (get src (- j 1)) (chr "'"))))
+        (do
+          (var depth 1)
+          (+= j 2)
+          (var in-dq false)
+          (while (and (< j n) (> depth 0))
+            (def c (get src j))
+            (cond
+              in-dq
+              (cond
+                (and (= c (chr "\\")) (< (+ j 1) n)) (++ j)
+                (= c (chr "\"")) (set in-dq false))
+              (= c (chr "\"")) (set in-dq true)
+              (= c (chr "{")) (++ depth)
+              (= c (chr "}")) (-- depth))
+            (++ j)))
+
+        (and (= (get src j) (chr "'")) (= (get src (+ j 1)) (chr "'")))
+        (cond
+          (and (< (+ j 2) n) (= (get src (+ j 2)) (chr "'"))) (+= j 3)
+          (and (< (+ j 2) n) (= (get src (+ j 2)) (chr "$"))) (+= j 3)
+          (and (< (+ j 2) n) (= (get src (+ j 2)) (chr "\\"))) (+= j 3)
+          (do (set end-pos j) (break)))
+
+        (++ j)))
+    end-pos)
+
   (var pos 0)
   (while (< pos n)
     (def p1 (string/find "writeShellScriptBin \"" src pos))
     (def p2 (string/find "writeShellScript \"" src pos))
-    (def hit
-      (cond
-        (and p1 p2) (if (< p1 p2) p1 p2)
-        p1 p1
-        p2 p2
-        nil))
+    (def p3 (if include-systemd? (string/find "script = ''" src pos) nil))
+    (var hit nil)
+    (var kind nil)
+    (each [p k] [[p1 :wsb] [p2 :ws] [p3 :sys]]
+      (when (and p (or (nil? hit) (< p hit)))
+        (set hit p)
+        (set kind k)))
     (when (nil? hit) (break))
-    (def q1 (string/find "\"" src hit))
-    (def q2 (and q1 (string/find "\"" src (+ q1 1))))
-    (when (nil? q2) (break))
-    (def sname (string/slice src (+ q1 1) q2))
-    # Only match direct indented string literal `''` immediately following the name
-    (var k (+ q2 1))
-    (while (and (< k n) (let [b (get src k)] (or (= b (chr " ")) (= b (chr "\t")) (= b (chr "\n")))))
-      (++ k))
-    (if (and (< (+ k 1) n) (= (get src k) (chr "'")) (= (get src (+ k 1)) (chr "'"))
-             (or (>= (+ k 2) n) (not= (get src (+ k 2)) (chr "'"))))
+    (if (= kind :sys)
       (do
-        (var j (+ k 2))
-        (var end-pos nil)
-        (while (< (+ j 1) n)
-          (cond
-            # Skip nested `${...}` interpolation blocks (which may themselves contain nested `''...''` strings)
-            (and (= (get src j) (chr "$")) (= (get src (+ j 1)) (chr "{"))
-                 (or (= j 0) (not= (get src (- j 1)) (chr "'"))))
-            (do
-              (var depth 1)
-              (+= j 2)
-              (var in-dq false)
-              (while (and (< j n) (> depth 0))
-                (def c (get src j))
-                (cond
-                  in-dq
-                  (cond
-                    (and (= c (chr "\\")) (< (+ j 1) n)) (++ j)
-                    (= c (chr "\"")) (set in-dq false))
-                  (= c (chr "\"")) (set in-dq true)
-                  (= c (chr "{")) (++ depth)
-                  (= c (chr "}")) (-- depth))
-                (++ j)))
-
-            (and (= (get src j) (chr "'")) (= (get src (+ j 1)) (chr "'")))
-            (cond
-              (and (< (+ j 2) n) (= (get src (+ j 2)) (chr "'"))) (+= j 3)
-              (and (< (+ j 2) n) (= (get src (+ j 2)) (chr "$"))) (+= j 3)
-              (and (< (+ j 2) n) (= (get src (+ j 2)) (chr "\\"))) (+= j 3)
-              (do (set end-pos j) (break)))
-
-            (++ j)))
+        (def k (+ hit 9))
+        (def end-pos (skip-indented k))
         (if end-pos
           (do
-            (array/push out [sname (string/slice src (+ k 2) end-pos)])
+            (array/push out [(string "systemd-script@" hit) (string/slice src (+ k 2) end-pos)])
             (set pos (+ end-pos 2)))
           (set pos (+ k 2))))
-      (set pos (+ q2 1))))
+      (do
+        (def q1 (string/find "\"" src hit))
+        (def q2 (and q1 (string/find "\"" src (+ q1 1))))
+        (when (nil? q2) (break))
+        (def sname (string/slice src (+ q1 1) q2))
+        (var k (+ q2 1))
+        (while (and (< k n) (let [b (get src k)] (or (= b (chr " ")) (= b (chr "\t")) (= b (chr "\n")))))
+          (++ k))
+        (if (and (< (+ k 1) n) (= (get src k) (chr "'")) (= (get src (+ k 1)) (chr "'"))
+                 (or (>= (+ k 2) n) (not= (get src (+ k 2)) (chr "'"))))
+          (do
+            (def end-pos (skip-indented k))
+            (if end-pos
+              (do
+                (array/push out [sname (string/slice src (+ k 2) end-pos)])
+                (set pos (+ end-pos 2)))
+              (set pos (+ k 2))))
+          (set pos (+ q2 1))))))
   out)
 
 (defn main
@@ -205,14 +218,18 @@
           (string "shellcheck " rel ":\n" (string/trim (get sc-res :stdout)))))))
 
   # Extract & syntax-check inline Nix `writeShellScriptBin` / `writeShellScript` blocks
+  # (and systemd `script = ''...''` + `shellcheck -s bash -S warning` on all `bricks/*.nix`).
   (var inline-sh-count 0)
+  (var brick-sc-count 0)
   (each nix-rel ["modules/cli/desktop.nix" "modules/cli/admin.nix" "modules/cli/vm-runtime.nix"
                  "modules/cli/vm-tools.nix" "modules/host/vms.nix" "modules/host/desktop.nix"
                  "modules/microvm/default.nix" "modules/guest/brokers.nix"
-                 "bricks/desktop-hyprland-seatd.nix" "bricks/vm-isolated-host.nix" "bricks/vm-gui-wayland.nix" "bricks/vm-app-guests.nix"]
+                 "bricks/kernel-hardened.nix" "bricks/desktop-hyprland-seatd.nix"
+                 "bricks/vm-isolated-host.nix" "bricks/vm-gui-wayland.nix" "bricks/vm-app-guests.nix"]
     (def abs (common/path-join repo-root nix-rel))
+    (def is-brick? (string/has-prefix? "bricks/" nix-rel))
     (when (common/file-exists? abs)
-      (each [sname body] (extract-inline-nix-shell-scripts (slurp abs))
+      (each [sname body] (extract-inline-nix-shell-scripts (slurp abs) is-brick?)
         (++ inline-sh-count)
         (def scrubbed (scrub-nix-interpolations body))
         (def bres (common/run-proc ["bash" "-n"] :stdin-str scrubbed :cwd repo-root))
@@ -220,7 +237,17 @@
           (set sh-ok false)
           (array/push failures
             (string "inline shell `bash -n` failed for " nix-rel " (" sname "):\n"
-                    (string/trim (get bres :stderr))))))))
+                    (string/trim (get bres :stderr)))))
+        (when (and is-brick? shellcheck-bin)
+          (++ brick-sc-count)
+          # Exclude SC2154 (Nix-interpolated helper vars like detectWaylandEnv) while enforcing
+          # quoting, SC2155, trap, glob, and redirect warnings on every brick inline script.
+          (def sc-res (common/run-proc [shellcheck-bin "-s" "bash" "-S" "warning" "-e" "SC2154" "-"] :stdin-str scrubbed :cwd repo-root))
+          (when (not= (get sc-res :exit-code) 0)
+            (set sh-ok false)
+            (array/push failures
+              (string "inline brick `shellcheck` failed for " nix-rel " (" sname "):\n"
+                      (string/trim (string (get sc-res :stdout) (get sc-res :stderr))))))))))
 
   # Enforce complete retirement of legacy C sources (`resources/c/`)
   (def stray-c-files
@@ -358,7 +385,7 @@
 
   (if sh-ok
     (log (string "[PASS] [2/5] shell & rust: checked " (length sh-files) " .sh + " inline-sh-count " inline Nix shell script(s)"
-                 (if shellcheck-bin " (bash -n + shellcheck)" " (bash -n)")
+                 (if shellcheck-bin (string " (bash -n + " brick-sc-count " brick shellcheck)") " (bash -n)")
                  (if (> rust-built-count 0)
                    (string " + " rust-built-count " Rust binaries (-D warnings + cargo test"
                            (if rust-musl-checked? " + musl check" "")

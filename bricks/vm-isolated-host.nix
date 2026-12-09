@@ -96,13 +96,16 @@ let
   ];
 
   # Single parameterized socket-readiness helper shared across all virtiofsd/passt units.
+  # Note: under `PrivatePIDs=yes` (`systemd.exec(5)`), `ExecStartPost` runs as PID 1 in its
+  # own private PID namespace where host `$MAINPID` does not exist; only probe `$MAINPID`
+  # when running in a shared PID namespace (`$$ != 1`).
   waitSockBin = pkgs.writeShellScript "kikko-wait-sock" ''
     set -euo pipefail
     LABEL="$1"
     SOCK="$2"
-    for _ in $(${pkgs.coreutils}/bin/seq 1 100); do
+    for ((i = 0; i < 100; i++)); do
       [ -S "$SOCK" ] && exit 0
-      if [ -n "''${MAINPID:-}" ] && ! kill -0 "$MAINPID" 2>/dev/null; then
+      if [ "$$" -ne 1 ] && [ -n "''${MAINPID:-}" ] && ! kill -0 "$MAINPID" 2>/dev/null; then
         echo "kikko-wait-sock ($LABEL): daemon exited before creating $SOCK" >&2
         exit 1
       fi

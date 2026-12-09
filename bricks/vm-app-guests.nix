@@ -293,7 +293,13 @@ let
             };
             script = ''
               set -euo pipefail
-              rm -f /run/kikko-wayland/wayland-0
+              # Coordinate with kikko-guest-ipc's `.waypipe.lock` + `.waypipe.pid` so
+              # subsequent `LAUNCH` requests reuse this running waypipe instead of unlinking it.
+              exec 9>/run/kikko-wayland/.waypipe.lock
+              ${gPkgs.util-linux}/bin/flock 9
+              ${gPkgs.coreutils}/bin/rm -f /run/kikko-wayland/wayland-0
+              printf '%s\n' "$$" > /run/kikko-wayland/.waypipe.pid
+              exec 9>&-
               exec ${gPkgs.waypipe}/bin/waypipe --no-gpu --vsock -s "2:${toString app.waylandPort}" --display wayland-0 server -- ${gPkgs.bash}/bin/bash -lc ${lib.escapeShellArg app.command}
             '';
           };
@@ -390,14 +396,21 @@ let
     pkgs.writeShellScript "kikko-app-vm-run-${name}" ''
       set -euo pipefail
       ${lib.optionalString (!app.ephemeral) ''
-        if [ ! -f ${lib.escapeShellArg diskImg} ]; then
-          TMP_DISK="${diskImg}.tmp.$$"
-          trap 'rm -f "$TMP_DISK"' EXIT
+        DISK=${lib.escapeShellArg diskImg}
+        if [ ! -f "$DISK" ]; then
+          TMP_DISK="$(${pkgs.coreutils}/bin/mktemp "''${DISK}.tmp.XXXXXX")"
+          trap '${pkgs.coreutils}/bin/rm -f "$TMP_DISK"' EXIT INT TERM
           ${pkgs.coreutils}/bin/truncate -s ${toString app.diskSizeGiB}G "$TMP_DISK"
           ${pkgs.e2fsprogs}/bin/mkfs.ext4 -q -F -L nixos -E root_owner=0:0,root_perms=0755 "$TMP_DISK"
-          ${pkgs.coreutils}/bin/mv -f "$TMP_DISK" ${lib.escapeShellArg diskImg}
-          trap - EXIT
+          ${pkgs.coreutils}/bin/mv -f "$TMP_DISK" "$DISK"
+          trap - EXIT INT TERM
         fi
+      ''}
+      ${lib.optionalString hasShare ''
+        [ -S ${lib.escapeShellArg vfsSock} ] || { echo "kikko-app-vm-run-${name}: missing virtiofs socket ${vfsSock}" >&2; exit 1; }
+      ''}
+      ${lib.optionalString (!app.offline) ''
+        [ -S ${lib.escapeShellArg netSock} ] || { echo "kikko-app-vm-run-${name}: missing passt socket ${netSock}" >&2; exit 1; }
       ''}
       exec ${lib.escapeShellArgs qemuArgs}
     '';
@@ -409,7 +422,7 @@ let
 
   appLaunchCli = pkgs.writeShellScriptBin "kikko-app-launch" ''
     set -euo pipefail
-    if [ "$#" -lt 1 ]; then
+    if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
       echo "Usage: kikko-app-launch <app-name> [start|stop|restart|status]" >&2
       exit 1
     fi
@@ -426,15 +439,29 @@ let
       start)
         ${guiBridgeBin} start "$NAME"
         if ${pkgs.systemd}/bin/systemctl is-active --quiet "$UNIT"; then
-          ROW="$(${pkgs.gawk}/bin/awk -F '\t' -v n="$NAME" '$1 == n { print $2 "\t" $3; exit }' /etc/kikko/gui-bridges.tsv 2>/dev/null || true)"
-          if [ -n "$ROW" ]; then
-            CID="$(printf '%s' "$ROW" | ${pkgs.coreutils}/bin/cut -f1)"
-            PORT="$(printf '%s' "$ROW" | ${pkgs.coreutils}/bin/cut -f2)"
-            RESP="$(printf 'LAUNCH\n' | ${vsockGateBin} --connect "$CID" "$PORT" 2>/dev/null | ${pkgs.coreutils}/bin/head -c 64 | ${pkgs.coreutils}/bin/tr -d '\r\n' || true)"
-            if [ "$RESP" = "OK" ]; then
-              exit 0
-            fi
+          CID=""
+          PORT=""
+          if [ -r /etc/kikko/gui-bridges.tsv ]; then
+            while IFS=$'\t' read -r col_name col_cid col_port _; do
+              if [ "$col_name" = "$NAME" ]; then
+                CID="$col_cid"
+                PORT="$col_port"
+                break
+              fi
+            done < /etc/kikko/gui-bridges.tsv
           fi
+          if [ -z "$CID" ] || [ -z "$PORT" ]; then
+            echo "kikko-app-launch: $UNIT is active but '$NAME' is missing from /etc/kikko/gui-bridges.tsv" >&2
+            exit 1
+          fi
+          RESP=""
+          gate_rc=0
+          RESP="$(printf 'LAUNCH\n' | ${vsockGateBin} --connect "$CID" "$PORT" | ${pkgs.coreutils}/bin/head -c 64 | ${pkgs.coreutils}/bin/tr -d '\r\n')" || gate_rc=$?
+          if [ "$gate_rc" -eq 0 ] && [ "$RESP" = "OK" ]; then
+            exit 0
+          fi
+          echo "kikko-app-launch: $UNIT is active, but Guest LAUNCH IPC failed (exit=$gate_rc resp='$RESP')" >&2
+          exit 1
         fi
         ${pkgs.libnotify}/bin/notify-send "Kikko App VM" "Starting [''${NAME}]..." >/dev/null 2>&1 || true
         exec ${privBin} ${pkgs.systemd}/bin/systemctl start "$UNIT"
@@ -445,12 +472,20 @@ let
         exec ${privBin} ${pkgs.systemd}/bin/systemctl restart "$UNIT"
         ;;
       stop)
-        ${privBin} ${pkgs.systemd}/bin/systemctl stop "$UNIT" || true
-        exec ${guiBridgeBin} stop "$NAME"
+        vm_rc=0
+        br_rc=0
+        ${privBin} ${pkgs.systemd}/bin/systemctl stop "$UNIT" || vm_rc=$?
+        ${guiBridgeBin} stop "$NAME" || br_rc=$?
+        if [ "$vm_rc" -ne 0 ]; then exit "$vm_rc"; fi
+        exit "$br_rc"
         ;;
       status)
-        ${guiBridgeBin} status "$NAME" || true
-        exec ${pkgs.systemd}/bin/systemctl status "$UNIT"
+        br_rc=0
+        vm_rc=0
+        ${guiBridgeBin} status "$NAME" || br_rc=$?
+        ${pkgs.systemd}/bin/systemctl status "$UNIT" || vm_rc=$?
+        if [ "$vm_rc" -ne 0 ]; then exit "$vm_rc"; fi
+        exit "$br_rc"
         ;;
       *)
         echo "kikko-app-launch: unknown action '$ACTION'" >&2

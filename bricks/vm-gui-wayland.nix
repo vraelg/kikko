@@ -105,13 +105,26 @@ let
   };
 
   detectWaylandEnv = ''
-    XDG_DIR="''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    shopt -s nullglob
+    XDG_DIR="''${XDG_RUNTIME_DIR:-/run/user/$UID}"
     export XDG_RUNTIME_DIR="$XDG_DIR"
     WL_DISP="''${WAYLAND_DISPLAY:-}"
+    WL_SOCK=""
+    if [ -n "$WL_DISP" ]; then
+      case "$WL_DISP" in
+        /*) [ -S "$WL_DISP" ] && WL_SOCK="$WL_DISP" ;;
+        *)  [ -S "$XDG_DIR/$WL_DISP" ] && WL_SOCK="$XDG_DIR/$WL_DISP" ;;
+      esac
+      if [ -z "$WL_SOCK" ]; then
+        WL_DISP=""
+      fi
+    fi
     if [ -z "$WL_DISP" ]; then
       for cand in "$XDG_DIR"/wayland-[0-9]*; do
-        if [ -S "$cand" ]; then
-          WL_DISP="$(${pkgs.coreutils}/bin/basename "$cand")"
+        base="''${cand##*/}"
+        if [[ "$base" =~ ^wayland-[0-9]+$ ]] && [ -S "$cand" ]; then
+          WL_DISP="$base"
+          WL_SOCK="$cand"
           break
         fi
       done
@@ -123,40 +136,55 @@ let
 
   mkWaylandSupervisor = name: vm:
     let
-      relayClipFlag = lib.optionalString (vm.clipboardMode == "explicit") "--no-clipboard ";
+      isExplicit = vm.clipboardMode == "explicit";
     in
     pkgs.writeShellScript "kikko-vm-wayland-${name}" ''
       set -euo pipefail
       ${detectWaylandEnv}
-      UPSTREAM="$XDG_DIR/$WL_DISP"
-      if [ -z "$WL_DISP" ] || [ ! -S "$UPSTREAM" ]; then
+      if [ -z "$WL_SOCK" ] || [ ! -S "$WL_SOCK" ]; then
         echo "kikko-vm-wayland-${name}: no Wayland compositor socket under $XDG_DIR" >&2
         exit 1
       fi
 
       PIDS=()
       CLEANUP=()
+      STOPPING=0
+      on_stop() {
+        STOPPING=1
+        local p
+        for p in "''${PIDS[@]}"; do
+          kill "$p" 2>/dev/null || true
+        done
+      }
       cleanup() {
         local p s
         for p in "''${PIDS[@]}"; do
           kill "$p" 2>/dev/null || true
         done
+        for p in "''${PIDS[@]}"; do
+          wait "$p" 2>/dev/null || true
+        done
         for s in "''${CLEANUP[@]}"; do
-          rm -f "$s"
+          ${pkgs.coreutils}/bin/rm -f "$s"
         done
       }
-      trap cleanup EXIT INT TERM
+      trap on_stop INT TERM
+      trap cleanup EXIT
 
       # Always route through kikko-wayland-relay --secctx (fail-closed); only clipboard
       # stripping toggles between explicit (--no-clipboard) and shared modes.
       RELAY_NAME=".kikko-relay-${name}.sock"
       RELAY_SOCK="$XDG_DIR/$RELAY_NAME"
-      rm -f "$RELAY_SOCK"
+      ${pkgs.coreutils}/bin/rm -f "$RELAY_SOCK"
       CLEANUP+=("$RELAY_SOCK")
-      ${relayBin} --mode 0600 --secctx ${lib.escapeShellArg "kikko:kikko.${name}:${name}"} ${relayClipFlag}"$RELAY_SOCK" "$UPSTREAM" &
-      PIDS+=("$!")
-      for _ in $(${pkgs.coreutils}/bin/seq 1 60); do
+      RELAY_ARGS=(--mode 0600 --secctx ${lib.escapeShellArg "kikko:kikko.${name}:${name}"})
+      ${lib.optionalString isExplicit ''RELAY_ARGS+=(--no-clipboard)''}
+      ${relayBin} "''${RELAY_ARGS[@]}" "$RELAY_SOCK" "$WL_SOCK" &
+      RELAY_PID="$!"
+      PIDS+=("$RELAY_PID")
+      for ((i = 0; i < 60; i++)); do
         [ -S "$RELAY_SOCK" ] && break
+        kill -0 "$RELAY_PID" 2>/dev/null || break
         ${pkgs.coreutils}/bin/sleep 0.05
       done
       if [ ! -S "$RELAY_SOCK" ]; then
@@ -165,12 +193,14 @@ let
       fi
 
       WP_SOCK="$XDG_DIR/.kikko-waypipe-${name}.sock"
-      rm -f "$WP_SOCK"
+      ${pkgs.coreutils}/bin/rm -f "$WP_SOCK"
       CLEANUP+=("$WP_SOCK")
       WAYLAND_DISPLAY="$RELAY_NAME" ${pkgs.waypipe}/bin/waypipe -s "$WP_SOCK" --title-prefix ${lib.escapeShellArg vm.titlePrefix} client &
-      PIDS+=("$!")
-      for _ in $(${pkgs.coreutils}/bin/seq 1 100); do
+      WP_PID="$!"
+      PIDS+=("$WP_PID")
+      for ((i = 0; i < 100; i++)); do
         [ -S "$WP_SOCK" ] && break
+        kill -0 "$WP_PID" 2>/dev/null || break
         ${pkgs.coreutils}/bin/sleep 0.05
       done
       if [ ! -S "$WP_SOCK" ]; then
@@ -180,7 +210,13 @@ let
 
       ${gateBin} --listen ${toString vm.waylandPort} ${toString vm.cid} --unix "$WP_SOCK" &
       PIDS+=("$!")
-      wait -n "''${PIDS[@]}" || true
+      DEAD_PID=""
+      rc=0
+      wait -n -p DEAD_PID "''${PIDS[@]}" || rc=$?
+      if [ "$STOPPING" -eq 1 ]; then
+        exit 0
+      fi
+      echo "kikko-vm-wayland-${name}: child pid ''${DEAD_PID:-unknown} exited unexpectedly (status $rc)" >&2
       exit 1
     '';
 
@@ -188,25 +224,22 @@ let
   fido2ExecBin = pkgs.writeShellScript "kikko-vm-fido2-exec" ''
     set -euo pipefail
     ${detectWaylandEnv}
-    exec ${fido2Bin}
+    exec ${fido2Bin} "$@"
   '';
 
   mkUrlHandler = name: vm:
     pkgs.writeShellScript "kikko-vm-url-handler-${name}" ''
       set -euo pipefail
       ${detectWaylandEnv}
-      LOCK_FILE="$XDG_DIR/.kikko-url-gate-${name}.lock"
-      exec 9>"$LOCK_FILE"
-      if ! ${pkgs.util-linux}/bin/flock -n 9; then
-        printf 'DENIED\n'
-        exit 0
-      fi
-      TAB="$(printf '\t')"
-      RAW="$(${pkgs.coreutils}/bin/head -c 2560 | ${pkgs.coreutils}/bin/tr -d '\r' | ${pkgs.coreutils}/bin/head -n 1)"
+      # Read & validate untrusted Guest input BEFORE taking flock (prevents Slowloris lock DoS).
+      RAW=""
+      IFS= read -r -t 5 -n 2560 RAW || true
+      RAW="''${RAW%$'\r'}"
+      TAB=$'\t'
       case "$RAW" in
-        "OPEN_URL''${TAB}"*)
-          URL="''${RAW#"OPEN_URL''${TAB}"}"
-          URL="''${URL#*"''${TAB}"}"
+        "OPEN_URL''${TAB}"*"''${TAB}"*)
+          REST="''${RAW#"OPEN_URL''${TAB}"}"
+          URL="''${REST#*"''${TAB}"}"
           ;;
         http://*|https://*)
           URL="$RAW"
@@ -217,22 +250,35 @@ let
           ;;
       esac
       # Reject `@` userinfo in authority (prevents https://trusted.tld...@evil.tld spoofing).
-      if [ "''${#URL}" -gt 2048 ] || ! printf '%s' "$URL" | LC_ALL=C ${pkgs.gnugrep}/bin/grep -Eq '^https?://[A-Za-z0-9._~:\[\]-]+([/?#][A-Za-z0-9._~:/?#\[\]@!$&'"'"'()*+,;=%-]*)?$'; then
+      URL_RE='^(https?://[A-Za-z0-9._~:\[\]-]+)([/?#][A-Za-z0-9._~:/?#\[\]@!$&'"'"'()*+,;=%-]*)?$'
+      LC_ALL=C
+      if [ "''${#URL}" -gt 2048 ] || [[ ! "$URL" =~ $URL_RE ]]; then
         printf 'DENIED\n'
         exit 0
       fi
-      HOST_PART="$(printf '%s' "$URL" | ${pkgs.gnused}/bin/sed -E 's|^([a-zA-Z]+://[^/?#]+).*|\1|')"
+      HOST_PART="''${BASH_REMATCH[1]}"
       # Right-align long origins so registrable domain + TLD are never truncated off-screen.
       if [ "''${#HOST_PART}" -gt 72 ]; then
         PREVIEW="...''${HOST_PART: -69}"
       else
         PREVIEW="$HOST_PART"
       fi
+
+      LOCK_FILE="$XDG_DIR/.kikko-url-gate-${name}.lock"
+      exec 9>"$LOCK_FILE"
+      if ! ${pkgs.util-linux}/bin/flock -n 9; then
+        exec 9>&-
+        printf 'DENIED\n'
+        exit 0
+      fi
       ${if vm.urlBroker.openCommand != "" then ''
         CHOICE="$(printf 'Deny\nCopy URL\nOpen URL\n' | ${pkgs.fuzzel}/bin/fuzzel --dmenu --width 84 --lines 3 -p "[${name}] ''${PREVIEW} > " 2>/dev/null || true)"
       '' else ''
         CHOICE="$(printf 'Deny\nCopy URL\n' | ${pkgs.fuzzel}/bin/fuzzel --dmenu --width 84 --lines 2 -p "[${name}] ''${PREVIEW} > " 2>/dev/null || true)"
       ''}
+      # Release flock immediately after Fuzzel closes so background wl-copy/openCommand never wedge the lock.
+      exec 9>&-
+
       case "$CHOICE" in
         "Copy URL")
           printf '%s' "$URL" | ${pkgs.wl-clipboard}/bin/wl-copy --type 'text/plain;charset=utf-8' >/dev/null 2>&1
@@ -241,7 +287,13 @@ let
           ;;
         "Open URL")
           ${if vm.urlBroker.openCommand != "" then ''
-            ${vm.urlBroker.openCommand} "$URL" </dev/null >/dev/null 2>&1 &
+            read -r -a OPEN_CMD <<< ${lib.escapeShellArg vm.urlBroker.openCommand}
+            if [ "''${#OPEN_CMD[@]}" -eq 0 ] || ! command -v "''${OPEN_CMD[0]}" >/dev/null 2>&1; then
+              echo "kikko-vm-url-handler-${name}: openCommand not executable: ''${OPEN_CMD[0]:-empty}" >&2
+              printf 'DENIED\n'
+              exit 0
+            fi
+            "''${OPEN_CMD[@]}" "$URL" </dev/null >/dev/null 2>&1 &
             ${pkgs.libnotify}/bin/notify-send "Kikko URL Gate [${name}]" "Opened: ''${PREVIEW}" >/dev/null 2>&1 || true
             printf 'OK\n'
           '' else ''
@@ -260,7 +312,8 @@ let
 
   guiClipCli = pkgs.writeShellScriptBin "kikko-gui-clip" ''
     set -euo pipefail
-    if [ "$#" -lt 2 ]; then
+    umask 077
+    if [ "$#" -ne 2 ]; then
       echo "Usage: kikko-gui-clip <push|pull> <vm-name>" >&2
       exit 1
     fi
@@ -272,29 +325,56 @@ let
         exit 1
         ;;
     esac
-    ROW="$(${pkgs.gawk}/bin/awk -F '\t' -v n="$NAME" '$1 == n { print $2 "\t" $3; exit }' /etc/kikko/gui-bridges.tsv 2>/dev/null || true)"
-    if [ -z "$ROW" ]; then
-      echo "kikko-gui-clip: unknown VM '$NAME' (not in /etc/kikko/gui-bridges.tsv)" >&2
+    TSV="/etc/kikko/gui-bridges.tsv"
+    if [ ! -r "$TSV" ]; then
+      echo "kikko-gui-clip: cannot read $TSV" >&2
       exit 1
     fi
-    CID="$(printf '%s' "$ROW" | ${pkgs.coreutils}/bin/cut -f1)"
-    PORT="$(printf '%s' "$ROW" | ${pkgs.coreutils}/bin/cut -f2)"
+    CID=""
+    PORT=""
+    while IFS=$'\t' read -r col_name col_cid col_port _; do
+      if [ "$col_name" = "$NAME" ]; then
+        CID="$col_cid"
+        PORT="$col_port"
+        break
+      fi
+    done < "$TSV"
+    if [ -z "$CID" ] || [ -z "$PORT" ]; then
+      echo "kikko-gui-clip: unknown VM '$NAME' (not in $TSV)" >&2
+      exit 1
+    fi
+
+    XDG_DIR="''${XDG_RUNTIME_DIR:-/run/user/$UID}"
+    TMP_DATA="$(${pkgs.coreutils}/bin/mktemp "$XDG_DIR/.kikko-clip.XXXXXX")"
+    trap '${pkgs.coreutils}/bin/rm -f "$TMP_DATA"' EXIT
+
     case "$MODE" in
       push)
-        RESP="$({ printf 'PUSH text/plain;charset=utf-8\n'; ${pkgs.wl-clipboard}/bin/wl-paste --no-newline 2>/dev/null || true; } | ${gateBin} --connect "$CID" "$PORT" | ${pkgs.coreutils}/bin/head -c 64 | ${pkgs.coreutils}/bin/tr -d '\r\n')"
-        if [ "$RESP" != "OK" ]; then
-          echo "kikko-gui-clip: push to $NAME (CID $CID:$PORT) failed ($RESP)" >&2
+        if ! ${pkgs.wl-clipboard}/bin/wl-paste --no-newline > "$TMP_DATA" 2>/dev/null || [ ! -s "$TMP_DATA" ]; then
+          echo "kikko-gui-clip: Host clipboard is empty or unavailable (refusing to wipe [$NAME])" >&2
+          exit 1
+        fi
+        RESP=""
+        gate_rc=0
+        RESP="$({ printf 'PUSH text/plain;charset=utf-8\n'; ${pkgs.coreutils}/bin/cat "$TMP_DATA"; } | ${gateBin} --connect "$CID" "$PORT" | ${pkgs.coreutils}/bin/head -c 64 | ${pkgs.coreutils}/bin/tr -d '\r\n')" || gate_rc=$?
+        if [ "$gate_rc" -ne 0 ] || [ "$RESP" != "OK" ]; then
+          echo "kikko-gui-clip: push to $NAME (CID $CID:$PORT) failed (exit=$gate_rc resp='$RESP')" >&2
           exit 1
         fi
         ${pkgs.libnotify}/bin/notify-send "Kikko Clipboard" "Pushed Host clipboard -> [$NAME]" >/dev/null 2>&1 || true
         ;;
       pull)
-        DATA="$(printf 'PULL\n' | ${gateBin} --connect "$CID" "$PORT" | ${pkgs.coreutils}/bin/head -c 4194304)"
-        if [ -z "$DATA" ]; then
+        gate_rc=0
+        printf 'PULL\n' | ${gateBin} --connect "$CID" "$PORT" | ${pkgs.coreutils}/bin/head -c 4194304 > "$TMP_DATA" || gate_rc=$?
+        if [ "$gate_rc" -ne 0 ] && [ ! -s "$TMP_DATA" ]; then
+          echo "kikko-gui-clip: pull from $NAME (CID $CID:$PORT) failed (exit=$gate_rc)" >&2
+          exit 1
+        fi
+        if [ ! -s "$TMP_DATA" ]; then
           echo "kikko-gui-clip: empty Guest clipboard in $NAME" >&2
           exit 1
         fi
-        printf '%s' "$DATA" | ${pkgs.wl-clipboard}/bin/wl-copy --type 'text/plain;charset=utf-8'
+        ${pkgs.wl-clipboard}/bin/wl-copy --type 'text/plain;charset=utf-8' < "$TMP_DATA"
         ${pkgs.libnotify}/bin/notify-send "Kikko Clipboard" "Pulled [$NAME] -> Host clipboard" >/dev/null 2>&1 || true
         ;;
       *)
@@ -306,7 +386,7 @@ let
 
   guiBridgeCli = pkgs.writeShellScriptBin "kikko-gui-bridge" ''
     set -euo pipefail
-    if [ "$#" -lt 2 ]; then
+    if [ "$#" -ne 2 ]; then
       echo "Usage: kikko-gui-bridge <start|stop|restart|status> <vm-name>" >&2
       exit 1
     fi
@@ -331,7 +411,7 @@ let
     UNITS=("kikko-vm-wayland-''${NAME}.service")
     for opt in audio fido2 url-gate; do
       u="kikko-vm-''${opt}-''${NAME}.service"
-      if ${pkgs.systemd}/bin/systemctl --user list-unit-files "$u" 2>/dev/null | ${pkgs.gnugrep}/bin/grep -Fq "$u"; then
+      if ${pkgs.systemd}/bin/systemctl --user cat "$u" >/dev/null 2>&1; then
         UNITS+=("$u")
       fi
     done
