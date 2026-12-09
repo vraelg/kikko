@@ -156,13 +156,34 @@ let
       guestNixos = gPkgs.nixos ({ lib, modulesPath, ... }: {
         imports = [ "${modulesPath}/virtualisation/qemu-vm.nix" ] ++ app.extraGuestModules;
 
-        # Strip unnecessary Guest root daemons, setuid sudo, coredumps, and empty-password login.
+        # Strip unnecessary Guest root daemons, setuid sudo, coredumps, mutable users, and empty-password login.
         nix.enable                                    = false;
         services.qemuGuest.enable                     = lib.mkForce false;
         security.polkit.enable                        = lib.mkForce false;
         security.sudo.enable                          = lib.mkForce false;
         security.pam.services.login.allowNullPassword = lib.mkForce false;
         systemd.coredump.enable                       = false;
+        users.mutableUsers                            = false;
+        users.allowNoPasswordLogin                    = true;
+
+        boot.kernel.sysctl = {
+          "dev.tty.ldisc_autoload"             = 0;
+          "fs.suid_dumpable"                   = 0;
+          "fs.protected_hardlinks"             = 1;
+          "fs.protected_symlinks"              = 1;
+          "fs.protected_fifos"                 = 2;
+          "fs.protected_regular"               = 2;
+          "kernel.kptr_restrict"               = 2;
+          "kernel.dmesg_restrict"              = 1;
+          "kernel.sysrq"                       = 0;
+          "kernel.yama.ptrace_scope"           = 1;
+          "kernel.unprivileged_bpf_disabled"   = 1;
+          "-kernel.perf_event_paranoid"        = 2;
+          "-kernel.kexec_load_disabled"        = 1;
+          "net.core.bpf_jit_harden"            = 2;
+          "net.ipv4.conf.all.rp_filter"        = 1;
+          "-vm.unprivileged_userfaultfd"       = 0;
+        };
 
         networking = {
           hostName        = "kikko-${name}";
@@ -219,14 +240,21 @@ let
           "/home/${app.guestUser}/workspace" = { device = "workspace"; fsType = "virtiofs"; options = [ "nofail" "nodev" "nosuid" ]; };
         });
 
-        users.groups.fido = lib.mkIf app.fido2 {};
-        users.users.${app.guestUser} = {
-          isNormalUser = true;
-          uid          = 1000;
-          extraGroups  = lib.optional app.fido2 "fido";
+        users.groups = lib.optionalAttrs app.fido2 { fido = {}; kikko-uhid = {}; };
+        users.users = {
+          root.hashedPassword = "!";
+          ${app.guestUser} = {
+            isNormalUser = true;
+            uid          = 1000;
+            extraGroups  = lib.optional app.fido2 "fido";
+          };
+        } // lib.optionalAttrs app.fido2 {
+          # Isolate `/dev/uhid` inside a dedicated system user so the Guest browser/app
+          # user only accesses `/dev/hidraw*` and cannot inject raw kernel HID descriptors.
+          kikko-uhid = { isSystemUser = true; group = "kikko-uhid"; };
         };
         services.udev.extraRules = lib.mkIf app.fido2 ''
-          KERNEL=="uhid", GROUP="fido", MODE="0660", OPTIONS+="static_node=uhid"
+          KERNEL=="uhid", GROUP="kikko-uhid", MODE="0660", OPTIONS+="static_node=uhid"
           KERNEL=="hidraw*", SUBSYSTEM=="hidraw", GROUP="fido", MODE="0660"
         '';
         systemd.tmpfiles.rules = [ "d /home/${app.guestUser} 0700 ${app.guestUser} users -" ];
@@ -318,7 +346,7 @@ let
             wantedBy    = [ "multi-user.target" ];
             after       = [ "systemd-udevd.service" "systemd-modules-load.service" ];
             serviceConfig = {
-              Type = "simple"; User = app.guestUser; Group = "fido";
+              Type = "simple"; User = "kikko-uhid"; Group = "kikko-uhid";
               NoNewPrivileges = true; ExecStart = "${fido2GuestBin} ${toString app.fido2Port}"; Restart = "always"; RestartSec = 1;
             };
           };
@@ -358,6 +386,10 @@ let
         "root=fstab"
         "init=${built.guestToplevel}/init"
         "console=${guestTty}"
+        "vsyscall=none"
+        "slab_nomerge"
+        "init_on_alloc=1"
+        "lockdown=integrity"
         "kikko.vsock_port=${toString app.waylandPort}"
         "kikko.audio_port=${toString app.audioPort}"
         "kikko.fido2_port=${toString app.fido2Port}"
@@ -456,7 +488,7 @@ let
           fi
           RESP=""
           gate_rc=0
-          RESP="$(printf 'LAUNCH\n' | ${vsockGateBin} --connect "$CID" "$PORT" | ${pkgs.coreutils}/bin/head -c 64 | ${pkgs.coreutils}/bin/tr -d '\r\n')" || gate_rc=$?
+          RESP="$(printf 'LAUNCH\n' | ${vsockGateBin} --connect "$CID" "$PORT" --timeout-ms 10000 | ${pkgs.coreutils}/bin/head -c 64 | LC_ALL=C ${pkgs.coreutils}/bin/tr -cd ' -~')" || gate_rc=$?
           if [ "$gate_rc" -eq 0 ] && [ "$RESP" = "OK" ]; then
             exit 0
           fi

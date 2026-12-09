@@ -195,7 +195,9 @@ let
       WP_SOCK="$XDG_DIR/.kikko-waypipe-${name}.sock"
       ${pkgs.coreutils}/bin/rm -f "$WP_SOCK"
       CLEANUP+=("$WP_SOCK")
-      WAYLAND_DISPLAY="$RELAY_NAME" ${pkgs.waypipe}/bin/waypipe -s "$WP_SOCK" --title-prefix ${lib.escapeShellArg vm.titlePrefix} client &
+      # Always pass `--no-gpu` on Host `waypipe client` so an untrusted Guest cannot
+      # negotiate DMABUF/Vulkan/GBM buffers against the Host GPU driver.
+      WAYLAND_DISPLAY="$RELAY_NAME" ${pkgs.waypipe}/bin/waypipe --no-gpu -s "$WP_SOCK" --title-prefix ${lib.escapeShellArg vm.titlePrefix} client &
       WP_PID="$!"
       PIDS+=("$WP_PID")
       for ((i = 0; i < 100; i++)); do
@@ -257,6 +259,31 @@ let
         exit 0
       fi
       HOST_PART="''${BASH_REMATCH[1]}"
+      # Block SSRF / loopback / RFC1918 / link-local / CGNAT / empty-host origins before prompting.
+      HOST_NO_SCHEME="''${HOST_PART#*://}"
+      HOST_LOWER="''${HOST_NO_SCHEME,,}"
+      if [[ "$HOST_LOWER" == \[* ]]; then
+        HOST_ONLY="''${HOST_LOWER%%\]*}]"
+      else
+        HOST_ONLY="''${HOST_LOWER%%:*}"
+      fi
+      case "$HOST_ONLY" in
+        ""|localhost|*.localhost|127.*|0.*|10.*|192.168.*|169.254.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*|100.6[4-9].*|100.[7-9][0-9].*|100.1[0-1][0-9].*|100.12[0-7].*|"[::]"|"[::1]"|"[fe80:"*|"[fc"*|"[fd"*|"[::ffff:"*)
+          printf 'DENIED\n'
+          exit 0
+          ;;
+      esac
+      # Enforce brief post-denial cooldown to block focus-stealing popup storms.
+      COOLDOWN_FILE="$XDG_DIR/.kikko-url-gate-${name}.deny"
+      NOW_SEC="''${EPOCHSECONDS:-0}"
+      if [ -r "$COOLDOWN_FILE" ]; then
+        LAST_DENY=""
+        IFS= read -r LAST_DENY < "$COOLDOWN_FILE" || true
+        if [[ "$LAST_DENY" =~ ^[0-9]+$ ]] && [ $((NOW_SEC - LAST_DENY)) -lt 2 ]; then
+          printf 'DENIED\n'
+          exit 0
+        fi
+      fi
       # Right-align long origins so registrable domain + TLD are never truncated off-screen.
       if [ "''${#HOST_PART}" -gt 72 ]; then
         PREVIEW="...''${HOST_PART: -69}"
@@ -301,6 +328,7 @@ let
           ''}
           ;;
         *)
+          printf '%s\n' "''${EPOCHSECONDS:-0}" > "$COOLDOWN_FILE" 2>/dev/null || true
           printf 'DENIED\n'
           ;;
       esac
@@ -350,13 +378,13 @@ let
 
     case "$MODE" in
       push)
-        if ! ${pkgs.wl-clipboard}/bin/wl-paste --no-newline > "$TMP_DATA" 2>/dev/null || [ ! -s "$TMP_DATA" ]; then
+        if ! ${pkgs.wl-clipboard}/bin/wl-paste --no-newline 2>/dev/null | ${pkgs.coreutils}/bin/head -c 4194304 > "$TMP_DATA" || [ ! -s "$TMP_DATA" ]; then
           echo "kikko-gui-clip: Host clipboard is empty or unavailable (refusing to wipe [$NAME])" >&2
           exit 1
         fi
         RESP=""
         gate_rc=0
-        RESP="$({ printf 'PUSH text/plain;charset=utf-8\n'; ${pkgs.coreutils}/bin/cat "$TMP_DATA"; } | ${gateBin} --connect "$CID" "$PORT" | ${pkgs.coreutils}/bin/head -c 64 | ${pkgs.coreutils}/bin/tr -d '\r\n')" || gate_rc=$?
+        RESP="$({ printf 'PUSH text/plain;charset=utf-8\n'; ${pkgs.coreutils}/bin/cat "$TMP_DATA"; } | ${gateBin} --connect "$CID" "$PORT" --timeout-ms 10000 | ${pkgs.coreutils}/bin/head -c 64 | LC_ALL=C ${pkgs.coreutils}/bin/tr -cd ' -~')" || gate_rc=$?
         if [ "$gate_rc" -ne 0 ] || [ "$RESP" != "OK" ]; then
           echo "kikko-gui-clip: push to $NAME (CID $CID:$PORT) failed (exit=$gate_rc resp='$RESP')" >&2
           exit 1
@@ -365,7 +393,9 @@ let
         ;;
       pull)
         gate_rc=0
-        printf 'PULL\n' | ${gateBin} --connect "$CID" "$PORT" | ${pkgs.coreutils}/bin/head -c 4194304 > "$TMP_DATA" || gate_rc=$?
+        # Bound wall time (10 s) and size (4 MiB), then strip NUL/C0/ESC/DEL (keeping tab+LF)
+        # and UTF-8 bidi overrides (U+202A..U+202E, U+2066..U+2069) before feeding Host wl-copy.
+        printf 'PULL\n' | ${gateBin} --connect "$CID" "$PORT" --timeout-ms 10000 | ${pkgs.coreutils}/bin/head -c 4194304 | LC_ALL=C ${pkgs.coreutils}/bin/tr -d '\000-\010\013\014\016-\037\177' | LC_ALL=C ${pkgs.gnused}/bin/sed 's/\xe2\x80[\xaa-\xae]//g; s/\xe2\x81[\xa6-\xa9]//g' > "$TMP_DATA" || gate_rc=$?
         if [ "$gate_rc" -ne 0 ] && [ ! -s "$TMP_DATA" ]; then
           echo "kikko-gui-clip: pull from $NAME (CID $CID:$PORT) failed (exit=$gate_rc)" >&2
           exit 1

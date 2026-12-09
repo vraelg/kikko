@@ -6700,13 +6700,18 @@ let
           ) brickNames;
           criticalBrickRegressionsGuarded =
             hasSubstr "ip daddr 127.0.0.1 meta l4proto { tcp, udp } th dport 53 accept" brickSrcs."vm-isolated-host"
+            && hasSubstr "fib daddr type { local, broadcast, anycast, multicast } reject" brickSrcs."vm-isolated-host"
+            && hasSubstr "--rlimit-nofile=16384" brickSrcs."vm-isolated-host"
             && hasSubstr "--translate-uid=squash-host:" brickSrcs."vm-isolated-host"
             && hasSubstr "[ \"$$\" -ne 1 ]" brickSrcs."vm-isolated-host"
             && hasSubstr "OPEN_URL" brickSrcs."vm-gui-wayland"
             && hasSubstr "Deny\\nCopy URL\\nOpen URL" brickSrcs."vm-gui-wayland"
+            && hasSubstr "waypipe --no-gpu" brickSrcs."vm-gui-wayland"
+            && hasSubstr "--timeout-ms 10000" brickSrcs."vm-gui-wayland"
             && hasSubstr "exec 9>&-" brickSrcs."vm-gui-wayland"
             && hasSubstr "shopt -s nullglob" brickSrcs."desktop-hyprland-seatd"
             && hasSubstr "SUBSYSTEM==\"hidraw\", GROUP=\"fido\"" brickSrcs."vm-app-guests"
+            && hasSubstr "GROUP=\"kikko-uhid\"" brickSrcs."vm-app-guests"
             && hasSubstr ".waypipe.lock" brickSrcs."vm-app-guests";
           allDiskoBricksPureAndSmall = builtins.all (n:
             let s = diskoSrcs.${n}; in

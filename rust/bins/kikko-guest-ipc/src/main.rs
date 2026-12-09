@@ -744,9 +744,12 @@ fn ensure_guest_waypipe_server(cfg: &GuestConfig) -> bool {
         let _ = fs::remove_file(WL_SOCK);
         let _ = fs::remove_file(&pid_path);
         let app_port = parse_cmdline_param(&read_proc_cmdline(), "kikko.vsock_port")
-            .unwrap_or_else(|| cfg.default_vsock_port.to_string());
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(cfg.default_vsock_port);
         let argv = vec![
             cfg.bin_waypipe.clone(),
+            "--no-gpu".into(),
             "--vsock".into(),
             "-s".into(),
             format!("2:{}", app_port),

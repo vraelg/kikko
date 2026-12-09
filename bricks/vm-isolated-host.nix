@@ -81,6 +81,20 @@ let
   anyVfs    = lib.any (vm: vm.sharedDir != null) vmValues;
   anyPasst  = lib.any (vm: vm.enablePasst && !vm.offline) vmValues;
 
+  blockedSharedRoots = [ "etc" "root" "var" "run" "nix" "boot" "dev" "proc" "sys" "usr" "tmp" ];
+  isSafeSharedDir = p:
+    let
+      segs  = builtins.filter (s: s != "") (lib.splitString "/" p);
+      first = builtins.head segs;
+    in
+    lib.hasPrefix "/" p
+    && !(lib.hasInfix "~" p)
+    && !(builtins.elem ".." segs)
+    && segs != []
+    && !(builtins.elem first blockedSharedRoots)
+    && (first != "home" || (builtins.length segs >= 3 && !(lib.hasPrefix "." (builtins.elemAt segs 2))));
+  sharedDirs = builtins.filter (d: d != null) (map (vm: vm.sharedDir) vmValues);
+
   commonSyscallDeny = [
     "~io_uring_setup"
     "~io_uring_enter"
@@ -156,6 +170,10 @@ in
       {
         assertion = builtins.length (lib.unique vmCids) == builtins.length vmCids;
         message   = "kikko.bricks.vmIsolatedHost.vms: duplicate Guest AF_VSOCK CID across VMs.";
+      }
+      {
+        assertion = builtins.all isSafeSharedDir sharedDirs;
+        message   = "kikko.bricks.vmIsolatedHost.vms: sharedDir must be an absolute, non-root, non-system, non-dotfile workspace directory (never /, ~, .., /etc, /home/<user>, or /home/<user>/.*).";
       }
     ];
 
@@ -277,7 +295,9 @@ in
             ReadWritePaths = [ "${cfg.stateDir}/${name}" ]
               ++ lib.optional hasVfs "/run/kikko-vfs-${name}"
               ++ lib.optional hasPasst "/run/kikko-net-${name}";
-            DevicePolicy   = "closed";
+            DevicePolicy            = "closed";
+            OOMPolicy               = "kill";
+            OOMScoreAdjust          = 500;
             # Grant /dev/vhost-vsock strictly to VMs with an assigned CID.
             # Threat note: Linux's shared /dev/vhost-vsock device still lets a compromised
             # QEMU process with device access claim an idle peer VM's CID via ioctl.
@@ -313,6 +333,9 @@ in
                   "--sandbox=namespace"
                   "--seccomp=kill"
                   "--cache=auto"
+                  "--inode-file-handles=never"
+                  "--no-announce-submounts"
+                  "--rlimit-nofile=16384"
                   "--uid-map=:0:${toString vm.uid}:1:"
                   "--gid-map=:0:${toString vm.uid}:1:"
                   "--translate-uid=squash-host:0:${toString vm.guestUid}:4294967295"
@@ -321,6 +344,10 @@ in
                   "--translate-gid=squash-guest:0:0:4294967295"
                 ];
                 ExecStartPost           = lib.escapeShellArgs [ "${waitSockBin}" "vfs-${name}" vfsSock ];
+                LimitNOFILE             = 16384;
+                TasksMax                = 64;
+                MemoryMax               = "512M";
+                OOMScoreAdjust          = 500;
                 CapabilityBoundingSet   = "";
                 NoNewPrivileges         = true;
                 PrivateTmp              = true;
@@ -332,6 +359,7 @@ in
                 ProtectHostname         = true;
                 ProtectClock            = true;
                 ProtectKernelModules    = true;
+                ProtectKernelLogs       = true;
                 ProtectControlGroups    = true;
                 BindPaths               = [ vm.sharedDir ];
                 LockPersonality         = true;
@@ -364,13 +392,16 @@ in
                 ExecStart                = lib.escapeShellArgs (
                   [
                     "${pkgs.passt}/bin/passt" "-f" "-q"
-                    "--no-map-gw" "--map-host-loopback" "none"
+                    "--no-map-gw" "--map-host-loopback" "none" "--no-dhcp-search"
                     "--dns-forward" "169.254.0.53"
                   ]
                   ++ lib.optional cfg.disableIpv6 "-4"
                   ++ [ "--socket" netSock ]
                 );
                 ExecStartPost           = lib.escapeShellArgs [ "${waitSockBin}" "net-${name}" netSock ];
+                TasksMax                = 64;
+                MemoryMax               = "256M";
+                OOMScoreAdjust          = 500;
                 CapabilityBoundingSet   = "";
                 NoNewPrivileges         = true;
                 PrivateTmp              = true;
@@ -379,8 +410,11 @@ in
                 ProtectHome             = "tmpfs";
                 ProtectHostname         = true;
                 ProtectClock            = true;
+                ProtectKernelTunables   = true;
                 ProtectKernelModules    = true;
+                ProtectKernelLogs       = true;
                 ProtectControlGroups    = true;
+                ProtectProc             = "invisible";
                 DevicePolicy            = "closed";
                 LockPersonality         = true;
                 RestrictRealtime        = true;
@@ -404,6 +438,7 @@ in
           ${lib.optionalString (!cfg.disableIpv6) ''
             oifname "lo" meta skuid { ${lib.concatStringsSep ", " vmUids} } ip6 daddr ::1 meta l4proto { tcp, udp } th dport 53 accept
           ''}
+            meta skuid { ${lib.concatStringsSep ", " vmUids} } fib daddr type { local, broadcast, anycast, multicast } reject
             meta skuid { ${lib.concatStringsSep ", " vmUids} } ip daddr { 0.0.0.0/8, 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10, 224.0.0.0/4, 255.255.255.255 } reject
             meta skuid { ${lib.concatStringsSep ", " vmUids} } ip6 daddr { ::/128, ::1/128, ::ffff:0:0/96, fc00::/7, fe80::/10, ff00::/8 } reject
           }

@@ -124,8 +124,15 @@ fn write_full_fd(fd: RawFd, buf: &[u8]) -> bool {
     true
 }
 
-/// Full-duplex non-blocking stream pump between `(in_a, out_a)` and `sock_b` with symmetric half-close drain.
-fn pump_bidirectional(in_a: RawFd, out_a: RawFd, sock_b: RawFd) {
+/// Full-duplex non-blocking stream pump between `(in_a, out_a)` and `sock_b`
+/// with symmetric half-close drain and optional un-resettable wall-clock limit.
+/// Returns `true` on clean completion, `false` if `max_wall_ms` expired.
+fn pump_bidirectional_with_timeout(
+    in_a: RawFd,
+    out_a: RawFd,
+    sock_b: RawFd,
+    max_wall_ms: Option<u64>,
+) -> bool {
     let mut a_to_b = vec![0u8; 32768];
     let mut a2b_off = 0usize;
     let mut a2b_len = 0usize;
@@ -144,6 +151,8 @@ fn pump_bidirectional(in_a: RawFd, out_a: RawFd, sock_b: RawFd) {
     let mut b_wr_closed = false;
     let mut a_wr_closed = false;
     let mut drain_deadline: Option<Instant> = None;
+    let wall_deadline: Option<Instant> = max_wall_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+    let mut timed_out = false;
 
     while !b_wr_closed || !a_wr_closed {
         if a_eof && a2b_off == a2b_len && !b_wr_closed {
@@ -156,8 +165,15 @@ fn pump_bidirectional(in_a: RawFd, out_a: RawFd, sock_b: RawFd) {
             break;
         }
 
-        let timeout_ms: c_int = if a_eof || b_eof {
-            let now = Instant::now();
+        let now = Instant::now();
+        if let Some(wdl) = wall_deadline {
+            if now >= wdl {
+                timed_out = true;
+                break;
+            }
+        }
+
+        let mut timeout_ms: c_int = if a_eof || b_eof {
             let dl = *drain_deadline.get_or_insert_with(|| now + Duration::from_millis(HALF_CLOSE_DRAIN_TIMEOUT_MS));
             if now >= dl {
                 break;
@@ -166,6 +182,10 @@ fn pump_bidirectional(in_a: RawFd, out_a: RawFd, sock_b: RawFd) {
         } else {
             5000
         };
+        if let Some(wdl) = wall_deadline {
+            let rem = wdl.duration_since(now).as_millis().min(i32::MAX as u128) as c_int;
+            timeout_ms = timeout_ms.min(rem);
+        }
 
         let mut pfds = [PollFd { fd: -1, events: 0, revents: 0 }; 3];
         let mut n = 0usize;
@@ -329,6 +349,11 @@ fn pump_bidirectional(in_a: RawFd, out_a: RawFd, sock_b: RawFd) {
             drain_deadline = Some(Instant::now() + Duration::from_millis(HALF_CLOSE_DRAIN_TIMEOUT_MS));
         }
     }
+    !timed_out
+}
+
+fn pump_bidirectional(in_a: RawFd, out_a: RawFd, sock_b: RawFd) {
+    let _ = pump_bidirectional_with_timeout(in_a, out_a, sock_b, None);
 }
 
 fn cmd_peer_cid() -> i32 {
@@ -341,7 +366,7 @@ fn cmd_peer_cid() -> i32 {
     }
 }
 
-fn cmd_connect(cid_str: &str, port_str: &str) -> i32 {
+fn cmd_connect(cid_str: &str, port_str: &str, max_wall_ms: Option<u64>) -> i32 {
     let Some(cid) = parse_u32_strict(cid_str).filter(|&c| c >= 3) else {
         eprintln!("kikko-vsock-gate: invalid Guest CID '{}'", cid_str);
         return 2;
@@ -350,15 +375,19 @@ fn cmd_connect(cid_str: &str, port_str: &str) -> i32 {
         eprintln!("kikko-vsock-gate: invalid AF_VSOCK port '{}'", port_str);
         return 2;
     };
-    let Ok(sock) = sys::vsock_connect(cid, port, 5000) else {
+    let connect_ms = max_wall_ms.map(|m| m.min(5000) as i32).unwrap_or(5000);
+    let Ok(sock) = sys::vsock_connect(cid, port, connect_ms) else {
         return 1;
     };
     let fl = unsafe { sys::fcntl(sock.as_raw_fd(), F_GETFL) };
     if fl >= 0 {
         let _ = unsafe { sys::fcntl(sock.as_raw_fd(), F_SETFL, fl & !O_NONBLOCK) };
     }
-    pump_bidirectional(STDIN_FILENO, STDOUT_FILENO, sock.as_raw_fd());
-    0
+    if pump_bidirectional_with_timeout(STDIN_FILENO, STDOUT_FILENO, sock.as_raw_fd(), max_wall_ms) {
+        0
+    } else {
+        124
+    }
 }
 
 fn cmd_ch_connect(uds_path: &str, port_str: &str) -> i32 {
@@ -730,8 +759,18 @@ fn run_self_test() -> Result<(), String> {
         return Err("ch-connect self-test failed".into());
     }
 
-    if cmd_connect("2", "8200") != 2 || cmd_connect("200", "0") != 2 {
+    if cmd_connect("2", "8200", None) != 2 || cmd_connect("200", "0", None) != 2 {
         return Err("cmd_connect validation failed".into());
+    }
+
+    // Wall-clock timeout bounds stalled peers (closes infinite hang & Slowloris)
+    let (sa0, sa1) = sys::socketpair_unix(SOCK_CLOEXEC).map_err(|e| format!("sp stall a {}", e))?;
+    let (sb0, sb1) = sys::socketpair_unix(SOCK_CLOEXEC).map_err(|e| format!("sp stall b {}", e))?;
+    let t0 = Instant::now();
+    let completed = pump_bidirectional_with_timeout(sa1.as_raw_fd(), sa1.as_raw_fd(), sb1.as_raw_fd(), Some(60));
+    drop((sa0, sa1, sb0, sb1));
+    if completed || t0.elapsed() > Duration::from_millis(1500) {
+        return Err("pump_bidirectional_with_timeout failed to enforce wall-clock deadline".into());
     }
 
     println!("kikko-vsock-gate self-test ok");
@@ -753,7 +792,14 @@ fn main() {
         process::exit(cmd_peer_cid());
     }
     if args.len() == 4 && args[1] == "--connect" {
-        process::exit(cmd_connect(&args[2], &args[3]));
+        process::exit(cmd_connect(&args[2], &args[3], None));
+    }
+    if args.len() == 6 && args[1] == "--connect" && args[4] == "--timeout-ms" {
+        let Some(ms) = parse_u32_strict(&args[5]).filter(|&m| m > 0) else {
+            eprintln!("kikko-vsock-gate: invalid --timeout-ms '{}'", args[5]);
+            process::exit(2);
+        };
+        process::exit(cmd_connect(&args[2], &args[3], Some(ms as u64)));
     }
     if args.len() == 4 && args[1] == "--ch-connect" {
         process::exit(cmd_ch_connect(&args[2], &args[3]));

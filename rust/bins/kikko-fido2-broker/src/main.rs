@@ -414,14 +414,17 @@ fn cbor_read_text<'a>(buf: &'a [u8], pos: usize) -> Option<(&'a str, usize)> {
     Some((s, p + len))
 }
 
-/// Validate a CTAP2 Relying Party ID (printable ASCII DNS/domain label up to
-/// RFC 1035 255 bytes; rejects control chars, whitespace, newlines, or truncation
-/// that could hide a trailing registrable domain in Fuzzel/notify-send prompts).
+/// Validate a CTAP2 Relying Party ID (RFC 1035 / WebAuthn hostname chars up to
+/// 255 bytes; rejects whitespace, control chars, `<`, `>`, `&`, and Pango markup
+/// characters that could inject formatting into Fuzzel or `notify-send`/`fnott`).
 fn sanitize_rp_id(raw: &str) -> Option<String> {
     if raw.is_empty() || raw.len() > 255 {
         return None;
     }
-    if !raw.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
+    {
         return None;
     }
     Some(raw.to_string())
@@ -2012,6 +2015,9 @@ fn run_self_test() -> Result<(), String> {
     // and valid >128-byte RFC 1035 rpIds (up to 255 bytes) must not truncate the trailing domain.
     if sanitize_rp_id("evil.com\nAllow FIDO2 Touch").is_some() {
         return Err("control/newline rpId must fail closed".into());
+    }
+    if sanitize_rp_id("<b>evil.com</b>").is_some() || sanitize_rp_id("a&b.example").is_some() {
+        return Err("Pango markup characters in rpId must fail closed".into());
     }
     let long_rp = format!("github.com.{}.evil.test", "a".repeat(130));
     if sanitize_rp_id(&long_rp).as_deref() != Some(long_rp.as_str()) {
