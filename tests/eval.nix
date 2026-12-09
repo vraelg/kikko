@@ -6709,17 +6709,18 @@ let
             && builtins.stringLength s < 7000
           ) diskoNames;
           configHeaderNormalizedBricks = builtins.all (n:
-            let s = brickSrcs.${n}; in
-            hasSubstr "# --- config.h ---" s && hasSubstr "# --- /config.h ---" s
-          ) [
-            "polkit-ban"
-            "mounts-softpanorama"
-            "pam-hardening"
-            "kernel-hardened"
-            "net-dnscrypt-nftables"
-            "wifi-iwd-impala"
-            "ssh-sftp-airlock"
-          ];
+            let
+              s     = brickSrcs.${n};
+              parts = lib.splitString "\n  # --- config.h ---\n" s;
+              body  = if builtins.length parts == 2 then builtins.head (lib.splitString "\n  # --- /config.h ---\n" (builtins.elemAt parts 1)) else "";
+              uKnob = catalog.bricks.${n}.userKnob or null;
+            in
+            (catalog.bricks.${n}.hasConfigHeader or false) == true
+            && builtins.length parts == 2
+            && body != ""
+            && !(hasSubstr "pkgs." body)
+            && (uKnob == null || hasSubstr "${uKnob}" body)
+          ) brickNames;
           foundationBrickNames = builtins.attrNames (catalog.foundation.bricks or {});
           isolationBrickNames  = builtins.attrNames (catalog.isolation.bricks or {});
           containedAppNames    = builtins.attrNames (catalog.isolation.containedApps or {});

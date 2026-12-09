@@ -2,13 +2,11 @@
 /**
   Standalone Kikko utility brick: Polkit-free Wayland desktop plumbing
   (`seatd` + `Hyprland` without UWSM or display manager + `PipeWire` with
-  `rtkit` off by default + `xdg-desktop-portal-hyprland` + `hyprlock` PAM +
-  `fnott` user notification daemon + coherent typography + `kikko-hyprland`
-  TTY session wrapper managing `graphical-session.target`).
+  `rtkit` off by default + `xdg-desktop-portal` + `hyprlock` PAM + `fnott`
+  user notification daemon + coherent typography + `kikko-hyprland` TTY
+  session wrapper managing `graphical-session.target`).
 
-  Zero custom DSL, zero `specialArgs`, zero Hjem requirement, zero coupling to
-  any other Kikko file. Import as `kikko.nixosModules.desktop-hyprland-seatd`
-  or copy this single file straight into your own NixOS repository.
+  Edit `# --- config.h ---` directly when vendored into `./bricks/`.
 
   # Type
 
@@ -28,7 +26,23 @@
 */
 { config, lib, pkgs, ... }:
 let
-  cfg = config.kikko.bricks.desktopHyprlandSeatd;
+  # --- config.h ---
+  defaults = {
+    enable         = true;  # Enable Polkit-free seatd + Hyprland + PipeWire desktop baseline
+    users          = [];    # Desktop users granted seat/video/audio/render groups (never input)
+    enableXwayland = false; # Keep bare-metal Host pure Wayland unless rootless XWayland is needed
+    enablePipewire = true;  # Enable PipeWire + WirePlumber user audio plumbing
+    enableRtkit    = false; # Enable RealtimeKit (requires Polkit; false keeps desktop Polkit-free)
+    fontPackages   = [ "ibm-plex" "jetbrains-mono" "noto-fonts-color-emoji" ]; # Nixpkgs font attrs shared with Guests
+  };
+  # --- /config.h ---
+
+  cfg   = config.kikko.bricks.desktopHyprlandSeatd;
+  mkOpt = type: name: description: lib.mkOption { inherit type description; default = defaults.${name}; };
+
+  # Use `config.programs.hyprland.package` (not bare `pkgs.hyprland`) so disabling
+  # XWayland never leaks an XWayland-enabled second Hyprland derivation into the closure.
+  hyprlandPkg = config.programs.hyprland.package;
 
   # Clean TTY session wrapper so bare `withUWSM = false` sessions still propagate
   # WAYLAND_DISPLAY to xdg-desktop-portal and cleanly start/stop graphical-session.target
@@ -39,7 +53,7 @@ let
     export XDG_SESSION_TYPE="wayland"
     export XDG_CURRENT_DESKTOP="Hyprland"
     trap '${pkgs.systemd}/bin/systemctl --user stop graphical-session.target 2>/dev/null || true' EXIT INT TERM
-    ${pkgs.hyprland}/bin/Hyprland "$@" &
+    ${hyprlandPkg}/bin/Hyprland "$@" &
     HPID="$!"
     XDG_DIR="''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
     for _ in $(${pkgs.coreutils}/bin/seq 1 100); do
@@ -61,34 +75,14 @@ let
 in
 {
   options.kikko.bricks.desktopHyprlandSeatd = {
-    enable = lib.mkOption {
-      type        = lib.types.bool;
-      default     = true;
-      description = "Enable Polkit-free seatd + Hyprland + PipeWire desktop baseline (launch from TTY with `kikko-hyprland`).";
-    };
-    users = lib.mkOption {
-      type        = lib.types.listOf lib.types.str;
-      default     = [];
-      description = "Desktop users granted `seat`, `video`, `audio`, and `render` groups (never `input`).";
-    };
-    enableXwayland = lib.mkOption {
-      type        = lib.types.bool;
-      default     = false;
-      description = "Enable rootless XWayland bridge inside Hyprland (`false` keeps bare-metal Host pure Wayland).";
-    };
-    enablePipewire = lib.mkOption {
-      type        = lib.types.bool;
-      default     = true;
-      description = "Enable PipeWire + WirePlumber user audio plumbing (Polkit-free when `enableRtkit = false`).";
-    };
-    enableRtkit = lib.mkOption {
-      type        = lib.types.bool;
-      default     = false;
-      description = "Enable RealtimeKit (`security.rtkit.enable`); requires Polkit (`false` keeps desktop Polkit-free).";
-    };
+    enable         = mkOpt lib.types.bool                   "enable"         "Enable Polkit-free seatd + Hyprland + PipeWire desktop baseline (launch from TTY with `kikko-hyprland`).";
+    users          = mkOpt (lib.types.listOf lib.types.str) "users"          "Desktop users granted `seat`, `video`, `audio`, and `render` groups (never `input`).";
+    enableXwayland = mkOpt lib.types.bool                   "enableXwayland" "Enable rootless XWayland bridge inside Hyprland (`false` keeps bare-metal Host pure Wayland).";
+    enablePipewire = mkOpt lib.types.bool                   "enablePipewire" "Enable PipeWire + WirePlumber user audio plumbing (Polkit-free when `enableRtkit = false`).";
+    enableRtkit    = mkOpt lib.types.bool                   "enableRtkit"    "Enable RealtimeKit (`security.rtkit.enable`); requires Polkit (`false` keeps desktop Polkit-free).";
     fonts = lib.mkOption {
       type        = lib.types.listOf lib.types.package;
-      default     = [ pkgs.ibm-plex pkgs.jetbrains-mono pkgs.noto-fonts-color-emoji ];
+      default     = map (n: pkgs.${n}) defaults.fontPackages;
       description = "Baseline Host typography shared with isolated Guest App VMs.";
     };
     extraPackages = lib.mkOption {
@@ -120,12 +114,11 @@ in
       wireplumber.enable = true;
     };
 
+    # `programs.hyprland` automatically installs `programs.hyprland.portalPackage`;
+    # add only the GTK portal for FileChooser dialogs.
     xdg.portal = {
-      enable = true;
-      extraPortals = [
-        pkgs.xdg-desktop-portal-hyprland
-        pkgs.xdg-desktop-portal-gtk
-      ];
+      enable       = true;
+      extraPortals = [ pkgs.xdg-desktop-portal-gtk ];
       config.common = {
         default                                 = [ "hyprland" ];
         "org.freedesktop.impl.portal.FileChooser" = [ "gtk" ];
@@ -184,7 +177,6 @@ in
       imv
       libnotify
       pamixer
-      seatd
       slurp
       swaybg
       waybar

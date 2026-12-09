@@ -2,19 +2,17 @@
 /**
   Standalone Kikko utility brick: declarative NixOS GUI App VMs over `AF_VSOCK`
   (`waypipe --vsock` + `kikko-wayland-relay` + `kikko-vsock-gate` + optional
-  user-session PipeWire audio and `kikko-fido2-broker`) with per-App scoped
-  `allowUnfree` so proprietary apps like Google Antigravity stay isolated in
-  their own KVM Guest while the Host remains 100% free software.
+  user-session PipeWire audio and `kikko-fido2-broker`) with explicit per-Guest
+  `allowUnfreePackages` allowlists so proprietary apps like Google Antigravity
+  stay isolated in their own KVM Guest while the Host remains 100% free software.
 
-  Composes directly on top of `./vm-isolated-host.nix` (static Host UIDs,
-  namespace-sandboxed `virtiofsd`, rootless `passt`, `kikko_vm_egress` nftables
-  cage, hardened QEMU systemd units) and `./vm-gui-wayland.nix` (CID-pinned
-  Host Wayland/clipboard/audio/FIDO2/URL sidecars). Builds each Guest directly
-  from standard `nixpkgs` (`guestPkgs.nixos` + immutable zstd SquashFS store),
-  stripping `nix-daemon`, `qemu-guest-agent`, `sudo`, and coredumps inside
-  Guests and pinning `runAs = "root"` on Host `sudo`/`doas` launch rules.
+  Composes directly on top of `./vm-isolated-host.nix` and `./vm-gui-wayland.nix`,
+  building each Guest from standard `nixpkgs` (`guestPkgs.nixos` + immutable
+  zstd SquashFS store), stripping `nix-daemon`, `qemu-guest-agent`, `sudo`, and
+  coredumps inside Guests, supporting both `x86_64-linux` and `aarch64-linux`,
+  and pinning `runAs = "root"` on Host `sudo`/`doas` launch rules.
 
-  Zero custom DSL, zero `specialArgs`, zero Polkit.
+  Edit `# --- config.h ---` directly when vendored into `./bricks/`.
 
   # Type
 
@@ -37,58 +35,71 @@
       command             = "antigravity --enable-wayland-ime";
       packages            = p: [ p.antigravity ];
     };
-    apps.firefox = {
-      uid      = 10201;
-      cid      = 201;
-      audio    = true;
-      fido2    = true;
-      command  = "firefox";
-      packages = p: [ p.firefox ];
-    };
   };
   ```
 */
 { config, lib, pkgs, modulesPath, ... }:
 let
-  cfg    = config.kikko.bricks.vmAppGuests;
-  isoCfg = config.kikko.bricks.vmIsolatedHost;
-  mkOpt  = type: default: description: lib.mkOption { inherit type default description; };
+  # --- config.h ---
+  defaults = {
+    enable                  = true;       # Enable declarative NixOS GUI App VMs over AF_VSOCK
+    users                   = [];         # Desktop users allowed to start/stop declared App VMs via sudo/doas
+    disableIpv6             = true;       # Disable IPv6 inside Guest App VMs
+    allowUnprivilegedLaunch = true;       # Grant narrow NOPASSWD systemctl start/stop/restart for declared App VMs
+    defaultGuestUser        = "app";      # Default unprivileged POSIX username inside Guests
+    defaultMemoryMiB        = 4096;       # Default App VM RAM in MiB
+    defaultVcpus            = 2;          # Default App VM vCPU count
+    defaultDiskSizeGiB      = 16;         # Default sparse persistent ext4 root disk size in GiB
+    defaultClipboardMode    = "explicit"; # "explicit" (--no-clipboard) | "shared"
+    guestStateVersion       = "26.05";    # NixOS stateVersion inside synthesized App VM Guests
+  };
+  # --- /config.h ---
 
+  cfg      = config.kikko.bricks.vmAppGuests;
+  isoCfg   = config.kikko.bricks.vmIsolatedHost;
+  mkOpt    = type: default: description: lib.mkOption { inherit type default description; };
+  hostPlat = pkgs.stdenv.hostPlatform;
+  qemuBin  = "${isoCfg.qemuPackage}/bin/qemu-system-${hostPlat.qemuArch}";
+  baseMach = if hostPlat.isAarch64 then "virt,gic-version=max,accel=kvm" else "q35,accel=kvm";
+  guestTty = if hostPlat.isAarch64 then "ttyAMA0" else "ttyS0";
+
+  # Narrow 4-key fixpoint avoids shallow-copying the full ~25k-entry nixpkgs attrset.
   hasLocalIpc = builtins.pathExists ../pkgs/ipc-helpers.nix;
   localIpc =
     if hasLocalIpc then
-      lib.fix (self: pkgs // (import ../pkgs/ipc-helpers.nix { repoRoot = ./..; } self pkgs))
+      let base = { inherit (pkgs) stdenvNoCC pkgsStatic buildPackages runCommand; }; in
+      lib.fix (self: base // (import ../pkgs/ipc-helpers.nix { repoRoot = ./..; } self pkgs))
     else
       {};
 
   appSubmodule = lib.types.submodule ({ name, config, ... }: {
     options = {
-      uid               = lib.mkOption { type = lib.types.int; description = "Dedicated static Host UID/GID (`>= 10000`, e.g. `10200`) isolating this App VM."; };
-      cid               = lib.mkOption { type = lib.types.int; description = "Unique Guest `AF_VSOCK` CID (`3..999`), deriving non-colliding default ports."; };
-      command           = lib.mkOption { type = lib.types.str; description = "GUI command executed inside the Guest VM over Wayland."; };
-      desktopName       = mkOpt lib.types.str "${name} (App VM)" "Label displayed in Fuzzel / desktop application launchers.";
-      packages          = mkOpt (lib.types.functionTo (lib.types.listOf lib.types.package)) (_p: []) "Function `guestPkgs -> [Package]` selecting packages installed inside this App VM.";
-      allowUnfree         = mkOpt lib.types.bool false "Require an explicit `allowUnfreePackages` allowlist for this Guest VM (blanket `allowUnfree = true` without package names is rejected).";
-      allowUnfreePackages = mkOpt (lib.types.listOf lib.types.str) [] "Explicit list of unfree Nixpkgs package names (`lib.getName`) permitted exclusively inside this Guest VM (e.g. `[ \"antigravity\" ]`).";
-      memoryMiB         = mkOpt lib.types.int 4096 "Guest RAM in MiB.";
-      vcpus             = mkOpt lib.types.int 2 "Guest vCPU count.";
-      diskSizeGiB       = mkOpt lib.types.int 16 "Sparse persistent ext4 root disk size in GiB (ignored when `ephemeral = true`).";
-      ephemeral         = mkOpt lib.types.bool false "Run Guest rootfs and `/nix/.rw-store` strictly in RAM `tmpfs` (DispVM).";
-      sharedDir         = mkOpt (lib.types.nullOr lib.types.str) null "Optional Host directory exported into `/home/<guestUser>/workspace` via sandboxed `virtiofsd`.";
-      offline           = mkOpt lib.types.bool false "Disable Guest NIC and cage the QEMU unit with `IPAddressDeny=any` and `~@mount`.";
-      clipboardMode     = mkOpt (lib.types.enum [ "explicit" "shared" ]) "explicit" "`explicit` strips live Wayland clipboard access via `kikko-wayland-relay --no-clipboard`.";
-      audio             = mkOpt lib.types.bool false "Forward user-session PipeWire-Pulse audio over `AF_VSOCK`.";
-      fido2             = mkOpt lib.types.bool false "Forward mediated CTAPHID/FIDO2 security keys over `AF_VSOCK` (`uhid`).";
-      urlBroker         = mkOpt lib.types.bool false "Forward `xdg-open` / `kikko-open` URLs to an interactive Host approval gate over `AF_VSOCK`.";
-      urlOpenCommand    = mkOpt lib.types.str "" "Optional Host command passed approved URLs as `$1` (empty shows only Deny / Copy URL).";
-      autoStart         = mkOpt lib.types.bool true "Automatically launch `command` over `waypipe --vsock` once the Guest reaches `multi-user.target`.";
-      guestUser         = mkOpt lib.types.str "app" "Unprivileged POSIX username inside the Guest VM.";
-      waylandPort       = mkOpt lib.types.int (5000 + config.cid) "Host `AF_VSOCK` port for `waypipe --vsock`.";
-      audioPort         = mkOpt lib.types.int (6000 + config.cid) "Host `AF_VSOCK` port for PipeWire-Pulse audio.";
-      fido2Port         = mkOpt lib.types.int (7000 + config.cid) "Host `AF_VSOCK` port for CTAPHID/FIDO2 brokering.";
-      clipPort          = mkOpt lib.types.int (8000 + config.cid) "Guest `AF_VSOCK` port for `kikko-guest-ipc` control/clipboard daemon.";
-      urlPort           = mkOpt lib.types.int (9000 + config.cid) "Host `AF_VSOCK` port for mediated URL opening.";
-      extraGuestModules = mkOpt (lib.types.listOf lib.types.deferredModule) [] "Additional NixOS modules merged into this Guest VM's evaluation.";
+      uid                 = lib.mkOption { type = lib.types.int; description = "Static Host UID/GID (`>= 10000`) isolating this App VM."; };
+      cid                 = lib.mkOption { type = lib.types.int; description = "Unique Guest `AF_VSOCK` CID (`3..999`)."; };
+      command             = lib.mkOption { type = lib.types.str; description = "GUI command executed inside the Guest over Wayland."; };
+      desktopName         = mkOpt lib.types.str "${name} (App VM)" "Launcher display label.";
+      packages            = mkOpt (lib.types.functionTo (lib.types.listOf lib.types.package)) (_p: []) "Function `guestPkgs -> [Package]` installed inside this Guest.";
+      allowUnfree         = mkOpt lib.types.bool false "Enable per-Guest `allowUnfreePackages` allowlist (blanket unfree is forbidden).";
+      allowUnfreePackages = mkOpt (lib.types.listOf lib.types.str) [] "Unfree Nixpkgs package names (`lib.getName`) allowed in this Guest.";
+      memoryMiB           = mkOpt lib.types.int defaults.defaultMemoryMiB "Guest RAM in MiB.";
+      vcpus               = mkOpt lib.types.int defaults.defaultVcpus "Guest vCPU count.";
+      diskSizeGiB         = mkOpt lib.types.int defaults.defaultDiskSizeGiB "Sparse ext4 root disk size in GiB (ignored if `ephemeral`).";
+      ephemeral           = mkOpt lib.types.bool false "Run Guest rootfs and `/nix/.rw-store` in RAM `tmpfs` (DispVM).";
+      sharedDir           = mkOpt (lib.types.nullOr lib.types.str) null "Host directory exported to `/home/<guestUser>/workspace` via `virtiofsd`.";
+      offline             = mkOpt lib.types.bool false "Disable Guest NIC and cage QEMU with `IPAddressDeny=any` + `~@mount`.";
+      clipboardMode       = mkOpt (lib.types.enum [ "explicit" "shared" ]) defaults.defaultClipboardMode "`explicit` strips Wayland clipboard via `--no-clipboard`.";
+      audio               = mkOpt lib.types.bool false "Forward user-session PipeWire-Pulse audio over `AF_VSOCK`.";
+      fido2               = mkOpt lib.types.bool false "Forward mediated CTAPHID/FIDO2 security keys over `AF_VSOCK` (`uhid`).";
+      urlBroker           = mkOpt lib.types.bool false "Forward `xdg-open` / `kikko-open` URLs to Host approval gate.";
+      urlOpenCommand      = mkOpt lib.types.str "" "Optional Host command passed approved URL as `$1`.";
+      autoStart           = mkOpt lib.types.bool true "Autostart `command` over `waypipe --vsock` on Guest boot.";
+      guestUser           = mkOpt lib.types.str defaults.defaultGuestUser "Unprivileged Guest POSIX username.";
+      waylandPort         = mkOpt lib.types.int (5000 + config.cid) "Host `AF_VSOCK` port for `waypipe --vsock`.";
+      audioPort           = mkOpt lib.types.int (6000 + config.cid) "Host `AF_VSOCK` port for PipeWire-Pulse audio.";
+      fido2Port           = mkOpt lib.types.int (7000 + config.cid) "Host `AF_VSOCK` port for FIDO2 brokering.";
+      clipPort            = mkOpt lib.types.int (8000 + config.cid) "Guest `AF_VSOCK` port for `kikko-guest-ipc` clip/launch daemon.";
+      urlPort             = mkOpt lib.types.int (9000 + config.cid) "Host `AF_VSOCK` port for mediated URL gate.";
+      extraGuestModules   = mkOpt (lib.types.listOf lib.types.deferredModule) [] "Extra NixOS modules merged into this Guest.";
     };
   });
 
@@ -98,14 +109,31 @@ let
   guestIpcBin   = "${guestIpcPkg}/bin/kikko-guest-ipc";
   fido2GuestBin = "${fido2GuestPkg}/bin/kikko-fido2-guest";
 
+  # Memoize scoped unfree nixpkgs evaluations by canonical sorted package allowlist,
+  # preserving `pkgs.overlays` and explicitly forcing `allowUnfree = false`.
+  allowlistKey = names: builtins.concatStringsSep "," (lib.sort builtins.lessThan (lib.unique names));
+  unfreeKeys   = lib.unique (map (a: allowlistKey a.allowUnfreePackages)
+    (builtins.filter (a: a.allowUnfree && a.allowUnfreePackages != []) appList));
+  unfreePkgsCache = builtins.listToAttrs (map (k:
+    let allowed = lib.splitString "," k; in
+    {
+      name  = k;
+      value = import pkgs.path {
+        system   = hostPlat.system;
+        overlays = pkgs.overlays;
+        config = {
+          allowUnfree          = false;
+          allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) allowed;
+        };
+      };
+    }
+  ) unfreeKeys);
+
   buildAppGuest = name: app:
     let
       gPkgs =
-        if app.allowUnfreePackages != [] then
-          import pkgs.path {
-            system = pkgs.stdenv.hostPlatform.system;
-            config.allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) app.allowUnfreePackages;
-          }
+        if app.allowUnfree && app.allowUnfreePackages != [] then
+          unfreePkgsCache.${allowlistKey app.allowUnfreePackages}
         else
           pkgs;
       hasShare = app.sharedDir != null;
@@ -129,12 +157,12 @@ let
         imports = [ "${modulesPath}/virtualisation/qemu-vm.nix" ] ++ app.extraGuestModules;
 
         # Strip unnecessary Guest root daemons, setuid sudo, coredumps, and empty-password login.
-        nix.enable                                       = false;
-        services.qemuGuest.enable                        = lib.mkForce false;
-        security.polkit.enable                           = lib.mkForce false;
-        security.sudo.enable                             = lib.mkForce false;
-        security.pam.services.login.allowNullPassword    = lib.mkForce false;
-        systemd.coredump.enable                          = false;
+        nix.enable                                    = false;
+        services.qemuGuest.enable                     = lib.mkForce false;
+        security.polkit.enable                        = lib.mkForce false;
+        security.sudo.enable                          = lib.mkForce false;
+        security.pam.services.login.allowNullPassword = lib.mkForce false;
+        systemd.coredump.enable                       = false;
 
         networking = {
           hostName        = "kikko-${name}";
@@ -297,7 +325,7 @@ let
           guestIpcShims
         ] ++ lib.optional app.fido2 fido2GuestPkg ++ (app.packages gPkgs);
 
-        system.stateVersion = "26.05";
+        system.stateVersion = defaults.guestStateVersion;
       });
       guestToplevel = guestNixos.config.system.build.toplevel;
       guestStoreImg = gPkgs.callPackage "${modulesPath}/../lib/make-squashfs.nix" {
@@ -323,17 +351,16 @@ let
       cmdline  = lib.concatStringsSep " " ([
         "root=fstab"
         "init=${built.guestToplevel}/init"
-        "console=ttyS0"
+        "console=${guestTty}"
         "kikko.vsock_port=${toString app.waylandPort}"
         "kikko.audio_port=${toString app.audioPort}"
         "kikko.fido2_port=${toString app.fido2Port}"
         "kikko.clip_port=${toString app.clipPort}"
-        "regInfo=/nix/store/nix-path-registration"
       ] ++ lib.optional cfg.disableIpv6 "ipv6.disable=1");
       qemuArgs = [
-        "${pkgs.qemu_kvm}/bin/qemu-system-x86_64"
+        qemuBin
         "-name" "kikko-${vmKey}"
-        "-machine" (if hasShare then "q35,accel=kvm,memory-backend=mem" else "q35,accel=kvm")
+        "-machine" (if hasShare then "${baseMach},memory-backend=mem" else baseMach)
         "-cpu" "host"
         "-m" (toString app.memoryMiB)
         "-smp" (toString app.vcpus)
@@ -370,26 +397,6 @@ let
           ${pkgs.e2fsprogs}/bin/mkfs.ext4 -q -F -L nixos -E root_owner=0:0,root_perms=0755 "$TMP_DISK"
           ${pkgs.coreutils}/bin/mv -f "$TMP_DISK" ${lib.escapeShellArg diskImg}
           trap - EXIT
-        fi
-      ''}
-      ${lib.optionalString hasShare ''
-        for _ in $(${pkgs.coreutils}/bin/seq 1 100); do
-          [ -S ${lib.escapeShellArg vfsSock} ] && break
-          ${pkgs.coreutils}/bin/sleep 0.05
-        done
-        if [ ! -S ${lib.escapeShellArg vfsSock} ]; then
-          echo "kikko-app-vm-run-${name}: timed out waiting for virtiofs socket ${vfsSock}" >&2
-          exit 1
-        fi
-      ''}
-      ${lib.optionalString (!app.offline) ''
-        for _ in $(${pkgs.coreutils}/bin/seq 1 100); do
-          [ -S ${lib.escapeShellArg netSock} ] && break
-          ${pkgs.coreutils}/bin/sleep 0.05
-        done
-        if [ ! -S ${lib.escapeShellArg netSock} ]; then
-          echo "kikko-app-vm-run-${name}: timed out waiting for passt socket ${netSock}" >&2
-          exit 1
         fi
       ''}
       exec ${lib.escapeShellArgs qemuArgs}
@@ -469,10 +476,10 @@ in
   ];
 
   options.kikko.bricks.vmAppGuests = {
-    enable                  = mkOpt lib.types.bool true "Enable declarative NixOS GUI App VMs forwarding Wayland over `AF_VSOCK`.";
-    users                   = mkOpt (lib.types.listOf lib.types.str) [] "Desktop users permitted to start/stop declared App VMs without Polkit (via narrow `runAs = root` sudo/doas rules).";
-    disableIpv6             = mkOpt lib.types.bool true "Disable IPv6 inside Guest App VMs.";
-    allowUnprivilegedLaunch = mkOpt lib.types.bool true "Grant `users` least-privilege passwordless `systemctl start/stop/restart` strictly for declared `kikko-vm-app-*.service` units.";
+    enable                  = mkOpt lib.types.bool defaults.enable "Enable declarative NixOS GUI App VMs forwarding Wayland over `AF_VSOCK`.";
+    users                   = mkOpt (lib.types.listOf lib.types.str) defaults.users "Desktop users permitted to start/stop declared App VMs without Polkit (via narrow `runAs = root` sudo/doas rules).";
+    disableIpv6             = mkOpt lib.types.bool defaults.disableIpv6 "Disable IPv6 inside Guest App VMs.";
+    allowUnprivilegedLaunch = mkOpt lib.types.bool defaults.allowUnprivilegedLaunch "Grant `users` least-privilege passwordless `systemctl start/stop/restart` strictly for declared `kikko-vm-app-*.service` units.";
     packages = {
       guestIpc   = mkOpt lib.types.package (pkgs.kikko-guest-ipc or localIpc.kikko-guest-ipc) "Static-PIE `kikko-guest-ipc` package installed inside App VM Guests.";
       fido2Guest = mkOpt lib.types.package (pkgs.kikko-fido2-guest or localIpc.kikko-fido2-guest) "Static-PIE `kikko-fido2-guest` package installed inside FIDO2-enabled App VM Guests.";
@@ -500,6 +507,10 @@ in
       {
         assertion = builtins.all (a: !a.allowUnfree || a.allowUnfreePackages != []) appList;
         message   = "kikko.bricks.vmAppGuests.apps: allowUnfree = true requires explicit allowUnfreePackages (blanket allowUnfree is forbidden).";
+      }
+      {
+        assertion = builtins.all (a: a.allowUnfree || a.allowUnfreePackages == []) appList;
+        message   = "kikko.bricks.vmAppGuests.apps: allowUnfreePackages must be empty when allowUnfree = false.";
       }
     ];
 

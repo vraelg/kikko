@@ -27,6 +27,19 @@
 { repoRoot, ... }:
 final: prev:
 let
+  allRustBins = [
+    "kikko-fido2-broker"
+    "kikko-fido2-guest"
+    "kikko-guest-ipc"
+    "kikko-mcast-join"
+    "kikko-serial-hub"
+    "kikko-sys-cli"
+    "kikko-vm-cli"
+    "kikko-vsock-gate"
+    "kikko-wayland-relay"
+  ];
+  allRustBinsStr = prev.lib.concatStringsSep " " allRustBins;
+
   mkStandaloneStaticBin = name: desc:
     final.stdenvNoCC.mkDerivation {
       pname             = name;
@@ -124,12 +137,13 @@ in
         cargo build \
           --offline \
           --locked \
+          --jobs "$NIX_BUILD_CORES" \
           --manifest-path "${rustSrc}/Cargo.toml" \
           --workspace \
           --release \
           --target "$RUST_TARGET"
 
-        for name in kikko-wayland-relay kikko-serial-hub kikko-vsock-gate kikko-fido2-guest kikko-mcast-join kikko-fido2-broker kikko-guest-ipc kikko-sys-cli kikko-vm-cli; do
+        for name in ${allRustBinsStr}; do
           cp "build/rust-target/''${RUST_TARGET}/release/''${name}" "build/''${name}"
           "$STRIP" --strip-all -R .comment -R .note.gnu.build-id "build/''${name}"
         done
@@ -180,6 +194,8 @@ in
         _Static_assert(O_DIRECTORY == 0x4000, "aarch64 O_DIRECTORY mismatch");
         _Static_assert(SYS_getdents64 == 61, "aarch64 SYS_getdents64 mismatch");
         _Static_assert(SYS_statx == 291, "aarch64 SYS_statx mismatch");
+        #else
+        #error "Unsupported target architecture for kikko-ipc-helpers ABI check"
         #endif
         _Static_assert(AF_UNIX == 1, "AF_UNIX mismatch");
         _Static_assert(AF_INET == 2, "AF_INET mismatch");
@@ -227,7 +243,7 @@ in
         ABIEOF
         "${staticCc}/bin/${staticCc.targetPrefix}cc" -std=c11 -Wall -Wextra -Werror -c build/abi-check.c -o build/abi-check.o
 
-        for name in kikko-wayland-relay kikko-serial-hub kikko-vsock-gate kikko-fido2-guest kikko-mcast-join kikko-fido2-broker kikko-sys-cli kikko-vm-cli kikko-guest-ipc; do
+        for name in ${allRustBinsStr}; do
           bin="build/''${name}"
           if readelf -l "$bin" | grep -q 'INTERP'; then
             echo "FAIL: ''${name} contains PT_INTERP dynamic loader" >&2
@@ -256,7 +272,7 @@ in
       installPhase = ''
         runHook preInstall
         mkdir -p "$out/bin" "$out/share/kikko"
-        for name in kikko-wayland-relay kikko-serial-hub kikko-vsock-gate kikko-fido2-guest kikko-mcast-join kikko-fido2-broker kikko-sys-cli kikko-vm-cli kikko-guest-ipc; do
+        for name in ${allRustBinsStr}; do
           install -Dm0755 "build/''${name}" "$out/bin/''${name}"
           remove-references-to \
             -t "${rustSrc}" \
@@ -265,7 +281,7 @@ in
             -t "${staticCc}" \
             "$out/bin/''${name}"
         done
-        (cd "$out" && LC_ALL=C sha256sum bin/kikko-fido2-broker bin/kikko-fido2-guest bin/kikko-guest-ipc bin/kikko-mcast-join bin/kikko-serial-hub bin/kikko-sys-cli bin/kikko-vm-cli bin/kikko-vsock-gate bin/kikko-wayland-relay > share/kikko/SHA256SUMS)
+        (cd "$out" && LC_ALL=C sha256sum ${prev.lib.concatMapStringsSep " " (n: "bin/${n}") allRustBins} > share/kikko/SHA256SUMS)
         runHook postInstall
       '';
       installCheckPhase = ''
@@ -273,7 +289,7 @@ in
         # Post-scrub ELF hardening, zero-store-reference, checksum, and live self-test gate
         # running AFTER `remove-references-to` mutates `$out/bin/*`.
         (cd "$out" && sha256sum -c share/kikko/SHA256SUMS)
-        for name in kikko-wayland-relay kikko-serial-hub kikko-vsock-gate kikko-fido2-guest kikko-mcast-join kikko-fido2-broker kikko-sys-cli kikko-vm-cli kikko-guest-ipc; do
+        for name in ${allRustBinsStr}; do
           bin="$out/bin/''${name}"
           if readelf -l "$bin" | grep -q 'INTERP'; then
             echo "FAIL: installed ''${name} contains PT_INTERP" >&2
@@ -333,10 +349,11 @@ in
   kikko-mcast-join    = mkStandaloneStaticBin "kikko-mcast-join"    "Static-PIE musl multicast group join helper for isolated LAN discovery";
 
   zellij-send-keys = final.stdenvNoCC.mkDerivation {
-    pname = "zellij-send-keys";
-    version = "0.4.0";
-    dontUnpack = true;
-    doInstallCheck = true;
+    pname             = "zellij-send-keys";
+    version           = "0.4.0";
+    dontUnpack        = true;
+    allowedReferences = [];
+    doInstallCheck    = final.stdenv.buildPlatform.canExecute final.stdenv.hostPlatform;
     installPhase = ''
       runHook preInstall
       mkdir -p \
@@ -344,7 +361,7 @@ in
         "$out/share/bash-completion/completions" \
         "$out/share/fish/vendor_completions.d"
 
-      ln -s "${final.kikko-ipc-helpers}/bin/kikko-sys-cli" "$out/bin/zellij-send-keys"
+      install -Dm0755 "${final.kikko-ipc-helpers}/bin/kikko-sys-cli" "$out/bin/zellij-send-keys"
 
       cat > "$out/share/bash-completion/completions/zellij-send-keys" <<'EOF'
       _zellij_send_keys() {

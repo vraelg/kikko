@@ -6,13 +6,12 @@
   units (`-nodefaults`, `-sandbox`, `RestrictNamespaces=true`,
   `PrivatePIDs=true`, `ProtectKernelTunables=true`, `ProtectProc=invisible`,
   `~io_uring_*`, `UMask=0077`, `IPAddressDeny=any` + `AF_UNIX`/`AF_VSOCK` +
-  `~@mount` cage for both offline and `passt`-bridged VMs), and an independent
+  `~@mount` cage for both offline and `passt`-bridged VMs), cross-architecture
+  `x86_64`/`aarch64` QEMU machine dispatch, and an independent
   `table inet kikko_vm_egress` nftables RFC1918/loopback/`0.0.0.0/8`/CGNAT
   egress filter.
 
-  Zero custom DSL, zero `specialArgs`, zero coupling to any other Kikko file.
-  Import as `kikko.nixosModules.vm-isolated-host` or copy this single file
-  straight into your own NixOS repository.
+  Edit `# --- config.h ---` directly when vendored into `./bricks/`.
 
   # Type
 
@@ -34,77 +33,53 @@
 */
 { config, lib, pkgs, ... }:
 let
-  cfg = config.kikko.bricks.vmIsolatedHost;
+  # --- config.h ---
+  defaults = {
+    enable           = true;               # Provision privilege-separated KVM/virtiofsd units and egress cage
+    cpuVendor        = "auto";             # "intel" | "amd" | "auto" (x86_64 KVM module autoload)
+    stateDir         = "/var/lib/kikko-vms"; # Base Host directory for per-VM disk images (+C on Btrfs)
+    userPrefix       = "kikko-vm-";        # Static per-VM account prefix (<prefix><uid>)
+    blockVmLanEgress = true;               # Install table inet kikko_vm_egress RFC1918/loopback/CGNAT reject
+    disableIpv6      = true;               # Pass -4 to passt bridges and keep IPv6 DNS closed
+    defaultMemoryMiB = 4096;               # Default Guest RAM in MiB
+    defaultVcpus     = 2;                  # Default Guest vCPU count
+    defaultGuestUid  = 1000;               # Default Guest UID mapped via virtiofsd --translate-uid
+    defaultGuestGid  = 100;                # Default Guest GID mapped via virtiofsd --translate-gid
+    defaultOffline   = true;               # Default offline (network-disabled) posture for declared VMs
+  };
+  # --- /config.h ---
+
+  cfg      = config.kikko.bricks.vmIsolatedHost;
+  mkOpt    = type: name: description: lib.mkOption { inherit type description; default = defaults.${name}; };
+  hostPlat = pkgs.stdenv.hostPlatform;
+  qemuBin  = "${cfg.qemuPackage}/bin/qemu-system-${hostPlat.qemuArch}";
+  baseMach = if hostPlat.isAarch64 then "virt,gic-version=max,accel=kvm" else "q35,accel=kvm";
 
   vmSubmodule = lib.types.submodule ({ name, ... }: {
     options = {
-      uid = lib.mkOption {
-        type        = lib.types.int;
-        description = "Dedicated static Host UID/GID (`>= 10000`, e.g. `10100`) isolating this VM from other VMs and Host users.";
-      };
-      memoryMiB = lib.mkOption {
-        type        = lib.types.int;
-        default     = 4096;
-        description = "Guest RAM in MiB.";
-      };
-      vcpus = lib.mkOption {
-        type        = lib.types.int;
-        default     = 2;
-        description = "Guest vCPU count.";
-      };
-      diskImage = lib.mkOption {
-        type        = lib.types.str;
-        default     = "${cfg.stateDir}/${name}/disk.qcow2";
-        description = "Path to the VM's root disk image.";
-      };
-      sharedDir = lib.mkOption {
-        type        = lib.types.nullOr lib.types.str;
-        default     = null;
-        description = "Optional Host directory exported to the Guest over a namespace-sandboxed `virtiofsd` unit (ensure this VM's static UID has directory access/ACL).";
-      };
-      guestUid = lib.mkOption {
-        type        = lib.types.int;
-        default     = 1000;
-        description = "Guest UID mapped onto the unprivileged Host `virtiofsd` userns via `--translate-uid`.";
-      };
-      guestGid = lib.mkOption {
-        type        = lib.types.int;
-        default     = 100;
-        description = "Guest GID mapped onto the unprivileged Host `virtiofsd` userns via `--translate-gid`.";
-      };
-      offline = lib.mkOption {
-        type        = lib.types.bool;
-        default     = true;
-        description = "Disable VM networking; QEMU is caged with `IPAddressDeny=any`, `RestrictAddressFamilies=[AF_UNIX AF_VSOCK]`, and `~@mount`.";
-      };
-      cid = lib.mkOption {
-        type        = lib.types.nullOr lib.types.int;
-        default     = null;
-        description = "Optional Guest `AF_VSOCK` CID (`>= 3`) attached via `vhost-vsock-pci` (`/dev/vhost-vsock` is granted only when non-null).";
-      };
-      enablePasst = lib.mkOption {
-        type        = lib.types.bool;
-        default     = false;
-        description = "Spawn an unprivileged `passt` network bridge (`--no-map-gw --map-host-loopback none`) when `offline = false`; QEMU itself stays network-caged over `AF_UNIX`.";
-      };
-      execStart = lib.mkOption {
-        type        = lib.types.nullOr (lib.types.either lib.types.str lib.types.path);
-        default     = null;
-        description = "Optional custom VMM launcher script overriding the default QEMU command line.";
-      };
-      extraQemuArgs = lib.mkOption {
-        type        = lib.types.listOf lib.types.str;
-        default     = [];
-        description = "Additional QEMU CLI flags (kernel, initrd, append, extra devices).";
-      };
+      uid           = lib.mkOption { type = lib.types.int; description = "Dedicated static Host UID/GID (`>= 10000`, e.g. `10100`) isolating this VM."; };
+      memoryMiB     = lib.mkOption { type = lib.types.int; default = defaults.defaultMemoryMiB; description = "Guest RAM in MiB."; };
+      vcpus         = lib.mkOption { type = lib.types.int; default = defaults.defaultVcpus; description = "Guest vCPU count."; };
+      diskImage     = lib.mkOption { type = lib.types.str; default = "${cfg.stateDir}/${name}/disk.qcow2"; description = "Path to the VM's root disk image."; };
+      sharedDir     = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; description = "Optional Host directory exported over namespace-sandboxed `virtiofsd`."; };
+      guestUid      = lib.mkOption { type = lib.types.int; default = defaults.defaultGuestUid; description = "Guest UID mapped via `virtiofsd --translate-uid`."; };
+      guestGid      = lib.mkOption { type = lib.types.int; default = defaults.defaultGuestGid; description = "Guest GID mapped via `virtiofsd --translate-gid`."; };
+      offline       = lib.mkOption { type = lib.types.bool; default = defaults.defaultOffline; description = "Disable VM networking; QEMU is caged with `IPAddressDeny=any`, `AF_UNIX`/`AF_VSOCK`, and `~@mount`."; };
+      cid           = lib.mkOption { type = lib.types.nullOr lib.types.int; default = null; description = "Optional Guest `AF_VSOCK` CID (`>= 3`); `/dev/vhost-vsock` is granted only when non-null."; };
+      enablePasst   = lib.mkOption { type = lib.types.bool; default = false; description = "Spawn rootless `passt` bridge (`--no-map-gw --map-host-loopback none`) when `offline = false`."; };
+      execStart     = lib.mkOption { type = lib.types.nullOr (lib.types.either lib.types.str lib.types.path); default = null; description = "Optional custom VMM launcher script overriding the default QEMU command line."; };
+      extraQemuArgs = lib.mkOption { type = lib.types.listOf lib.types.str; default = []; description = "Additional QEMU CLI flags."; };
     };
   });
 
   vmUserOf  = _name: vm: "${cfg.userPrefix}${toString vm.uid}";
   vmNames   = builtins.attrNames cfg.vms;
+  vmValues  = builtins.attrValues cfg.vms;
   vmUids    = lib.mapAttrsToList (_: vm: toString vm.uid) cfg.vms;
   vmUidInts = lib.mapAttrsToList (_: vm: vm.uid) cfg.vms;
   vmCids    = builtins.filter (c: c != null) (lib.mapAttrsToList (_: vm: vm.cid) cfg.vms);
+  anyVfs    = lib.any (vm: vm.sharedDir != null) vmValues;
+  anyPasst  = lib.any (vm: vm.enablePasst && !vm.offline) vmValues;
 
   commonSyscallDeny = [
     "~io_uring_setup"
@@ -120,52 +95,35 @@ let
     "~@swap"
   ];
 
-  mkWaitSock = label: sock:
-    pkgs.writeShellScript "kikko-wait-sock-${label}" ''
-      set -euo pipefail
-      for _ in $(${pkgs.coreutils}/bin/seq 1 100); do
-        [ -S ${lib.escapeShellArg sock} ] && exit 0
-        if [ -n "''${MAINPID:-}" ] && ! kill -0 "$MAINPID" 2>/dev/null; then
-          echo "kikko-wait-sock-${label}: daemon exited before creating ${sock}" >&2
-          exit 1
-        fi
-        ${pkgs.coreutils}/bin/sleep 0.05
-      done
-      echo "kikko-wait-sock-${label}: timed out waiting for ${sock}" >&2
-      exit 1
-    '';
+  # Single parameterized socket-readiness helper shared across all virtiofsd/passt units.
+  waitSockBin = pkgs.writeShellScript "kikko-wait-sock" ''
+    set -euo pipefail
+    LABEL="$1"
+    SOCK="$2"
+    for _ in $(${pkgs.coreutils}/bin/seq 1 100); do
+      [ -S "$SOCK" ] && exit 0
+      if [ -n "''${MAINPID:-}" ] && ! kill -0 "$MAINPID" 2>/dev/null; then
+        echo "kikko-wait-sock ($LABEL): daemon exited before creating $SOCK" >&2
+        exit 1
+      fi
+      ${pkgs.coreutils}/bin/sleep 0.05
+    done
+    echo "kikko-wait-sock ($LABEL): timed out waiting for $SOCK" >&2
+    exit 1
+  '';
 in
 {
   options.kikko.bricks.vmIsolatedHost = {
-    enable = lib.mkOption {
-      type        = lib.types.bool;
-      default     = true;
-      description = "Provision privilege-separated Host KVM/virtiofsd units and UID-scoped egress containment.";
-    };
-    cpuVendor = lib.mkOption {
-      type        = lib.types.enum [ "intel" "amd" "auto" ];
-      default     = "auto";
-      description = "Host CPU vendor for loading `kvm-intel` / `kvm-amd`.";
-    };
-    stateDir = lib.mkOption {
-      type        = lib.types.str;
-      default     = "/var/lib/kikko-vms";
-      description = "Base Host directory holding per-VM disk images and state.";
-    };
-    userPrefix = lib.mkOption {
-      type        = lib.types.str;
-      default     = "kikko-vm-";
-      description = "POSIX account prefix for static per-VM hypervisor accounts (`<prefix><uid>`).";
-    };
-    blockVmLanEgress = lib.mkOption {
-      type        = lib.types.bool;
-      default     = true;
-      description = "Install an independent `table inet kikko_vm_egress` nftables rule dropping VM UID egress to RFC1918, `0.0.0.0/8`, loopback, link-local, CGNAT, IPv4-mapped IPv6, and multicast.";
-    };
-    disableIpv6 = lib.mkOption {
-      type        = lib.types.bool;
-      default     = true;
-      description = "Pass `-4` to `passt` bridges when `enablePasst = true`.";
+    enable           = mkOpt lib.types.bool "enable" "Provision privilege-separated Host KVM/virtiofsd units and UID-scoped egress containment.";
+    cpuVendor        = mkOpt (lib.types.enum [ "intel" "amd" "auto" ]) "cpuVendor" "Host CPU vendor for loading `kvm-intel` / `kvm-amd` on x86_64.";
+    stateDir         = mkOpt lib.types.str  "stateDir" "Base Host directory holding per-VM disk images and state.";
+    userPrefix       = mkOpt lib.types.str  "userPrefix" "POSIX account prefix for static per-VM hypervisor accounts (`<prefix><uid>`).";
+    blockVmLanEgress = mkOpt lib.types.bool "blockVmLanEgress" "Install an independent `table inet kikko_vm_egress` nftables rule dropping VM UID egress to RFC1918, `0.0.0.0/8`, loopback, link-local, CGNAT, IPv4-mapped IPv6, and multicast.";
+    disableIpv6      = mkOpt lib.types.bool "disableIpv6" "Pass `-4` to `passt` bridges when `enablePasst = true`.";
+    qemuPackage = lib.mkOption {
+      type        = lib.types.package;
+      default     = pkgs.qemu_kvm;
+      description = "QEMU package providing `qemu-system-<arch>` (defaults to cached `pkgs.qemu_kvm`; override e.g. with headless QEMU if desired).";
     };
     vms = lib.mkOption {
       type        = lib.types.attrsOf vmSubmodule;
@@ -200,8 +158,8 @@ in
 
     boot.kernelModules =
       [ "vhost-vsock" ]
-      ++ lib.optional (cfg.cpuVendor == "intel") "kvm-intel"
-      ++ lib.optional (cfg.cpuVendor == "amd") "kvm-amd";
+      ++ lib.optional (hostPlat.isx86_64 && cfg.cpuVendor == "intel") "kvm-intel"
+      ++ lib.optional (hostPlat.isx86_64 && cfg.cpuVendor == "amd") "kvm-amd";
 
     services.udev.extraRules = ''
       ACTION=="add|change", KERNEL=="vhost-vsock", GROUP="kvm", MODE="0660"
@@ -258,8 +216,8 @@ in
           deps       = lib.optional hasVfs "kikko-virtiofs-${name}.service"
                     ++ lib.optional hasPasst "kikko-passt-${name}.service";
           qemuArgs   = [
-            "${pkgs.qemu_kvm}/bin/qemu-system-x86_64"
-            "-machine" (if hasVfs then "q35,accel=kvm,memory-backend=mem" else "q35,accel=kvm")
+            qemuBin
+            "-machine" (if hasVfs then "${baseMach},memory-backend=mem" else baseMach)
             "-cpu" "host"
             "-m" (toString vm.memoryMiB)
             "-smp" (toString vm.vcpus)
@@ -359,7 +317,7 @@ in
                   "--translate-uid=squash-guest:0:0:4294967295"
                   "--translate-gid=squash-guest:0:0:4294967295"
                 ];
-                ExecStartPost           = "${mkWaitSock "vfs-${name}" vfsSock}";
+                ExecStartPost           = lib.escapeShellArgs [ "${waitSockBin}" "vfs-${name}" vfsSock ];
                 CapabilityBoundingSet   = "";
                 NoNewPrivileges         = true;
                 PrivateTmp              = true;
@@ -409,7 +367,7 @@ in
                   ++ lib.optional cfg.disableIpv6 "-4"
                   ++ [ "--socket" netSock ]
                 );
-                ExecStartPost           = "${mkWaitSock "net-${name}" netSock}";
+                ExecStartPost           = lib.escapeShellArgs [ "${waitSockBin}" "net-${name}" netSock ];
                 CapabilityBoundingSet   = "";
                 NoNewPrivileges         = true;
                 PrivateTmp              = true;
@@ -450,10 +408,10 @@ in
       };
     };
 
-    environment.systemPackages = [
-      pkgs.qemu_kvm
-      pkgs.virtiofsd
-      pkgs.passt
-    ];
+    # Expose only the operator tools actually needed by declared VMs (units embed exact store paths).
+    environment.systemPackages =
+      [ cfg.qemuPackage ]
+      ++ lib.optional anyVfs pkgs.virtiofsd
+      ++ lib.optional anyPasst pkgs.passt;
   };
 }

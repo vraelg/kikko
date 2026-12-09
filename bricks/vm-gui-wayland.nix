@@ -11,10 +11,7 @@
   `@` authority userinfo and right-aligning authority previews) — all as
   hardened unprivileged `systemd --user` units.
 
-  Zero custom DSL, zero `specialArgs`, zero Polkit. Import as
-  `kikko.nixosModules.vm-gui-wayland` (auto-resolves Kikko's static-PIE Rust
-  binaries via `pkgs/ipc-helpers.nix`, or override `packages.*` to use this
-  file completely standalone).
+  Edit `# --- config.h ---` directly when vendored into `./bricks/`.
 
   # Type
 
@@ -39,86 +36,51 @@
 */
 { config, lib, pkgs, ... }:
 let
-  cfg = config.kikko.bricks.vmGuiWayland;
+  # --- config.h ---
+  defaults = {
+    enable                   = true;       # Enable Host-side CID-verified Wayland/audio/FIDO2/URL AF_VSOCK bridges
+    users                    = [];         # Desktop users granted fido group when any VM enables FIDO2 brokering
+    defaultWaylandPort       = 5200;       # Default Host AF_VSOCK port for waypipe --vsock
+    defaultClipboardMode     = "explicit"; # "explicit" (--no-clipboard) | "shared" (still via relay --secctx)
+    defaultAudioPort         = 6200;       # Default Host AF_VSOCK port for user-session PipeWire-Pulse
+    defaultFido2Port         = 7200;       # Default Host AF_VSOCK port for CTAPHID/FIDO2 broker
+    defaultFido2ConfirmTouch = true;       # Prompt via fuzzel on Host before forwarding FIDO2 ceremonies
+    defaultUrlPort           = 9900;       # Default Host AF_VSOCK port for serialized URL gate
+  };
+  # --- /config.h ---
 
+  cfg   = config.kikko.bricks.vmGuiWayland;
+  mkOpt = type: name: description: lib.mkOption { inherit type description; default = defaults.${name}; };
+
+  # Narrow 4-key fixpoint avoids shallow-copying the full ~25k-entry nixpkgs attrset.
   hasLocalIpc = builtins.pathExists ../pkgs/ipc-helpers.nix;
   localIpc =
     if hasLocalIpc then
-      lib.fix (self: pkgs // (import ../pkgs/ipc-helpers.nix { repoRoot = ./..; } self pkgs))
+      let base = { inherit (pkgs) stdenvNoCC pkgsStatic buildPackages runCommand; }; in
+      lib.fix (self: base // (import ../pkgs/ipc-helpers.nix { repoRoot = ./..; } self pkgs))
     else
       {};
 
   vmSubmodule = lib.types.submodule ({ name, config, ... }: {
     options = {
-      cid = lib.mkOption {
-        type        = lib.types.int;
-        description = "Expected Guest `AF_VSOCK` CID (`>= 3`), strictly enforced via kernel `sockaddr_vm.svm_cid`.";
-      };
-      waylandPort = lib.mkOption {
-        type        = lib.types.int;
-        default     = 5200;
-        description = "Host `AF_VSOCK` port where `kikko-vsock-gate` accepts `waypipe --vsock` from this Guest CID.";
-      };
-      clipPort = lib.mkOption {
-        type        = lib.types.int;
-        default     = 8000 + config.cid;
-        description = "Guest `AF_VSOCK` control/clipboard port (`kikko-guest-ipc --mode=clip-daemon`) used by `kikko-gui-clip` and `LAUNCH`.";
-      };
-      clipboardMode = lib.mkOption {
-        type        = lib.types.enum [ "explicit" "shared" ];
-        default     = "explicit";
-        description = "`explicit` strips all Wayland clipboard/selection globals via `kikko-wayland-relay --no-clipboard`; `shared` still enforces `kikko-wayland-relay --secctx` while allowing live clipboard sharing.";
-      };
-      titlePrefix = lib.mkOption {
-        type        = lib.types.str;
-        default     = "[${name}] ";
-        description = "Window title prefix applied by `waypipe --title-prefix` on Host Wayland surfaces.";
-      };
+      cid           = lib.mkOption { type = lib.types.int; description = "Expected Guest `AF_VSOCK` CID (`>= 3`), enforced via kernel `sockaddr_vm.svm_cid`."; };
+      waylandPort   = lib.mkOption { type = lib.types.int; default = defaults.defaultWaylandPort; description = "Host `AF_VSOCK` port where `kikko-vsock-gate` accepts `waypipe --vsock`."; };
+      clipPort      = lib.mkOption { type = lib.types.int; default = 8000 + config.cid; description = "Guest `AF_VSOCK` control/clipboard port (`kikko-guest-ipc --mode=clip-daemon`)."; };
+      clipboardMode = lib.mkOption { type = lib.types.enum [ "explicit" "shared" ]; default = defaults.defaultClipboardMode; description = "`explicit` strips Wayland clipboard globals via `--no-clipboard`; `shared` still enforces `kikko-wayland-relay --secctx`."; };
+      titlePrefix   = lib.mkOption { type = lib.types.str; default = "[${name}] "; description = "Window title prefix applied by `waypipe --title-prefix`."; };
       audio = {
-        enable = lib.mkOption {
-          type        = lib.types.bool;
-          default     = false;
-          description = "Forward the desktop user's PipeWire-Pulse socket (`%t/pulse/native`) to this Guest CID over `AF_VSOCK` (note: grants user-session Pulse access including mic/monitors; keep disabled unless needed).";
-        };
-        port = lib.mkOption {
-          type        = lib.types.int;
-          default     = 6200;
-          description = "Host `AF_VSOCK` port for user-session PipeWire-Pulse audio forwarding.";
-        };
+        enable = lib.mkOption { type = lib.types.bool; default = false; description = "Forward user-session PipeWire-Pulse socket (`%t/pulse/native`) over `AF_VSOCK` (grants mic/monitor access; opt-in)."; };
+        port   = lib.mkOption { type = lib.types.int; default = defaults.defaultAudioPort; description = "Host `AF_VSOCK` port for user-session PipeWire-Pulse audio."; };
       };
       fido2 = {
-        enable = lib.mkOption {
-          type        = lib.types.bool;
-          default     = false;
-          description = "Run CID-pinned `kikko-fido2-broker` over `AF_VSOCK` for hardware security keys.";
-        };
-        port = lib.mkOption {
-          type        = lib.types.int;
-          default     = 7200;
-          description = "Host `AF_VSOCK` port for CTAPHID/FIDO2 brokering.";
-        };
-        confirmTouch = lib.mkOption {
-          type        = lib.types.bool;
-          default     = true;
-          description = "Prompt on the Host (`fuzzel`) before forwarding a FIDO2 MakeCredential/GetAssertion ceremony.";
-        };
+        enable       = lib.mkOption { type = lib.types.bool; default = false; description = "Run CID-pinned `kikko-fido2-broker` over `AF_VSOCK` for hardware security keys."; };
+        port         = lib.mkOption { type = lib.types.int; default = defaults.defaultFido2Port; description = "Host `AF_VSOCK` port for CTAPHID/FIDO2 brokering."; };
+        confirmTouch = lib.mkOption { type = lib.types.bool; default = defaults.defaultFido2ConfirmTouch; description = "Prompt on Host (`fuzzel`) before forwarding a FIDO2 ceremony."; };
       };
       urlBroker = {
-        enable = lib.mkOption {
-          type        = lib.types.bool;
-          default     = false;
-          description = "Accept `http(s)://` URL open requests from this Guest CID over `AF_VSOCK` with serialized interactive approval.";
-        };
-        port = lib.mkOption {
-          type        = lib.types.int;
-          default     = 9900;
-          description = "Host `AF_VSOCK` port for mediated URL requests (`kikko-open` / `xdg-open` inside Guest).";
-        };
-        openCommand = lib.mkOption {
-          type        = lib.types.str;
-          default     = "";
-          description = "Optional Host command passed the approved URL as `$1` (empty copies approved URL to Host clipboard via `wl-copy`).";
-        };
+        enable      = lib.mkOption { type = lib.types.bool; default = false; description = "Accept `http(s)://` URL open requests from this Guest CID over `AF_VSOCK` with serialized approval."; };
+        port        = lib.mkOption { type = lib.types.int; default = defaults.defaultUrlPort; description = "Host `AF_VSOCK` port for mediated URL requests."; };
+        openCommand = lib.mkOption { type = lib.types.str; default = ""; description = "Optional Host command passed approved URL as `$1` (empty copies approved URL via `wl-copy`)."; };
       };
     };
   });
@@ -222,12 +184,12 @@ let
       exit 1
     '';
 
-  mkFido2Exec = name:
-    pkgs.writeShellScript "kikko-vm-fido2-exec-${name}" ''
-      set -euo pipefail
-      ${detectWaylandEnv}
-      exec ${fido2Bin}
-    '';
+  # Single shared exec wrapper for all FIDO2 broker units (VM identity flows via env).
+  fido2ExecBin = pkgs.writeShellScript "kikko-vm-fido2-exec" ''
+    set -euo pipefail
+    ${detectWaylandEnv}
+    exec ${fido2Bin}
+  '';
 
   mkUrlHandler = name: vm:
     pkgs.writeShellScript "kikko-vm-url-handler-${name}" ''
@@ -378,32 +340,12 @@ let
 in
 {
   options.kikko.bricks.vmGuiWayland = {
-    enable = lib.mkOption {
-      type        = lib.types.bool;
-      default     = true;
-      description = "Enable Host-side CID-verified Wayland (`waypipe --vsock`), clipboard isolation, audio, FIDO2, and URL sidecar units.";
-    };
-    users = lib.mkOption {
-      type        = lib.types.listOf lib.types.str;
-      default     = [];
-      description = "Desktop users granted `fido` group access whenever any VM enables mediated FIDO2 brokering.";
-    };
+    enable = mkOpt lib.types.bool                   "enable" "Enable Host-side CID-verified Wayland (`waypipe --vsock`), clipboard isolation, audio, FIDO2, and URL sidecar units.";
+    users  = mkOpt (lib.types.listOf lib.types.str) "users"  "Desktop users granted `fido` group access whenever any VM enables mediated FIDO2 brokering.";
     packages = {
-      waylandRelay = lib.mkOption {
-        type        = lib.types.package;
-        default     = pkgs.kikko-wayland-relay or localIpc.kikko-wayland-relay;
-        description = "Static-PIE `kikko-wayland-relay` binary package.";
-      };
-      vsockGate = lib.mkOption {
-        type        = lib.types.package;
-        default     = pkgs.kikko-vsock-gate or localIpc.kikko-vsock-gate;
-        description = "Static-PIE `kikko-vsock-gate` binary package.";
-      };
-      fido2Broker = lib.mkOption {
-        type        = lib.types.package;
-        default     = pkgs.kikko-fido2-broker or localIpc.kikko-fido2-broker;
-        description = "Static-PIE `kikko-fido2-broker` binary package.";
-      };
+      waylandRelay = lib.mkOption { type = lib.types.package; default = pkgs.kikko-wayland-relay or localIpc.kikko-wayland-relay; description = "Static-PIE `kikko-wayland-relay` binary package."; };
+      vsockGate    = lib.mkOption { type = lib.types.package; default = pkgs.kikko-vsock-gate    or localIpc.kikko-vsock-gate;    description = "Static-PIE `kikko-vsock-gate` binary package."; };
+      fido2Broker  = lib.mkOption { type = lib.types.package; default = pkgs.kikko-fido2-broker  or localIpc.kikko-fido2-broker;  description = "Static-PIE `kikko-fido2-broker` binary package."; };
     };
     vms = lib.mkOption {
       type        = lib.types.attrsOf vmSubmodule;
@@ -488,7 +430,7 @@ in
           };
           serviceConfig = userHardening // {
             Type       = "simple";
-            ExecStart  = "${gateBin} --listen ${toString vm.fido2.port} ${toString vm.cid} --exec ${mkFido2Exec name}";
+            ExecStart  = "${gateBin} --listen ${toString vm.fido2.port} ${toString vm.cid} --exec ${fido2ExecBin}";
             Restart    = "on-failure";
             RestartSec = 2;
           };
