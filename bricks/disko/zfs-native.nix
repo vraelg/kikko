@@ -4,9 +4,9 @@
   `compression=zstd`) root pool with separated `root`, `home`, `nix`, and
   `var/log` datasets and a `0077` EFI System Partition.
 
-  Zero custom DSL, zero `specialArgs`, zero coupling to any other Kikko file.
-  Import as `kikko.diskoModules.zfs-native` alongside `disko.nixosModules.disko`,
-  or copy this single file straight into your own NixOS repository.
+  When vendored as `./disko.nix`, edit `# --- config.h ---` directly so standalone
+  `disko --mode mount ./disko.nix` always targets the real disk without relying
+  on remote options.
 
   # Type
 
@@ -17,47 +17,32 @@
   # Examples
 
   ```nix
-  imports = [
-    disko.nixosModules.disko
-    kikko.diskoModules.zfs-native
-  ];
-  kikko.disko = {
-    disk      = "/dev/nvme0n1";
-    zfsHostId = "8425e349";
-  };
+  imports = [ disko.nixosModules.disko kikko.diskoModules.zfs-native ];
+  kikko.disko = { disk = "/dev/nvme0n1"; zfsHostId = "8425e349"; };
   ```
 */
 { config, lib, ... }:
 let
-  cfg = config.kikko.disko;
+  # --- config.h ---
+  defaults = {
+    disk      = "/dev/nvme0n1"; # Target block device WIPED by Disko (check `lsblk`)
+    espSize   = "512M";         # EFI System Partition size mounted at `/boot`
+    poolName  = "rpool";        # OpenZFS root pool name
+    ashift    = 12;             # ZFS pool ashift (`12` = 4K sectors)
+    zfsHostId = "8425e349";     # 8-hex-digit per-machine hostId (`head -c4 /dev/urandom | od -An -tx4`)
+  };
+  # --- /config.h ---
+
+  cfg   = config.kikko.disko;
+  mkOpt = type: name: description: lib.mkOption { inherit type description; default = defaults.${name}; };
 in
 {
   options.kikko.disko = {
-    disk = lib.mkOption {
-      type        = lib.types.str;
-      default     = "/dev/nvme0n1";
-      description = "Target block device WIPED and partitioned by Disko (verify with `lsblk`).";
-    };
-    espSize = lib.mkOption {
-      type        = lib.types.str;
-      default     = "512M";
-      description = "EFI System Partition size mounted at `/boot`.";
-    };
-    poolName = lib.mkOption {
-      type        = lib.types.str;
-      default     = "rpool";
-      description = "OpenZFS root pool name.";
-    };
-    ashift = lib.mkOption {
-      type        = lib.types.int;
-      default     = 12;
-      description = "ZFS pool ashift (`12` = 4K sectors).";
-    };
-    zfsHostId = lib.mkOption {
-      type        = lib.types.str;
-      default     = "8425e349";
-      description = "8-hex-digit `networking.hostId` required by OpenZFS (change to a per-machine value: `head -c4 /dev/urandom | od -A none -t x4`).";
-    };
+    disk      = mkOpt lib.types.str "disk"      "Target block device WIPED and partitioned by Disko (verify with `lsblk`).";
+    espSize   = mkOpt lib.types.str "espSize"   "EFI System Partition size mounted at `/boot`.";
+    poolName  = mkOpt lib.types.str "poolName"  "OpenZFS root pool name.";
+    ashift    = mkOpt lib.types.int "ashift"    "ZFS pool ashift (`12` = 4K sectors).";
+    zfsHostId = mkOpt lib.types.str "zfsHostId" "8-hex-digit `networking.hostId` required by OpenZFS.";
   };
 
   config = {
@@ -85,10 +70,7 @@ in
             };
             zfs = {
               size    = "100%";
-              content = {
-                type = "zfs";
-                pool = cfg.poolName;
-              };
+              content = { type = "zfs"; pool = cfg.poolName; };
             };
           };
         };
@@ -96,10 +78,7 @@ in
 
       zpool.${cfg.poolName} = {
         type = "zpool";
-        options = {
-          ashift   = toString cfg.ashift;
-          autotrim = "on";
-        };
+        options = { ashift = toString cfg.ashift; autotrim = "on"; };
         rootFsOptions = {
           acltype       = "posixacl";
           atime         = "off";
@@ -114,35 +93,10 @@ in
           xattr         = "sa";
         };
         datasets = {
-          root = {
-            type       = "zfs_fs";
-            mountpoint = "/";
-          };
-          home = {
-            type       = "zfs_fs";
-            mountpoint = "/home";
-            options = {
-              devices = "off";
-              setuid  = "off";
-            };
-          };
-          nix = {
-            type       = "zfs_fs";
-            mountpoint = "/nix";
-            options = {
-              devices = "off";
-              setuid  = "off";
-            };
-          };
-          "var/log" = {
-            type       = "zfs_fs";
-            mountpoint = "/var/log";
-            options = {
-              devices = "off";
-              exec    = "off";
-              setuid  = "off";
-            };
-          };
+          root      = { type = "zfs_fs"; mountpoint = "/"; };
+          home      = { type = "zfs_fs"; mountpoint = "/home";    options = { devices = "off"; setuid = "off"; }; };
+          nix       = { type = "zfs_fs"; mountpoint = "/nix";     options = { devices = "off"; setuid = "off"; }; };
+          "var/log" = { type = "zfs_fs"; mountpoint = "/var/log"; options = { devices = "off"; exec = "off"; setuid = "off"; }; };
         };
       };
     };

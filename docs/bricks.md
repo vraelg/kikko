@@ -7,6 +7,10 @@ Kikko is organized as a collection of small, independent, auditable NixOS module
 
 Every brick uses **only standard NixOS module arguments** (`{ config, lib, pkgs, ... }:`), **zero `kikkoVars`**, **zero `specialArgs`**, **zero external templating engines**, and is verified on a bare `nixosSystem` in [`tests/flake-matrix.nix`](../tests/flake-matrix.nix).
 
+### Normalized `# --- config.h ---` Copy-Paste & Patch Convention
+
+Starter files (`templates/bare/*.nix`), Disko layouts (`bricks/disko/*.nix`), and normalized bricks place all scalar/list defaults inside a flat, single-line `# --- config.h ---` ... `# --- /config.h ---` table at the top of the file. When vendoring a brick into `/etc/nixos/bricks/`, either a human or a dumb line-based CLI patches that header directly — keeping `configuration.nix` free of remote `kikko.bricks.*` clutter and ensuring `./disko.nix` always carries the real target disk when running standalone `disko --mode mount ./disko.nix` from a LiveUSB.
+
 ---
 
 ## 1. Bare Starter Template (`flake.templates.bare`)

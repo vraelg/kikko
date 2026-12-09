@@ -6646,6 +6646,13 @@ let
             && !(hasSubstr "kikkoVars" bareCfgSrc)
             && !(hasSubstr "kikko-install" bareDoc)
             && !(hasSubstr "kikko-hydrate" bareDoc)
+            && !(hasSubstr "specialArgs" bareFlake)
+            && hasSubstr "# --- config.h ---" bareFlake
+            && hasSubstr "# --- /config.h ---" bareFlake
+            && hasSubstr "# --- config.h ---" bareDisko
+            && hasSubstr "# --- /config.h ---" bareDisko
+            && hasSubstr "# --- config.h ---" bareCfgSrc
+            && hasSubstr "# --- /config.h ---" bareCfgSrc
             && builtins.stringLength bareFlake < 2500
             && builtins.stringLength bareDisko < 2500
             && builtins.stringLength bareCfgSrc < 2500
@@ -6697,8 +6704,14 @@ let
             let s = diskoSrcs.${n}; in
             !(hasSubstr "kikkoVars" s)
             && !(hasSubstr "storagePlan" s)
+            && hasSubstr "# --- config.h ---" s
+            && hasSubstr "# --- /config.h ---" s
             && builtins.stringLength s < 7000
           ) diskoNames;
+          configHeaderNormalizedBricks = builtins.all (n:
+            let s = brickSrcs.${n}; in
+            hasSubstr "# --- config.h ---" s && hasSubstr "# --- /config.h ---" s
+          ) [ "polkit-ban" "mounts-softpanorama" "pam-hardening" ];
           foundationBrickNames = builtins.attrNames (catalog.foundation.bricks or {});
           isolationBrickNames  = builtins.attrNames (catalog.isolation.bricks or {});
           containedAppNames    = builtins.attrNames (catalog.isolation.containedApps or {});
@@ -6711,6 +6724,9 @@ let
             && builtins.stringLength catalogJson > 2000
             && (catalog.bootstrapContract.zeroCostAbstraction or false) == true
             && (catalog.bootstrapContract.installedBootstrapperOnHost or true) == false
+            && (catalog.bootstrapContract.configHeader.startMarker or "") == "# --- config.h ---"
+            && (catalog.bootstrapContract.configHeader.endMarker or "") == "# --- /config.h ---"
+            && configHeaderNormalizedBricks
             && builtins.elem "RECOVERY.md" (catalog.bootstrapContract.emittedFiles or [])
             && builtins.length foundationBrickNames == 8
             && builtins.length isolationBrickNames == 3

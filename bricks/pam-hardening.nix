@@ -5,9 +5,7 @@
   `pam_securetty` root-console deny, `umask 0027`, salted `yescrypt`/`sha512`,
   and opt-in `pam_pwquality` / `pam_u2f`).
 
-  Zero custom DSL, zero `specialArgs`, zero coupling to any other Kikko file.
-  Import as `kikko.nixosModules.pam-hardening` or copy this single file straight
-  into your own NixOS repository.
+  Edit `# --- config.h ---` directly when vendored into `./bricks/`.
 
   # Type
 
@@ -24,7 +22,27 @@
 */
 { config, lib, pkgs, ... }:
 let
+  # --- config.h ---
+  defaults = {
+    enable              = true;       # Apply PAM brute-force lockout, securetty, wheel-only su, umask
+    denyRootConsole     = true;       # Disallow direct root logins on VTs via `/etc/securetty`
+    wheelOnlySu         = true;       # Restrict `su` strictly to members of `wheel`
+    faillockEnable      = true;       # Enable `pam_faillock` temporary account lockout
+    faillockDeny        = 5;          # Consecutive failed auth attempts before lockout
+    faillockIntervalSec = 900;        # Sliding window (seconds) for counting failed logins
+    faillockUnlockSec   = 900;        # Lockout duration in seconds
+    failDelayMicros     = 2000000;    # Microsecond delay after failed login (`0` disables)
+    umask               = "0027";     # Default login session umask in `/etc/login.defs`
+    passwordHash        = "yescrypt"; # Password hashing algorithm (`yescrypt` | `sha512`)
+    pwqualityEnable     = false;      # Opt-in `pam_pwquality` complexity checks on `passwd`
+    pwqualityMinlen     = 14;         # Minimum password length when `pwqualityEnable = true`
+    pwqualityMinclass   = 3;          # Minimum character classes (0..4) when `pwqualityEnable = true`
+    u2fEnable           = false;      # Opt-in hardware FIDO2/U2F PAM login/sudo (`security.pam.u2f`)
+  };
+  # --- /config.h ---
+
   cfg     = config.kikko.bricks.pamHardening;
+  mkOpt   = type: name: description: lib.mkOption { inherit type description; default = defaults.${name}; };
   pamPkg  = config.security.pam.package or pkgs.pam;
   pamSvcs = ((config.security or {}).pam or {}).services or {};
 
@@ -61,76 +79,20 @@ let
 in
 {
   options.kikko.bricks.pamHardening = {
-    enable = lib.mkOption {
-      type        = lib.types.bool;
-      default     = true;
-      description = "Apply declarative PAM brute-force lockout, securetty, wheel-only su, and umask hardening.";
-    };
-    denyRootConsole = lib.mkOption {
-      type        = lib.types.bool;
-      default     = true;
-      description = "Disallow direct root logins on VTs via empty `/etc/securetty` and `pam_securetty`.";
-    };
-    wheelOnlySu = lib.mkOption {
-      type        = lib.types.bool;
-      default     = true;
-      description = "Restrict `su` strictly to members of the `wheel` group (`pam_wheel.so use_uid`).";
-    };
-    faillockEnable = lib.mkOption {
-      type        = lib.types.bool;
-      default     = true;
-      description = "Enable `pam_faillock` temporary account lockout after repeated failed logins.";
-    };
-    faillockDeny = lib.mkOption {
-      type        = lib.types.int;
-      default     = 5;
-      description = "Number of consecutive failed authentication attempts before lockout.";
-    };
-    faillockIntervalSec = lib.mkOption {
-      type        = lib.types.int;
-      default     = 900;
-      description = "Sliding window (seconds) for counting consecutive failed logins.";
-    };
-    faillockUnlockSec = lib.mkOption {
-      type        = lib.types.int;
-      default     = 900;
-      description = "Lockout duration in seconds.";
-    };
-    failDelayMicros = lib.mkOption {
-      type        = lib.types.int;
-      default     = 2000000;
-      description = "Microsecond delay after failed login (`pam_faildelay`, `0` disables).";
-    };
-    umask = lib.mkOption {
-      type        = lib.types.str;
-      default     = "0027";
-      description = "Default login session umask enforced via `/etc/login.defs`.";
-    };
-    passwordHash = lib.mkOption {
-      type        = lib.types.enum [ "yescrypt" "sha512" ];
-      default     = "yescrypt";
-      description = "Password hashing algorithm in `/etc/login.defs`.";
-    };
-    pwqualityEnable = lib.mkOption {
-      type        = lib.types.bool;
-      default     = false;
-      description = "Opt-in `pam_pwquality` password complexity rules on `passwd`.";
-    };
-    pwqualityMinlen = lib.mkOption {
-      type        = lib.types.int;
-      default     = 14;
-      description = "Minimum password length when `pwqualityEnable = true`.";
-    };
-    pwqualityMinclass = lib.mkOption {
-      type        = lib.types.int;
-      default     = 3;
-      description = "Minimum character classes (0..4) when `pwqualityEnable = true`.";
-    };
-    u2fEnable = lib.mkOption {
-      type        = lib.types.bool;
-      default     = false;
-      description = "Opt-in hardware FIDO2/U2F PAM login/sudo authentication (`security.pam.u2f`).";
-    };
+    enable              = mkOpt lib.types.bool "enable"              "Apply PAM lockout, securetty, wheel-only su, and umask hardening.";
+    denyRootConsole     = mkOpt lib.types.bool "denyRootConsole"     "Disallow direct root VT logins via empty `/etc/securetty`.";
+    wheelOnlySu         = mkOpt lib.types.bool "wheelOnlySu"         "Restrict `su` strictly to members of `wheel`.";
+    faillockEnable      = mkOpt lib.types.bool "faillockEnable"      "Enable `pam_faillock` lockout after failed logins.";
+    faillockDeny        = mkOpt lib.types.int  "faillockDeny"        "Consecutive failed auth attempts before lockout.";
+    faillockIntervalSec = mkOpt lib.types.int  "faillockIntervalSec" "Sliding window (seconds) for failed logins.";
+    faillockUnlockSec   = mkOpt lib.types.int  "faillockUnlockSec"   "Lockout duration in seconds.";
+    failDelayMicros     = mkOpt lib.types.int  "failDelayMicros"     "Microsecond delay after failed login (`0` disables).";
+    umask               = mkOpt lib.types.str  "umask"               "Default login session umask in `/etc/login.defs`.";
+    passwordHash        = mkOpt (lib.types.enum [ "yescrypt" "sha512" ]) "passwordHash" "Password hashing algorithm in `/etc/login.defs`.";
+    pwqualityEnable     = mkOpt lib.types.bool "pwqualityEnable"     "Opt-in `pam_pwquality` rules on `passwd`.";
+    pwqualityMinlen     = mkOpt lib.types.int  "pwqualityMinlen"     "Minimum password length for `pam_pwquality`.";
+    pwqualityMinclass   = mkOpt lib.types.int  "pwqualityMinclass"   "Minimum character classes (0..4) for `pam_pwquality`.";
+    u2fEnable           = mkOpt lib.types.bool "u2fEnable"           "Opt-in hardware FIDO2/U2F PAM login/sudo.";
   };
 
   config = lib.mkIf cfg.enable {
@@ -163,10 +125,7 @@ in
       };
 
     security.pam = {
-      u2f = lib.mkIf cfg.u2fEnable {
-        enable  = true;
-        control = "required";
-      };
+      u2f = lib.mkIf cfg.u2fEnable { enable = true; control = "required"; };
 
       services = {
         login = {

@@ -4,9 +4,9 @@
   XFS logical volumes (`root`, `home`, `nix`, `var_log`) with `dmeventd`
   auto-extension enabled.
 
-  Zero custom DSL, zero `specialArgs`, zero coupling to any other Kikko file.
-  Import as `kikko.diskoModules.xfs-thin-lvm` alongside `disko.nixosModules.disko`,
-  or copy this single file straight into your own NixOS repository.
+  When vendored as `./disko.nix`, edit `# --- config.h ---` directly so standalone
+  `disko --mode mount ./disko.nix` always targets the real disk without relying
+  on remote options.
 
   # Type
 
@@ -17,54 +17,36 @@
   # Examples
 
   ```nix
-  imports = [
-    disko.nixosModules.disko
-    kikko.diskoModules.xfs-thin-lvm
-  ];
+  imports = [ disko.nixosModules.disko kikko.diskoModules.xfs-thin-lvm ];
   kikko.disko.disk = "/dev/nvme0n1";
   ```
 */
 { config, lib, ... }:
 let
-  cfg = config.kikko.disko;
+  # --- config.h ---
+  defaults = {
+    disk          = "/dev/nvme0n1"; # Target block device WIPED by Disko (check `lsblk`)
+    espSize       = "512M";         # EFI System Partition size mounted at `/boot`
+    mapperName    = "crypted-root"; # dm-crypt mapper name for LUKS2 PV
+    vgName        = "vg0";          # LVM2 volume group name
+    thinPoolName  = "thinpool";     # LVM2 thin-pool name inside `vgName`
+    sectorSize    = 4096;           # LUKS2 physical sector size in bytes
+    allowDiscards = true;           # Pass TRIM/discard through LUKS2
+  };
+  # --- /config.h ---
+
+  cfg   = config.kikko.disko;
+  mkOpt = type: name: description: lib.mkOption { inherit type description; default = defaults.${name}; };
 in
 {
   options.kikko.disko = {
-    disk = lib.mkOption {
-      type        = lib.types.str;
-      default     = "/dev/nvme0n1";
-      description = "Target block device WIPED and partitioned by Disko (verify with `lsblk`).";
-    };
-    espSize = lib.mkOption {
-      type        = lib.types.str;
-      default     = "512M";
-      description = "EFI System Partition size mounted at `/boot`.";
-    };
-    mapperName = lib.mkOption {
-      type        = lib.types.str;
-      default     = "crypted-root";
-      description = "dm-crypt mapper name for the LUKS2 physical volume.";
-    };
-    vgName = lib.mkOption {
-      type        = lib.types.str;
-      default     = "vg0";
-      description = "LVM2 volume group name.";
-    };
-    thinPoolName = lib.mkOption {
-      type        = lib.types.str;
-      default     = "thinpool";
-      description = "LVM2 thin-pool name inside `vgName`.";
-    };
-    sectorSize = lib.mkOption {
-      type        = lib.types.int;
-      default     = 4096;
-      description = "LUKS2 physical sector size in bytes.";
-    };
-    allowDiscards = lib.mkOption {
-      type        = lib.types.bool;
-      default     = true;
-      description = "Pass TRIM/discard through LUKS2 (`allowDiscards`).";
-    };
+    disk          = mkOpt lib.types.str  "disk"          "Target block device WIPED and partitioned by Disko (verify with `lsblk`).";
+    espSize       = mkOpt lib.types.str  "espSize"       "EFI System Partition size mounted at `/boot`.";
+    mapperName    = mkOpt lib.types.str  "mapperName"    "dm-crypt mapper name for the LUKS2 physical volume.";
+    vgName        = mkOpt lib.types.str  "vgName"        "LVM2 volume group name.";
+    thinPoolName  = mkOpt lib.types.str  "thinPoolName"  "LVM2 thin-pool name inside `vgName`.";
+    sectorSize    = mkOpt lib.types.int  "sectorSize"    "LUKS2 physical sector size in bytes.";
+    allowDiscards = mkOpt lib.types.bool "allowDiscards" "Pass TRIM/discard through LUKS2 (`allowDiscards`).";
   };
 
   config = {
@@ -96,16 +78,9 @@ in
               content = {
                 type            = "luks";
                 name            = cfg.mapperName;
-                extraFormatArgs = [
-                  "--type" "luks2"
-                  "--sector-size" (toString cfg.sectorSize)
-                  "--pbkdf" "argon2id"
-                ];
+                extraFormatArgs = [ "--type" "luks2" "--sector-size" (toString cfg.sectorSize) "--pbkdf" "argon2id" ];
                 settings.allowDiscards = cfg.allowDiscards;
-                content = {
-                  type = "lvm_pv";
-                  vg   = cfg.vgName;
-                };
+                content = { type = "lvm_pv"; vg = cfg.vgName; };
               };
             };
           };
@@ -115,54 +90,11 @@ in
       lvm_vg.${cfg.vgName} = {
         type = "lvm_vg";
         lvs = {
-          ${cfg.thinPoolName} = {
-            size    = "95%FREE";
-            lvm_type = "thin-pool";
-          };
-          root = {
-            size     = "40G";
-            lvm_type = "thinlv";
-            pool     = cfg.thinPoolName;
-            content = {
-              type         = "filesystem";
-              format       = "xfs";
-              mountpoint   = "/";
-              mountOptions = [ "noatime" ];
-            };
-          };
-          home = {
-            size     = "80G";
-            lvm_type = "thinlv";
-            pool     = cfg.thinPoolName;
-            content = {
-              type         = "filesystem";
-              format       = "xfs";
-              mountpoint   = "/home";
-              mountOptions = [ "noatime" "nodev" "nosuid" ];
-            };
-          };
-          nix = {
-            size     = "80G";
-            lvm_type = "thinlv";
-            pool     = cfg.thinPoolName;
-            content = {
-              type         = "filesystem";
-              format       = "xfs";
-              mountpoint   = "/nix";
-              mountOptions = [ "noatime" "nodev" "nosuid" ];
-            };
-          };
-          var_log = {
-            size     = "10G";
-            lvm_type = "thinlv";
-            pool     = cfg.thinPoolName;
-            content = {
-              type         = "filesystem";
-              format       = "xfs";
-              mountpoint   = "/var/log";
-              mountOptions = [ "noatime" "nodev" "nosuid" "noexec" ];
-            };
-          };
+          ${cfg.thinPoolName} = { size = "95%FREE"; lvm_type = "thin-pool"; };
+          root    = { size = "40G"; lvm_type = "thinlv"; pool = cfg.thinPoolName; content = { type = "filesystem"; format = "xfs"; mountpoint = "/";        mountOptions = [ "noatime" ]; }; };
+          home    = { size = "80G"; lvm_type = "thinlv"; pool = cfg.thinPoolName; content = { type = "filesystem"; format = "xfs"; mountpoint = "/home";    mountOptions = [ "noatime" "nodev" "nosuid" ]; }; };
+          nix     = { size = "80G"; lvm_type = "thinlv"; pool = cfg.thinPoolName; content = { type = "filesystem"; format = "xfs"; mountpoint = "/nix";     mountOptions = [ "noatime" "nodev" "nosuid" ]; }; };
+          var_log = { size = "10G"; lvm_type = "thinlv"; pool = cfg.thinPoolName; content = { type = "filesystem"; format = "xfs"; mountpoint = "/var/log"; mountOptions = [ "noatime" "nodev" "nosuid" "noexec" ]; }; };
         };
       };
     };

@@ -2,8 +2,8 @@
   Minimal, boring, human-auditable NixOS host configuration for `templates/bare`.
 
   Boots stock Linux 6.18 LTS to a plain TTY with `vim`, `git`, and a single `wheel`
-  user. Everything beyond this base is added explicitly by importing standalone bricks
-  (or writing plain NixOS options right here).
+  user. Edit `# --- config.h ---` below directly; everything beyond this base is
+  added by copying bricks into `./bricks/` (or importing `kikko.nixosModules.*`).
 
   # Type
 
@@ -12,14 +12,23 @@
   ```
 */
 { lib, pkgs, ... }:
+let
+  # --- config.h ---
+  hostName     = "myhost";
+  timeZone     = "UTC";
+  locale       = "en_US.UTF-8";
+  user         = "admin";
+  stateVersion = "26.05";
+  # --- /config.h ---
+in
 {
   # Generate on target machine with `nixos-generate-config --no-filesystems --root /mnt`
   # and uncomment once `./hardware-configuration.nix` exists:
   # imports = [ ./hardware-configuration.nix ];
 
-  networking.hostName = "myhost";
-  time.timeZone       = "UTC";
-  i18n.defaultLocale  = "en_US.UTF-8";
+  networking.hostName = hostName;
+  time.timeZone       = timeZone;
+  i18n.defaultLocale  = locale;
 
   boot.kernelPackages                  = lib.mkDefault pkgs.linuxPackages_6_18;
   boot.loader.efi.canTouchEfiVariables = true;
@@ -34,7 +43,7 @@
   # Minimal TTY baseline: no display manager, no SSH daemon running by default.
   services.openssh.enable = lib.mkDefault false;
 
-  users.users.admin = {
+  users.users.${user} = {
     isNormalUser = true;
     extraGroups  = [ "wheel" ];
     # NOTE: `nixos-install` sets ONLY `root`'s password. Set `initialHashedPassword`
@@ -48,5 +57,5 @@
   ];
 
   # Keep this pinned to the NixOS release you originally installed.
-  system.stateVersion = "26.05";
+  system.stateVersion = stateVersion;
 }

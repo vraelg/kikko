@@ -54,6 +54,7 @@ let
       standaloneCopy       = true;
       requiresBuildOrCache = false;
       userOption           = "kikko.bricks.mountsSoftpanorama.banInputGroupUsers";
+      userKnob             = "banInputGroupUsers";
       implies              = [];
       conflicts            = [];
       description          = "Harden /proc (hidepid=2), /dev/shm and /tmp (noexec,nosuid,nodev), and assert input/proc group bans.";
@@ -78,6 +79,7 @@ let
       standaloneCopy       = true;
       requiresBuildOrCache = false;
       userOption           = "kikko.bricks.wifiIwdImpala.users";
+      userKnob             = "users";
       implies              = [];
       conflicts            = [];
       description          = "Polkit-free iwd + impala TUI Wi-Fi with least-privilege kikko-wifi D-Bus policy and MAC randomization.";
@@ -102,6 +104,7 @@ let
       standaloneCopy       = true;
       requiresBuildOrCache = false;
       userOption           = "kikko.bricks.sshSftpAirlock.allowedUsers";
+      userKnob             = "allowedUsers";
       implies              = [];
       conflicts            = [];
       description          = "Closed-by-default hardened sshd (>=4096-bit moduli, modern KEX/AEAD) + opt-in chrooted SFTP dropbox.";
@@ -126,6 +129,7 @@ let
       standaloneCopy       = true;
       requiresBuildOrCache = false;
       userOption           = "kikko.bricks.desktopHyprlandSeatd.users";
+      userKnob             = "users";
       implies              = [];
       conflicts            = [];
       description          = "Polkit-free seatd + Hyprland (no display manager, no UWSM) + PipeWire (rtkit off) + lean Wayland toolkit.";
@@ -153,6 +157,7 @@ let
       standaloneCopy       = false;
       requiresBuildOrCache = false;
       userOption           = "kikko.bricks.vmGuiWayland.users";
+      userKnob             = "users";
       implies              = [];
       conflicts            = [];
       description          = "Host AF_VSOCK Wayland bridge (waypipe + kikko-wayland-relay --no-clipboard + kikko-vsock-gate + optional audio/FIDO2/URL gate).";
@@ -165,6 +170,7 @@ let
       standaloneCopy       = false;
       requiresBuildOrCache = false;
       userOption           = "kikko.bricks.vmAppGuests.users";
+      userKnob             = "users";
       implies              = [ "vm-isolated-host" "vm-gui-wayland" ];
       conflicts            = [];
       description          = "Declarative NixOS GUI App VMs (Antigravity, Firefox, LibreOffice, Dev Sandbox) with immutable SquashFS store, Wayland-over-VSOCK, and per-Guest scoped allowUnfree.";
@@ -414,6 +420,10 @@ let
       description      = "Isolated terminal/editor development Guest forwarding Wayland foot over AF_VSOCK with Deny-first URL gate.";
     };
   };
+  mkAppliance = spec:
+    spec // {
+      bricks = (spec.foundationBricks or []) ++ (spec.isolationBricks or []);
+    };
 in
 {
   schemaVersion = 2;
@@ -423,6 +433,11 @@ in
     installedBootstrapperOnHost = false;
     emitModes                   = [ "vendored" "flake-linked" ];
     defaultEmitMode             = "vendored";
+    configHeader = {
+      startMarker  = "# --- config.h ---";
+      endMarker    = "# --- /config.h ---";
+      bindingStyle = "single-line-nix-literal";
+    };
     emittedFiles = [
       "flake.nix"
       "disko.nix"
@@ -477,19 +492,18 @@ in
   ];
 
   appliances = {
-    bare = {
+    bare = mkAppliance {
       description          = "Minimal ~179-line encrypted NixOS starter (stock Linux 6.18 LTS, TTY-only, zero bricks).";
       defaultDisko         = "btrfs-luks2";
       foundationBricks     = [];
       isolationBricks      = [];
-      bricks               = [];
       optionalBricks       = [ "polkit-ban" "mounts-softpanorama" "pam-hardening" "ssh-sftp-airlock" ];
       defaultContainedApps = [];
       userOptions          = [];
       whenBrickEnabled     = {};
     };
 
-    server-airlock = {
+    server-airlock = mkAppliance {
       description  = "Headless hardened encrypted server / jump host (Polkit-free, hidepid=2, PAM, encrypted DNS + nftables, closed SSH/SFTP airlock).";
       defaultDisko = "ext4-luks2";
       foundationBricks = [
@@ -499,14 +513,7 @@ in
         "net-dnscrypt-nftables"
         "ssh-sftp-airlock"
       ];
-      isolationBricks = [];
-      bricks = [
-        "polkit-ban"
-        "mounts-softpanorama"
-        "pam-hardening"
-        "net-dnscrypt-nftables"
-        "ssh-sftp-airlock"
-      ];
+      isolationBricks      = [];
       optionalBricks       = [ "kernel-hardened" "vm-isolated-host" ];
       defaultContainedApps = [];
       userOptions = [
@@ -520,7 +527,7 @@ in
       };
     };
 
-    laptop-minimal = {
+    laptop-minimal = mkAppliance {
       description  = "Polkit-free encrypted Wayland daily driver (iwd + impala, seatd + Hyprland + PipeWire, encrypted DNS + nftables, no VMs).";
       defaultDisko = "btrfs-luks2";
       foundationBricks = [
@@ -531,15 +538,7 @@ in
         "wifi-iwd-impala"
         "desktop-hyprland-seatd"
       ];
-      isolationBricks = [];
-      bricks = [
-        "polkit-ban"
-        "mounts-softpanorama"
-        "pam-hardening"
-        "net-dnscrypt-nftables"
-        "wifi-iwd-impala"
-        "desktop-hyprland-seatd"
-      ];
+      isolationBricks      = [];
       optionalBricks       = [ "ssh-sftp-airlock" "kernel-hardened" ];
       defaultContainedApps = [];
       userOptions = [
@@ -550,7 +549,7 @@ in
       whenBrickEnabled = {};
     };
 
-    hypervisor-minimal = {
+    hypervisor-minimal = mkAppliance {
       description  = "Hardened Wayland laptop + privilege-separated QEMU/KVM sandboxes (virtiofsd + static UIDs + RFC1918 egress cage).";
       defaultDisko = "btrfs-luks2";
       foundationBricks = [
@@ -561,18 +560,7 @@ in
         "wifi-iwd-impala"
         "desktop-hyprland-seatd"
       ];
-      isolationBricks = [
-        "vm-isolated-host"
-      ];
-      bricks = [
-        "polkit-ban"
-        "mounts-softpanorama"
-        "pam-hardening"
-        "net-dnscrypt-nftables"
-        "wifi-iwd-impala"
-        "desktop-hyprland-seatd"
-        "vm-isolated-host"
-      ];
+      isolationBricks      = [ "vm-isolated-host" ];
       optionalBricks       = [ "ssh-sftp-airlock" "kernel-hardened" "vm-gui-wayland" "vm-app-guests" ];
       defaultContainedApps = [];
       userOptions = [
@@ -580,14 +568,10 @@ in
         "kikko.bricks.wifiIwdImpala.users"
         "kikko.bricks.desktopHyprlandSeatd.users"
       ];
-      whenBrickEnabled = {
-        kernel-hardened = {
-          "kikko.bricks.kernelHardened.allowUnprivilegedUserns" = true;
-        };
-      };
+      whenBrickEnabled = {};
     };
 
-    app-hypervisor = {
+    app-hypervisor = mkAppliance {
       description  = "Complete hardened Wayland Host + declarative GUI App VMs (Antigravity, Firefox, LibreOffice, Dev Sandbox) over AF_VSOCK waypipe/relay with per-Guest scoped allowUnfree.";
       defaultDisko = "btrfs-luks2";
       foundationBricks = [
@@ -603,17 +587,6 @@ in
         "vm-gui-wayland"
         "vm-app-guests"
       ];
-      bricks = [
-        "polkit-ban"
-        "mounts-softpanorama"
-        "pam-hardening"
-        "net-dnscrypt-nftables"
-        "wifi-iwd-impala"
-        "desktop-hyprland-seatd"
-        "vm-isolated-host"
-        "vm-gui-wayland"
-        "vm-app-guests"
-      ];
       optionalBricks       = [ "ssh-sftp-airlock" "kernel-hardened" ];
       defaultContainedApps = [ "antigravity" "firefox" ];
       userOptions = [
@@ -622,11 +595,7 @@ in
         "kikko.bricks.desktopHyprlandSeatd.users"
         "kikko.bricks.vmAppGuests.users"
       ];
-      whenBrickEnabled = {
-        kernel-hardened = {
-          "kikko.bricks.kernelHardened.allowUnprivilegedUserns" = true;
-        };
-      };
+      whenBrickEnabled = {};
     };
   };
 }

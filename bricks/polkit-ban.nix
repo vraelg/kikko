@@ -1,11 +1,8 @@
 # bricks/polkit-ban.nix
 /**
-  Standalone Kikko utility brick: disable Polkit and ban `-polkit-` from the
-  NixOS runtime system closure at build time.
-
-  Zero custom DSL, zero `specialArgs`, zero coupling to any other Kikko file.
-  Import as `kikko.nixosModules.polkit-ban` or copy this single file straight
-  into your own NixOS repository.
+  Standalone Kikko utility brick: disable Polkit, forbid `-polkit-[0-9]` store
+  paths from the NixOS runtime closure at build time, and fail fast at eval time
+  if a Polkit-dependent subsystem (`rtkit`, `udisks2`) is enabled.
 
   # Type
 
@@ -21,14 +18,20 @@
 */
 { config, lib, ... }:
 let
+  # --- config.h ---
+  defaults = {
+    enable = true; # Disable security.polkit and ban `-polkit-[0-9]` from runtime closure
+  };
+  # --- /config.h ---
+
   cfg = config.kikko.bricks.polkitBan;
 in
 {
   options.kikko.bricks.polkitBan = {
     enable = lib.mkOption {
       type        = lib.types.bool;
-      default     = true;
-      description = "Disable security.polkit and forbid `-polkit-` store paths in the runtime system closure.";
+      default     = defaults.enable;
+      description = "Disable security.polkit and forbid `-polkit-[0-9]` store paths in the runtime system closure.";
     };
   };
 

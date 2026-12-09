@@ -3,9 +3,9 @@
   Standalone Kikko Disko brick: dead-simple 4K-aligned LUKS2 (Argon2id) + Ext4
   with a `0077` EFI System Partition.
 
-  Zero custom DSL, zero `specialArgs`, zero coupling to any other Kikko file.
-  Import as `kikko.diskoModules.ext4-luks2` alongside `disko.nixosModules.disko`,
-  or copy this single file straight into your own NixOS repository.
+  When vendored as `./disko.nix`, edit `# --- config.h ---` directly so standalone
+  `disko --mode mount ./disko.nix` always targets the real disk without relying
+  on remote options.
 
   # Type
 
@@ -16,44 +16,32 @@
   # Examples
 
   ```nix
-  imports = [
-    disko.nixosModules.disko
-    kikko.diskoModules.ext4-luks2
-  ];
+  imports = [ disko.nixosModules.disko kikko.diskoModules.ext4-luks2 ];
   kikko.disko.disk = "/dev/nvme0n1";
   ```
 */
 { config, lib, ... }:
 let
-  cfg = config.kikko.disko;
+  # --- config.h ---
+  defaults = {
+    disk          = "/dev/nvme0n1"; # Target block device WIPED by Disko (check `lsblk`)
+    espSize       = "512M";         # EFI System Partition size mounted at `/boot`
+    mapperName    = "crypted-root"; # dm-crypt mapper name for LUKS2 root container
+    sectorSize    = 4096;           # LUKS2 physical sector size in bytes
+    allowDiscards = true;           # Pass TRIM/discard through LUKS2
+  };
+  # --- /config.h ---
+
+  cfg   = config.kikko.disko;
+  mkOpt = type: name: description: lib.mkOption { inherit type description; default = defaults.${name}; };
 in
 {
   options.kikko.disko = {
-    disk = lib.mkOption {
-      type        = lib.types.str;
-      default     = "/dev/nvme0n1";
-      description = "Target block device WIPED and partitioned by Disko (verify with `lsblk`).";
-    };
-    espSize = lib.mkOption {
-      type        = lib.types.str;
-      default     = "512M";
-      description = "EFI System Partition size mounted at `/boot`.";
-    };
-    mapperName = lib.mkOption {
-      type        = lib.types.str;
-      default     = "crypted-root";
-      description = "dm-crypt mapper name for the LUKS2 root container.";
-    };
-    sectorSize = lib.mkOption {
-      type        = lib.types.int;
-      default     = 4096;
-      description = "LUKS2 physical sector size in bytes.";
-    };
-    allowDiscards = lib.mkOption {
-      type        = lib.types.bool;
-      default     = true;
-      description = "Pass TRIM/discard through LUKS2 (`allowDiscards`).";
-    };
+    disk          = mkOpt lib.types.str  "disk"          "Target block device WIPED and partitioned by Disko (verify with `lsblk`).";
+    espSize       = mkOpt lib.types.str  "espSize"       "EFI System Partition size mounted at `/boot`.";
+    mapperName    = mkOpt lib.types.str  "mapperName"    "dm-crypt mapper name for the LUKS2 root container.";
+    sectorSize    = mkOpt lib.types.int  "sectorSize"    "LUKS2 physical sector size in bytes.";
+    allowDiscards = mkOpt lib.types.bool "allowDiscards" "Pass TRIM/discard through LUKS2 (`allowDiscards`).";
   };
 
   config.disko.devices.disk.main = {
@@ -77,11 +65,7 @@ in
           content = {
             type            = "luks";
             name            = cfg.mapperName;
-            extraFormatArgs = [
-              "--type" "luks2"
-              "--sector-size" (toString cfg.sectorSize)
-              "--pbkdf" "argon2id"
-            ];
+            extraFormatArgs = [ "--type" "luks2" "--sector-size" (toString cfg.sectorSize) "--pbkdf" "argon2id" ];
             settings.allowDiscards = cfg.allowDiscards;
             content = {
               type         = "filesystem";
