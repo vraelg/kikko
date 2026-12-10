@@ -39,6 +39,8 @@ let
     cpuVendor        = "auto";             # "intel" | "amd" | "auto" (x86_64 KVM module autoload)
     stateDir         = "/var/lib/kikko-vms"; # Base Host directory for per-VM disk images (+C on Btrfs)
     userPrefix       = "kikko-vm-";        # Static per-VM account prefix (<prefix><uid>)
+    vsockBackend     = "vhost-user";       # "vhost-user" (per-VM UDS + SO_PEERCRED, zero /dev/vhost-vsock) | "kernel"
+    bridgeUsers      = [];                 # Host desktop users granted per-VM bridge group access in vhost-user mode
     blockVmLanEgress = true;               # Install table inet kikko_vm_egress RFC1918/loopback/CGNAT reject
     disableIpv6      = true;               # Pass -4 to passt bridges and keep IPv6 DNS closed
     defaultMemoryMiB = 4096;               # Default Guest RAM in MiB
@@ -60,26 +62,29 @@ let
       uid           = lib.mkOption { type = lib.types.int; description = "Dedicated static Host UID/GID (`>= 10000`, e.g. `10100`) isolating this VM."; };
       memoryMiB     = lib.mkOption { type = lib.types.int; default = defaults.defaultMemoryMiB; description = "Guest RAM in MiB."; };
       vcpus         = lib.mkOption { type = lib.types.int; default = defaults.defaultVcpus; description = "Guest vCPU count."; };
-      diskImage     = lib.mkOption { type = lib.types.str; default = "${cfg.stateDir}/${name}/disk.qcow2"; description = "Path to the VM's root disk image."; };
-      sharedDir     = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; description = "Optional Host directory exported over namespace-sandboxed `virtiofsd`."; };
-      guestUid      = lib.mkOption { type = lib.types.int; default = defaults.defaultGuestUid; description = "Guest UID mapped via `virtiofsd --translate-uid`."; };
-      guestGid      = lib.mkOption { type = lib.types.int; default = defaults.defaultGuestGid; description = "Guest GID mapped via `virtiofsd --translate-gid`."; };
-      offline       = lib.mkOption { type = lib.types.bool; default = defaults.defaultOffline; description = "Disable VM networking; QEMU is caged with `IPAddressDeny=any`, `AF_UNIX`/`AF_VSOCK`, and `~@mount`."; };
-      cid           = lib.mkOption { type = lib.types.nullOr lib.types.int; default = null; description = "Optional Guest `AF_VSOCK` CID (`>= 3`); `/dev/vhost-vsock` is granted only when non-null."; };
-      enablePasst   = lib.mkOption { type = lib.types.bool; default = false; description = "Spawn rootless `passt` bridge (`--no-map-gw --map-host-loopback none`) when `offline = false`."; };
-      execStart     = lib.mkOption { type = lib.types.nullOr (lib.types.either lib.types.str lib.types.path); default = null; description = "Optional custom VMM launcher script overriding the default QEMU command line."; };
-      extraQemuArgs = lib.mkOption { type = lib.types.listOf lib.types.str; default = []; description = "Additional QEMU CLI flags."; };
+      diskImage         = lib.mkOption { type = lib.types.str; default = "${cfg.stateDir}/${name}/disk.qcow2"; description = "Path to the VM's root disk image."; };
+      sharedDir         = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; description = "Optional Host directory exported over namespace-sandboxed `virtiofsd`."; };
+      sharedDirReadOnly = lib.mkOption { type = lib.types.bool; default = false; description = "Mount `sharedDir` read-only (`BindReadOnlyPaths` + `virtiofsd --readonly`) to block Guest workspace poisoning."; };
+      guestUid          = lib.mkOption { type = lib.types.int; default = defaults.defaultGuestUid; description = "Guest UID mapped via `virtiofsd --translate-uid`."; };
+      guestGid          = lib.mkOption { type = lib.types.int; default = defaults.defaultGuestGid; description = "Guest GID mapped via `virtiofsd --translate-gid`."; };
+      offline           = lib.mkOption { type = lib.types.bool; default = defaults.defaultOffline; description = "Disable VM networking; QEMU is caged with `IPAddressDeny=any`, `AF_UNIX`/`AF_VSOCK`, and `~@mount`."; };
+      cid               = lib.mkOption { type = lib.types.nullOr lib.types.int; default = null; description = "Optional Guest `AF_VSOCK` CID (`>= 3`); defaults to isolated per-VM `vhost-device-vsock` (zero `/dev/vhost-vsock`)."; };
+      enablePasst       = lib.mkOption { type = lib.types.bool; default = false; description = "Spawn rootless `passt` bridge (`--no-map-gw --map-host-loopback none`) when `offline = false`."; };
+      execStart         = lib.mkOption { type = lib.types.nullOr (lib.types.either lib.types.str lib.types.path); default = null; description = "Optional custom VMM launcher script overriding the default QEMU command line."; };
+      extraQemuArgs     = lib.mkOption { type = lib.types.listOf lib.types.str; default = []; description = "Additional QEMU CLI flags."; };
     };
   });
 
-  vmUserOf  = _name: vm: "${cfg.userPrefix}${toString vm.uid}";
-  vmNames   = builtins.attrNames cfg.vms;
-  vmValues  = builtins.attrValues cfg.vms;
-  vmUids    = lib.mapAttrsToList (_: vm: toString vm.uid) cfg.vms;
-  vmUidInts = lib.mapAttrsToList (_: vm: vm.uid) cfg.vms;
-  vmCids    = builtins.filter (c: c != null) (lib.mapAttrsToList (_: vm: vm.cid) cfg.vms);
-  anyVfs    = lib.any (vm: vm.sharedDir != null) vmValues;
-  anyPasst  = lib.any (vm: vm.enablePasst && !vm.offline) vmValues;
+  vmUserOf       = _name: vm: "${cfg.userPrefix}${toString vm.uid}";
+  vmNames        = builtins.attrNames cfg.vms;
+  vmValues       = builtins.attrValues cfg.vms;
+  vmUids         = lib.mapAttrsToList (_: vm: toString vm.uid) cfg.vms;
+  vmUidInts      = lib.mapAttrsToList (_: vm: vm.uid) cfg.vms;
+  vmCids         = builtins.filter (c: c != null) (lib.mapAttrsToList (_: vm: vm.cid) cfg.vms);
+  anyVfs         = lib.any (vm: vm.sharedDir != null) vmValues;
+  anyPasst       = lib.any (vm: vm.enablePasst && !vm.offline) vmValues;
+  anyUserVsock   = cfg.vsockBackend == "vhost-user" && vmCids != [];
+  anyKernelVsock = cfg.vsockBackend == "kernel" && vmCids != [];
 
   blockedSharedRoots = [ "etc" "root" "var" "run" "nix" "boot" "dev" "proc" "sys" "usr" "tmp" ];
   isSafeSharedDir = p:
@@ -92,8 +97,28 @@ let
     && !(builtins.elem ".." segs)
     && segs != []
     && !(builtins.elem first blockedSharedRoots)
-    && (first != "home" || (builtins.length segs >= 3 && !(lib.hasPrefix "." (builtins.elemAt segs 2))));
+    && !(builtins.any (s: lib.hasPrefix "." s) segs)
+    && (first != "home" || builtins.length segs >= 3);
   sharedDirs = builtins.filter (d: d != null) (map (vm: vm.sharedDir) vmValues);
+
+  # Runtime preflight before launching virtiofsd: reject symlinked or sensitive directories
+  # (e.g. a bind that accidentally resolved to $HOME, ~/.ssh, or /etc) and clear stale sockets.
+  checkSharedDirBin = pkgs.writeShellScript "kikko-check-shared-dir" ''
+    set -euo pipefail
+    DIR="$1"
+    SOCK="$2"
+    if [ -L "$DIR" ] || [ ! -d "$DIR" ]; then
+      echo "kikko-check-shared-dir: refusing non-directory or symlink '$DIR'" >&2
+      exit 1
+    fi
+    for bad in .ssh .gnupg .config .bashrc .profile id_ed25519 id_rsa authorized_keys shadow; do
+      if [ -e "$DIR/$bad" ]; then
+        echo "kikko-check-shared-dir: refusing '$DIR' (contains sensitive entry '$bad')" >&2
+        exit 1
+      fi
+    done
+    exec ${pkgs.coreutils}/bin/rm -f "$SOCK"
+  '';
 
   commonSyscallDeny = [
     "~io_uring_setup"
@@ -135,12 +160,19 @@ in
     cpuVendor        = mkOpt (lib.types.enum [ "intel" "amd" "auto" ]) "cpuVendor" "Host CPU vendor for loading `kvm-intel` / `kvm-amd` on x86_64.";
     stateDir         = mkOpt lib.types.str  "stateDir" "Base Host directory holding per-VM disk images and state.";
     userPrefix       = mkOpt lib.types.str  "userPrefix" "POSIX account prefix for static per-VM hypervisor accounts (`<prefix><uid>`).";
+    vsockBackend     = mkOpt (lib.types.enum [ "vhost-user" "kernel" ]) "vsockBackend" "`vhost-user` isolates each VM via per-VM `vhost-device-vsock` UDS + `SO_PEERCRED` (zero `/dev/vhost-vsock`); `kernel` uses legacy shared `/dev/vhost-vsock`.";
+    bridgeUsers      = mkOpt (lib.types.listOf lib.types.str) "bridgeUsers" "Host desktop users added to per-VM groups for `3770` `/run/kikko-vsock-bridge-<vm>` access in `vhost-user` mode (`0700` VM disks/sockets remain off-limits).";
     blockVmLanEgress = mkOpt lib.types.bool "blockVmLanEgress" "Install an independent `table inet kikko_vm_egress` nftables rule dropping VM UID egress to RFC1918, `0.0.0.0/8`, loopback, link-local, CGNAT, IPv4-mapped IPv6, and multicast.";
     disableIpv6      = mkOpt lib.types.bool "disableIpv6" "Pass `-4` to `passt` bridges when `enablePasst = true`.";
     qemuPackage = lib.mkOption {
       type        = lib.types.package;
       default     = pkgs.qemu_kvm;
       description = "QEMU package providing `qemu-system-<arch>` (defaults to cached `pkgs.qemu_kvm`; override e.g. with headless QEMU if desired).";
+    };
+    vhostVsockPackage = lib.mkOption {
+      type        = lib.types.package;
+      default     = pkgs.vhost-device-vsock;
+      description = "Per-VM `vhost-device-vsock` userspace daemon package used when `vsockBackend = \"vhost-user\"`.";
     };
     vms = lib.mkOption {
       type        = lib.types.attrsOf vmSubmodule;
@@ -178,11 +210,11 @@ in
     ];
 
     boot.kernelModules =
-      [ "vhost-vsock" ]
+      lib.optional anyKernelVsock "vhost-vsock"
       ++ lib.optional (hostPlat.isx86_64 && cfg.cpuVendor == "intel") "kvm-intel"
       ++ lib.optional (hostPlat.isx86_64 && cfg.cpuVendor == "amd") "kvm-amd";
 
-    services.udev.extraRules = ''
+    services.udev.extraRules = lib.mkIf anyKernelVsock ''
       ACTION=="add|change", KERNEL=="vhost-vsock", GROUP="kvm", MODE="0660"
     '';
 
@@ -201,16 +233,25 @@ in
       lib.nameValuePair u { gid = vm.uid; }
     ) cfg.vms;
 
-    users.users = lib.mapAttrs' (name: vm:
-      let u = vmUserOf name vm; in
-      lib.nameValuePair u {
-        isSystemUser = true;
-        uid          = vm.uid;
-        group        = u;
-        extraGroups  = [ "kvm" ];
-        description  = "Isolated QEMU/KVM account for VM ${name}";
-      }
-    ) cfg.vms;
+    users.users =
+      (lib.mapAttrs' (name: vm:
+        let u = vmUserOf name vm; in
+        lib.nameValuePair u {
+          isSystemUser = true;
+          uid          = vm.uid;
+          group        = u;
+          extraGroups  = [ "kvm" ];
+          description  = "Isolated QEMU/KVM account for VM ${name}";
+        }
+      ) cfg.vms)
+      // (lib.optionalAttrs (anyUserVsock && cfg.bridgeUsers != []) (
+        let
+          vsockGroups = lib.mapAttrsToList vmUserOf (lib.filterAttrs (_: vm: vm.cid != null) cfg.vms);
+        in
+        lib.genAttrs (lib.unique cfg.bridgeUsers) (_: {
+          extraGroups = vsockGroups;
+        })
+      ));
 
     systemd.tmpfiles.rules =
       [
@@ -223,22 +264,32 @@ in
         [ "d ${cfg.stateDir}/${name} 0700 ${u} ${u} -" ]
         ++ lib.optional (vm.sharedDir != null) "d /run/kikko-vfs-${name} 0700 ${u} ${u} -"
         ++ lib.optional (vm.enablePasst && !vm.offline) "d /run/kikko-net-${name} 0700 ${u} ${u} -"
+        ++ lib.optionals (vm.cid != null && cfg.vsockBackend == "vhost-user") [
+          "d /run/kikko-vsock-${name} 0700 ${u} ${u} -"
+          # Sticky+setgid 3770: ONLY this VM user + Host bridgeUsers can access sockets here; neither can unlink the other's socket.
+          "d /run/kikko-vsock-bridge-${name} 3770 ${u} ${u} -"
+        ]
       ) cfg.vms);
 
     systemd.services =
       (lib.mapAttrs' (name: vm:
         let
-          u          = vmUserOf name vm;
-          hasVfs     = vm.sharedDir != null;
-          hasPasst   = vm.enablePasst && !vm.offline;
-          isNetCaged = vm.offline || hasPasst;
-          vfsSock    = "/run/kikko-vfs-${name}/workspace.sock";
-          netSock    = "/run/kikko-net-${name}/passt.sock";
-          deps       = lib.optional hasVfs "kikko-virtiofs-${name}.service"
-                    ++ lib.optional hasPasst "kikko-passt-${name}.service";
+          u              = vmUserOf name vm;
+          hasVfs         = vm.sharedDir != null;
+          hasPasst       = vm.enablePasst && !vm.offline;
+          hasUserVsock   = vm.cid != null && cfg.vsockBackend == "vhost-user";
+          hasKernelVsock = vm.cid != null && cfg.vsockBackend == "kernel";
+          hasSharedMem   = hasVfs || hasUserVsock;
+          isNetCaged     = vm.offline || hasPasst;
+          vfsSock        = "/run/kikko-vfs-${name}/workspace.sock";
+          netSock        = "/run/kikko-net-${name}/passt.sock";
+          vsockVhostSock = "/run/kikko-vsock-${name}/vhost.sock";
+          deps           = lib.optional hasVfs "kikko-virtiofs-${name}.service"
+                        ++ lib.optional hasPasst "kikko-passt-${name}.service"
+                        ++ lib.optional hasUserVsock "kikko-vsock-${name}.service";
           qemuArgs   = [
             qemuBin
-            "-machine" (if hasVfs then "${baseMach},memory-backend=mem" else baseMach)
+            "-machine" (if hasSharedMem then "${baseMach},memory-backend=mem" else baseMach)
             "-cpu" "host"
             "-m" (toString vm.memoryMiB)
             "-smp" (toString vm.vcpus)
@@ -248,11 +299,17 @@ in
             "-serial" "stdio"
             "-drive" "file=${vm.diskImage},if=virtio,cache=none,aio=threads"
           ]
-          ++ lib.optionals (vm.cid != null) [
+          ++ lib.optionals hasSharedMem [
+            "-object" "memory-backend-memfd,id=mem,size=${toString vm.memoryMiB}M,share=on"
+          ]
+          ++ lib.optionals hasUserVsock [
+            "-chardev" "socket,id=vsock0,path=${vsockVhostSock}"
+            "-device" "vhost-user-vsock-pci,chardev=vsock0"
+          ]
+          ++ lib.optionals hasKernelVsock [
             "-device" "vhost-vsock-pci,guest-cid=${toString vm.cid}"
           ]
           ++ lib.optionals hasVfs [
-            "-object" "memory-backend-memfd,id=mem,size=${toString vm.memoryMiB}M,share=on"
             "-chardev" "socket,id=vfs0,path=${vfsSock}"
             "-device" "vhost-user-fs-pci,chardev=vfs0,tag=workspace"
           ]
@@ -294,18 +351,69 @@ in
             SystemCallFilter        = commonSyscallDeny ++ lib.optional isNetCaged "~@mount";
             ReadWritePaths = [ "${cfg.stateDir}/${name}" ]
               ++ lib.optional hasVfs "/run/kikko-vfs-${name}"
-              ++ lib.optional hasPasst "/run/kikko-net-${name}";
+              ++ lib.optional hasPasst "/run/kikko-net-${name}"
+              ++ lib.optional hasUserVsock "/run/kikko-vsock-${name}";
             DevicePolicy            = "closed";
             OOMPolicy               = "kill";
             OOMScoreAdjust          = 500;
-            # Grant /dev/vhost-vsock strictly to VMs with an assigned CID.
-            # Threat note: Linux's shared /dev/vhost-vsock device still lets a compromised
-            # QEMU process with device access claim an idle peer VM's CID via ioctl.
-            DeviceAllow    = [ "/dev/kvm rw" ] ++ lib.optional (vm.cid != null) "/dev/vhost-vsock rw";
+            # Default vhost-user backend grants ONLY /dev/kvm (zero /dev/vhost-vsock CID race).
+            DeviceAllow = [ "/dev/kvm rw" ] ++ lib.optional hasKernelVsock "/dev/vhost-vsock rw";
           } // lib.optionalAttrs isNetCaged {
             IPAddressDeny           = "any";
-            RestrictAddressFamilies = [ "AF_UNIX" "AF_VSOCK" ];
+            RestrictAddressFamilies = [ "AF_UNIX" ] ++ lib.optional hasKernelVsock "AF_VSOCK";
           };
+        }
+      ) cfg.vms)
+      // (lib.concatMapAttrs (name: vm:
+        lib.optionalAttrs (vm.cid != null && cfg.vsockBackend == "vhost-user") {
+          "kikko-vsock-${name}" =
+            let
+              u          = vmUserOf name vm;
+              vhostSock  = "/run/kikko-vsock-${name}/vhost.sock";
+              bridgeSock = "/run/kikko-vsock-bridge-${name}/vsock.sock";
+            in {
+              description = "Per-VM Isolated vhost-device-vsock Daemon (${name})";
+              partOf      = [ "kikko-vm-${name}.service" ];
+              serviceConfig = {
+                Slice                   = "kikko-vm.slice";
+                User                    = u;
+                Group                   = u;
+                # 0007 keeps bridgeSock 0660 for u:u inside 3770 bridge dir; vhostSock stays strictly private inside 0700 /run/kikko-vsock-<name>.
+                UMask                   = "0007";
+                ExecStartPre            = "${pkgs.coreutils}/bin/rm -f ${vhostSock} ${bridgeSock}";
+                ExecStart               = lib.escapeShellArgs [
+                  "${cfg.vhostVsockPackage}/bin/vhost-device-vsock"
+                  "--vm" "guest-cid=${toString vm.cid},socket=${vhostSock},uds-path=${bridgeSock}"
+                ];
+                ExecStartPost           = lib.escapeShellArgs [ "${waitSockBin}" "vsock-${name}" vhostSock ];
+                TasksMax                = 64;
+                MemoryMax               = "128M";
+                OOMScoreAdjust          = 500;
+                CapabilityBoundingSet   = "";
+                NoNewPrivileges         = true;
+                PrivateTmp              = true;
+                PrivatePIDs             = true;
+                PrivateNetwork          = true;
+                DevicePolicy            = "closed";
+                ProtectSystem           = "strict";
+                ProtectHome             = "tmpfs";
+                ProtectHostname         = true;
+                ProtectClock            = true;
+                ProtectKernelTunables   = true;
+                ProtectKernelModules    = true;
+                ProtectKernelLogs       = true;
+                ProtectControlGroups    = true;
+                ProtectProc             = "invisible";
+                ReadWritePaths          = [ "/run/kikko-vsock-${name}" "/run/kikko-vsock-bridge-${name}" ];
+                LockPersonality         = true;
+                RestrictNamespaces      = true;
+                RestrictRealtime        = true;
+                RestrictSUIDSGID        = true;
+                RestrictAddressFamilies = [ "AF_UNIX" ];
+                SystemCallArchitectures = "native";
+                SystemCallFilter        = commonSyscallDeny ++ [ "~@mount" ];
+              };
+            };
         }
       ) cfg.vms)
       // (lib.concatMapAttrs (name: vm:
@@ -317,7 +425,7 @@ in
             in {
               description = "Namespace-Sandboxed virtiofsd for VM (${name})";
               partOf      = [ "kikko-vm-${name}.service" ];
-              serviceConfig = {
+              serviceConfig = ({
                 Slice                    = "kikko-vm.slice";
                 User                     = u;
                 Group                    = u;
@@ -325,8 +433,8 @@ in
                 RuntimeDirectory         = "kikko-vfs-${name}";
                 RuntimeDirectoryMode     = "0700";
                 RuntimeDirectoryPreserve = "yes";
-                ExecStartPre             = "${pkgs.coreutils}/bin/rm -f ${vfsSock}";
-                ExecStart                = lib.escapeShellArgs [
+                ExecStartPre             = lib.escapeShellArgs [ "${checkSharedDirBin}" vm.sharedDir vfsSock ];
+                ExecStart                = lib.escapeShellArgs ([
                   "${pkgs.virtiofsd}/bin/virtiofsd"
                   "--socket-path=${vfsSock}"
                   "--shared-dir=${vm.sharedDir}"
@@ -342,7 +450,7 @@ in
                   "--translate-gid=squash-host:0:${toString vm.guestGid}:4294967295"
                   "--translate-uid=squash-guest:0:0:4294967295"
                   "--translate-gid=squash-guest:0:0:4294967295"
-                ];
+                ] ++ lib.optional vm.sharedDirReadOnly "--readonly");
                 ExecStartPost           = lib.escapeShellArgs [ "${waitSockBin}" "vfs-${name}" vfsSock ];
                 LimitNOFILE             = 16384;
                 TasksMax                = 64;
@@ -358,16 +466,21 @@ in
                 ProtectHome             = "tmpfs";
                 ProtectHostname         = true;
                 ProtectClock            = true;
+                ProtectKernelTunables   = true;
                 ProtectKernelModules    = true;
                 ProtectKernelLogs       = true;
                 ProtectControlGroups    = true;
-                BindPaths               = [ vm.sharedDir ];
+                ProtectProc             = "invisible";
                 LockPersonality         = true;
                 RestrictRealtime        = true;
                 RestrictSUIDSGID        = true;
                 SystemCallArchitectures = "native";
                 SystemCallFilter        = commonSyscallDeny;
-              };
+              } // (if vm.sharedDirReadOnly then {
+                BindReadOnlyPaths = [ vm.sharedDir ];
+              } else {
+                BindPaths = [ vm.sharedDir ];
+              }));
             };
         }
       ) cfg.vms)
@@ -450,6 +563,7 @@ in
     environment.systemPackages =
       [ cfg.qemuPackage ]
       ++ lib.optional anyVfs pkgs.virtiofsd
-      ++ lib.optional anyPasst pkgs.passt;
+      ++ lib.optional anyPasst pkgs.passt
+      ++ lib.optional anyUserVsock cfg.vhostVsockPackage;
   };
 }

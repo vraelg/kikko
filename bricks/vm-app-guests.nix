@@ -42,16 +42,17 @@
 let
   # --- config.h ---
   defaults = {
-    enable                  = true;       # Enable declarative NixOS GUI App VMs over AF_VSOCK
-    users                   = [];         # Desktop users allowed to start/stop declared App VMs via sudo/doas
-    disableIpv6             = true;       # Disable IPv6 inside Guest App VMs
-    allowUnprivilegedLaunch = true;       # Grant narrow NOPASSWD systemctl start/stop/restart for declared App VMs
-    defaultGuestUser        = "app";      # Default unprivileged POSIX username inside Guests
-    defaultMemoryMiB        = 4096;       # Default App VM RAM in MiB
-    defaultVcpus            = 2;          # Default App VM vCPU count
-    defaultDiskSizeGiB      = 16;         # Default sparse persistent ext4 root disk size in GiB
-    defaultClipboardMode    = "explicit"; # "explicit" (--no-clipboard) | "shared"
-    guestStateVersion       = "26.05";    # NixOS stateVersion inside synthesized App VM Guests
+    enable                  = true;         # Enable declarative NixOS GUI App VMs over isolated vsock
+    users                   = [];           # Desktop users allowed to start/stop declared App VMs via sudo/doas
+    vsockBackend            = "vhost-user"; # "vhost-user" (per-VM UDS + SO_PEERCRED, zero /dev/vhost-vsock) | "kernel"
+    disableIpv6             = true;         # Disable IPv6 inside Guest App VMs
+    allowUnprivilegedLaunch = true;         # Grant narrow NOPASSWD systemctl start/stop/restart for declared App VMs
+    defaultGuestUser        = "app";        # Default unprivileged POSIX username inside Guests
+    defaultMemoryMiB        = 4096;         # Default App VM RAM in MiB
+    defaultVcpus            = 2;            # Default App VM vCPU count
+    defaultDiskSizeGiB      = 16;           # Default sparse persistent ext4 root disk size in GiB
+    defaultClipboardMode    = "explicit";   # "explicit" (--no-clipboard) | "shared"
+    guestStateVersion       = "26.05";      # NixOS stateVersion inside synthesized App VM Guests
   };
   # --- /config.h ---
 
@@ -74,32 +75,33 @@ let
 
   appSubmodule = lib.types.submodule ({ name, config, ... }: {
     options = {
-      uid                 = lib.mkOption { type = lib.types.int; description = "Static Host UID/GID (`>= 10000`) isolating this App VM."; };
-      cid                 = lib.mkOption { type = lib.types.int; description = "Unique Guest `AF_VSOCK` CID (`3..999`)."; };
-      command             = lib.mkOption { type = lib.types.str; description = "GUI command executed inside the Guest over Wayland."; };
-      desktopName         = mkOpt lib.types.str "${name} (App VM)" "Launcher display label.";
-      packages            = mkOpt (lib.types.functionTo (lib.types.listOf lib.types.package)) (_p: []) "Function `guestPkgs -> [Package]` installed inside this Guest.";
-      allowUnfree         = mkOpt lib.types.bool false "Enable per-Guest `allowUnfreePackages` allowlist (blanket unfree is forbidden).";
-      allowUnfreePackages = mkOpt (lib.types.listOf lib.types.str) [] "Unfree Nixpkgs package names (`lib.getName`) allowed in this Guest.";
-      memoryMiB           = mkOpt lib.types.int defaults.defaultMemoryMiB "Guest RAM in MiB.";
-      vcpus               = mkOpt lib.types.int defaults.defaultVcpus "Guest vCPU count.";
-      diskSizeGiB         = mkOpt lib.types.int defaults.defaultDiskSizeGiB "Sparse ext4 root disk size in GiB (ignored if `ephemeral`).";
-      ephemeral           = mkOpt lib.types.bool false "Run Guest rootfs and `/nix/.rw-store` in RAM `tmpfs` (DispVM).";
-      sharedDir           = mkOpt (lib.types.nullOr lib.types.str) null "Host directory exported to `/home/<guestUser>/workspace` via `virtiofsd`.";
-      offline             = mkOpt lib.types.bool false "Disable Guest NIC and cage QEMU with `IPAddressDeny=any` + `~@mount`.";
-      clipboardMode       = mkOpt (lib.types.enum [ "explicit" "shared" ]) defaults.defaultClipboardMode "`explicit` strips Wayland clipboard via `--no-clipboard`.";
-      audio               = mkOpt lib.types.bool false "Forward user-session PipeWire-Pulse audio over `AF_VSOCK`.";
-      fido2               = mkOpt lib.types.bool false "Forward mediated CTAPHID/FIDO2 security keys over `AF_VSOCK` (`uhid`).";
-      urlBroker           = mkOpt lib.types.bool false "Forward `xdg-open` / `kikko-open` URLs to Host approval gate.";
-      urlOpenCommand      = mkOpt lib.types.str "" "Optional Host command passed approved URL as `$1`.";
-      autoStart           = mkOpt lib.types.bool true "Autostart `command` over `waypipe --vsock` on Guest boot.";
-      guestUser           = mkOpt lib.types.str defaults.defaultGuestUser "Unprivileged Guest POSIX username.";
-      waylandPort         = mkOpt lib.types.int (5000 + config.cid) "Host `AF_VSOCK` port for `waypipe --vsock`.";
-      audioPort           = mkOpt lib.types.int (6000 + config.cid) "Host `AF_VSOCK` port for PipeWire-Pulse audio.";
-      fido2Port           = mkOpt lib.types.int (7000 + config.cid) "Host `AF_VSOCK` port for FIDO2 brokering.";
-      clipPort            = mkOpt lib.types.int (8000 + config.cid) "Guest `AF_VSOCK` port for `kikko-guest-ipc` clip/launch daemon.";
-      urlPort             = mkOpt lib.types.int (9000 + config.cid) "Host `AF_VSOCK` port for mediated URL gate.";
-      extraGuestModules   = mkOpt (lib.types.listOf lib.types.deferredModule) [] "Extra NixOS modules merged into this Guest.";
+      uid = lib.mkOption { type = lib.types.int; description = "Static Host UID/GID (`>= 10000`)."; };
+      cid = lib.mkOption { type = lib.types.int; description = "Unique Guest `AF_VSOCK` CID (`3..999`)."; };
+      command = lib.mkOption { type = lib.types.str; description = "GUI command executed inside the Guest."; };
+      desktopName = mkOpt lib.types.str "${name} (App VM)" "Launcher label.";
+      packages = mkOpt (lib.types.functionTo (lib.types.listOf lib.types.package)) (_p: []) "`guestPkgs -> [Package]` for this Guest.";
+      allowUnfree = mkOpt lib.types.bool false "Enable per-Guest `allowUnfreePackages` allowlist.";
+      allowUnfreePackages = mkOpt (lib.types.listOf lib.types.str) [] "Unfree Nixpkgs names (`lib.getName`) allowed in this Guest.";
+      memoryMiB = mkOpt lib.types.int defaults.defaultMemoryMiB "Guest RAM in MiB.";
+      vcpus = mkOpt lib.types.int defaults.defaultVcpus "Guest vCPUs.";
+      diskSizeGiB = mkOpt lib.types.int defaults.defaultDiskSizeGiB "Sparse ext4 root size in GiB.";
+      ephemeral = mkOpt lib.types.bool false "RAM `tmpfs` DispVM rootfs and `/nix/.rw-store`.";
+      sharedDir = mkOpt (lib.types.nullOr lib.types.str) null "Host dir exported to `/home/<guestUser>/workspace`.";
+      sharedDirReadOnly = mkOpt lib.types.bool false "Mount `sharedDir` read-only (`BindReadOnlyPaths` + `--readonly`).";
+      offline = mkOpt lib.types.bool false "Disable Guest NIC (`IPAddressDeny=any` + `~@mount`).";
+      clipboardMode = mkOpt (lib.types.enum [ "explicit" "shared" ]) defaults.defaultClipboardMode "`explicit` strips Wayland clipboard.";
+      audio = mkOpt lib.types.bool false "Forward user-session PipeWire-Pulse audio.";
+      fido2 = mkOpt lib.types.bool false "Forward mediated CTAPHID/FIDO2 security keys (`uhid`).";
+      urlBroker = mkOpt lib.types.bool false "Forward `xdg-open` URLs to Host approval gate.";
+      urlOpenCommand = mkOpt lib.types.str "" "Optional Host command passed approved URL as `$1`.";
+      autoStart = mkOpt lib.types.bool true "Autostart `command` over `waypipe` on boot.";
+      guestUser = mkOpt lib.types.str defaults.defaultGuestUser "Unprivileged Guest POSIX username.";
+      waylandPort = mkOpt lib.types.int (5000 + config.cid) "Host port for `waypipe`.";
+      audioPort = mkOpt lib.types.int (6000 + config.cid) "Host port for audio.";
+      fido2Port = mkOpt lib.types.int (7000 + config.cid) "Host port for FIDO2.";
+      clipPort = mkOpt lib.types.int (8000 + config.cid) "Guest port for clip/launch daemon.";
+      urlPort = mkOpt lib.types.int (9000 + config.cid) "Host port for URL gate.";
+      extraGuestModules = mkOpt (lib.types.listOf lib.types.deferredModule) [] "Extra Guest NixOS modules.";
     };
   });
 
@@ -167,22 +169,14 @@ let
         users.allowNoPasswordLogin                    = true;
 
         boot.kernel.sysctl = {
-          "dev.tty.ldisc_autoload"             = 0;
-          "fs.suid_dumpable"                   = 0;
-          "fs.protected_hardlinks"             = 1;
-          "fs.protected_symlinks"              = 1;
-          "fs.protected_fifos"                 = 2;
-          "fs.protected_regular"               = 2;
-          "kernel.kptr_restrict"               = 2;
-          "kernel.dmesg_restrict"              = 1;
-          "kernel.sysrq"                       = 0;
-          "kernel.yama.ptrace_scope"           = 1;
-          "kernel.unprivileged_bpf_disabled"   = 1;
-          "-kernel.perf_event_paranoid"        = 2;
-          "-kernel.kexec_load_disabled"        = 1;
-          "net.core.bpf_jit_harden"            = 2;
-          "net.ipv4.conf.all.rp_filter"        = 1;
-          "-vm.unprivileged_userfaultfd"       = 0;
+          "dev.tty.ldisc_autoload" = 0; "fs.suid_dumpable" = 0;
+          "fs.protected_hardlinks" = 1; "fs.protected_symlinks" = 1;
+          "fs.protected_fifos" = 2; "fs.protected_regular" = 2;
+          "kernel.kptr_restrict" = 2; "kernel.dmesg_restrict" = 1; "kernel.sysrq" = 0;
+          "kernel.yama.ptrace_scope" = 1; "kernel.unprivileged_bpf_disabled" = 1;
+          "-kernel.perf_event_paranoid" = 2; "-kernel.kexec_load_disabled" = 1;
+          "net.core.bpf_jit_harden" = 2; "net.ipv4.conf.all.rp_filter" = 1;
+          "-vm.unprivileged_userfaultfd" = 0;
         };
 
         networking = {
@@ -237,7 +231,7 @@ let
         } // lib.optionalAttrs app.ephemeral {
           "/nix/.rw-store" = { device = "tmpfs"; fsType = "tmpfs"; options = [ "mode=0755" "size=25%" ]; neededForBoot = true; };
         } // lib.optionalAttrs hasShare {
-          "/home/${app.guestUser}/workspace" = { device = "workspace"; fsType = "virtiofs"; options = [ "nofail" "nodev" "nosuid" ]; };
+          "/home/${app.guestUser}/workspace" = { device = "workspace"; fsType = "virtiofs"; options = [ "nofail" "nodev" "nosuid" ] ++ lib.optional app.sharedDirReadOnly "ro"; };
         });
 
         users.groups = lib.optionalAttrs app.fido2 { fido = {}; kikko-uhid = {}; };
@@ -377,12 +371,15 @@ let
   mkVmRunner = name: app:
     let
       built    = builtApps.${name};
-      vmKey    = "app-${name}";
-      hasShare = app.sharedDir != null;
-      vfsSock  = "/run/kikko-vfs-${vmKey}/workspace.sock";
-      netSock  = "/run/kikko-net-${vmKey}/passt.sock";
-      diskImg  = "${isoCfg.stateDir}/${vmKey}/root.ext4.img";
-      cmdline  = lib.concatStringsSep " " ([
+      vmKey         = "app-${name}";
+      hasShare      = app.sharedDir != null;
+      useUserVsock  = cfg.vsockBackend == "vhost-user";
+      hasSharedMem  = hasShare || useUserVsock;
+      vfsSock       = "/run/kikko-vfs-${vmKey}/workspace.sock";
+      netSock       = "/run/kikko-net-${vmKey}/passt.sock";
+      vsockVhost    = "/run/kikko-vsock-${vmKey}/vhost.sock";
+      diskImg       = "${isoCfg.stateDir}/${vmKey}/root.ext4.img";
+      cmdline       = lib.concatStringsSep " " ([
         "root=fstab"
         "init=${built.guestToplevel}/init"
         "console=${guestTty}"
@@ -398,7 +395,7 @@ let
       qemuArgs = [
         qemuBin
         "-name" "kikko-${vmKey}"
-        "-machine" (if hasShare then "${baseMach},memory-backend=mem" else baseMach)
+        "-machine" (if hasSharedMem then "${baseMach},memory-backend=mem" else baseMach)
         "-cpu" "host"
         "-m" (toString app.memoryMiB)
         "-smp" (toString app.vcpus)
@@ -411,13 +408,18 @@ let
         "-serial" "stdio"
         "-drive" "file=${built.guestStoreImg},if=none,id=drv_store,format=raw,readonly=on"
         "-device" "virtio-blk-pci,drive=drv_store,serial=kikko-ro-store"
-        "-device" "vhost-vsock-pci,guest-cid=${toString app.cid}"
         "-device" "virtio-balloon-pci,deflate-on-oom=on,free-page-reporting=on"
+      ] ++ lib.optionals hasSharedMem [
+        "-object" "memory-backend-memfd,id=mem,size=${toString app.memoryMiB}M,share=on"
+      ] ++ lib.optionals useUserVsock [
+        "-chardev" "socket,id=vsock0,path=${vsockVhost}"
+        "-device" "vhost-user-vsock-pci,chardev=vsock0"
+      ] ++ lib.optionals (!useUserVsock) [
+        "-device" "vhost-vsock-pci,guest-cid=${toString app.cid}"
       ] ++ lib.optionals (!app.ephemeral) [
         "-drive" "file=${diskImg},if=none,id=drv_root,format=raw,cache=writeback,discard=unmap"
         "-device" "virtio-blk-pci,drive=drv_root"
       ] ++ lib.optionals hasShare [
-        "-object" "memory-backend-memfd,id=mem,size=${toString app.memoryMiB}M,share=on"
         "-chardev" "socket,id=vfs0,path=${vfsSock}"
         "-device" "vhost-user-fs-pci,chardev=vfs0,tag=workspace"
       ] ++ lib.optionals (!app.offline) [
@@ -437,6 +439,9 @@ let
           ${pkgs.coreutils}/bin/mv -f "$TMP_DISK" "$DISK"
           trap - EXIT INT TERM
         fi
+      ''}
+      ${lib.optionalString useUserVsock ''
+        [ -S ${lib.escapeShellArg vsockVhost} ] || { echo "kikko-app-vm-run-${name}: missing vhost-vsock socket ${vsockVhost}" >&2; exit 1; }
       ''}
       ${lib.optionalString hasShare ''
         [ -S ${lib.escapeShellArg vfsSock} ] || { echo "kikko-app-vm-run-${name}: missing virtiofs socket ${vfsSock}" >&2; exit 1; }
@@ -473,11 +478,13 @@ let
         if ${pkgs.systemd}/bin/systemctl is-active --quiet "$UNIT"; then
           CID=""
           PORT=""
+          UDS="-"
           if [ -r /etc/kikko/gui-bridges.tsv ]; then
-            while IFS=$'\t' read -r col_name col_cid col_port _; do
+            while IFS=$'\t' read -r col_name col_cid col_port col_uds _; do
               if [ "$col_name" = "$NAME" ]; then
                 CID="$col_cid"
                 PORT="$col_port"
+                UDS="''${col_uds:--}"
                 break
               fi
             done < /etc/kikko/gui-bridges.tsv
@@ -488,7 +495,11 @@ let
           fi
           RESP=""
           gate_rc=0
-          RESP="$(printf 'LAUNCH\n' | ${vsockGateBin} --connect "$CID" "$PORT" --timeout-ms 10000 | ${pkgs.coreutils}/bin/head -c 64 | LC_ALL=C ${pkgs.coreutils}/bin/tr -cd ' -~')" || gate_rc=$?
+          if [ "$UDS" != "-" ] && [ -n "$UDS" ]; then
+            RESP="$(printf 'LAUNCH\n' | ${vsockGateBin} --ch-connect "$UDS" "$PORT" --timeout-ms 10000 --max-bytes 64 | LC_ALL=C ${pkgs.coreutils}/bin/tr -cd ' -~')" || gate_rc=$?
+          else
+            RESP="$(printf 'LAUNCH\n' | ${vsockGateBin} --connect "$CID" "$PORT" --timeout-ms 10000 --max-bytes 64 | LC_ALL=C ${pkgs.coreutils}/bin/tr -cd ' -~')" || gate_rc=$?
+          fi
           if [ "$gate_rc" -eq 0 ] && [ "$RESP" = "OK" ]; then
             exit 0
           fi
@@ -543,8 +554,9 @@ in
   ];
 
   options.kikko.bricks.vmAppGuests = {
-    enable                  = mkOpt lib.types.bool defaults.enable "Enable declarative NixOS GUI App VMs forwarding Wayland over `AF_VSOCK`.";
-    users                   = mkOpt (lib.types.listOf lib.types.str) defaults.users "Desktop users permitted to start/stop declared App VMs without Polkit (via narrow `runAs = root` sudo/doas rules).";
+    enable                  = mkOpt lib.types.bool defaults.enable "Enable declarative NixOS GUI App VMs over isolated vsock.";
+    users                   = mkOpt (lib.types.listOf lib.types.str) defaults.users "Desktop users permitted to start/stop declared App VMs without Polkit (narrow `runAs = root` sudo/doas rules).";
+    vsockBackend            = mkOpt (lib.types.enum [ "vhost-user" "kernel" ]) defaults.vsockBackend "Vsock isolation backend (`vhost-user` eliminates `/dev/vhost-vsock`; `kernel` uses legacy shared device).";
     disableIpv6             = mkOpt lib.types.bool defaults.disableIpv6 "Disable IPv6 inside Guest App VMs.";
     allowUnprivilegedLaunch = mkOpt lib.types.bool defaults.allowUnprivilegedLaunch "Grant `users` least-privilege passwordless `systemctl start/stop/restart` strictly for declared `kikko-vm-app-*.service` units.";
     packages = {
@@ -582,17 +594,20 @@ in
     ];
 
     kikko.bricks.vmIsolatedHost = {
-      disableIpv6 = lib.mkDefault cfg.disableIpv6;
+      vsockBackend = lib.mkDefault cfg.vsockBackend;
+      bridgeUsers  = lib.mkIf (cfg.vsockBackend == "vhost-user") cfg.users;
+      disableIpv6  = lib.mkDefault cfg.disableIpv6;
       vms = lib.mapAttrs' (name: app:
         lib.nameValuePair "app-${name}" {
-          uid         = app.uid;
-          cid         = app.cid;
-          memoryMiB   = app.memoryMiB;
-          vcpus       = app.vcpus;
-          sharedDir   = app.sharedDir;
-          offline     = app.offline;
-          enablePasst = !app.offline;
-          execStart   = mkVmRunner name app;
+          uid               = app.uid;
+          cid               = app.cid;
+          memoryMiB         = app.memoryMiB;
+          vcpus             = app.vcpus;
+          sharedDir         = app.sharedDir;
+          sharedDirReadOnly = app.sharedDirReadOnly;
+          offline           = app.offline;
+          enablePasst       = !app.offline;
+          execStart         = mkVmRunner name app;
         }
       ) cfg.apps;
     };
@@ -601,6 +616,8 @@ in
       users = cfg.users;
       vms = lib.mapAttrs (name: app: {
         cid           = app.cid;
+        vsockUds      = if cfg.vsockBackend == "vhost-user" then "/run/kikko-vsock-bridge-app-${name}/vsock.sock" else null;
+        peerUid       = app.uid;
         waylandPort   = app.waylandPort;
         clipPort      = app.clipPort;
         clipboardMode = app.clipboardMode;

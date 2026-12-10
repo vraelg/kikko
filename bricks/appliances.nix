@@ -478,7 +478,7 @@ let
       memoryMiB           = 6144;
       vcpus               = 4;
       diskSizeGiB         = 32;
-      sharedDirDefault    = "~/Projects";
+      sharedDirDefault    = "/home/<user>/Projects";
       command             = "antigravity --enable-wayland-ime";
       packages            = [ "antigravity" ];
       desktopName         = "Antigravity (App VM)";
@@ -526,7 +526,7 @@ let
       memoryMiB           = 2048;
       vcpus               = 2;
       diskSizeGiB         = 8;
-      sharedDirDefault    = "~/Documents";
+      sharedDirDefault    = "/home/<user>/Documents";
       command             = "libreoffice";
       packages            = [ "libreoffice-fresh" ];
       desktopName         = "LibreOffice (Offline App VM)";
@@ -550,7 +550,7 @@ let
       memoryMiB           = 4096;
       vcpus               = 4;
       diskSizeGiB         = 24;
-      sharedDirDefault    = "~/workspaces/dev";
+      sharedDirDefault    = "/home/<user>/workspaces/dev";
       command             = "foot";
       packages            = [ "foot" "git" "neovim" "ripgrep" "fd" "tmux" ];
       desktopName         = "Dev Sandbox (App VM)";

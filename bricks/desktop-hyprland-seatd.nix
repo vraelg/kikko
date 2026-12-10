@@ -196,6 +196,15 @@ in
       XDG_CURRENT_DESKTOP                 = "Hyprland";
     };
 
+    # Trusted Host-side visual border rules keyed on kikko-wayland-relay's unforgeable
+    # `kikko-vm.<name>.*` app_id prefix; include via `source = /etc/kikko/hypr-vm-borders.conf`.
+    environment.etc."kikko/hypr-vm-borders.conf".text = ''
+      # Kikko VM window trust chrome (matches relay-enforced app_id prefix; cannot be spoofed by Guests)
+      windowrulev2 = bordercolor rgba(d79921ee) rgba(7c5c19aa), class:^(kikko-vm\..*)$
+      windowrulev2 = bordercolor rgba(cc241dee) rgba(6b1b17aa), class:^(kikko-vm\.antigravity\..*)$
+      windowrulev2 = bordercolor rgba(458588ee) rgba(274d50aa), class:^(kikko-vm\.libreoffice\..*)$
+    '';
+
     users.users = lib.genAttrs (lib.unique cfg.users) (_: {
       extraGroups = [ "seat" "video" "audio" "render" ];
     });
