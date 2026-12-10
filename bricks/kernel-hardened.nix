@@ -31,21 +31,22 @@
 let
   # --- config.h ---
   defaults = {
-    enable                  = true;     # Enable hardened Linux 6.18 LTS kernel, Lockdown LSM, sysctls, and blacklists
-    tier                    = "strict"; # "strict" | "balanced" | "stock-6.18"
-    toolchain               = "gcc";    # "gcc" | "clang-cfi" (LLVM KCFI; incompatible with out-of-tree kmods)
-    enableHardenedPatchset  = true;     # Apply pinned upstream anthraxx/linux-hardened v6.18.63-hardened1
-    filesystem              = "btrfs";  # Root FS compiled into whittled kernel ("btrfs"|"ext4"|"xfs"|"bcachefs"|"zfs")
-    enableLvm               = false;    # Retain LVM2 / dm-thin kernel support
-    enableWifi              = true;     # Retain Wi-Fi (cfg80211/mac80211) kernel drivers
-    enableWebcam            = false;    # Opt-in USB UVC webcam support on strict tier
-    enableIntelMei          = false;    # Opt-in Intel Management Engine Interface (permanently opt-in)
-    disableBluetooth        = true;     # Compile out and blacklist Bluetooth kernel drivers
-    disableThunderbolt      = false;    # Compile out and blacklist Thunderbolt/USB4 DMA modules
-    disableSmt              = false;    # Disable CPU SMT (nosmt=force, l1tf=full,force)
-    disableIpv6             = true;     # Pass ipv6.disable=1 and suppress unprefixed NixOS IPv6 sysctls
-    allowUnprivilegedUserns = false;    # Set kernel.unprivileged_userns_clone=1 (needed for virtiofsd/passt)
-    hasOutOfTreeKmods       = false;    # Defer Lockdown latch to post-udev service when out-of-tree kmods load
+    enable                  = true;        # Enable hardened Linux 6.18 LTS kernel, Lockdown LSM, sysctls, and blacklists
+    tier                    = "strict";    # "strict" | "balanced" | "stock-6.18"
+    toolchain               = "gcc";       # "gcc" | "clang-cfi" (LLVM KCFI; incompatible with out-of-tree kmods)
+    signingMode             = "ephemeral"; # "ephemeral" | "reproducible-deferred" | "reproducible-external"
+    enableHardenedPatchset  = true;        # Apply pinned upstream anthraxx/linux-hardened v6.18.63-hardened1
+    filesystem              = "btrfs";     # Root FS compiled into whittled kernel ("btrfs"|"ext4"|"xfs"|"bcachefs"|"zfs")
+    enableLvm               = false;       # Retain LVM2 / dm-thin kernel support
+    enableWifi              = true;        # Retain Wi-Fi (cfg80211/mac80211) kernel drivers
+    enableWebcam            = false;       # Opt-in USB UVC webcam support on strict tier
+    enableIntelMei          = false;       # Opt-in Intel Management Engine Interface (permanently opt-in)
+    disableBluetooth        = true;        # Compile out and blacklist Bluetooth kernel drivers
+    disableThunderbolt      = false;       # Compile out and blacklist Thunderbolt/USB4 DMA modules
+    disableSmt              = false;       # Disable CPU SMT (nosmt=force, l1tf=full,force)
+    disableIpv6             = true;        # Pass ipv6.disable=1 and suppress unprefixed NixOS IPv6 sysctls
+    allowUnprivilegedUserns = false;       # Set kernel.unprivileged_userns_clone=1 (needed for virtiofsd/passt)
+    hasOutOfTreeKmods       = false;       # Defer Lockdown latch to post-udev service when out-of-tree kmods load
   };
   # --- /config.h ---
 
@@ -54,11 +55,14 @@ let
   kconfig    = import ../modules/kernel/kconfig.nix { inherit lib; };
   kernelsLib = import ../lib/kernels.nix { inherit lib; };
 
-  isStrict       = cfg.tier == "strict";
-  isBalanced     = cfg.tier == "balanced";
-  isStock        = cfg.tier == "stock-6.18";
-  usesPatch      = (!isStock) && cfg.enableHardenedPatchset;
-  targetLockdown = if isBalanced then "integrity" else "confidentiality";
+  isStrict        = cfg.tier == "strict";
+  isBalanced      = cfg.tier == "balanced";
+  isStock         = cfg.tier == "stock-6.18";
+  usesPatch       = (!isStock) && cfg.enableHardenedPatchset;
+  isReproDeferred       = cfg.signingMode == "reproducible-deferred";
+  isReproExternal       = cfg.signingMode == "reproducible-external";
+  hasRealOutOfTreeKmods = cfg.hasOutOfTreeKmods || cfg.filesystem == "bcachefs" || cfg.filesystem == "zfs";
+  targetLockdown        = if isBalanced then "integrity" else "confidentiality";
 
   kconfigInput = {
     filesystem         = cfg.filesystem;
@@ -68,8 +72,19 @@ let
     enableIntelMei     = cfg.enableIntelMei;
     disableBluetooth   = cfg.disableBluetooth;
     disableThunderbolt = cfg.disableThunderbolt;
-    hasOutOfTreeKmods  = cfg.hasOutOfTreeKmods || cfg.filesystem == "bcachefs" || cfg.filesystem == "zfs";
+    hasOutOfTreeKmods  = hasRealOutOfTreeKmods || isReproDeferred;
   };
+
+  signingKconfigOverrides =
+    if isReproDeferred then {
+      MODULE_SIG_ALL      = lib.mkForce lib.kernel.no;
+      MODULE_SIG_KEY      = lib.mkForce (lib.kernel.freeform "");
+      SYSTEM_TRUSTED_KEYS = lib.mkForce (lib.kernel.freeform "");
+    } else if isReproExternal then {
+      MODULE_SIG_ALL      = lib.mkForce lib.kernel.no;
+      MODULE_SIG_KEY      = lib.mkForce (lib.kernel.freeform "");
+      SYSTEM_TRUSTED_KEYS = lib.mkForce (lib.kernel.freeform (toString cfg.trustedCertFile));
+    } else {};
 
   selectedKernelPackages =
     if isStock then
@@ -80,8 +95,9 @@ let
         toolchain              = cfg.toolchain;
         enableHardenedPatchset = cfg.enableHardenedPatchset;
         structuredExtraConfig  =
-          if isBalanced then kconfig.mkHostBalancedKconfig kconfigInput
-          else kconfig.mkHostHardenedKconfig kconfigInput;
+          (if isBalanced then kconfig.mkHostBalancedKconfig kconfigInput
+           else kconfig.mkHostHardenedKconfig kconfigInput)
+          // signingKconfigOverrides;
         patchKconfigOverrides =
           if isBalanced then kconfig.linuxHardenedPatchBalancedOverrides
           else {};
@@ -98,6 +114,8 @@ in
     enable                  = mkOpt lib.types.bool "enable" "Enable Kikko's hardened Linux 6.18 LTS kernel, Lockdown LSM, sysctls, and modprobe blacklists.";
     tier                    = mkOpt (lib.types.enum [ "strict" "balanced" "stock-6.18" ]) "tier" "Kernel tier: `strict` (PlagueOS/KSPP + linux-hardened), `balanced` (+ perf/debugfs/webcams), or `stock-6.18` (100% cache.nixos.org).";
     toolchain               = mkOpt (lib.types.enum [ "gcc" "clang-cfi" ]) "toolchain" "Compiler toolchain for custom kernels (`gcc` default, or opt-in `clang-cfi` LLVM KCFI).";
+    signingMode             = mkOpt (lib.types.enum [ "ephemeral" "reproducible-deferred" "reproducible-external" ]) "signingMode" "Module signing mode: `ephemeral` (early-boot Lockdown, sandbox key), `reproducible-deferred` (bit-reproducible, zero PKI, post-udev Lockdown), or `reproducible-external` (bit-reproducible, embeds public `trustedCertFile` for offline signing).";
+    trustedCertFile         = lib.mkOption { type = lib.types.nullOr lib.types.path; default = null; description = "Public X.509 PEM certificate embedded into `CONFIG_SYSTEM_TRUSTED_KEYS` when `signingMode = \"reproducible-external\"` (never place a private key in the Nix store)."; };
     enableHardenedPatchset  = mkOpt lib.types.bool "enableHardenedPatchset" "Apply Kikko's pinned upstream `anthraxx/linux-hardened` patchset (`v6.18.63-hardened1`).";
     filesystem              = mkOpt (lib.types.enum [ "btrfs" "ext4" "xfs" "bcachefs" "zfs" ]) "filesystem" "Root filesystem driver compiled into the whittled kernel.";
     enableLvm               = mkOpt lib.types.bool "enableLvm" "Retain LVM2 / dm-thin kernel support.";
@@ -248,8 +266,12 @@ in
         message   = "kikko.bricks.kernelHardened: toolchain = \"clang-cfi\" requires tier = \"strict\" or \"balanced\".";
       }
       {
-        assertion = cfg.toolchain != "clang-cfi" || !kconfigInput.hasOutOfTreeKmods;
+        assertion = cfg.toolchain != "clang-cfi" || !hasRealOutOfTreeKmods;
         message   = "kikko.bricks.kernelHardened: toolchain = \"clang-cfi\" is incompatible with out-of-tree kernel modules (zfs, bcachefs, or hasOutOfTreeKmods = true).";
+      }
+      {
+        assertion = !isReproExternal || cfg.trustedCertFile != null;
+        message   = "kikko.bricks.kernelHardened: signingMode = \"reproducible-external\" requires trustedCertFile (public X.509 PEM certificate).";
       }
     ];
   };

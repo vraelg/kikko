@@ -24,7 +24,7 @@ Kikko separates **how an encrypted, hardened NixOS workstation is bootstrapped a
 
 ## Design Rules for Every Kikko Brick
 
-1. **Single-File Auditability**: Every brick under `./bricks/` stays focused and readable (55–256 lines for Host foundation bricks; 455–643 lines for full KVM/Wayland/App-VM bricks; 88–115 lines for dual-mode Disko layouts) so a skeptical human can audit the entire file and either import `kikko.nixosModules.<brick>` or vendor (`cp`) it straight into `/etc/nixos/bricks/`.
+1. **Single-File Auditability**: Every brick under `./bricks/` stays focused and readable (55–278 lines for Host foundation bricks; 569–660 lines for full KVM/Wayland/App-VM bricks; 88–115 lines for dual-mode Disko layouts) so a skeptical human can audit the entire file and either import `kikko.nixosModules.<brick>` or vendor (`cp`) it straight into `/etc/nixos/bricks/`.
 2. **Normalized `# --- config.h ---` & `bodySha256` Integrity**: Every starter, Disko, and brick file keeps all user-tunable defaults inside a single `# --- config.h ---` ... `# --- /config.h ---` block (`maxBlocksPerFile = 1`, pure single-line Nix literals only) so human edits or CLI patching preserve an offline-verifiable `bodySha256`.
 3. **Zero `kikkoVars` / Zero `specialArgs` / Zero `gomplate`**: Bricks accept only standard NixOS module arguments (`{ config, lib, pkgs, ... }:`) and expose plain `options.kikko.bricks.<name>.*` (or `options.kikko.disko.*`).
 4. **Strict Realm Separation**: User applications, browsers, IDEs, compilers, and proprietary software (gated by per-Guest `allowUnfreePackages` allowlists) belong strictly in `isolation.containedApps`, never in `foundation`.

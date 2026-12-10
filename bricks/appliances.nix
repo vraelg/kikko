@@ -244,7 +244,7 @@ let
       userOption           = null;
       implies              = [];
       conflicts            = [];
-      description          = "Privilege-separated Host KVM/QEMU units (-nodefaults, -sandbox, RestrictNamespaces), static UIDs, sandboxed virtiofsd, rootless passt, and RFC1918/0.0.0.0/8 egress cage.";
+      description          = "Privilege-separated Host KVM/QEMU units (-nodefaults, -sandbox, RestrictNamespaces), static UIDs, per-VM vhost-device-vsock UDS + SO_PEERCRED (zero /dev/vhost-vsock default), bounded virtiofsd (sharedDir path/runtime/RO guards), rootless passt, and RFC1918/0.0.0.0/8 egress cage.";
     };
     vm-gui-wayland = withProvenance {
       realm                = "isolation";
@@ -258,7 +258,7 @@ let
       userKnob             = "users";
       implies              = [];
       conflicts            = [];
-      description          = "Host AF_VSOCK Wayland bridge (waypipe --no-gpu + kikko-wayland-relay --secctx + kikko-vsock-gate + kikko-gui-clip + optional audio/FIDO2/serialized SSRF-guarded URL gate).";
+      description          = "Host per-VM UDS/AF_VSOCK Wayland bridge (waypipe --no-gpu + kikko-wayland-relay --secctx/--no-gpu/xdg anti-spoof + SO_PEERCRED rate-capped kikko-vsock-gate + kikko-gui-clip + optional audio/FIDO2/strict SSRF URL gate).";
     };
     vm-app-guests = withProvenance {
       realm                = "isolation";
@@ -584,7 +584,7 @@ in
     substituterPolicy = {
       requireSignedPaths       = true;
       defaultSubstituters      = [ "https://cache.nixos.org" ];
-      customKernelCacheWarning = "MODULE_SIG_ALL=y generates an ephemeral signing key inside each kernel build sandbox; custom kernels are not bit-reproducible across independent builders (build locally or trust only a self-operated signed cache).";
+      customKernelCacheWarning = "Default signingMode = \"ephemeral\" generates a build-sandbox signing key (non-reproducible across independent builders); set kernelHardened.signingMode = \"reproducible-deferred\" (zero-PKI post-udev Lockdown) or \"reproducible-external\" (public trustedCertFile + offline module signing) for bit-reproducible custom kernels.";
     };
     inherit pinnedInputs bareTemplateFiles;
     emittedFiles = [

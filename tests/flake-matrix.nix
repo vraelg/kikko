@@ -1146,8 +1146,16 @@ in
       throw "app-hypervisor Firefox Guest missing audio/FIDO2 AF_VSOCK services!"
     else if !(lib.hasInfix "hidraw" (ffBuilt.guestConfig.services.udev.extraRules or "")) then
       throw "app-hypervisor Firefox Guest missing /dev/hidraw* udev rule for FIDO2!"
-    else if !(ahCfg.systemd.services ? kikko-vm-app-antigravity) || !(ahCfg.systemd.services ? kikko-virtiofs-app-antigravity) || !(ahCfg.systemd.services ? kikko-passt-app-antigravity) then
-      throw "app-hypervisor missing Host QEMU/virtiofsd/passt units for Antigravity!"
+    else if !(ahCfg.systemd.services ? kikko-vm-app-antigravity) || !(ahCfg.systemd.services ? kikko-virtiofs-app-antigravity) || !(ahCfg.systemd.services ? kikko-passt-app-antigravity) || !(ahCfg.systemd.services ? kikko-vsock-app-antigravity) || !(ahCfg.systemd.services ? kikko-vsock-app-firefox) then
+      throw "app-hypervisor missing Host QEMU/virtiofsd/passt/vhost-device-vsock units!"
+    else if builtins.elem "/dev/vhost-vsock rw" (ahCfg.systemd.services.kikko-vm-app-antigravity.serviceConfig.DeviceAllow or []) || builtins.elem "/dev/vhost-vsock rw" (ahCfg.systemd.services.kikko-vm-app-firefox.serviceConfig.DeviceAllow or []) then
+      throw "app-hypervisor leaked shared /dev/vhost-vsock into QEMU under default vhost-user backend!"
+    else if (ahCfg.systemd.services.kikko-virtiofs-app-antigravity.serviceConfig.ProtectProc or "") != "invisible" || (ahCfg.systemd.services.kikko-virtiofs-app-antigravity.serviceConfig.ProtectKernelTunables or false) != true then
+      throw "app-hypervisor virtiofsd missing ProtectProc=invisible or ProtectKernelTunables=true!"
+    else if (ahCfg.systemd.user.services.kikko-vm-fido2-firefox.environment.KIKKO_EXPECTED_UID or "") != "10201" || (ahCfg.systemd.user.services.kikko-vm-fido2-firefox.environment.KIKKO_ALLOW_UNIX_PEER or "") != "1" then
+      throw "app-hypervisor Firefox FIDO2 broker missing kernel SO_PEERCRED KIKKO_EXPECTED_UID wiring!"
+    else if !(ahCfg.environment.etc ? "kikko/hypr-vm-borders.conf") then
+      throw "app-hypervisor missing /etc/kikko/hypr-vm-borders.conf trust chrome drop-in!"
     else if !(lib.hasInfix "--translate-uid=squash-host:" (ahCfg.systemd.services.kikko-virtiofs-app-antigravity.serviceConfig.ExecStart or "")) then
       throw "app-hypervisor virtiofsd missing userns --translate-uid mapping!"
     else if !(ahCfg.systemd.user.services ? kikko-vm-wayland-antigravity) || !(ahCfg.systemd.user.services ? kikko-vm-wayland-firefox) || !(ahCfg.systemd.user.services ? kikko-vm-fido2-firefox) || !(ahCfg.systemd.user.services ? kikko-vm-audio-firefox) then
@@ -1157,13 +1165,51 @@ in
     else if !(lib.hasInfix "ip daddr 127.0.0.1 meta l4proto { tcp, udp } th dport 53 accept" (ahCfg.networking.nftables.tables.kikko_vm_egress.content or "")) then
       throw "app-hypervisor kikko_vm_egress missing loopback port-53 DNS allow rule for passt!"
     else
-      builtins.seq bareSys.config.system.build.toplevel.drvPath
-        (builtins.seq serverSys.config.system.build.toplevel.drvPath
-          (builtins.seq laptopSys.config.system.build.toplevel.drvPath
-            (builtins.seq hvSys.config.system.build.toplevel.drvPath
-              (builtins.seq agBuilt.guestStoreImg.drvPath
-                (builtins.seq ffBuilt.guestStoreImg.drvPath
-                  ahCfg.system.build.toplevel.drvPath)))));
+      let
+        reproDeferredSys = flake.inputs.nixpkgs.lib.nixosSystem {
+          system = "x86_64-linux";
+          modules = [
+            flake.inputs.disko.nixosModules.disko
+            ../templates/bare/disko.nix
+            ../templates/bare/configuration.nix
+            nm.kernel-hardened
+            {
+              kikko.bricks.kernelHardened.signingMode = "reproducible-deferred";
+            }
+          ];
+        };
+        reproExternalSys = flake.inputs.nixpkgs.lib.nixosSystem {
+          system = "x86_64-linux";
+          modules = [
+            flake.inputs.disko.nixosModules.disko
+            ../templates/bare/disko.nix
+            ../templates/bare/configuration.nix
+            nm.kernel-hardened
+            {
+              kikko.bricks.kernelHardened = {
+                signingMode     = "reproducible-external";
+                trustedCertFile = ../templates/bare/INSTALL.md; # dummy static path for eval-time Kconfig test
+              };
+            }
+          ];
+        };
+        rdKcfg = reproDeferredSys.config.boot.kernelPackages.kernel.configfile.moduleStructuredConfig.intermediateNixConfig;
+        reKcfg = reproExternalSys.config.boot.kernelPackages.kernel.configfile.moduleStructuredConfig.intermediateNixConfig;
+      in
+      if !(lib.hasInfix "MODULE_SIG_ALL n" rdKcfg) || !(lib.hasInfix "MODULE_SIG_KEY \"\"" rdKcfg) || !(reproDeferredSys.config.systemd.services ? kikko-kernel-lockdown) then
+        throw "kernel-hardened reproducible-deferred mode did not disable ephemeral MODULE_SIG_ALL or wire post-udev Lockdown!"
+      else if !(lib.hasInfix "MODULE_SIG_ALL n" reKcfg) || !(lib.hasInfix "MODULE_SIG_KEY \"\"" reKcfg) || !(builtins.elem "lockdown=confidentiality" reproExternalSys.config.boot.kernelParams) then
+        throw "kernel-hardened reproducible-external mode did not disable ephemeral MODULE_SIG_ALL or retain early-boot Lockdown!"
+      else
+        builtins.seq reproDeferredSys.config.boot.kernelPackages.kernel.drvPath
+          (builtins.seq reproExternalSys.config.boot.kernelPackages.kernel.drvPath
+            (builtins.seq bareSys.config.system.build.toplevel.drvPath
+              (builtins.seq serverSys.config.system.build.toplevel.drvPath
+                (builtins.seq laptopSys.config.system.build.toplevel.drvPath
+                  (builtins.seq hvSys.config.system.build.toplevel.drvPath
+                    (builtins.seq agBuilt.guestStoreImg.drvPath
+                      (builtins.seq ffBuilt.guestStoreImg.drvPath
+                        ahCfg.system.build.toplevel.drvPath)))))));
 
   defaultWorkstationGuard =
     let

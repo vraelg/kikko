@@ -54,14 +54,14 @@ Once you trust the bare base, snap on individual standalone modules (`kikko.nixo
 | `nixosModules.wifi-iwd-impala` | 128 LoC | Polkit-free `iwd` (full MAC randomization) + `impala` TUI + `kikko-wifi` D-Bus policy + hardened `dhcpcd` |
 | `nixosModules.net-dnscrypt-nftables` | 209 LoC | `dnscrypt-proxy` (`127.0.0.1:53`, fail-closed port-53 reject) + loopback-hardened `nftables` + client-only NTS `chrony` + Ethernet MAC policy |
 | `nixosModules.ssh-sftp-airlock` | 238 LoC | Closed-by-default hardened `sshd` (ML-KEM-768/sntrup761 PQ KEX, AEAD, `DisableForwarding`) + sandboxed chrooted `sshd-sftp` (`-u 0077`) |
-| `nixosModules.kernel-hardened` | 256 LoC | Pinned `anthraxx/linux-hardened` (`v6.18.63-hardened1`) + PlagueOS/KSPP Kconfig + `security.lsm` Lockdown + IOMMU/DMA hardening (`enableIntelMei = false`) |
-| `nixosModules.desktop-hyprland-seatd` | 221 LoC | Polkit-free `seatd` + `Hyprland` + `PipeWire` + `hyprlock` PAM + `fnott` + `kikko-hyprland` TTY session wrapper (zero display manager) |
-| `nixosModules.vm-isolated-host` | 455 LoC | Static per-VM UIDs + bounded `virtiofsd` (`sharedDir` path guards) + rootless `passt` + hardened `x86_64`/`aarch64` QEMU + `fib local`/RFC1918 egress cage |
-| `nixosModules.vm-gui-wayland` | 578 LoC | Host `AF_VSOCK` Wayland bridge (`kikko-wayland-relay --secctx` + `waypipe --no-gpu` + `kikko-vsock-gate` + `kikko-gui-clip` + audio/FIDO2/SSRF-guarded URL gate) |
-| `nixosModules.vm-app-guests` | 643 LoC | Declarative NixOS GUI App VMs (Antigravity, Firefox, LibreOffice, Dev Sandbox) over `AF_VSOCK` with zstd SquashFS, hardened Guest sysctls, `/dev/uhid` isolation & per-Guest `allowUnfreePackages` allowlists |
+| `nixosModules.kernel-hardened` | 278 LoC | Pinned `anthraxx/linux-hardened` (`v6.18.63-hardened1`) + PlagueOS/KSPP Kconfig + `security.lsm` Lockdown + reproducible signing modes (`reproducible-deferred`/`reproducible-external`) (`enableIntelMei = false`) |
+| `nixosModules.desktop-hyprland-seatd` | 230 LoC | Polkit-free `seatd` + `Hyprland` + `PipeWire` + `hyprlock` PAM + `fnott` + `/etc/kikko/hypr-vm-borders.conf` + `kikko-hyprland` TTY session wrapper (zero display manager) |
+| `nixosModules.vm-isolated-host` | 569 LoC | Static per-VM UIDs + per-VM `vhost-device-vsock` UDS + `SO_PEERCRED` (zero `/dev/vhost-vsock` by default) + bounded `virtiofsd` (`sharedDir` path/runtime/RO guards) + rootless `passt` + hardened `x86_64`/`aarch64` QEMU + egress cage |
+| `nixosModules.vm-gui-wayland` | 641 LoC | Host per-VM UDS/`AF_VSOCK` Wayland bridge (`kikko-wayland-relay --secctx/--no-gpu/xdg anti-spoof` + `waypipe --no-gpu` + rate-capped `SO_PEERCRED` `kikko-vsock-gate` + `kikko-gui-clip` + audio/FIDO2/strict SSRF URL gate) |
+| `nixosModules.vm-app-guests` | 660 LoC | Declarative NixOS GUI App VMs (Antigravity, Firefox, LibreOffice, Dev Sandbox) over per-VM `vhost-user` vsock with zstd SquashFS, hardened Guest sysctls, `/dev/uhid` isolation, optional RO shares & per-Guest `allowUnfreePackages` |
 | `lib.brickCatalog` (`bricks/appliances.nix`) | Pure JSON | Two-realm catalog (`foundation` + offline LiveUSB recovery specs, `isolation` + 4 `containedApps`), `sha256`/`bodySha256` provenance, `pinnedInputs`, & 5 transparent appliances |
 | `diskoModules.{btrfs,ext4}-luks2`, `xfs-thin-lvm`, `zfs-native` | 88–115 LoC | Dual-mode CLI+NixOS 4K encrypted Disko layouts (`1G` hardened ESP, Btrfs `autoScrub`, LVM `dmeventd` `80`/`20`, ZFS `canmount=noauto`) |
-| `packages.{x86_64,aarch64}-linux.kikko-{fido2-broker,fido2-guest,wayland-relay,vsock-gate,guest-ipc,serial-hub,mcast-join}` | 336–2,171 LoC | 7 zero-crate static-PIE `musl` Rust binaries (`allowedReferences = []`, `--build-id=none`, `GNU_RELRO`/`BIND_NOW` verified) |
+| `packages.{x86_64,aarch64}-linux.kikko-{fido2-broker,fido2-guest,wayland-relay,vsock-gate,guest-ipc,serial-hub,mcast-join}` | 336–2,244 LoC | 7 zero-crate static-PIE `musl` Rust binaries (`allowedReferences = []`, `--build-id=none`, `GNU_RELRO`/`BIND_NOW` verified) |
 
 See **[docs/bricks.md](./docs/bricks.md)** for full options, `kikko-brick.janet` vendoring/verification commands, transparent appliance recipes, and the residual threat model.
 
