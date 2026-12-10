@@ -81,8 +81,8 @@ Once booted into your boring encrypted TTY, pick individual bricks from Kikko �
 - `wifi-iwd-impala` — Polkit-free `iwd` (full MAC randomization) + `impala` TUI + hardened `dhcpcd`
 - `net-dnscrypt-nftables` — `dnscrypt-proxy` (fail-closed direct port-53 reject) + default-deny `nftables` + client-only NTS `chrony`
 - `ssh-sftp-airlock` — closed-by-default hardened `sshd` (ML-KEM-768/sntrup761 PQ KEX, `DisableForwarding`) + sandboxed chrooted `sshd-sftp`
-- `kernel-hardened` — pinned `anthraxx/linux-hardened` + PlagueOS/KSPP Kconfig + `security.lsm` Lockdown (also requires `lib/kernels.nix` + `modules/kernel/kconfig.nix` when vendored)
-- `desktop-hyprland-seatd` — Polkit-free `seatd` + Hyprland + PipeWire + `fnott` (launch from TTY with `kikko-hyprland`)
-- `vm-isolated-host` — per-VM static UIDs + sandboxed `virtiofsd` (with `sharedDir` path guards) + rootless `passt` + hardened QEMU (`x86_64`/`aarch64`) + egress cage
-- `vm-gui-wayland` — Host `AF_VSOCK` Wayland bridge (`kikko-wayland-relay` + `waypipe --no-gpu` + `kikko-vsock-gate` + `kikko-gui-clip` + audio/FIDO2/URL gate; flake-linked or custom `packages.*`)
-- `vm-app-guests` — declarative NixOS GUI App VMs (Antigravity, Firefox, LibreOffice, Dev Sandbox) over `AF_VSOCK` with per-Guest `allowUnfreePackages` allowlists (flake-linked or custom `packages.*`)
+- `kernel-hardened` — pinned `anthraxx/linux-hardened` + PlagueOS/KSPP Kconfig + `security.lsm` Lockdown + reproducible signing modes (also requires `lib/kernels.nix` + `modules/kernel/kconfig.nix` when vendored)
+- `desktop-hyprland-seatd` — Polkit-free `seatd` + Hyprland + PipeWire + `fnott` + `/etc/kikko/hypr-vm-borders.conf` (launch from TTY with `kikko-hyprland`)
+- `vm-isolated-host` — per-VM static UIDs + per-VM `vhost-device-vsock` UDS/`SO_PEERCRED` (zero `/dev/vhost-vsock`) + bounded `virtiofsd` (`sharedDir` guards + RO option) + rootless `passt` + hardened QEMU (`x86_64`/`aarch64`) + egress cage
+- `vm-gui-wayland` — Host per-VM UDS Wayland bridge (isolated `kikko-wp-*` `waypipe --no-gpu` UID + `kikko-wayland-relay --secctx/--no-gpu/xdg anti-spoof` + rate-capped `kikko-vsock-gate` + `kikko-gui-clip` + audio/FIDO2/strict SSRF URL gate; flake-linked or custom `packages.*`)
+- `vm-app-guests` — declarative NixOS GUI App VMs (Antigravity, Firefox, LibreOffice, Dev Sandbox) over isolated per-VM `vhost-user` vsock with per-Guest `allowUnfreePackages` allowlists (flake-linked or custom `packages.*`)

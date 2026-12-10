@@ -1047,8 +1047,12 @@ in
       throw "vm-gui-wayland unexpectedly enabled Polkit!"
     else if !(us ? kikko-vm-wayland-dev) || !(us ? kikko-vm-audio-dev) || !(us ? kikko-vm-fido2-dev) || !(us ? kikko-vm-url-gate-dev) then
       throw "vm-gui-wayland did not create expected Wayland/audio/FIDO2/URL systemd user units!"
-    else if !(builtins.elem "fido" cfg.users.users.admin.extraGroups) then
-      throw "vm-gui-wayland did not add desktop user to fido group!"
+    else if !(cfg.systemd.services ? kikko-waypipe-dev) || (cfg.systemd.services.kikko-waypipe-dev.serviceConfig.User or "") != "kikko-wp-30210" || (cfg.systemd.services.kikko-waypipe-dev.serviceConfig.ProtectHome or "") != "tmpfs" || (cfg.systemd.services.kikko-waypipe-dev.serviceConfig.DevicePolicy or "") != "closed" || (cfg.systemd.services.kikko-waypipe-dev.serviceConfig.PrivateNetwork or false) != true then
+      throw "vm-gui-wayland did not isolate Host waypipe client into locked kikko-wp-30210 system unit!"
+    else if (cfg.users.users."kikko-wp-30210".extraGroups or [ "bad" ]) != [] then
+      throw "vm-gui-wayland isolated waypipe user leaked non-empty extraGroups!"
+    else if !(builtins.elem "fido" cfg.users.users.admin.extraGroups) || !(builtins.elem "kikko-wp-30210" cfg.users.users.admin.extraGroups) then
+      throw "vm-gui-wayland did not add desktop user to fido and kikko-wp-30210 groups!"
     else if cfg.kikko.bricks.vmGuiWayland.packages.waylandRelay.drvPath != flake.packages.x86_64-linux.kikko-wayland-relay.drvPath then
       throw "vm-gui-wayland kikko-wayland-relay drifted from flake.packages.x86_64-linux.kikko-wayland-relay!"
     else
@@ -1146,8 +1150,10 @@ in
       throw "app-hypervisor Firefox Guest missing audio/FIDO2 AF_VSOCK services!"
     else if !(lib.hasInfix "hidraw" (ffBuilt.guestConfig.services.udev.extraRules or "")) then
       throw "app-hypervisor Firefox Guest missing /dev/hidraw* udev rule for FIDO2!"
-    else if !(ahCfg.systemd.services ? kikko-vm-app-antigravity) || !(ahCfg.systemd.services ? kikko-virtiofs-app-antigravity) || !(ahCfg.systemd.services ? kikko-passt-app-antigravity) || !(ahCfg.systemd.services ? kikko-vsock-app-antigravity) || !(ahCfg.systemd.services ? kikko-vsock-app-firefox) then
-      throw "app-hypervisor missing Host QEMU/virtiofsd/passt/vhost-device-vsock units!"
+    else if !(ahCfg.systemd.services ? kikko-vm-app-antigravity) || !(ahCfg.systemd.services ? kikko-virtiofs-app-antigravity) || !(ahCfg.systemd.services ? kikko-passt-app-antigravity) || !(ahCfg.systemd.services ? kikko-vsock-app-antigravity) || !(ahCfg.systemd.services ? kikko-vsock-app-firefox) || !(ahCfg.systemd.services ? kikko-waypipe-antigravity) || !(ahCfg.systemd.services ? kikko-waypipe-firefox) then
+      throw "app-hypervisor missing Host QEMU/virtiofsd/passt/vhost-device-vsock/isolated-waypipe units!"
+    else if (ahCfg.systemd.services.kikko-waypipe-antigravity.serviceConfig.User or "") != "kikko-wp-30200" || (ahCfg.systemd.services.kikko-waypipe-antigravity.serviceConfig.ProtectHome or "") != "tmpfs" || (ahCfg.users.users."kikko-wp-30200".extraGroups or [ "bad" ]) != [] then
+      throw "app-hypervisor Antigravity Host waypipe client not isolated in zero-group kikko-wp-30200 unit!"
     else if builtins.elem "/dev/vhost-vsock rw" (ahCfg.systemd.services.kikko-vm-app-antigravity.serviceConfig.DeviceAllow or []) || builtins.elem "/dev/vhost-vsock rw" (ahCfg.systemd.services.kikko-vm-app-firefox.serviceConfig.DeviceAllow or []) then
       throw "app-hypervisor leaked shared /dev/vhost-vsock into QEMU under default vhost-user backend!"
     else if (ahCfg.systemd.services.kikko-virtiofs-app-antigravity.serviceConfig.ProtectProc or "") != "invisible" || (ahCfg.systemd.services.kikko-virtiofs-app-antigravity.serviceConfig.ProtectKernelTunables or false) != true then

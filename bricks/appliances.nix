@@ -258,7 +258,7 @@ let
       userKnob             = "users";
       implies              = [];
       conflicts            = [];
-      description          = "Host per-VM UDS/AF_VSOCK Wayland bridge (waypipe --no-gpu + kikko-wayland-relay --secctx/--no-gpu/xdg anti-spoof + SO_PEERCRED rate-capped kikko-vsock-gate + kikko-gui-clip + optional audio/FIDO2/strict SSRF URL gate).";
+      description          = "Host per-VM UDS/AF_VSOCK Wayland bridge (isolated kikko-wp-* waypipe --no-gpu UID + kikko-wayland-relay --secctx/--no-gpu/--peer-uid/xdg anti-spoof + SO_PEERCRED rate-capped kikko-vsock-gate + kikko-gui-clip + optional audio/FIDO2/strict SSRF URL gate).";
     };
     vm-app-guests = withProvenance {
       realm                = "isolation";
