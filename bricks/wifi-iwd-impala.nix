@@ -88,30 +88,37 @@ in
           AddressRandomization      = "network";
           AddressRandomizationRange = "full";
         };
-        Network.EnableIPv6   = !effDisableIpv6;
+        Network = {
+          EnableIPv6 = !effDisableIpv6;
+        } // lib.optionalAttrs (!cfg.enableDhcpcd) {
+          NameResolvingService = if effIgnoreDhcpDns then "none" else "resolvconf";
+        };
         Settings.AutoConnect = true;
       };
     };
 
-    networking.dhcpcd = lib.mkIf cfg.enableDhcpcd {
-      enable      = true;
-      wait        = lib.mkDefault "background";
-      setHostname = false;
-      IPv6rs      = !effDisableIpv6;
-      extraConfig = ''
-        noarp
-        nooption host_name
-        nooption ntp_servers
-        nohook ntp.conf
-        anonymous
-      '' + lib.optionalString effIgnoreDhcpDns ''
-        nohook resolv.conf
-      '' + lib.optionalString effDisableIpv6 ''
-        ipv4only
-        noipv6
-        noipv6rs
-      '';
-    };
+    networking.dhcpcd =
+      if cfg.enableDhcpcd then {
+        enable      = true;
+        wait        = lib.mkDefault "background";
+        setHostname = false;
+        IPv6rs      = !effDisableIpv6;
+        extraConfig = ''
+          noarp
+          nooption host_name
+          nooption ntp_servers
+          nohook ntp.conf
+          anonymous
+        '' + lib.optionalString effIgnoreDhcpDns ''
+          nohook resolv.conf
+        '' + lib.optionalString effDisableIpv6 ''
+          ipv4only
+          noipv6
+          noipv6rs
+        '';
+      } else {
+        enable = lib.mkForce false;
+      };
 
     users.groups.${cfg.group} = {};
     users.users = lib.genAttrs (lib.unique cfg.users) (_: {

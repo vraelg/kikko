@@ -1047,12 +1047,12 @@ in
       throw "vm-gui-wayland unexpectedly enabled Polkit!"
     else if !(us ? kikko-vm-wayland-dev) || !(us ? kikko-vm-audio-dev) || !(us ? kikko-vm-fido2-dev) || !(us ? kikko-vm-url-gate-dev) then
       throw "vm-gui-wayland did not create expected Wayland/audio/FIDO2/URL systemd user units!"
-    else if !(cfg.systemd.services ? kikko-waypipe-dev) || (cfg.systemd.services.kikko-waypipe-dev.serviceConfig.User or "") != "kikko-wp-30210" || (cfg.systemd.services.kikko-waypipe-dev.serviceConfig.ProtectHome or "") != "tmpfs" || (cfg.systemd.services.kikko-waypipe-dev.serviceConfig.DevicePolicy or "") != "closed" || (cfg.systemd.services.kikko-waypipe-dev.serviceConfig.PrivateNetwork or false) != true then
-      throw "vm-gui-wayland did not isolate Host waypipe client into locked kikko-wp-30210 system unit!"
-    else if (cfg.users.users."kikko-wp-30210".extraGroups or [ "bad" ]) != [] then
+    else if !(cfg.systemd.services ? kikko-waypipe-dev) || (cfg.systemd.services.kikko-waypipe-dev.serviceConfig.User or "") != "kikko-wp-40210" || (cfg.systemd.services.kikko-waypipe-dev.serviceConfig.ProtectHome or "") != "tmpfs" || (cfg.systemd.services.kikko-waypipe-dev.serviceConfig.DevicePolicy or "") != "closed" || (cfg.systemd.services.kikko-waypipe-dev.serviceConfig.PrivateNetwork or false) != true then
+      throw "vm-gui-wayland did not isolate Host waypipe client into locked kikko-wp-40210 system unit!"
+    else if (cfg.users.users."kikko-wp-40210".extraGroups or [ "bad" ]) != [] then
       throw "vm-gui-wayland isolated waypipe user leaked non-empty extraGroups!"
-    else if !(builtins.elem "fido" cfg.users.users.admin.extraGroups) || !(builtins.elem "kikko-wp-30210" cfg.users.users.admin.extraGroups) then
-      throw "vm-gui-wayland did not add desktop user to fido and kikko-wp-30210 groups!"
+    else if !(builtins.elem "fido" cfg.users.users.admin.extraGroups) || !(builtins.elem "kikko-wp-40210" cfg.users.users.admin.extraGroups) then
+      throw "vm-gui-wayland did not add desktop user to fido and kikko-wp-40210 groups!"
     else if cfg.kikko.bricks.vmGuiWayland.packages.waylandRelay.drvPath != flake.packages.x86_64-linux.kikko-wayland-relay.drvPath then
       throw "vm-gui-wayland kikko-wayland-relay drifted from flake.packages.x86_64-linux.kikko-wayland-relay!"
     else
@@ -1150,20 +1150,34 @@ in
       throw "app-hypervisor Firefox Guest missing audio/FIDO2 AF_VSOCK services!"
     else if !(lib.hasInfix "hidraw" (ffBuilt.guestConfig.services.udev.extraRules or "")) then
       throw "app-hypervisor Firefox Guest missing /dev/hidraw* udev rule for FIDO2!"
-    else if !(ahCfg.systemd.services ? kikko-vm-app-antigravity) || !(ahCfg.systemd.services ? kikko-virtiofs-app-antigravity) || !(ahCfg.systemd.services ? kikko-passt-app-antigravity) || !(ahCfg.systemd.services ? kikko-vsock-app-antigravity) || !(ahCfg.systemd.services ? kikko-vsock-app-firefox) || !(ahCfg.systemd.services ? kikko-waypipe-antigravity) || !(ahCfg.systemd.services ? kikko-waypipe-firefox) then
-      throw "app-hypervisor missing Host QEMU/virtiofsd/passt/vhost-device-vsock/isolated-waypipe units!"
-    else if (ahCfg.systemd.services.kikko-waypipe-antigravity.serviceConfig.User or "") != "kikko-wp-30200" || (ahCfg.systemd.services.kikko-waypipe-antigravity.serviceConfig.ProtectHome or "") != "tmpfs" || (ahCfg.users.users."kikko-wp-30200".extraGroups or [ "bad" ]) != [] then
-      throw "app-hypervisor Antigravity Host waypipe client not isolated in zero-group kikko-wp-30200 unit!"
+    else if !(ahCfg.systemd.services ? kikko-vm-app-antigravity) || !(ahCfg.systemd.services ? kikko-virtiofs-app-antigravity) || !(ahCfg.systemd.services ? kikko-vfs-preflight-app-antigravity) || !(ahCfg.systemd.services ? kikko-passt-app-antigravity) || !(ahCfg.systemd.services ? kikko-vsock-app-antigravity) || !(ahCfg.systemd.services ? kikko-vsock-app-firefox) || !(ahCfg.systemd.services ? kikko-waypipe-antigravity) || !(ahCfg.systemd.services ? kikko-waypipe-firefox) then
+      throw "app-hypervisor missing Host QEMU/virtiofsd/vfs-preflight/passt/vhost-device-vsock/isolated-waypipe units!"
+    else if (ahCfg.systemd.services.kikko-waypipe-antigravity.serviceConfig.User or "") != "kikko-wp-40200" || (ahCfg.systemd.services.kikko-waypipe-antigravity.serviceConfig.ProtectHome or "") != "tmpfs" || (ahCfg.users.users."kikko-wp-40200".extraGroups or [ "bad" ]) != [] || (ahCfg.systemd.services.kikko-waypipe-antigravity.unitConfig.AssertPathExists or "") == "" then
+      throw "app-hypervisor Antigravity Host waypipe client not isolated in zero-group kikko-wp-40200 unit with AssertPathExists!"
+    else if !(builtins.elem "d /run/kikko-wp-antigravity 3770 root kikko-wp-40200 -" ahCfg.systemd.tmpfiles.rules) || !(builtins.elem "d /run/kikko-vsock-bridge-app-antigravity 3770 root kikko-vm-10200 -" ahCfg.systemd.tmpfiles.rules) then
+      throw "app-hypervisor sticky-bit 3770 rendezvous directories not owned by root!"
+    else if (ahCfg.kikko.bricks.vmIsolatedHost.qemuPackage.pname or "") != "qemu-host-cpu-only-for-vm-tests" then
+      throw "app-hypervisor vm-isolated-host did not default to headless pkgs.qemu_test!"
+    else if !(builtins.elem "kikko-vm-10100" (hvSys.config.users.users.admin.extraGroups or [])) then
+      throw "hypervisor-minimal missing bridgeUsers group kikko-vm-10100 on admin!"
+    else if !(agBuilt.guestConfig.systemd.services ? kikko-guest-waypipe) || !(agBuilt.guestConfig.systemd.services ? kikko-guest-wayland-clip) then
+      throw "app-hypervisor explicit-clipboard Antigravity Guest missing decoupled kikko-guest-waypipe / kikko-guest-wayland-clip!"
+    else if (agBuilt.guestConfig.fileSystems."/nix/.rw-store".fsType or "") != "tmpfs" then
+      throw "app-hypervisor persistent Antigravity Guest /nix/.rw-store must remain volatile tmpfs!"
     else if builtins.elem "/dev/vhost-vsock rw" (ahCfg.systemd.services.kikko-vm-app-antigravity.serviceConfig.DeviceAllow or []) || builtins.elem "/dev/vhost-vsock rw" (ahCfg.systemd.services.kikko-vm-app-firefox.serviceConfig.DeviceAllow or []) then
       throw "app-hypervisor leaked shared /dev/vhost-vsock into QEMU under default vhost-user backend!"
     else if (ahCfg.systemd.services.kikko-virtiofs-app-antigravity.serviceConfig.ProtectProc or "") != "invisible" || (ahCfg.systemd.services.kikko-virtiofs-app-antigravity.serviceConfig.ProtectKernelTunables or false) != true then
       throw "app-hypervisor virtiofsd missing ProtectProc=invisible or ProtectKernelTunables=true!"
     else if (ahCfg.systemd.user.services.kikko-vm-fido2-firefox.environment.KIKKO_EXPECTED_UID or "") != "10201" || (ahCfg.systemd.user.services.kikko-vm-fido2-firefox.environment.KIKKO_ALLOW_UNIX_PEER or "") != "1" then
       throw "app-hypervisor Firefox FIDO2 broker missing kernel SO_PEERCRED KIKKO_EXPECTED_UID wiring!"
-    else if !(ahCfg.environment.etc ? "kikko/hypr-vm-borders.conf") then
-      throw "app-hypervisor missing /etc/kikko/hypr-vm-borders.conf trust chrome drop-in!"
+    else if !(ahCfg.environment.etc ? "kikko/hypr-vm-borders.conf") || !(lib.hasInfix "windowrule = border_color" ahCfg.environment.etc."kikko/hypr-vm-borders.conf".text) || (lib.hasInfix "windowrulev2" ahCfg.environment.etc."kikko/hypr-vm-borders.conf".text) then
+      throw "app-hypervisor /etc/kikko/hypr-vm-borders.conf missing Hyprland 0.55+ windowrule syntax!"
     else if !(lib.hasInfix "--translate-uid=squash-host:" (ahCfg.systemd.services.kikko-virtiofs-app-antigravity.serviceConfig.ExecStart or "")) then
       throw "app-hypervisor virtiofsd missing userns --translate-uid mapping!"
+    else if !(lib.hasInfix "\"waypipeManagedBySystemd\":true" (agBuilt.guestConfig.environment.etc."kikko/guest-broker.json".text or "")) then
+      throw "app-hypervisor Antigravity guest-broker.json missing waypipeManagedBySystemd=true!"
+    else if (ahCfg.systemd.user.services.kikko-vm-wayland-antigravity.serviceConfig.NoNewPrivileges or false) != false then
+      throw "app-hypervisor kikko-vm-wayland supervisor must omit NoNewPrivileges when isolateWaypipeUid=true so cleanup sudo/doas systemctl stop works!"
     else if !(ahCfg.systemd.user.services ? kikko-vm-wayland-antigravity) || !(ahCfg.systemd.user.services ? kikko-vm-wayland-firefox) || !(ahCfg.systemd.user.services ? kikko-vm-fido2-firefox) || !(ahCfg.systemd.user.services ? kikko-vm-audio-firefox) then
       throw "app-hypervisor missing Host Wayland/FIDO2/audio user sidecar units!"
     else if !(ahCfg.networking.nftables.tables ? kikko_filter) || !(ahCfg.networking.nftables.tables ? kikko_vm_egress) then
@@ -1193,29 +1207,73 @@ in
             nm.kernel-hardened
             {
               kikko.bricks.kernelHardened = {
-                signingMode     = "reproducible-external";
-                trustedCertFile = ../templates/bare/INSTALL.md; # dummy static path for eval-time Kconfig test
+                signingMode           = "reproducible-external";
+                trustedCertFile       = ./fixtures/dummy-kmod-cert.pem;
+                externalModulesSigned = true;
               };
             }
           ];
         };
-        rdKcfg = reproDeferredSys.config.boot.kernelPackages.kernel.configfile.moduleStructuredConfig.intermediateNixConfig;
-        reKcfg = reproExternalSys.config.boot.kernelPackages.kernel.configfile.moduleStructuredConfig.intermediateNixConfig;
+        reproExtDeferredSys = flake.inputs.nixpkgs.lib.nixosSystem {
+          system = "x86_64-linux";
+          modules = [
+            flake.inputs.disko.nixosModules.disko
+            ../templates/bare/disko.nix
+            ../templates/bare/configuration.nix
+            nm.kernel-hardened
+            {
+              kikko.bricks.kernelHardened = {
+                signingMode     = "reproducible-external";
+                trustedCertFile = ./fixtures/dummy-kmod-cert.pem;
+              };
+            }
+          ];
+        };
+        aarch64KernelSys = flake.inputs.nixpkgs.lib.nixosSystem {
+          system = "aarch64-linux";
+          modules = [
+            flake.inputs.disko.nixosModules.disko
+            ../templates/bare/disko.nix
+            ../templates/bare/configuration.nix
+            nm.kernel-hardened
+          ];
+        };
+        sshIpv6Sys = flake.inputs.nixpkgs.lib.nixosSystem {
+          pkgs    = basePkgs;
+          modules = [
+            flake.inputs.disko.nixosModules.disko
+            ../templates/bare/disko.nix
+            ../templates/bare/configuration.nix
+            nm.ssh-sftp-airlock
+            { kikko.bricks.sshSftpAirlock.disableIpv6 = false; }
+          ];
+        };
+        rdKcfg  = reproDeferredSys.config.boot.kernelPackages.kernel.configfile.moduleStructuredConfig.intermediateNixConfig;
+        reKcfg  = reproExternalSys.config.boot.kernelPackages.kernel.configfile.moduleStructuredConfig.intermediateNixConfig;
+        armKcfg = aarch64KernelSys.config.boot.kernelPackages.kernel.configfile.moduleStructuredConfig.intermediateNixConfig;
       in
-      if !(lib.hasInfix "MODULE_SIG_ALL n" rdKcfg) || !(lib.hasInfix "MODULE_SIG_KEY \"\"" rdKcfg) || !(reproDeferredSys.config.systemd.services ? kikko-kernel-lockdown) then
-        throw "kernel-hardened reproducible-deferred mode did not disable ephemeral MODULE_SIG_ALL or wire post-udev Lockdown!"
-      else if !(lib.hasInfix "MODULE_SIG_ALL n" reKcfg) || !(lib.hasInfix "MODULE_SIG_KEY \"\"" reKcfg) || !(builtins.elem "lockdown=confidentiality" reproExternalSys.config.boot.kernelParams) then
-        throw "kernel-hardened reproducible-external mode did not disable ephemeral MODULE_SIG_ALL or retain early-boot Lockdown!"
+      if !(lib.hasInfix "MODULE_SIG_ALL n" rdKcfg) || (lib.hasInfix "MODULE_SIG_KEY \"\"" rdKcfg) || !(reproDeferredSys.config.systemd.services ? kikko-kernel-lockdown) then
+        throw "kernel-hardened reproducible-deferred mode leaked broken freeform \"\" or omitted post-udev Lockdown!"
+      else if !(lib.hasInfix "MODULE_SIG_ALL n" reKcfg) || (lib.hasInfix "MODULE_SIG_KEY \"\"" reKcfg) || (builtins.getContext reKcfg) == {} || !(builtins.elem "lockdown=confidentiality" reproExternalSys.config.boot.kernelParams) then
+        throw "kernel-hardened reproducible-external mode dropped Nix context on trustedCertFile or failed early-Lockdown toggle!"
+      else if !(reproExtDeferredSys.config.systemd.services ? kikko-kernel-lockdown) || (builtins.elem "lockdown=confidentiality" reproExtDeferredSys.config.boot.kernelParams) then
+        throw "kernel-hardened reproducible-external (externalModulesSigned=false) must defer Lockdown so unsigned Stage-1 dm-crypt boots!"
+      else if !(lib.hasInfix "KVM y" armKcfg) || !(lib.hasInfix "INTEL_IOMMU? n" armKcfg) then
+        throw "kernel-hardened aarch64-linux Kconfig failed to adapt x86-only symbols!"
+      else if !(builtins.any (a: (a.addr or "") == "[::]") (sshIpv6Sys.config.services.openssh.listenAddresses or [])) || (sshIpv6Sys.config.services.openssh.settings.AddressFamily or "") != "any" then
+        throw "ssh-sftp-airlock IPv6 mode did not bracket [::] or set AddressFamily=any!"
       else
         builtins.seq reproDeferredSys.config.boot.kernelPackages.kernel.drvPath
           (builtins.seq reproExternalSys.config.boot.kernelPackages.kernel.drvPath
-            (builtins.seq bareSys.config.system.build.toplevel.drvPath
-              (builtins.seq serverSys.config.system.build.toplevel.drvPath
-                (builtins.seq laptopSys.config.system.build.toplevel.drvPath
-                  (builtins.seq hvSys.config.system.build.toplevel.drvPath
-                    (builtins.seq agBuilt.guestStoreImg.drvPath
-                      (builtins.seq ffBuilt.guestStoreImg.drvPath
-                        ahCfg.system.build.toplevel.drvPath)))))));
+            (builtins.seq aarch64KernelSys.config.boot.kernelPackages.kernel.drvPath
+              (builtins.seq sshIpv6Sys.config.system.build.toplevel.drvPath
+                (builtins.seq bareSys.config.system.build.toplevel.drvPath
+                  (builtins.seq serverSys.config.system.build.toplevel.drvPath
+                    (builtins.seq laptopSys.config.system.build.toplevel.drvPath
+                      (builtins.seq hvSys.config.system.build.toplevel.drvPath
+                        (builtins.seq agBuilt.guestStoreImg.drvPath
+                          (builtins.seq ffBuilt.guestStoreImg.drvPath
+                            ahCfg.system.build.toplevel.drvPath)))))))));
 
   defaultWorkstationGuard =
     let

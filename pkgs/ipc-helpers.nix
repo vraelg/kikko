@@ -132,7 +132,7 @@ in
         export CARGO_HOME="$PWD/build/cargo-home"
         export CARGO_TARGET_DIR="$PWD/build/rust-target"
         export CARGO_INCREMENTAL=0
-        export RUSTFLAGS="-D warnings -C target-feature=-crt-static -C relocation-model=pie -C link-arg=-Wl,-z,relro,-z,now -C link-arg=-Wl,--build-id=none --remap-path-prefix=${rustSrc}=src --remap-path-prefix=$PWD=/build --remap-path-prefix=${staticPkgs.musl}=/musl --remap-path-prefix=${rustcStatic}=/rustc"
+        export RUSTFLAGS="-D warnings -C target-feature=-crt-static -C relocation-model=pie -C link-arg=-Wl,-z,relro,-z,now,-z,noexecstack -C link-arg=-Wl,--build-id=none --remap-path-prefix=${rustSrc}=src --remap-path-prefix=$PWD=/build --remap-path-prefix=${staticPkgs.musl}=/musl --remap-path-prefix=${rustcStatic}=/rustc"
 
         cargo build \
           --offline \
@@ -156,6 +156,7 @@ in
         # never drift silently across kernel/libc upgrades.
         cat > build/abi-check.c <<'ABIEOF'
         #define _GNU_SOURCE
+        #include <errno.h>
         #include <fcntl.h>
         #include <signal.h>
         #include <stddef.h>
@@ -202,7 +203,7 @@ in
         _Static_assert(AF_NETLINK == 16, "AF_NETLINK mismatch");
         _Static_assert(AF_VSOCK == 40, "AF_VSOCK mismatch");
         _Static_assert(SOCK_SEQPACKET == 5, "SOCK_SEQPACKET mismatch");
-        _Static_assert(EPROTOTYPE == 91, "EPROTOTYPE mismatch");
+        _Static_assert(EACCES == 13 && ELOOP == 40 && EPROTOTYPE == 91, "errno mismatch");
         _Static_assert(SO_PEERCRED == 17, "SO_PEERCRED mismatch");
         _Static_assert(SCM_RIGHTS == 1, "SCM_RIGHTS mismatch");
         _Static_assert(LOCK_EX == 2 && LOCK_NB == 4 && LOCK_UN == 8, "flock constants mismatch");
@@ -311,12 +312,12 @@ in
             echo "FAIL: installed ''${name} missing BIND_NOW (full RELRO)" >&2
             exit 1
           fi
-          if readelf -l "$bin" | grep 'GNU_STACK' | grep -q 'RWE'; then
+          if readelf -W -l "$bin" | grep 'GNU_STACK' | grep -Eq 'RWE|[[:space:]]E[[:space:]]'; then
             echo "FAIL: installed ''${name} has executable GNU_STACK" >&2
             exit 1
           fi
-          if grep -aFq '/nix/store/' "$bin"; then
-            echo "FAIL: installed ''${name} retains /nix/store/ string residue" >&2
+          if grep -aEq '/nix/store/[0-9a-df-np-sv-z]{32}-' "$bin"; then
+            echo "FAIL: installed ''${name} retains /nix/store/<hash>- store reference" >&2
             exit 1
           fi
           ${prev.lib.optionalString (staticPkgs.stdenv.buildPlatform.canExecute staticPkgs.stdenv.hostPlatform) ''
@@ -353,7 +354,7 @@ in
     version           = "0.4.0";
     dontUnpack        = true;
     allowedReferences = [];
-    doInstallCheck    = final.stdenv.buildPlatform.canExecute final.stdenv.hostPlatform;
+    doInstallCheck    = final.stdenvNoCC.buildPlatform.canExecute final.stdenvNoCC.hostPlatform;
     installPhase = ''
       runHook preInstall
       mkdir -p \
@@ -431,6 +432,7 @@ in
     meta = {
       description = "Native Zellij 0.44+ cross-pane dispatch CLI and floating fzf target selector";
       mainProgram = "zellij-send-keys";
+      platforms = [ "x86_64-linux" "aarch64-linux" ];
     };
   };
 

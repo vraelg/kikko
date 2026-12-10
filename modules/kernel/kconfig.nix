@@ -331,16 +331,24 @@ let
       enableKernelRust   = storagePlan.enableKernelRust or false;
       hasVfioPassthrough = storagePlan.hasVfioPassthrough or false;
       sysrqMask          = storagePlan.sysrqMask or 0;
+      isAarch64          = storagePlan.isAarch64 or false;
       hasOutOfTreeKmods  = (storagePlan.hasOutOfTreeKmods or false) || fs == "bcachefs" || fs == "zfs";
       needsExt4          = fs == "ext4" || (!isUnified && !isLimine);
       needsDm         = hasLuks || hasGrubLuks || lvmEnable;
       needsDmCrypt    = hasLuks || hasGrubLuks;
       baseKconfig =
-        if enableKernelRust then
+        (if enableKernelRust then
           (removeAttrs commonHardenedKconfig [ "DRM_PANIC_SCREEN_QR_CODE" "DRM_NOVA" "NOVA_CORE" ])
           // { RUST = lib.mkForce yes; }
         else
-          commonHardenedKconfig;
+          commonHardenedKconfig)
+        // lib.optionalAttrs isAarch64 {
+          # Relax x86-only Kconfig symbols to optional on aarch64 so `ignoreConfigErrors = false` succeeds.
+          RANDOMIZE_MEMORY     = option yes;
+          COMPAT_VDSO          = lib.mkForce (option no);
+          LEGACY_VSYSCALL_NONE = option yes;
+          MODIFY_LDT_SYSCALL   = lib.mkForce (option no);
+        };
     in
     baseKconfig
     // lib.optionalAttrs hasOutOfTreeKmods {
@@ -356,15 +364,15 @@ let
     // {
       # KVM Hypervisor, AF_VSOCK & IOMMU DMA Isolation
       VIRTUALIZATION                 = yes;
-      KVM                            = module;
-      KVM_INTEL                      = module;
-      KVM_AMD                        = module;
+      KVM                            = if isAarch64 then yes else module;
+      KVM_INTEL                      = if isAarch64 then option no else module;
+      KVM_AMD                        = if isAarch64 then option no else module;
       VHOST_VSOCK                    = module;
       VHOST_NET                      = module;
       IOMMU_SUPPORT                  = yes;
-      INTEL_IOMMU                    = yes;
-      INTEL_IOMMU_DEFAULT_ON         = yes;
-      AMD_IOMMU                      = yes;
+      INTEL_IOMMU                    = if isAarch64 then option no else yes;
+      INTEL_IOMMU_DEFAULT_ON         = if isAarch64 then option no else yes;
+      AMD_IOMMU                      = if isAarch64 then option no else yes;
 
       # Block / NVMe / ESP & zram Baseline (with built-in NLS tables for Stage-1/2 VFAT mounts)
       FAT_FS                         = yes;
@@ -428,8 +436,8 @@ let
 
       # Strip Guest Paravirtualization & (unless opted in) Intel MEI / Webcam Subsystems on the Host
       MAGIC_SYSRQ                    = if sysrqMask != 0 then yes else lib.mkForce no;
-      INTEL_MEI                      = if enableIntelMei then yes else lib.mkForce no;
-      INTEL_MEI_ME                   = if enableIntelMei then module else lib.mkForce (option no);
+      INTEL_MEI                      = if isAarch64 then lib.mkForce (option no) else if enableIntelMei then yes else lib.mkForce no;
+      INTEL_MEI_ME                   = if enableIntelMei && !isAarch64 then module else lib.mkForce (option no);
       XEN                            = lib.mkForce no;
       HYPERV                         = lib.mkForce no;
       VMWARE_BALLOON                 = lib.mkForce no;

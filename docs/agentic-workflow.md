@@ -6,11 +6,11 @@ This guide documents Kikko's multi-layered verification and review architecture 
 
 ## 1. Design Philosophy
 
-Adapted from Wes McKinney's *Agentic Engineering* and *Clanker Constitution*, Kikko treats AI coding agents (Antigravity, `ante`, `herdr`, Codex, Claude Code) as fast but fallible collaborators whose output must pass deterministic, sub-second mechanical checks rather than self-certified prose:
+Adapted from agentic-engineering guidelines and the *Clanker Constitution*, Kikko treats AI coding agents (Antigravity, `ante`, `herdr`, Codex, Claude Code) as fast but fallible collaborators whose output must pass deterministic mechanical checks rather than self-certified prose:
 
 1. **Test before mutating (`PreToolUse` shadow verification)**: Broken Nix syntax, malformed RFC 145 `nixdoc` comments, unbalanced Janet forms, and invalid Bash scripts are rejected in `/tmp` *before* they ever touch the working tree.
 2. **Test before concluding (`Stop` & `git commit` digest stamps)**: An agent cannot end a turn or commit changes on a dirty working tree unless [`scripts/verify.janet`](../scripts/verify.janet) has passed on that exact SHA-256 content digest.
-3. **Zero external dependencies & `< 450 ms` execution**: All verification and hook scripts are written in core **Janet** (no deprecated `jpm` or external packages) paired with pure-Nix assertions ([`tests/eval.nix`](../tests/eval.nix)), starting in `~1–2 ms` and running identically on the Kikko Host hypervisor, Guest VMs, and external developer hosts (including read-only sandboxes via `--store /tmp/kikko-nix-store`).
+3. **Zero external dependencies & offline/sandbox-safe execution**: All verification and hook scripts are written in core **Janet** (no deprecated `jpm` or external packages) paired with pure-Nix assertions ([`tests/eval.nix`](../tests/eval.nix)), starting in `~1–2 ms` and running identically on the Kikko Host hypervisor, Guest VMs, and external developer hosts (including read-only sandboxes via `--store /tmp/kikko-nix-store`).
 
 ---
 

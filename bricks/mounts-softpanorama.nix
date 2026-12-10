@@ -37,7 +37,8 @@ let
     varTmpSize           = "10%"; # Maximum `tmpfs` size for `/var/tmp`
     allowInputGroupUsers = [];    # Fail-closed allowlist: normal users NOT listed here are forbidden from `input`
     banInputGroupUsers   = [];    # Additional explicit usernames forbidden from `input` group
-    banProcGroupUsers    = [];    # Usernames forbidden from `proc` group (preserves hidepid=2)
+    allowProcGroupUsers  = [];    # Fail-closed allowlist: normal users NOT listed here are forbidden from `proc`
+    banProcGroupUsers    = [];    # Additional explicit usernames forbidden from `proc` group (preserves hidepid=2)
   };
   # --- /config.h ---
 
@@ -61,6 +62,10 @@ let
     (builtins.filter (u: !(builtins.elem u cfg.allowInputGroupUsers)) normalUsers)
     ++ cfg.banInputGroupUsers
   );
+  procCheckedUsers = lib.unique (
+    (builtins.filter (u: !(builtins.elem u cfg.allowProcGroupUsers)) normalUsers)
+    ++ cfg.banProcGroupUsers
+  );
 
   mkGroupBanAssertions = group: reason: users:
     map (uname: {
@@ -79,7 +84,8 @@ in
     varTmpSize           = mkOpt lib.types.str                   "varTmpSize"           "Maximum `tmpfs` size for `/var/tmp` when `varTmpNoexecTmpfs = true`.";
     allowInputGroupUsers = mkOpt (lib.types.listOf lib.types.str) "allowInputGroupUsers" "Fail-closed allowlist of normal users explicitly permitted in the `input` group (default `[]` forbids all normal users).";
     banInputGroupUsers   = mkOpt (lib.types.listOf lib.types.str) "banInputGroupUsers"   "Additional explicit usernames forbidden from joining the `input` group.";
-    banProcGroupUsers    = mkOpt (lib.types.listOf lib.types.str) "banProcGroupUsers"    "Usernames forbidden from joining the `proc` group.";
+    allowProcGroupUsers  = mkOpt (lib.types.listOf lib.types.str) "allowProcGroupUsers"  "Fail-closed allowlist of normal users explicitly permitted in the `proc` group (default `[]` forbids all normal users).";
+    banProcGroupUsers    = mkOpt (lib.types.listOf lib.types.str) "banProcGroupUsers"    "Additional explicit usernames forbidden from joining the `proc` group.";
   };
 
   config = lib.mkIf cfg.enable {
@@ -110,6 +116,6 @@ in
 
     assertions =
       mkGroupBanAssertions "input" "blocks /dev/input/event* keylogging" inputCheckedUsers
-      ++ mkGroupBanAssertions "proc" "preserves /proc hidepid=2" cfg.banProcGroupUsers;
+      ++ mkGroupBanAssertions "proc" "preserves /proc hidepid=2" procCheckedUsers;
   };
 }

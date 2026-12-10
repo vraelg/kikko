@@ -1,16 +1,18 @@
 # bricks/vm-app-guests.nix
 /**
-  Standalone Kikko utility brick: declarative NixOS GUI App VMs over `AF_VSOCK`
-  (`waypipe --vsock` + `kikko-wayland-relay` + `kikko-vsock-gate` + optional
-  user-session PipeWire audio and `kikko-fido2-broker`) with explicit per-Guest
-  `allowUnfreePackages` allowlists so proprietary apps like Google Antigravity
-  stay isolated in their own KVM Guest while the Host remains 100% free software.
+  Standalone Kikko utility brick: declarative NixOS GUI App VMs over isolated
+  per-VM `vhost-user` vsock (`waypipe --no-gpu` + `kikko-wayland-relay` +
+  `kikko-vsock-gate` + Guest-local `wayland-clip-proxy` under `clipboardMode =
+  "explicit"` + optional PipeWire audio and `kikko-fido2-broker`), with explicit
+  per-Guest `allowUnfreePackages` allowlists so proprietary apps stay isolated
+  in KVM Guests while the Host remains 100% free software.
 
   Composes directly on top of `./vm-isolated-host.nix` and `./vm-gui-wayland.nix`,
   building each Guest from standard `nixpkgs` (`guestPkgs.nixos` + immutable
-  zstd SquashFS store), stripping `nix-daemon`, `qemu-guest-agent`, `sudo`, and
-  coredumps inside Guests, supporting both `x86_64-linux` and `aarch64-linux`,
-  and pinning `runAs = "root"` on Host `sudo`/`doas` launch rules.
+  zstd SquashFS store + volatile `tmpfs` `/nix/.rw-store`), stripping
+  `nix-daemon`, `qemu-guest-agent`, `sudo`, and coredumps inside Guests,
+  supporting both `x86_64-linux` and `aarch64-linux`, and pinning `runAs = "root"`
+  on Host `sudo`/`sudo-rs`/`doas` launch rules.
 
   Edit `# --- config.h ---` directly when vendored into `./bricks/`.
 
@@ -51,18 +53,19 @@ let
     defaultMemoryMiB        = 4096;         # Default App VM RAM in MiB
     defaultVcpus            = 2;            # Default App VM vCPU count
     defaultDiskSizeGiB      = 16;           # Default sparse persistent ext4 root disk size in GiB
-    defaultClipboardMode    = "explicit";   # "explicit" (--no-clipboard) | "shared"
+    defaultClipboardMode    = "explicit";   # "explicit" (Host --no-clipboard + Guest-local clip proxy) | "shared"
     guestStateVersion       = "26.05";      # NixOS stateVersion inside synthesized App VM Guests
   };
   # --- /config.h ---
 
-  cfg      = config.kikko.bricks.vmAppGuests;
-  isoCfg   = config.kikko.bricks.vmIsolatedHost;
-  mkOpt    = type: default: description: lib.mkOption { inherit type default description; };
-  hostPlat = pkgs.stdenv.hostPlatform;
-  qemuBin  = "${isoCfg.qemuPackage}/bin/qemu-system-${hostPlat.qemuArch}";
-  baseMach = if hostPlat.isAarch64 then "virt,gic-version=max,accel=kvm" else "q35,accel=kvm";
-  guestTty = if hostPlat.isAarch64 then "ttyAMA0" else "ttyS0";
+  cfg             = config.kikko.bricks.vmAppGuests;
+  isoCfg          = config.kikko.bricks.vmIsolatedHost;
+  effVsockBackend = isoCfg.vsockBackend;
+  mkOpt           = type: default: description: lib.mkOption { inherit type default description; };
+  hostPlat        = pkgs.stdenv.hostPlatform;
+  qemuBin         = "${isoCfg.qemuPackage}/bin/qemu-system-${hostPlat.qemuArch}";
+  baseMach        = if hostPlat.isAarch64 then "virt,gic-version=max,accel=kvm" else "q35,accel=kvm";
+  guestTty        = if hostPlat.isAarch64 then "ttyAMA0" else "ttyS0";
 
   # Narrow 4-key fixpoint avoids shallow-copying the full ~25k-entry nixpkgs attrset.
   hasLocalIpc = builtins.pathExists ../pkgs/ipc-helpers.nix;
@@ -75,44 +78,57 @@ let
 
   appSubmodule = lib.types.submodule ({ name, config, ... }: {
     options = {
-      uid = lib.mkOption { type = lib.types.int; description = "Static Host UID/GID (`>= 10000`)."; };
-      cid = lib.mkOption { type = lib.types.int; description = "Unique Guest `AF_VSOCK` CID (`3..999`)."; };
-      command = lib.mkOption { type = lib.types.str; description = "GUI command executed inside the Guest."; };
-      desktopName = mkOpt lib.types.str "${name} (App VM)" "Launcher label.";
-      packages = mkOpt (lib.types.functionTo (lib.types.listOf lib.types.package)) (_p: []) "`guestPkgs -> [Package]` for this Guest.";
-      allowUnfree = mkOpt lib.types.bool false "Enable per-Guest `allowUnfreePackages` allowlist.";
+      uid                 = lib.mkOption { type = lib.types.int; description = "Static Host UID/GID (`>= 10000`)."; };
+      cid                 = lib.mkOption { type = lib.types.int; description = "Unique Guest `AF_VSOCK` CID (`3..999`)."; };
+      command             = lib.mkOption { type = lib.types.str; description = "GUI command executed inside the Guest."; };
+      desktopName         = mkOpt lib.types.str "${name} (App VM)" "Launcher label.";
+      packages            = mkOpt (lib.types.functionTo (lib.types.listOf lib.types.package)) (_p: []) "`guestPkgs -> [Package]` for this Guest.";
+      allowUnfree         = mkOpt lib.types.bool false "Enable per-Guest `allowUnfreePackages` allowlist.";
       allowUnfreePackages = mkOpt (lib.types.listOf lib.types.str) [] "Unfree Nixpkgs names (`lib.getName`) allowed in this Guest.";
-      memoryMiB = mkOpt lib.types.int defaults.defaultMemoryMiB "Guest RAM in MiB.";
-      vcpus = mkOpt lib.types.int defaults.defaultVcpus "Guest vCPUs.";
-      diskSizeGiB = mkOpt lib.types.int defaults.defaultDiskSizeGiB "Sparse ext4 root size in GiB.";
-      ephemeral = mkOpt lib.types.bool false "RAM `tmpfs` DispVM rootfs and `/nix/.rw-store`.";
-      sharedDir = mkOpt (lib.types.nullOr lib.types.str) null "Host dir exported to `/home/<guestUser>/workspace`.";
-      sharedDirReadOnly = mkOpt lib.types.bool false "Mount `sharedDir` read-only (`BindReadOnlyPaths` + `--readonly`).";
-      offline = mkOpt lib.types.bool false "Disable Guest NIC (`IPAddressDeny=any` + `~@mount`).";
-      clipboardMode = mkOpt (lib.types.enum [ "explicit" "shared" ]) defaults.defaultClipboardMode "`explicit` strips Wayland clipboard.";
-      audio = mkOpt lib.types.bool false "Forward user-session PipeWire-Pulse audio.";
-      fido2 = mkOpt lib.types.bool false "Forward mediated CTAPHID/FIDO2 security keys (`uhid`).";
-      urlBroker = mkOpt lib.types.bool false "Forward `xdg-open` URLs to Host approval gate.";
-      urlOpenCommand = mkOpt lib.types.str "" "Optional Host command passed approved URL as `$1`.";
-      autoStart = mkOpt lib.types.bool true "Autostart `command` over `waypipe` on boot.";
-      guestUser = mkOpt lib.types.str defaults.defaultGuestUser "Unprivileged Guest POSIX username.";
-      waylandPort = mkOpt lib.types.int (5000 + config.cid) "Host port for `waypipe`.";
-      audioPort = mkOpt lib.types.int (6000 + config.cid) "Host port for audio.";
-      fido2Port = mkOpt lib.types.int (7000 + config.cid) "Host port for FIDO2.";
-      clipPort = mkOpt lib.types.int (8000 + config.cid) "Guest port for clip/launch daemon.";
-      urlPort = mkOpt lib.types.int (9000 + config.cid) "Host port for URL gate.";
-      extraGuestModules = mkOpt (lib.types.listOf lib.types.deferredModule) [] "Extra Guest NixOS modules.";
+      memoryMiB           = mkOpt lib.types.int defaults.defaultMemoryMiB "Guest RAM in MiB.";
+      vcpus               = mkOpt lib.types.int defaults.defaultVcpus "Guest vCPUs.";
+      diskSizeGiB         = mkOpt lib.types.int defaults.defaultDiskSizeGiB "Sparse ext4 root size in GiB.";
+      ephemeral           = mkOpt lib.types.bool false "RAM `tmpfs` DispVM rootfs (`false` persists `/home` on ext4 while keeping `/nix/.rw-store` volatile).";
+      sharedDir           = mkOpt (lib.types.nullOr lib.types.str) null "Host dir exported to `/home/<guestUser>/workspace`.";
+      sharedDirReadOnly   = mkOpt lib.types.bool false "Mount `sharedDir` read-only (`BindReadOnlyPaths` + `--readonly`).";
+      offline             = mkOpt lib.types.bool false "Disable Guest NIC (`IPAddressDeny=any` + `~@mount`).";
+      clipboardMode       = mkOpt (lib.types.enum [ "explicit" "shared" ]) defaults.defaultClipboardMode "`explicit` isolates Host clipboard while enabling Guest-local `wayland-clip-proxy`.";
+      borderColor         = mkOpt (lib.types.nullOr lib.types.str) null "Optional Hyprland 0.55+ `border_color` rule for this App VM.";
+      audio               = mkOpt lib.types.bool false "Forward user-session PipeWire-Pulse audio.";
+      fido2               = mkOpt lib.types.bool false "Forward mediated CTAPHID/FIDO2 security keys (`uhid`).";
+      urlBroker           = mkOpt lib.types.bool false "Forward `xdg-open` URLs to Host approval gate.";
+      urlOpenCommand      = mkOpt lib.types.str "" "Optional Host command passed approved URL as `$1`.";
+      autoStart           = mkOpt lib.types.bool true "Autostart `command` over `waypipe` on boot.";
+      guestUser           = mkOpt lib.types.str defaults.defaultGuestUser "Unprivileged Guest POSIX username.";
+      waylandPort         = mkOpt lib.types.int (5000 + config.cid) "Host port for `waypipe`.";
+      audioPort           = mkOpt lib.types.int (6000 + config.cid) "Host port for audio.";
+      fido2Port           = mkOpt lib.types.int (7000 + config.cid) "Host port for FIDO2.";
+      clipPort            = mkOpt lib.types.int (8000 + config.cid) "Guest port for clip/launch daemon.";
+      urlPort             = mkOpt lib.types.int (9000 + config.cid) "Host port for URL gate.";
+      extraGuestModules   = mkOpt (lib.types.listOf lib.types.deferredModule) [] "Extra Guest NixOS modules.";
     };
   });
 
   appList       = lib.mapAttrsToList (name: app: app // { inherit name; }) cfg.apps;
+  uniqUsers     = lib.unique cfg.users;
   guestIpcPkg   = cfg.packages.guestIpc;
   fido2GuestPkg = cfg.packages.fido2Guest;
   guestIpcBin   = "${guestIpcPkg}/bin/kikko-guest-ipc";
   fido2GuestBin = "${fido2GuestPkg}/bin/kikko-fido2-guest";
 
   # Memoize scoped unfree nixpkgs evaluations by canonical sorted package allowlist,
-  # preserving `pkgs.overlays` and explicitly forcing `allowUnfree = false`.
+  # and evaluate free-only Guests against an explicit `allowUnfree = false` instance
+  # if the Host has `pkgs.config.allowUnfree == true` (zero Host-to-Guest leakage).
+  hostAllowsUnfree = (pkgs.config.allowUnfree or false) == true;
+  freeGuestPkgs =
+    if hostAllowsUnfree then
+      import pkgs.path {
+        system   = hostPlat.system;
+        overlays = pkgs.overlays;
+        config   = { allowUnfree = false; };
+      }
+    else
+      pkgs;
   allowlistKey = names: builtins.concatStringsSep "," (lib.sort builtins.lessThan (lib.unique names));
   unfreeKeys   = lib.unique (map (a: allowlistKey a.allowUnfreePackages)
     (builtins.filter (a: a.allowUnfree && a.allowUnfreePackages != []) appList));
@@ -137,8 +153,10 @@ let
         if app.allowUnfree && app.allowUnfreePackages != [] then
           unfreePkgsCache.${allowlistKey app.allowUnfreePackages}
         else
-          pkgs;
-      hasShare = app.sharedDir != null;
+          freeGuestPkgs;
+      hasShare   = app.sharedDir != null;
+      isExplicit = app.clipboardMode == "explicit";
+      wpDisplay  = if isExplicit then "wayland-upstream" else "wayland-0";
       guestIpcShims = gPkgs.runCommand "kikko-guest-ipc-shims" {} ''
         mkdir -p "$out/bin"
         ln -s "${guestIpcBin}" "$out/bin/kikko-open"
@@ -155,6 +173,13 @@ let
         "SAL_USE_VCLPLUGIN=gtk3"
         "XCURSOR_SIZE=24"
       ] ++ lib.optional app.audio "PULSE_SERVER=unix:/run/kikko-audio/pulse.sock";
+      waitGuestSock = sock: ''
+        for ((i = 0; i < 100; i++)); do
+          [ -S ${lib.escapeShellArg sock} ] && break
+          ${gPkgs.coreutils}/bin/sleep 0.05
+        done
+        [ -S ${lib.escapeShellArg sock} ]
+      '';
       guestNixos = gPkgs.nixos ({ lib, modulesPath, ... }: {
         imports = [ "${modulesPath}/virtualisation/qemu-vm.nix" ] ++ app.extraGuestModules;
 
@@ -163,20 +188,29 @@ let
         services.qemuGuest.enable                     = lib.mkForce false;
         security.polkit.enable                        = lib.mkForce false;
         security.sudo.enable                          = lib.mkForce false;
+        security.lsm                                  = [ "lockdown" "integrity" ];
         security.pam.services.login.allowNullPassword = lib.mkForce false;
         systemd.coredump.enable                       = false;
         users.mutableUsers                            = false;
         users.allowNoPasswordLogin                    = true;
 
         boot.kernel.sysctl = {
-          "dev.tty.ldisc_autoload" = 0; "fs.suid_dumpable" = 0;
-          "fs.protected_hardlinks" = 1; "fs.protected_symlinks" = 1;
-          "fs.protected_fifos" = 2; "fs.protected_regular" = 2;
-          "kernel.kptr_restrict" = 2; "kernel.dmesg_restrict" = 1; "kernel.sysrq" = 0;
-          "kernel.yama.ptrace_scope" = 1; "kernel.unprivileged_bpf_disabled" = 1;
-          "-kernel.perf_event_paranoid" = 2; "-kernel.kexec_load_disabled" = 1;
-          "net.core.bpf_jit_harden" = 2; "net.ipv4.conf.all.rp_filter" = 1;
-          "-vm.unprivileged_userfaultfd" = 0;
+          "dev.tty.ldisc_autoload"           = 0;
+          "fs.suid_dumpable"                 = 0;
+          "fs.protected_hardlinks"           = 1;
+          "fs.protected_symlinks"            = 1;
+          "fs.protected_fifos"               = 2;
+          "fs.protected_regular"             = 2;
+          "kernel.kptr_restrict"             = 2;
+          "kernel.dmesg_restrict"            = 1;
+          "-kernel.sysrq"                    = 0;
+          "kernel.yama.ptrace_scope"         = 1;
+          "kernel.unprivileged_bpf_disabled" = 1;
+          "-kernel.perf_event_paranoid"      = 2;
+          "-kernel.kexec_load_disabled"      = 1;
+          "net.core.bpf_jit_harden"          = 2;
+          "net.ipv4.conf.all.rp_filter"      = 1;
+          "-vm.unprivileged_userfaultfd"     = 0;
         };
 
         networking = {
@@ -191,13 +225,16 @@ let
           enable          = true;
           emergencyAccess = false;
           services.kikko-app-rw-store = {
-            description = "Prepare root-owned overlayfs upper/work directories for App VM /nix/store";
+            description = "Prepare volatile overlayfs upper/work directories for App VM /nix/store";
             wantedBy    = [ "sysroot-nix-store.mount" ];
             before      = [ "sysroot-nix-store.mount" ];
-            requires    = [ "sysroot.mount" ] ++ lib.optional app.ephemeral "sysroot-nix-.rw\\x2dstore.mount";
-            after       = [ "sysroot.mount" ] ++ lib.optional app.ephemeral "sysroot-nix-.rw\\x2dstore.mount";
+            requires    = [ "sysroot.mount" "sysroot-nix-.rw\\x2dstore.mount" ];
+            after       = [ "sysroot.mount" "sysroot-nix-.rw\\x2dstore.mount" ];
             unitConfig.DefaultDependencies = false;
-            serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
+            serviceConfig = {
+              Type            = "oneshot";
+              RemainAfterExit = true;
+            };
             script = "mkdir -p /sysroot/nix/.rw-store/upper /sysroot/nix/.rw-store/work && chmod 0755 /sysroot/nix /sysroot/nix/.rw-store /sysroot/nix/.rw-store/upper /sysroot/nix/.rw-store/work";
           };
         };
@@ -222,16 +259,34 @@ let
             else
               { device = "/dev/disk/by-label/nixos"; fsType = "ext4"; neededForBoot = true; };
           "/nix/store" = {
-            overlay = { lowerdir = [ "/nix/.ro-store" ]; upperdir = "/nix/.rw-store/upper"; workdir = "/nix/.rw-store/work"; };
+            overlay = {
+              lowerdir = [ "/nix/.ro-store" ];
+              upperdir = "/nix/.rw-store/upper";
+              workdir  = "/nix/.rw-store/work";
+            };
             neededForBoot = true;
           };
           "/nix/.ro-store" = {
-            device = "/dev/disk/by-id/virtio-kikko-ro-store"; fsType = "squashfs"; options = [ "ro" ]; noCheck = true; neededForBoot = true;
+            device        = "/dev/disk/by-id/virtio-kikko-ro-store";
+            fsType        = "squashfs";
+            options       = [ "ro" ];
+            noCheck       = true;
+            neededForBoot = true;
           };
-        } // lib.optionalAttrs app.ephemeral {
-          "/nix/.rw-store" = { device = "tmpfs"; fsType = "tmpfs"; options = [ "mode=0755" "size=25%" ]; neededForBoot = true; };
+          # Always keep `/nix/.rw-store` on volatile `tmpfs` (even on persistent ext4 App VMs)
+          # so a compromised Guest cannot poison `/nix/store` across reboots.
+          "/nix/.rw-store" = {
+            device        = "tmpfs";
+            fsType        = "tmpfs";
+            options       = [ "mode=0755" "size=25%" ];
+            neededForBoot = true;
+          };
         } // lib.optionalAttrs hasShare {
-          "/home/${app.guestUser}/workspace" = { device = "workspace"; fsType = "virtiofs"; options = [ "nofail" "nodev" "nosuid" ] ++ lib.optional app.sharedDirReadOnly "ro"; };
+          "/home/${app.guestUser}/workspace" = {
+            device  = "workspace";
+            fsType  = "virtiofs";
+            options = [ "nofail" "nodev" "nosuid" ] ++ lib.optional app.sharedDirReadOnly "ro";
+          };
         });
 
         users.groups = lib.optionalAttrs app.fido2 { fido = {}; kikko-uhid = {}; };
@@ -262,6 +317,7 @@ let
             emoji     = [ "Noto Color Emoji" ];
           };
         };
+
         environment.etc."kikko/guest-broker.json" = {
           mode = "0644";
           text = builtins.toJSON {
@@ -274,8 +330,9 @@ let
             brokerVsockPort  = app.urlPort;
             defaultClipPort  = app.clipPort;
             defaultVsockPort = app.waylandPort;
-            defaultAudioPort = app.audioPort;
-            enableClipboard  = true;
+            defaultAudioPort        = app.audioPort;
+            enableClipboard         = true;
+            waypipeManagedBySystemd = true;
             bins = {
               wlCopy  = "${gPkgs.wl-clipboard}/bin/wl-copy";
               wlPaste = "${gPkgs.wl-clipboard}/bin/wl-paste";
@@ -287,61 +344,142 @@ let
         };
 
         systemd.services = {
-          kikko-guest-clip = {
-            description = "Kikko Guest Control, App Launch & Clipboard AF_VSOCK Daemon";
+          # Persistent decoupled waypipe server: closing the main GUI window never tears down
+          # `waypipe` or breaks `kikko-gui-clip` / subsequent `LAUNCH` re-opens.
+          kikko-guest-waypipe = {
+            description = "Kikko Guest Persistent waypipe Server (${wpDisplay})";
             wantedBy    = [ "multi-user.target" ];
             after       = [ "local-fs.target" ];
             serviceConfig = {
-              Type = "simple"; User = app.guestUser; Group = "users";
-              RuntimeDirectory = [ "kikko-clip" "kikko-wayland" ]; RuntimeDirectoryMode = "0700"; RuntimeDirectoryPreserve = "yes";
-              NoNewPrivileges = true; ExecStart = "${guestIpcBin} --mode=clip-daemon"; Restart = "always"; RestartSec = 1;
-              Environment = wlEnv;
+              Type                     = "simple";
+              User                     = app.guestUser;
+              Group                    = "users";
+              RuntimeDirectory         = "kikko-wayland";
+              RuntimeDirectoryMode     = "0700";
+              RuntimeDirectoryPreserve = "yes";
+              NoNewPrivileges          = true;
+              Restart                  = "always";
+              RestartSec               = 1;
+              Environment              = [ "XDG_RUNTIME_DIR=/run/kikko-wayland" ];
+              ExecStartPre             = "-${gPkgs.coreutils}/bin/rm -f /run/kikko-wayland/${wpDisplay}";
+              ExecStart                = lib.escapeShellArgs [
+                "${gPkgs.waypipe}/bin/waypipe"
+                "--no-gpu"
+                "--vsock"
+                "-s" "2:${toString app.waylandPort}"
+                "--display" wpDisplay
+                "server" "--"
+                "${gPkgs.coreutils}/bin/sleep" "infinity"
+              ];
             };
           };
-          kikko-app-autostart = lib.mkIf app.autoStart {
-            description = "Launch ${name} GUI over waypipe --vsock";
+
+          # Under `clipboardMode = "explicit"`, Host `kikko-wayland-relay --no-clipboard`
+          # strips Host clipboard completely; this Guest-local virtualizer provides intra-VM
+          # `wl_data_device_manager` + `ext/zwlr_data_control_manager_v1` so Ctrl+C/Ctrl+V
+          # and `kikko-gui-clip push/pull` work cleanly with zero Host clipboard exposure.
+          kikko-guest-wayland-clip = lib.mkIf isExplicit {
+            description = "Kikko Guest-Local Wayland Clipboard Proxy (wayland-0 -> wayland-upstream)";
             wantedBy    = [ "multi-user.target" ];
-            after       = [ "kikko-guest-clip.service" ]
+            requires    = [ "kikko-guest-waypipe.service" ];
+            after       = [ "kikko-guest-waypipe.service" ];
+            serviceConfig = {
+              Type                     = "simple";
+              User                     = app.guestUser;
+              Group                    = "users";
+              RuntimeDirectory         = "kikko-wayland";
+              RuntimeDirectoryMode     = "0700";
+              RuntimeDirectoryPreserve = "yes";
+              NoNewPrivileges          = true;
+              Restart                  = "always";
+              RestartSec               = 1;
+            };
+            script = ''
+              set -euo pipefail
+              ${waitGuestSock "/run/kikko-wayland/wayland-upstream"}
+              exec ${guestIpcBin} --mode=wayland-clip-proxy /run/kikko-wayland/wayland-0 /run/kikko-wayland/wayland-upstream
+            '';
+          };
+
+          kikko-guest-clip = {
+            description = "Kikko Guest Control, App Launch & Clipboard AF_VSOCK Daemon";
+            wantedBy    = [ "multi-user.target" ];
+            after       = [ "kikko-guest-waypipe.service" ]
+              ++ lib.optional isExplicit "kikko-guest-wayland-clip.service";
+            serviceConfig = {
+              Type                     = "simple";
+              User                     = app.guestUser;
+              Group                    = "users";
+              RuntimeDirectory         = [ "kikko-clip" "kikko-wayland" ];
+              RuntimeDirectoryMode     = "0700";
+              RuntimeDirectoryPreserve = "yes";
+              NoNewPrivileges          = true;
+              ExecStart                = "${guestIpcBin} --mode=clip-daemon";
+              Restart                  = "always";
+              RestartSec               = 1;
+              Environment              = wlEnv;
+            };
+          };
+
+          kikko-app-autostart = lib.mkIf app.autoStart {
+            description = "Launch ${name} GUI over decoupled Guest waypipe";
+            wantedBy    = [ "multi-user.target" ];
+            after       = [ "kikko-guest-waypipe.service" "kikko-guest-clip.service" ]
+              ++ lib.optional isExplicit "kikko-guest-wayland-clip.service"
               ++ lib.optional (!app.offline) "network.target"
               ++ lib.optional app.audio "kikko-guest-audio.service"
               ++ lib.optional app.fido2 "kikko-guest-fido2.service";
             unitConfig.StartLimitIntervalSec = 0;
             path        = [ "/run/current-system/sw" ];
             serviceConfig = {
-              Type = "simple"; User = app.guestUser; Group = "users"; WorkingDirectory = "/home/${app.guestUser}";
-              RuntimeDirectory = "kikko-wayland"; RuntimeDirectoryMode = "0700"; RuntimeDirectoryPreserve = "yes";
-              NoNewPrivileges = true; Restart = "on-failure"; RestartSec = 2;
-              Environment = [ "XDG_RUNTIME_DIR=/run/kikko-wayland" "WAYLAND_DISPLAY=wayland-0" ] ++ wlEnv;
+              Type             = "simple";
+              User             = app.guestUser;
+              Group            = "users";
+              WorkingDirectory = "/home/${app.guestUser}";
+              NoNewPrivileges  = true;
+              Restart          = "on-failure";
+              RestartSec       = 2;
+              Environment      = [ "XDG_RUNTIME_DIR=/run/kikko-wayland" "WAYLAND_DISPLAY=wayland-0" ] ++ wlEnv;
             };
             script = ''
               set -euo pipefail
-              # Coordinate with kikko-guest-ipc's `.waypipe.lock` + `.waypipe.pid` so
-              # subsequent `LAUNCH` requests reuse this running waypipe instead of unlinking it.
-              exec 9>/run/kikko-wayland/.waypipe.lock
-              ${gPkgs.util-linux}/bin/flock 9
-              ${gPkgs.coreutils}/bin/rm -f /run/kikko-wayland/wayland-0
-              printf '%s\n' "$$" > /run/kikko-wayland/.waypipe.pid
-              exec 9>&-
-              exec ${gPkgs.waypipe}/bin/waypipe --no-gpu --vsock -s "2:${toString app.waylandPort}" --display wayland-0 server -- ${gPkgs.bash}/bin/bash -lc ${lib.escapeShellArg app.command}
+              ${waitGuestSock "/run/kikko-wayland/wayland-0"}
+              exec ${gPkgs.bash}/bin/bash -lc ${lib.escapeShellArg app.command}
             '';
           };
+
           kikko-guest-audio = lib.mkIf app.audio {
             description = "Kikko Guest PipeWire-Pulse AF_VSOCK Proxy";
             wantedBy    = [ "multi-user.target" ];
             after       = [ "local-fs.target" ];
             serviceConfig = {
-              Type = "simple"; User = app.guestUser; Group = "users";
-              RuntimeDirectory = "kikko-audio"; RuntimeDirectoryMode = "0700";
-              NoNewPrivileges = true; ExecStart = "${guestIpcBin} --mode=audio-proxy"; Restart = "always"; RestartSec = 1;
+              Type                 = "simple";
+              User                 = app.guestUser;
+              Group                = "users";
+              RuntimeDirectory     = "kikko-audio";
+              RuntimeDirectoryMode = "0700";
+              NoNewPrivileges      = true;
+              ExecStart            = "${guestIpcBin} --mode=audio-proxy";
+              Restart              = "always";
+              RestartSec           = 1;
             };
           };
+
           kikko-guest-fido2 = lib.mkIf app.fido2 {
             description = "Kikko Guest Virtual CTAPHID/FIDO2 UHID Client";
             wantedBy    = [ "multi-user.target" ];
             after       = [ "systemd-udevd.service" "systemd-modules-load.service" ];
             serviceConfig = {
-              Type = "simple"; User = "kikko-uhid"; Group = "kikko-uhid";
-              NoNewPrivileges = true; ExecStart = "${fido2GuestBin} ${toString app.fido2Port}"; Restart = "always"; RestartSec = 1;
+              Type            = "simple";
+              User            = "kikko-uhid";
+              Group           = "kikko-uhid";
+              NoNewPrivileges = true;
+              PrivateTmp      = true;
+              ProtectHome     = true;
+              ProtectSystem   = "strict";
+              ExecStart       = "${fido2GuestBin} ${toString app.fido2Port}";
+              Restart         = "always";
+              RestartSec      = 1;
             };
           };
         };
@@ -370,28 +508,32 @@ let
 
   mkVmRunner = name: app:
     let
-      built    = builtApps.${name};
-      vmKey         = "app-${name}";
-      hasShare      = app.sharedDir != null;
-      useUserVsock  = cfg.vsockBackend == "vhost-user";
-      hasSharedMem  = hasShare || useUserVsock;
-      vfsSock       = "/run/kikko-vfs-${vmKey}/workspace.sock";
-      netSock       = "/run/kikko-net-${vmKey}/passt.sock";
-      vsockVhost    = "/run/kikko-vsock-${vmKey}/vhost.sock";
-      diskImg       = "${isoCfg.stateDir}/${vmKey}/root.ext4.img";
-      cmdline       = lib.concatStringsSep " " ([
-        "root=fstab"
-        "init=${built.guestToplevel}/init"
-        "console=${guestTty}"
-        "vsyscall=none"
-        "slab_nomerge"
-        "init_on_alloc=1"
-        "lockdown=integrity"
-        "kikko.vsock_port=${toString app.waylandPort}"
-        "kikko.audio_port=${toString app.audioPort}"
-        "kikko.fido2_port=${toString app.fido2Port}"
-        "kikko.clip_port=${toString app.clipPort}"
-      ] ++ lib.optional cfg.disableIpv6 "ipv6.disable=1");
+      built        = builtApps.${name};
+      vmKey        = "app-${name}";
+      hasShare     = app.sharedDir != null;
+      useUserVsock = effVsockBackend == "vhost-user";
+      hasSharedMem = hasShare || useUserVsock;
+      vfsSock      = "/run/kikko-vfs-${vmKey}/workspace.sock";
+      netSock      = "/run/kikko-net-${vmKey}/passt.sock";
+      vsockVhost   = "/run/kikko-vsock-${vmKey}/vhost.sock";
+      diskImg      = "${isoCfg.stateDir}/${vmKey}/root.ext4.img";
+      cmdline      = lib.concatStringsSep " " (lib.unique (
+        [
+          "root=fstab"
+          "init=${built.guestToplevel}/init"
+          "console=${guestTty}"
+          "vsyscall=none"
+          "slab_nomerge"
+          "init_on_alloc=1"
+          "lockdown=integrity"
+          "kikko.vsock_port=${toString app.waylandPort}"
+          "kikko.audio_port=${toString app.audioPort}"
+          "kikko.fido2_port=${toString app.fido2Port}"
+          "kikko.clip_port=${toString app.clipPort}"
+        ]
+        ++ lib.optional cfg.disableIpv6 "ipv6.disable=1"
+        ++ (built.guestConfig.boot.kernelParams or [])
+      ));
       qemuArgs = [
         qemuBin
         "-name" "kikko-${vmKey}"
@@ -433,7 +575,9 @@ let
         DISK=${lib.escapeShellArg diskImg}
         if [ ! -f "$DISK" ]; then
           TMP_DISK="$(${pkgs.coreutils}/bin/mktemp "''${DISK}.tmp.XXXXXX")"
-          trap '${pkgs.coreutils}/bin/rm -f "$TMP_DISK"' EXIT INT TERM
+          trap '${pkgs.coreutils}/bin/rm -f "$TMP_DISK"' EXIT
+          trap '${pkgs.coreutils}/bin/rm -f "$TMP_DISK"; exit 130' INT
+          trap '${pkgs.coreutils}/bin/rm -f "$TMP_DISK"; exit 143' TERM
           ${pkgs.coreutils}/bin/truncate -s ${toString app.diskSizeGiB}G "$TMP_DISK"
           ${pkgs.e2fsprogs}/bin/mkfs.ext4 -q -F -L nixos -E root_owner=0:0,root_perms=0755 "$TMP_DISK"
           ${pkgs.coreutils}/bin/mv -f "$TMP_DISK" "$DISK"
@@ -453,6 +597,8 @@ let
     '';
 
   useDoas      = config.security.doas.enable;
+  useSudoRs    = (!useDoas) && (config.security.sudo-rs.enable or false);
+  useSudo      = (!useDoas) && (!useSudoRs) && config.security.sudo.enable;
   privBin      = if useDoas then "/run/wrappers/bin/doas" else "/run/wrappers/bin/sudo";
   guiBridgeBin = config.kikko.bricks.vmGuiWayland.guiBridgeBin;
   vsockGateBin = "${config.kikko.bricks.vmGuiWayland.packages.vsockGate}/bin/kikko-vsock-gate";
@@ -466,44 +612,47 @@ let
     NAME="$1"
     ACTION="''${2:-start}"
     case "$NAME" in
-      ""|*[!A-Za-z0-9._-]*)
-        echo "kikko-app-launch: invalid app name '$NAME'" >&2
-        exit 1
-        ;;
+      ""|*[!A-Za-z0-9._-]*) echo "kikko-app-launch: invalid app name '$NAME'" >&2; exit 1 ;;
     esac
     UNIT="kikko-vm-app-''${NAME}.service"
+    notify_err() {
+      echo "kikko-app-launch: $1" >&2
+      ${pkgs.libnotify}/bin/notify-send -u critical "Kikko App VM [$NAME]" "$1" >/dev/null 2>&1 || true
+    }
+
     case "$ACTION" in
       start)
-        ${guiBridgeBin} start "$NAME"
+        if ! ${guiBridgeBin} start "$NAME"; then
+          notify_err "GUI bridge failed to start"
+          exit 1
+        fi
         if ${pkgs.systemd}/bin/systemctl is-active --quiet "$UNIT"; then
-          CID=""
-          PORT=""
-          UDS="-"
+          CID=""; PORT=""; UDS="-"; PEER_UID="-"
           if [ -r /etc/kikko/gui-bridges.tsv ]; then
-            while IFS=$'\t' read -r col_name col_cid col_port col_uds _; do
+            while IFS=$'\t' read -r col_name col_cid col_port col_uds col_uid _; do
               if [ "$col_name" = "$NAME" ]; then
-                CID="$col_cid"
-                PORT="$col_port"
-                UDS="''${col_uds:--}"
+                CID="$col_cid"; PORT="$col_port"; UDS="''${col_uds:--}"; PEER_UID="''${col_uid:--}"
                 break
               fi
             done < /etc/kikko/gui-bridges.tsv
           fi
           if [ -z "$CID" ] || [ -z "$PORT" ]; then
-            echo "kikko-app-launch: $UNIT is active but '$NAME' is missing from /etc/kikko/gui-bridges.tsv" >&2
+            notify_err "$UNIT is active but '$NAME' is missing from /etc/kikko/gui-bridges.tsv"
             exit 1
           fi
-          RESP=""
-          gate_rc=0
+          RESP=""; gate_rc=0
+          # Length-prefixed LAUNCH_LEN 0 avoids SHUT_WR half-close stalls on vhost-device-vsock v0.3.0.
           if [ "$UDS" != "-" ] && [ -n "$UDS" ]; then
-            RESP="$(printf 'LAUNCH\n' | ${vsockGateBin} --ch-connect "$UDS" "$PORT" --timeout-ms 10000 --max-bytes 64 | LC_ALL=C ${pkgs.coreutils}/bin/tr -cd ' -~')" || gate_rc=$?
+            uid_args=()
+            [ "$PEER_UID" != "-" ] && [ -n "$PEER_UID" ] && uid_args=(--upstream-uid "$PEER_UID")
+            RESP="$(printf 'LAUNCH_LEN 0\n' | ${vsockGateBin} --ch-connect "$UDS" "$PORT" "''${uid_args[@]}" --timeout-ms 10000 --max-bytes 64 | LC_ALL=C ${pkgs.coreutils}/bin/tr -cd ' -~')" || gate_rc=$?
           else
-            RESP="$(printf 'LAUNCH\n' | ${vsockGateBin} --connect "$CID" "$PORT" --timeout-ms 10000 --max-bytes 64 | LC_ALL=C ${pkgs.coreutils}/bin/tr -cd ' -~')" || gate_rc=$?
+            RESP="$(printf 'LAUNCH_LEN 0\n' | ${vsockGateBin} --connect "$CID" "$PORT" --timeout-ms 10000 --max-bytes 64 | LC_ALL=C ${pkgs.coreutils}/bin/tr -cd ' -~')" || gate_rc=$?
           fi
           if [ "$gate_rc" -eq 0 ] && [ "$RESP" = "OK" ]; then
             exit 0
           fi
-          echo "kikko-app-launch: $UNIT is active, but Guest LAUNCH IPC failed (exit=$gate_rc resp='$RESP')" >&2
+          notify_err "VM is booting or LAUNCH IPC failed (exit=$gate_rc resp='$RESP')"
           exit 1
         fi
         ${pkgs.libnotify}/bin/notify-send "Kikko App VM" "Starting [''${NAME}]..." >/dev/null 2>&1 || true
@@ -515,19 +664,17 @@ let
         exec ${privBin} ${pkgs.systemd}/bin/systemctl restart "$UNIT"
         ;;
       stop)
-        vm_rc=0
-        br_rc=0
+        vm_rc=0; br_rc=0
         ${privBin} ${pkgs.systemd}/bin/systemctl stop "$UNIT" || vm_rc=$?
         ${guiBridgeBin} stop "$NAME" || br_rc=$?
-        if [ "$vm_rc" -ne 0 ]; then exit "$vm_rc"; fi
+        [ "$vm_rc" -ne 0 ] && exit "$vm_rc"
         exit "$br_rc"
         ;;
       status)
-        br_rc=0
-        vm_rc=0
+        br_rc=0; vm_rc=0
         ${guiBridgeBin} status "$NAME" || br_rc=$?
-        ${pkgs.systemd}/bin/systemctl status "$UNIT" || vm_rc=$?
-        if [ "$vm_rc" -ne 0 ]; then exit "$vm_rc"; fi
+        ${pkgs.systemd}/bin/systemctl --no-pager status "$UNIT" || vm_rc=$?
+        [ "$vm_rc" -ne 0 ] && exit "$vm_rc"
         exit "$br_rc"
         ;;
       *)
@@ -536,6 +683,19 @@ let
         ;;
     esac
   '';
+
+  sudoAppRules = lib.mkAfter [
+    {
+      users    = uniqUsers;
+      runAs    = "root";
+      commands = lib.concatMap (name:
+        map (act: {
+          command = "${pkgs.systemd}/bin/systemctl ${act} kikko-vm-app-${name}.service";
+          options = [ "NOPASSWD" ];
+        }) [ "start" "stop" "restart" ]
+      ) (builtins.attrNames cfg.apps);
+    }
+  ];
 
   desktopItems = lib.mapAttrsToList (name: app:
     pkgs.makeDesktopItem {
@@ -591,11 +751,23 @@ in
         assertion = builtins.all (a: a.allowUnfree || a.allowUnfreePackages == []) appList;
         message   = "kikko.bricks.vmAppGuests.apps: allowUnfreePackages must be empty when allowUnfree = false.";
       }
+      {
+        assertion = builtins.all (a: builtins.all (p: builtins.match "[A-Za-z0-9._+-]+" p != null) a.allowUnfreePackages) appList;
+        message   = "kikko.bricks.vmAppGuests.apps: allowUnfreePackages entries must match [A-Za-z0-9._+-]+ (no commas/delimiters).";
+      }
+      {
+        assertion = isoCfg.vsockBackend == cfg.vsockBackend;
+        message   = "kikko.bricks.vmAppGuests: vsockBackend (${cfg.vsockBackend}) must match kikko.bricks.vmIsolatedHost.vsockBackend (${isoCfg.vsockBackend}).";
+      }
+      {
+        assertion = !(cfg.allowUnprivilegedLaunch && uniqUsers != [] && cfg.apps != {}) || (useDoas || useSudo || useSudoRs);
+        message   = "kikko.bricks.vmAppGuests: allowUnprivilegedLaunch = true with users requires security.doas, security.sudo, or security.sudo-rs.";
+      }
     ];
 
     kikko.bricks.vmIsolatedHost = {
       vsockBackend = lib.mkDefault cfg.vsockBackend;
-      bridgeUsers  = lib.mkIf (cfg.vsockBackend == "vhost-user") cfg.users;
+      bridgeUsers  = lib.mkIf (effVsockBackend == "vhost-user") uniqUsers;
       disableIpv6  = lib.mkDefault cfg.disableIpv6;
       vms = lib.mapAttrs' (name: app:
         lib.nameValuePair "app-${name}" {
@@ -613,36 +785,26 @@ in
     };
 
     kikko.bricks.vmGuiWayland = {
-      users = cfg.users;
+      users = uniqUsers;
       vms = lib.mapAttrs (name: app: {
         cid           = app.cid;
-        vsockUds      = if cfg.vsockBackend == "vhost-user" then "/run/kikko-vsock-bridge-app-${name}/vsock.sock" else null;
+        vsockUds      = if effVsockBackend == "vhost-user" then "/run/kikko-vsock-bridge-app-${name}/vsock.sock" else null;
         peerUid       = app.uid;
         waylandPort   = app.waylandPort;
         clipPort      = app.clipPort;
         clipboardMode = app.clipboardMode;
         titlePrefix   = "[${name}] ";
+        borderColor   = app.borderColor;
         audio         = { enable = app.audio; port = app.audioPort; };
         fido2         = { enable = app.fido2; port = app.fido2Port; };
         urlBroker     = { enable = app.urlBroker; port = app.urlPort; openCommand = app.urlOpenCommand; };
       }) cfg.apps;
     };
 
-    security.sudo.extraRules = lib.mkIf (cfg.allowUnprivilegedLaunch && !useDoas && cfg.users != [] && cfg.apps != {}) [
-      {
-        users    = cfg.users;
-        runAs    = "root";
-        commands = lib.concatMap (name:
-          map (act: {
-            command = "${pkgs.systemd}/bin/systemctl ${act} kikko-vm-app-${name}.service";
-            options = [ "NOPASSWD" ];
-          }) [ "start" "stop" "restart" ]
-        ) (builtins.attrNames cfg.apps);
-      }
-    ];
-
-    security.doas.extraRules = lib.mkIf (cfg.allowUnprivilegedLaunch && useDoas && cfg.users != [] && cfg.apps != {}) (
-      lib.concatMap (u:
+    security.sudo.extraRules    = lib.mkIf (cfg.allowUnprivilegedLaunch && useSudo   && uniqUsers != [] && cfg.apps != {}) sudoAppRules;
+    security.sudo-rs.extraRules = lib.mkIf (cfg.allowUnprivilegedLaunch && useSudoRs && uniqUsers != [] && cfg.apps != {}) sudoAppRules;
+    security.doas.extraRules    = lib.mkIf (cfg.allowUnprivilegedLaunch && useDoas   && uniqUsers != [] && cfg.apps != {}) (
+      lib.mkAfter (lib.concatMap (u:
         lib.concatMap (name:
           map (act: {
             users  = [ u ];
@@ -652,7 +814,7 @@ in
             args   = [ act "kikko-vm-app-${name}.service" ];
           }) [ "start" "stop" "restart" ]
         ) (builtins.attrNames cfg.apps)
-      ) cfg.users
+      ) uniqUsers)
     );
 
     environment.systemPackages = [ appLaunchCli ] ++ desktopItems;

@@ -149,11 +149,11 @@ let
       layer                = "hardening";
       standaloneCopy       = true;
       requiresBuildOrCache = false;
-      userOption           = "kikko.bricks.mountsSoftpanorama.banInputGroupUsers";
-      userKnob             = "banInputGroupUsers";
+      userOption           = "kikko.bricks.mountsSoftpanorama.banProcGroupUsers";
+      userKnob             = "banProcGroupUsers";
       implies              = [];
       conflicts            = [];
-      description          = "Harden /proc (hidepid=2), /dev/shm, /tmp, and /var/tmp (noexec,nosuid,nodev), with fail-closed input-group enforcement.";
+      description          = "Harden /proc (hidepid=2), /dev/shm, /tmp, and /var/tmp (noexec,nosuid,nodev), with fail-closed input and proc group assertions.";
     };
     pam-hardening = withProvenance {
       realm                = "foundation";
@@ -241,10 +241,11 @@ let
       layer                = "vm";
       standaloneCopy       = true;
       requiresBuildOrCache = false;
-      userOption           = null;
+      userOption           = "kikko.bricks.vmIsolatedHost.bridgeUsers";
+      userKnob             = "bridgeUsers";
       implies              = [];
       conflicts            = [];
-      description          = "Privilege-separated Host KVM/QEMU units (-nodefaults, -sandbox, RestrictNamespaces), static UIDs, per-VM vhost-device-vsock UDS + SO_PEERCRED (zero /dev/vhost-vsock default), bounded virtiofsd (sharedDir path/runtime/RO guards), rootless passt, and RFC1918/0.0.0.0/8 egress cage.";
+      description          = "Privilege-separated Host KVM/QEMU units (headless qemu_test, -nodefaults, -sandbox, RestrictNamespaces), static UIDs, per-VM vhost-device-vsock UDS + root-owned 3770 bridge + SO_PEERCRED (zero /dev/vhost-vsock default), pre-namespace sharedDir preflight + bounded virtiofsd, rootless passt, and RFC1918/0.0.0.0/8 egress cage.";
     };
     vm-gui-wayland = withProvenance {
       realm                = "isolation";
@@ -253,12 +254,12 @@ let
       layer                = "vm";
       standaloneCopy       = false;
       transitiveFileList   = [ "pkgs/ipc-helpers.nix" "rust/Cargo.lock" ];
-      requiresBuildOrCache = false;
+      requiresBuildOrCache = true;
       userOption           = "kikko.bricks.vmGuiWayland.users";
       userKnob             = "users";
       implies              = [];
       conflicts            = [];
-      description          = "Host per-VM UDS/AF_VSOCK Wayland bridge (isolated kikko-wp-* waypipe --no-gpu UID + kikko-wayland-relay --secctx/--no-gpu/--peer-uid/xdg anti-spoof + SO_PEERCRED rate-capped kikko-vsock-gate + kikko-gui-clip + optional audio/FIDO2/strict SSRF URL gate).";
+      description          = "Host per-VM UDS/vsock Wayland bridge (isolated kikko-wp-* waypipe --no-gpu UID + kikko-wayland-relay --secctx/--no-gpu/--peer-uid/xdg anti-spoof + SO_PEERCRED --upstream-uid kikko-vsock-gate + PUSH_LEN kikko-gui-clip + optional audio/FIDO2/SSRF URL gate).";
     };
     vm-app-guests = withProvenance {
       realm                = "isolation";
@@ -267,12 +268,12 @@ let
       layer                = "vm";
       standaloneCopy       = false;
       transitiveFileList   = [ "bricks/vm-isolated-host.nix" "bricks/vm-gui-wayland.nix" "pkgs/ipc-helpers.nix" "rust/Cargo.lock" ];
-      requiresBuildOrCache = false;
+      requiresBuildOrCache = true;
       userOption           = "kikko.bricks.vmAppGuests.users";
       userKnob             = "users";
       implies              = [ "vm-isolated-host" "vm-gui-wayland" ];
       conflicts            = [];
-      description          = "Declarative NixOS GUI App VMs (Antigravity, Firefox, LibreOffice, Dev Sandbox) with immutable SquashFS store, Wayland-over-VSOCK, and per-Guest allowUnfreePackages allowlists.";
+      description          = "Declarative NixOS GUI App VMs (Antigravity, Firefox, LibreOffice, Dev Sandbox) with immutable SquashFS + volatile tmpfs /nix/.rw-store, decoupled waypipe + Guest-local wayland-clip-proxy, per-VM vhost-user vsock, and per-Guest allowUnfreePackages allowlists.";
     };
   };
 
@@ -442,21 +443,29 @@ let
     };
   };
 
-  mkRustTool = packageAttr: role: {
+  sharedRustCrateFiles = [
+    "rust/crates/kikko-sys/src/lib.rs"
+    "rust/crates/kikko-sys/src/ops.rs"
+    "rust/crates/kikko-secbuf/src/lib.rs"
+    "rust/crates/kikko-json/src/lib.rs"
+  ];
+
+  mkRustTool = packageAttr: extraSources: role: {
     realm             = "isolation";
     inherit packageAttr role cargoLockSha256;
     version           = rustToolsVer;
     allowedReferences = [];
+    sourceFiles       = hashRelFiles (sharedRustCrateFiles ++ extraSources);
   };
 
   isolationRustTools = {
-    kikko-fido2-broker  = mkRustTool "kikko-fido2-broker"  "Host CTAPHID/CBOR FIDO2 hardware-key broker over AF_VSOCK";
-    kikko-fido2-guest   = mkRustTool "kikko-fido2-guest"   "Guest uhid virtual FIDO2/CTAPHID client over AF_VSOCK";
-    kikko-wayland-relay = mkRustTool "kikko-wayland-relay" "Host Wayland wp_security_context_v1 / --no-clipboard relay";
-    kikko-vsock-gate    = mkRustTool "kikko-vsock-gate"    "Host CID-pinned AF_VSOCK listener/exec gate and bounded --connect client";
-    kikko-guest-ipc     = mkRustTool "kikko-guest-ipc"     "Guest AF_VSOCK IPC helper (URL opener, clipboard, audio proxy, app launch)";
-    kikko-serial-hub    = mkRustTool "kikko-serial-hub"    "Multi-client Unix-socket serial console hub for VM ttyS0";
-    kikko-mcast-join    = mkRustTool "kikko-mcast-join"    "Minimal multicast group join helper for isolated LAN discovery";
+    kikko-fido2-broker  = mkRustTool "kikko-fido2-broker"  [ "rust/bins/kikko-fido2-broker/src/main.rs" ]  "Host CTAPHID/CBOR FIDO2 hardware-key broker (per-VM AF_UNIX SO_PEERCRED + 0x0B/WINK ceremony gate + 5s cooldown; AF_VSOCK legacy fallback)";
+    kikko-fido2-guest   = mkRustTool "kikko-fido2-guest"   [ "rust/bins/kikko-fido2-guest/src/main.rs" ]   "Guest uhid virtual FIDO2/CTAPHID client over AF_VSOCK";
+    kikko-wayland-relay = mkRustTool "kikko-wayland-relay" [ "rust/bins/kikko-wayland-relay/src/main.rs" ] "Host Wayland wp_security_context_v1 / --no-clipboard / --no-gpu / --peer-uid / xdg_toplevel anti-spoofing relay";
+    kikko-vsock-gate    = mkRustTool "kikko-vsock-gate"    [ "rust/bins/kikko-vsock-gate/src/main.rs" ]    "Host SO_PEERCRED --listen-unix / --ch-connect / --upstream-uid symlink-safe gate & bounded client (AF_VSOCK legacy fallback)";
+    kikko-guest-ipc     = mkRustTool "kikko-guest-ipc"     [ "rust/bins/kikko-guest-ipc/src/main.rs" "rust/bins/kikko-guest-ipc/src/wl_clip.rs" ] "Guest IPC helper (URL opener, PUSH_LEN/LAUNCH_LEN clipboard/launch daemon, audio proxy, and Guest-local wayland-clip-proxy)";
+    kikko-serial-hub    = mkRustTool "kikko-serial-hub"    [ "rust/bins/kikko-serial-hub/src/main.rs" ]    "Multi-client Unix-socket serial console hub for VM ttyS0";
+    kikko-mcast-join    = mkRustTool "kikko-mcast-join"    [ "rust/bins/kikko-mcast-join/src/main.rs" ]    "Minimal multicast group join helper for isolated LAN discovery";
   };
 
   containedApps = {
@@ -464,7 +473,8 @@ let
       realm               = "isolation";
       category            = "ide";
       trustBadge          = "UNFREE (Guest-only allowlist)";
-      clipboardNote       = "Explicit via kikko-gui-clip (strips Wayland wl_data_device_manager; switch to shared for live copy/drag-and-drop).";
+      clipboardNote       = "Host clipboard stripped (--no-clipboard); Guest-local wayland-clip-proxy enables intra-VM Ctrl+C/Ctrl+V and explicit Host<->Guest kikko-gui-clip push/pull.";
+      borderColor         = "rgba(cc241dee) rgba(6b1b17aa)";
       uid                 = 10200;
       cid                 = 200;
       allowUnfree         = true;
@@ -479,16 +489,18 @@ let
       vcpus               = 4;
       diskSizeGiB         = 32;
       sharedDirDefault    = "/home/<user>/Projects";
+      sharedDirReadOnly   = false;
       command             = "antigravity --enable-wayland-ime";
       packages            = [ "antigravity" ];
       desktopName         = "Antigravity (App VM)";
-      description         = "Isolated Google Antigravity agentic IDE over AF_VSOCK waypipe (per-Guest allowUnfreePackages allowlist; Host remains 100% free).";
+      description         = "Isolated Google Antigravity agentic IDE over per-VM vhost-user vsock + isolated waypipe UID (per-Guest allowUnfreePackages allowlist; Host remains 100% free).";
     };
     firefox = {
       realm               = "isolation";
       category            = "browser";
       trustBadge          = "FREE";
-      clipboardNote       = "Explicit via kikko-gui-clip (strips Wayland wl_data_device_manager; switch to shared for live copy/tab-drag).";
+      clipboardNote       = "Host clipboard stripped (--no-clipboard); Guest-local wayland-clip-proxy enables intra-VM Ctrl+C/Ctrl+V and explicit Host<->Guest kikko-gui-clip push/pull.";
+      borderColor         = "rgba(d79921ee) rgba(7c5c19aa)";
       uid                 = 10201;
       cid                 = 201;
       allowUnfree         = false;
@@ -503,16 +515,18 @@ let
       vcpus               = 2;
       diskSizeGiB         = 16;
       sharedDirDefault    = null;
+      sharedDirReadOnly   = false;
       command             = "firefox";
       packages            = [ "firefox" ];
       desktopName         = "Firefox (App VM)";
-      description         = "Isolated Firefox Wayland browser with user-session PipeWire audio and CTAPHID FIDO2 hardware keys.";
+      description         = "Isolated Firefox Wayland browser with user-session PipeWire audio and CTAPHID FIDO2 hardware keys over per-VM vhost-user vsock.";
     };
     libreoffice = {
       realm               = "isolation";
       category            = "office";
       trustBadge          = "FREE • OFFLINE";
-      clipboardNote       = "Explicit via kikko-gui-clip.";
+      clipboardNote       = "Host clipboard stripped (--no-clipboard); Guest-local wayland-clip-proxy enables intra-VM copy/paste and explicit kikko-gui-clip transfer.";
+      borderColor         = "rgba(458588ee) rgba(274d50aa)";
       uid                 = 10202;
       cid                 = 202;
       allowUnfree         = false;
@@ -527,16 +541,18 @@ let
       vcpus               = 2;
       diskSizeGiB         = 8;
       sharedDirDefault    = "/home/<user>/Documents";
+      sharedDirReadOnly   = false;
       command             = "libreoffice";
       packages            = [ "libreoffice-fresh" ];
       desktopName         = "LibreOffice (Offline App VM)";
-      description         = "Air-gapped offline LibreOffice suite (zero NIC, IPAddressDeny=any, sandboxed virtiofs Documents share).";
+      description         = "Air-gapped offline LibreOffice suite (zero NIC, IPAddressDeny=any, pre-namespace-verified virtiofs Documents share).";
     };
     dev-sandbox = {
       realm               = "isolation";
       category            = "dev";
       trustBadge          = "FREE";
-      clipboardNote       = "Explicit via kikko-gui-clip / Guest kikko-clip copy.";
+      clipboardNote       = "Host clipboard stripped (--no-clipboard); Guest-local wayland-clip-proxy enables intra-VM copy/paste and explicit kikko-gui-clip transfer.";
+      borderColor         = "rgba(689d6aee) rgba(427b58aa)";
       uid                 = 10203;
       cid                 = 203;
       allowUnfree         = false;
@@ -551,16 +567,25 @@ let
       vcpus               = 4;
       diskSizeGiB         = 24;
       sharedDirDefault    = "/home/<user>/workspaces/dev";
+      sharedDirReadOnly   = false;
       command             = "foot";
       packages            = [ "foot" "git" "neovim" "ripgrep" "fd" "tmux" ];
       desktopName         = "Dev Sandbox (App VM)";
-      description         = "Isolated terminal/editor development Guest forwarding Wayland foot over AF_VSOCK with Deny-first URL gate.";
+      description         = "Isolated terminal/editor development Guest forwarding Wayland foot over per-VM vhost-user vsock with Deny-first SSRF URL gate.";
     };
   };
 
+  allBricksMap = foundationBricks // isolationBricks;
+
+  # Derive `bricks` and `userOptions` automatically from brick metadata so they never drift.
   mkAppliance = spec:
-    spec // {
+    let
       bricks = (spec.foundationBricks or []) ++ (spec.isolationBricks or []);
+      derivedUserOpts = builtins.filter (x: x != null) (map (b: allBricksMap.${b}.userOption or null) bricks);
+    in
+    spec // {
+      inherit bricks;
+      userOptions = spec.userOptions or derivedUserOpts;
     };
 in
 {
@@ -680,10 +705,6 @@ in
       isolationBricks      = [];
       optionalBricks       = [ "kernel-hardened" "vm-isolated-host" ];
       defaultContainedApps = [];
-      userOptions = [
-        "kikko.bricks.mountsSoftpanorama.banInputGroupUsers"
-        "kikko.bricks.sshSftpAirlock.allowedUsers"
-      ];
       whenBrickEnabled = {
         kernel-hardened = {
           "kikko.bricks.kernelHardened.enableWifi" = false;
@@ -705,16 +726,11 @@ in
       isolationBricks      = [];
       optionalBricks       = [ "ssh-sftp-airlock" "kernel-hardened" ];
       defaultContainedApps = [];
-      userOptions = [
-        "kikko.bricks.mountsSoftpanorama.banInputGroupUsers"
-        "kikko.bricks.wifiIwdImpala.users"
-        "kikko.bricks.desktopHyprlandSeatd.users"
-      ];
       whenBrickEnabled = {};
     };
 
     hypervisor-minimal = mkAppliance {
-      description  = "Hardened Wayland laptop + privilege-separated QEMU/KVM sandboxes (virtiofsd + static UIDs + RFC1918 egress cage).";
+      description  = "Hardened Wayland laptop + privilege-separated QEMU/KVM sandboxes (virtiofsd + static UIDs + per-VM vhost-user vsock + RFC1918 egress cage).";
       defaultDisko = "btrfs-luks2";
       foundationBricks = [
         "polkit-ban"
@@ -727,16 +743,11 @@ in
       isolationBricks      = [ "vm-isolated-host" ];
       optionalBricks       = [ "ssh-sftp-airlock" "kernel-hardened" "vm-gui-wayland" "vm-app-guests" ];
       defaultContainedApps = [];
-      userOptions = [
-        "kikko.bricks.mountsSoftpanorama.banInputGroupUsers"
-        "kikko.bricks.wifiIwdImpala.users"
-        "kikko.bricks.desktopHyprlandSeatd.users"
-      ];
       whenBrickEnabled = {};
     };
 
     app-hypervisor = mkAppliance {
-      description  = "Complete hardened Wayland Host + declarative GUI App VMs (Antigravity, Firefox, LibreOffice, Dev Sandbox) over AF_VSOCK waypipe/relay with per-Guest allowUnfreePackages allowlists.";
+      description  = "Complete hardened Wayland Host + declarative GUI App VMs (Antigravity, Firefox, LibreOffice, Dev Sandbox) over per-VM vhost-user vsock + isolated waypipe UIDs with per-Guest allowUnfreePackages allowlists.";
       defaultDisko = "btrfs-luks2";
       foundationBricks = [
         "polkit-ban"
@@ -753,12 +764,6 @@ in
       ];
       optionalBricks       = [ "ssh-sftp-airlock" "kernel-hardened" ];
       defaultContainedApps = [ "antigravity" "firefox" ];
-      userOptions = [
-        "kikko.bricks.mountsSoftpanorama.banInputGroupUsers"
-        "kikko.bricks.wifiIwdImpala.users"
-        "kikko.bricks.desktopHyprlandSeatd.users"
-        "kikko.bricks.vmAppGuests.users"
-      ];
       whenBrickEnabled = {};
     };
   };

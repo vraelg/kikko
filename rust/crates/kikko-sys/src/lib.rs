@@ -140,8 +140,10 @@ pub const EINTR: c_int = 4;
 pub const EIO: c_int = 5;
 pub const EAGAIN: c_int = 11;
 pub const EWOULDBLOCK: c_int = 11;
+pub const EACCES: c_int = 13;
 pub const EINVAL: c_int = 22;
 pub const ENOSYS: c_int = 38;
+pub const ELOOP: c_int = 40;
 pub const EOVERFLOW: c_int = 75;
 pub const ENOTSOCK: c_int = 88;
 pub const EPROTOTYPE: c_int = 91;
@@ -616,7 +618,8 @@ pub fn bind_unix_listener(path: &str, sock_mode: u32, backlog: c_int) -> Result<
     Ok(fd)
 }
 
-pub fn connect_unix_stream(path: &str, nonblock: bool) -> Result<OwnedFd, c_int> {
+pub fn connect_unix_stream_timeout(path: &str, nonblock: bool, timeout_ms: i32) -> Result<OwnedFd, c_int> {
+    use std::time::{Duration, Instant};
     let addr = make_sockaddr_un(path)?;
     let sock_flags = SOCK_STREAM | SOCK_CLOEXEC | if nonblock { SOCK_NONBLOCK } else { 0 };
     let raw = unsafe { socket(AF_UNIX, sock_flags, 0) };
@@ -624,6 +627,11 @@ pub fn connect_unix_stream(path: &str, nonblock: bool) -> Result<OwnedFd, c_int>
         return Err(last_errno());
     }
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let deadline = if timeout_ms > 0 {
+        Some(Instant::now() + Duration::from_millis(timeout_ms as u64))
+    } else {
+        None
+    };
     loop {
         if unsafe { connect(fd.as_raw_fd(), &addr as *const SockaddrUn as *const c_void, size_of::<SockaddrUn>() as u32) } == 0 {
             break;
@@ -632,11 +640,36 @@ pub fn connect_unix_stream(path: &str, nonblock: bool) -> Result<OwnedFd, c_int>
         if err == EINTR {
             continue;
         }
-        if nonblock && (err == EINPROGRESS || err == EAGAIN) {
+        if nonblock && err == EAGAIN {
+            // On Linux AF_UNIX, EAGAIN means the peer listen backlog is full and NO
+            // async connect was started; polling POLLOUT would return POLLOUT|POLLHUP
+            // immediately on an unconnected socket. Retry connect() until deadline.
+            let Some(dl) = deadline else {
+                return Err(EAGAIN);
+            };
+            let now = Instant::now();
+            if now >= dl {
+                return Err(ETIMEDOUT);
+            }
+            let wait = dl.duration_since(now).min(Duration::from_millis(10));
+            std::thread::sleep(wait);
+            continue;
+        }
+        if nonblock && err == EINPROGRESS {
             let mut pfd = PollFd { fd: fd.as_raw_fd(), events: POLLOUT, revents: 0 };
             let pr = loop {
+                let rem_ms = match deadline {
+                    Some(dl) => {
+                        let now = Instant::now();
+                        if now >= dl {
+                            return Err(ETIMEDOUT);
+                        }
+                        dl.duration_since(now).as_millis().min(i32::MAX as u128).max(1) as i32
+                    }
+                    None => timeout_ms,
+                };
                 pfd.revents = 0;
-                let r = unsafe { poll(&mut pfd, 1, 2000) };
+                let r = unsafe { poll(&mut pfd, 1, rem_ms) };
                 if r < 0 && last_errno() == EINTR {
                     continue;
                 }
@@ -665,6 +698,52 @@ pub fn connect_unix_stream(path: &str, nonblock: bool) -> Result<OwnedFd, c_int>
             break;
         }
         return Err(err);
+    }
+    Ok(fd)
+}
+
+pub fn connect_unix_stream(path: &str, nonblock: bool) -> Result<OwnedFd, c_int> {
+    connect_unix_stream_timeout(path, nonblock, 2000)
+}
+
+/// Connect to an `AF_UNIX` stream socket while rejecting symlinks on the socket
+/// leaf and parent directory (`lstat`) and atomically enforcing kernel `SO_PEERCRED`
+/// (`cred.uid == expected_uid`) immediately after `connect()` before any I/O.
+pub fn connect_unix_stream_verified(
+    path: &str,
+    nonblock: bool,
+    timeout_ms: i32,
+    expected_uid: Option<u32>,
+) -> Result<OwnedFd, c_int> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let p = Path::new(path);
+    // Reject symlinks on the socket leaf and immediate parent directory prior to connect()
+    if let Some(parent) = p.parent() {
+        if !parent.as_os_str().is_empty() {
+            let pmeta = std::fs::symlink_metadata(parent).map_err(|e| e.raw_os_error().unwrap_or(EACCES))?;
+            if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+                return Err(ELOOP);
+            }
+        }
+    }
+    let meta = std::fs::symlink_metadata(p).map_err(|e| e.raw_os_error().unwrap_or(EACCES))?;
+    if meta.file_type().is_symlink() {
+        return Err(ELOOP);
+    }
+    if !meta.file_type().is_socket() {
+        return Err(ENOTSOCK);
+    }
+    if let Some(want_uid) = expected_uid {
+        if meta.uid() != want_uid {
+            return Err(EACCES);
+        }
+    }
+    let fd = connect_unix_stream_timeout(path, nonblock, timeout_ms)?;
+    if let Some(want_uid) = expected_uid {
+        let cred = get_peer_cred(fd.as_raw_fd())?;
+        if cred.uid != want_uid {
+            return Err(EACCES);
+        }
     }
     Ok(fd)
 }

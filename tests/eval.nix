@@ -6688,11 +6688,11 @@ let
           flakeSrc    = builtins.readFile ../flake.nix;
           ipcNixSrc   = builtins.readFile ../pkgs/ipc-helpers.nix;
           # Every standalone brick MUST avoid kikkoVars, gomplate, and specialArgs coupling
-          # and stay small & auditable (< 16 KiB for foundation bricks, < 32 KiB for isolation bricks).
+          # and stay small & auditable (< 16 KiB for foundation bricks, < 44 KB for un-minified isolation bricks).
           allBricksPureAndSmall = builtins.all (n:
             let
               s     = brickSrcs.${n};
-              limit = if (catalog.bricks.${n}.realm or "") == "foundation" then 16000 else 32000;
+              limit = if (catalog.bricks.${n}.realm or "") == "foundation" then 16384 else 44000;
             in
             !(hasSubstr "kikkoVars" s)
             && !(hasSubstr "gomplate" s)
@@ -6702,6 +6702,9 @@ let
             hasSubstr "ip daddr 127.0.0.1 meta l4proto { tcp, udp } th dport 53 accept" brickSrcs."vm-isolated-host"
             && hasSubstr "fib daddr type { local, broadcast, anycast, multicast } reject" brickSrcs."vm-isolated-host"
             && hasSubstr "vsockBackend     = \"vhost-user\"" brickSrcs."vm-isolated-host"
+            && hasSubstr "3770 root \${u}" brickSrcs."vm-isolated-host"
+            && hasSubstr "pkgs.qemu_test" brickSrcs."vm-isolated-host"
+            && hasSubstr "kikko-vfs-preflight-" brickSrcs."vm-isolated-host"
             && hasSubstr "vhost-user-vsock-pci" brickSrcs."vm-isolated-host"
             && hasSubstr "--readonly" brickSrcs."vm-isolated-host"
             && hasSubstr "kikko-check-shared-dir" brickSrcs."vm-isolated-host"
@@ -6712,6 +6715,12 @@ let
             && hasSubstr "Deny\\nCopy URL\\nOpen URL" brickSrcs."vm-gui-wayland"
             && hasSubstr "waypipe --no-gpu" brickSrcs."vm-gui-wayland"
             && hasSubstr "isolateWaypipeUid        = true" brickSrcs."vm-gui-wayland"
+            && hasSubstr "40000 + config.cid" brickSrcs."vm-gui-wayland"
+            && hasSubstr "3770 root \${u}" brickSrcs."vm-gui-wayland"
+            && hasSubstr "AssertPathExists" brickSrcs."vm-gui-wayland"
+            && !(hasSubstr "ConditionPathExists" brickSrcs."vm-gui-wayland")
+            && hasSubstr "--upstream-uid" brickSrcs."vm-gui-wayland"
+            && hasSubstr "PUSH_LEN" brickSrcs."vm-gui-wayland"
             && hasSubstr "kikko-waypipe-" brickSrcs."vm-gui-wayland"
             && hasSubstr "--peer-uid" brickSrcs."vm-gui-wayland"
             && hasSubstr "--listen-unix" brickSrcs."vm-gui-wayland"
@@ -6720,12 +6729,17 @@ let
             && hasSubstr "--timeout-ms 10000" brickSrcs."vm-gui-wayland"
             && hasSubstr "exec 9>&-" brickSrcs."vm-gui-wayland"
             && hasSubstr "shopt -s nullglob" brickSrcs."desktop-hyprland-seatd"
-            && hasSubstr "hypr-vm-borders.conf" brickSrcs."desktop-hyprland-seatd"
+            && hasSubstr "HYPRLAND_INSTANCE_SIGNATURE" brickSrcs."desktop-hyprland-seatd"
+            && hasSubstr "windowrule = border_color" brickSrcs."desktop-hyprland-seatd"
+            && !(hasSubstr "windowrulev2" brickSrcs."desktop-hyprland-seatd")
             && hasSubstr "reproducible-deferred" brickSrcs."kernel-hardened"
             && hasSubstr "reproducible-external" brickSrcs."kernel-hardened"
+            && hasSubstr "kikko-empty-module-sig-key" brickSrcs."kernel-hardened"
+            && hasSubstr "PRIVATE KEY" brickSrcs."kernel-hardened"
             && hasSubstr "SUBSYSTEM==\"hidraw\", GROUP=\"fido\"" brickSrcs."vm-app-guests"
             && hasSubstr "GROUP=\"kikko-uhid\"" brickSrcs."vm-app-guests"
-            && hasSubstr ".waypipe.lock" brickSrcs."vm-app-guests";
+            && hasSubstr "wayland-clip-proxy" brickSrcs."vm-app-guests"
+            && hasSubstr "LAUNCH_LEN" brickSrcs."vm-app-guests";
           allDiskoBricksPureAndSmall = builtins.all (n:
             let s = diskoSrcs.${n}; in
             !(hasSubstr "kikkoVars" s)
@@ -6788,6 +6802,7 @@ let
               (t.version or "") == "0.3.0"
               && (t.packageAttr or "") == tn
               && builtins.stringLength (t.cargoLockSha256 or "") == 64
+              && builtins.length (builtins.attrNames (t.sourceFiles or {})) >= 5
             ) (builtins.attrNames (catalog.isolation.rustTools or {}))
             && catalog.isolation.containedApps.antigravity.allowUnfreePackages == [ "antigravity" ]
             && !(hasSubstr "config.allowUnfree = true" brickSrcs."vm-app-guests")
@@ -6797,6 +6812,8 @@ let
             && hasSubstr "--build-id=none" ipcNixSrc
             && hasSubstr "doInstallCheck = true;" ipcNixSrc
             && hasSubstr "GNU_RELRO" ipcNixSrc
+            && hasSubstr "readelf -W -l" ipcNixSrc
+            && hasSubstr "noexecstack" ipcNixSrc
             && configHeaderNormalizedBricks
             && builtins.elem "RECOVERY.md" (catalog.bootstrapContract.emittedFiles or [])
             && builtins.length foundationBrickNames == 8

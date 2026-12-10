@@ -1,6 +1,6 @@
 #!/usr/bin/env janet
 # scripts/verify.janet
-# Unified fast verification runner for Kikko (< 400 ms offline / sandboxed).
+# Unified 5-stage verification runner for Kikko (offline / sandbox-safe).
 # Runs:
 #   1. Janet compile check (`janet -k`) on all `.janet` files + standalone CLI `--self-test`s
 #   2. Shell syntax (`bash -n` + `shellcheck`) & zero-crate Rust workspace (`cargo test`, musl check, 9 binary `--self-test`s)

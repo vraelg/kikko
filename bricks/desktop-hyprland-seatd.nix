@@ -63,19 +63,27 @@ let
         wait "$WPID" 2>/dev/null || true
       fi
       ${pkgs.systemd}/bin/systemctl --user stop graphical-session.target 2>/dev/null || true
-      ${pkgs.systemd}/bin/systemctl --user unset-environment WAYLAND_DISPLAY 2>/dev/null || true
+      ${pkgs.systemd}/bin/systemctl --user unset-environment WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE 2>/dev/null || true
     }
     trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
 
-    # Snapshot any stale pre-existing wayland-* sockets so we latch onto the live one.
+    # Snapshot any stale pre-existing wayland-* sockets and Hyprland instances so we latch onto the live one.
     declare -A PRE_SOCKS=()
     for cand in "$XDG_RUNTIME_DIR"/wayland-[0-9]*; do
       [ -S "$cand" ] && PRE_SOCKS["$cand"]=1
     done
+    declare -A PRE_HYPR=()
+    for hdir in "$XDG_RUNTIME_DIR"/hypr/*; do
+      [ -d "$hdir" ] && PRE_HYPR["$hdir"]=1
+    done
 
     watch_wayland() {
-      local i cand base found=""
+      local parent_pid="$1" i cand base hdir found="" sig=""
       for ((i = 0; i < 100; i++)); do
+        kill -0 "$parent_pid" 2>/dev/null || return 0
         for cand in "$XDG_RUNTIME_DIR"/wayland-[0-9]*; do
           base="''${cand##*/}"
           if [[ "$base" =~ ^wayland-[0-9]+$ ]] && [ -S "$cand" ] && [ -z "''${PRE_SOCKS[$cand]+x}" ]; then
@@ -94,17 +102,30 @@ let
           fi
         done
       fi
+      for hdir in "$XDG_RUNTIME_DIR"/hypr/*; do
+        if [ -d "$hdir" ] && [ -z "''${PRE_HYPR[$hdir]+x}" ]; then
+          sig="''${hdir##*/}"
+          break
+        fi
+      done
       if [ -n "$found" ]; then
         export WAYLAND_DISPLAY="$found"
-        ${pkgs.dbus}/bin/dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_RUNTIME_DIR 2>/dev/null || true
+        ENV_VARS=(WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_RUNTIME_DIR)
+        if [ -n "$sig" ]; then
+          export HYPRLAND_INSTANCE_SIGNATURE="$sig"
+          ENV_VARS+=(HYPRLAND_INSTANCE_SIGNATURE)
+        fi
+        ${pkgs.dbus}/bin/dbus-update-activation-environment --systemd "''${ENV_VARS[@]}" 2>/dev/null || true
         ${pkgs.systemd}/bin/systemctl --user start graphical-session.target 2>/dev/null || true
       fi
     }
 
-    watch_wayland &
+    watch_wayland "$$" &
     WPID="$!"
+    HYPR_BIN="${hyprlandPkg}/bin/Hyprland"
+    [ -x /run/wrappers/bin/Hyprland ] && HYPR_BIN="/run/wrappers/bin/Hyprland"
     rc=0
-    ${hyprlandPkg}/bin/Hyprland "$@" || rc=$?
+    "$HYPR_BIN" "$@" || rc=$?
     exit "$rc"
   '';
 in
@@ -196,13 +217,12 @@ in
       XDG_CURRENT_DESKTOP                 = "Hyprland";
     };
 
-    # Trusted Host-side visual border rules keyed on kikko-wayland-relay's unforgeable
-    # `kikko-vm.<name>.*` app_id prefix; include via `source = /etc/kikko/hypr-vm-borders.conf`.
-    environment.etc."kikko/hypr-vm-borders.conf".text = ''
-      # Kikko VM window trust chrome (matches relay-enforced app_id prefix; cannot be spoofed by Guests)
-      windowrulev2 = bordercolor rgba(d79921ee) rgba(7c5c19aa), class:^(kikko-vm\..*)$
-      windowrulev2 = bordercolor rgba(cc241dee) rgba(6b1b17aa), class:^(kikko-vm\.antigravity\..*)$
-      windowrulev2 = bordercolor rgba(458588ee) rgba(274d50aa), class:^(kikko-vm\.libreoffice\..*)$
+    # Trusted Host-side visual border rule (Hyprland 0.53+/0.55+ syntax) keyed on
+    # `kikko-wayland-relay`'s unforgeable `kikko-vm.<name>.*` app_id prefix;
+    # include via `source = /etc/kikko/hypr-vm-borders.conf`.
+    environment.etc."kikko/hypr-vm-borders.conf".text = lib.mkDefault ''
+      # Kikko VM window trust chrome (Hyprland 0.53+/0.55+ syntax; cannot be spoofed by Guests)
+      windowrule = border_color rgba(d79921ee) rgba(7c5c19aa), match:class ^(kikko-vm\..*)$
     '';
 
     users.users = lib.genAttrs (lib.unique cfg.users) (_: {

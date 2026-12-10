@@ -628,6 +628,9 @@ fn classify_ctaphid_packet_with_policy(pkt: &[u8; CTAPHID_PACKET_LEN], allow_u2f
             PacketClass::DenyCmd
         };
     }
+    if cmd == CTAPHID_WINK {
+        return PacketClass::Ceremony("Wink (Locate Security Key)".to_string());
+    }
     if cmd == CTAPHID_CBOR {
         let bcnt = u16::from_be_bytes([pkt[5], pkt[6]]) as usize;
         if bcnt < 1 {
@@ -664,7 +667,9 @@ fn classify_ctaphid_packet_with_policy(pkt: &[u8; CTAPHID_PACKET_LEN], allow_u2f
                     }
                 }
             }
-            0x04 => PacketClass::Allow,
+            0x04 => {
+                if bcnt == 1 { PacketClass::Allow } else { PacketClass::DenyCbor }
+            }
             0x06 => {
                 if bcnt < 4 || bcnt > 1 + MAX_CLIENT_PIN_CBOR_LEN {
                     PacketClass::DenyCbor
@@ -678,8 +683,20 @@ fn classify_ctaphid_packet_with_policy(pkt: &[u8; CTAPHID_PACKET_LEN], allow_u2f
                     }
                 }
             }
-            0x08 => PacketClass::Ceremony("GetNextAssertion".to_string()),
-            0x0B => PacketClass::Ceremony("AuthenticatorSelection (Key Selection)".to_string()),
+            0x08 => {
+                if bcnt == 1 {
+                    PacketClass::Ceremony("GetNextAssertion".to_string())
+                } else {
+                    PacketClass::DenyCbor
+                }
+            }
+            0x0B => {
+                if bcnt == 1 {
+                    PacketClass::Ceremony("AuthenticatorSelection (Key Selection)".to_string())
+                } else {
+                    PacketClass::DenyCbor
+                }
+            }
             _ => PacketClass::DenyCbor,
         };
     }
@@ -2124,6 +2141,19 @@ fn run_self_test() -> Result<(), String> {
     let sel_pkt = pad_pkt64(b"\x12\x34\x56\x78\x90\x00\x01\x0b");
     if !matches!(classify_ctaphid_packet(&sel_pkt), PacketClass::Ceremony(_)) {
         return Err("CTAP2 0x0B authenticatorSelection must require ceremony approval".into());
+    }
+    let wink_pkt = pad_pkt64(b"\x12\x34\x56\x78\x88\x00\x00");
+    if !matches!(classify_ctaphid_packet(&wink_pkt), PacketClass::Ceremony(_)) {
+        return Err("CTAPHID_WINK must require ceremony approval".into());
+    }
+    let info_oversize = pad_pkt64(b"\x12\x34\x56\x78\x90\x00\x80\x04");
+    let next_oversize = pad_pkt64(b"\x12\x34\x56\x78\x90\x00\x80\x08");
+    let sel_oversize = pad_pkt64(b"\x12\x34\x56\x78\x90\x00\x80\x0b");
+    if classify_ctaphid_packet(&info_oversize) != PacketClass::DenyCbor
+        || classify_ctaphid_packet(&next_oversize) != PacketClass::DenyCbor
+        || classify_ctaphid_packet(&sel_oversize) != PacketClass::DenyCbor
+    {
+        return Err("oversized bcnt != 1 on 0x04/0x08/0x0B must deny".into());
     }
     if !verify_peer_unix_uid(Some("10201"), Some(10201))
         || verify_peer_unix_uid(Some("10201"), Some(10200))

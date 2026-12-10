@@ -77,6 +77,28 @@ fn wl_decode_string(msg: &[u8], off: usize) -> Option<(&str, usize)> {
     Some((s, start + padded))
 }
 
+fn wl_decode_string_lossy(msg: &[u8], off: usize) -> Option<(String, usize)> {
+    if off + 4 > msg.len() {
+        return None;
+    }
+    let slen = read_u32_ne(msg, off) as usize;
+    let start = off + 4;
+    if slen == 0 || slen > 4096 {
+        return None;
+    }
+    let padded = (slen + 3) & !3;
+    if start + padded > msg.len() {
+        return None;
+    }
+    if msg[start + slen - 1] != 0 || msg[start..start + slen - 1].contains(&0) {
+        return None;
+    }
+    Some((
+        String::from_utf8_lossy(&msg[start..start + slen - 1]).into_owned(),
+        start + padded,
+    ))
+}
+
 fn wl_push_string(dst: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
     let slen = bytes.len() + 1;
@@ -100,7 +122,12 @@ fn is_clipboard_interface(iface: &str) -> bool {
 fn is_gpu_interface(iface: &str) -> bool {
     matches!(
         iface,
-        "zwp_linux_dmabuf_v1" | "wl_drm" | "wp_linux_drm_syncobj_manager_v1"
+        "zwp_linux_dmabuf_v1"
+            | "wl_drm"
+            | "wp_linux_drm_syncobj_manager_v1"
+            | "zwp_linux_explicit_synchronization_v1"
+            | "wp_drm_lease_device_v1"
+            | "wl_drm_lease_device_v1"
     )
 }
 
@@ -131,9 +158,11 @@ fn is_unsafe_title_char(ch: char) -> bool {
     cp < 0x20
         || cp == 0x7F
         || (0x80..=0x9F).contains(&cp)
-        || (0x202A..=0x202E).contains(&cp)
+        || (0x200B..=0x200F).contains(&cp)
+        || (0x2028..=0x202E).contains(&cp)
         || (0x2066..=0x2069).contains(&cp)
-        || matches!(cp, 0x061C | 0x200E | 0x200F)
+        || (0xE0000..=0xE007F).contains(&cp)
+        || matches!(cp, 0x034F | 0x061C | 0xFEFF)
 }
 
 fn sanitize_window_title(raw: &str, prefix: &str) -> String {
@@ -227,6 +256,7 @@ struct RelayPair {
     xdg_wm_base_ids: Vec<u32>,
     xdg_surface_ids: Vec<u32>,
     xdg_toplevel_ids: Vec<u32>,
+    pending_delete_ids: Vec<u32>,
 }
 
 impl RelayPair {
@@ -247,6 +277,7 @@ impl RelayPair {
             xdg_wm_base_ids: Vec::new(),
             xdg_surface_ids: Vec::new(),
             xdg_toplevel_ids: Vec::new(),
+            pending_delete_ids: Vec::new(),
         }
     }
 
@@ -254,24 +285,47 @@ impl RelayPair {
         self.registry_ids.contains(&id)
     }
 
+    fn is_tracked_or_pending(&self, id: u32) -> bool {
+        self.registry_ids.contains(&id)
+            || self.xdg_wm_base_ids.contains(&id)
+            || self.xdg_surface_ids.contains(&id)
+            || self.xdg_toplevel_ids.contains(&id)
+            || self.pending_delete_ids.contains(&id)
+    }
+
     fn add_registry_id(&mut self, id: u32) -> bool {
-        if id == 0 {
-            return false;
-        }
-        if self.has_registry_id(id) {
-            return true;
-        }
-        if self.registry_ids.len() >= MAX_REGISTRY_IDS {
+        if id == 0 || self.is_tracked_or_pending(id) || self.registry_ids.len() >= MAX_REGISTRY_IDS {
             return false;
         }
         self.registry_ids.push(id);
         true
     }
 
-    fn del_registry_id(&mut self, id: u32) {
-        if let Some(pos) = self.registry_ids.iter().position(|&x| x == id) {
-            self.registry_ids.swap_remove(pos);
+    fn add_xdg_wm_base_id(&mut self, id: u32) -> bool {
+        if id == 0 || self.is_tracked_or_pending(id) || self.xdg_wm_base_ids.len() >= MAX_XDG_IDS {
+            return false;
         }
+        self.xdg_wm_base_ids.push(id);
+        true
+    }
+
+    fn add_xdg_surface_id(&mut self, id: u32) -> bool {
+        if id == 0 || self.is_tracked_or_pending(id) || self.xdg_surface_ids.len() >= MAX_XDG_IDS {
+            return false;
+        }
+        self.xdg_surface_ids.push(id);
+        true
+    }
+
+    fn add_xdg_toplevel_id(&mut self, id: u32) -> bool {
+        if id == 0 || self.is_tracked_or_pending(id) || self.xdg_toplevel_ids.len() >= MAX_XDG_IDS {
+            return false;
+        }
+        self.xdg_toplevel_ids.push(id);
+        true
+    }
+
+    fn retire_xdg_id(&mut self, id: u32) -> bool {
         if let Some(pos) = self.xdg_wm_base_ids.iter().position(|&x| x == id) {
             self.xdg_wm_base_ids.swap_remove(pos);
         }
@@ -281,20 +335,22 @@ impl RelayPair {
         if let Some(pos) = self.xdg_toplevel_ids.iter().position(|&x| x == id) {
             self.xdg_toplevel_ids.swap_remove(pos);
         }
+        if !self.pending_delete_ids.contains(&id) {
+            if self.pending_delete_ids.len() >= MAX_XDG_IDS * 4 {
+                return false;
+            }
+            self.pending_delete_ids.push(id);
+        }
+        true
     }
 
-    fn add_xdg_id(vec: &mut Vec<u32>, id: u32) -> bool {
-        if id == 0 {
-            return false;
+    /// Server `wl_display.delete_id(id)` only retires IDs previously destroyed by the client.
+    /// Live `wl_registry` (which has no destructor) and live `xdg_*` objects are NEVER evicted
+    /// by an in-flight `delete_id` from an earlier pipelined object, defeating ID-reuse desync.
+    fn on_server_delete_id(&mut self, id: u32) {
+        if let Some(pos) = self.pending_delete_ids.iter().position(|&x| x == id) {
+            self.pending_delete_ids.swap_remove(pos);
         }
-        if vec.contains(&id) {
-            return true;
-        }
-        if vec.len() >= MAX_XDG_IDS {
-            return false;
-        }
-        vec.push(id);
-        true
     }
 
     fn has_blocked_global(&self, name: u32) -> bool {
@@ -648,6 +704,7 @@ fn filter_wayland_frames(
         let msg = &sb.data[pos..pos + sz];
         let mut drop_frame = false;
         let mut rewritten: Option<Vec<u8>> = None;
+        let mut extra_frames: Vec<Vec<u8>> = Vec::new();
 
         if from_client {
             if obj == 1 && op == 1 {
@@ -662,7 +719,7 @@ fn filter_wayland_frames(
                 let new_reg = read_u32_ne(msg, 8);
                 if !pair.add_registry_id(new_reg) {
                     eprintln!(
-                        "kikko-wayland-relay: rejected wl_display.get_registry overflow (id={})",
+                        "kikko-wayland-relay: rejected wl_display.get_registry id/overflow (id={})",
                         new_reg
                     );
                     return None;
@@ -687,9 +744,9 @@ fn filter_wayland_frames(
                         }
                         if track_xdg && giface == "xdg_wm_base" {
                             let new_id = read_u32_ne(msg, next_off + 4);
-                            if !RelayPair::add_xdg_id(&mut pair.xdg_wm_base_ids, new_id) {
+                            if !pair.add_xdg_wm_base_id(new_id) {
                                 eprintln!(
-                                    "kikko-wayland-relay: rejected xdg_wm_base bind overflow (id={})",
+                                    "kikko-wayland-relay: rejected xdg_wm_base bind id/overflow (id={})",
                                     new_id
                                 );
                                 return None;
@@ -705,41 +762,67 @@ fn filter_wayland_frames(
                     }
                 }
             } else if track_xdg && pair.xdg_wm_base_ids.contains(&obj) {
-                if op == 0 && sz == 8 {
-                    pair.del_registry_id(obj);
-                } else if op == 2 && sz == 16 {
-                    // xdg_wm_base.get_xdg_surface(id: new_id, surface: object)
+                if op == 0 {
+                    if sz != 8 || !pair.retire_xdg_id(obj) {
+                        eprintln!("kikko-wayland-relay: rejected malformed xdg_wm_base.destroy (sz={})", sz);
+                        return None;
+                    }
+                } else if op == 2 {
+                    // Fail closed on padded xdg_wm_base.get_xdg_surface(id: new_id, surface: object)
+                    if sz != 16 {
+                        eprintln!("kikko-wayland-relay: rejected malformed xdg_wm_base.get_xdg_surface (sz={})", sz);
+                        return None;
+                    }
                     let new_id = read_u32_ne(msg, 8);
-                    if !RelayPair::add_xdg_id(&mut pair.xdg_surface_ids, new_id) {
+                    if !pair.add_xdg_surface_id(new_id) {
                         eprintln!(
-                            "kikko-wayland-relay: rejected xdg_surface overflow (id={})",
+                            "kikko-wayland-relay: rejected xdg_surface id/overflow (id={})",
                             new_id
                         );
                         return None;
                     }
                 }
             } else if track_xdg && pair.xdg_surface_ids.contains(&obj) {
-                if op == 0 && sz == 8 {
-                    pair.del_registry_id(obj);
-                } else if op == 1 && sz == 12 {
-                    // xdg_surface.get_toplevel(id: new_id)
+                if op == 0 {
+                    if sz != 8 || !pair.retire_xdg_id(obj) {
+                        eprintln!("kikko-wayland-relay: rejected malformed xdg_surface.destroy (sz={})", sz);
+                        return None;
+                    }
+                } else if op == 1 {
+                    // Fail closed on padded xdg_surface.get_toplevel(id: new_id)
+                    if sz != 12 {
+                        eprintln!("kikko-wayland-relay: rejected malformed xdg_surface.get_toplevel (sz={})", sz);
+                        return None;
+                    }
                     let new_id = read_u32_ne(msg, 8);
-                    if !RelayPair::add_xdg_id(&mut pair.xdg_toplevel_ids, new_id) {
+                    if !pair.add_xdg_toplevel_id(new_id) {
                         eprintln!(
-                            "kikko-wayland-relay: rejected xdg_toplevel overflow (id={})",
+                            "kikko-wayland-relay: rejected xdg_toplevel id/overflow (id={})",
                             new_id
                         );
                         return None;
                     }
+                    // Immediately label every new toplevel on frame 0 so clients that omit
+                    // optional set_title / set_app_id cannot evade VM title chrome or borders.
+                    if let Some(ref pfx) = policy.title_prefix {
+                        extra_frames.push(encode_wl_string_request(new_id, 2, pfx));
+                    }
+                    if let Some(ref pfx) = policy.app_id_prefix {
+                        let def_id = sanitize_window_app_id("app", pfx);
+                        extra_frames.push(encode_wl_string_request(new_id, 3, &def_id));
+                    }
                 }
             } else if track_xdg && pair.xdg_toplevel_ids.contains(&obj) {
-                if op == 0 && sz == 8 {
-                    pair.del_registry_id(obj);
+                if op == 0 {
+                    if sz != 8 || !pair.retire_xdg_id(obj) {
+                        eprintln!("kikko-wayland-relay: rejected malformed xdg_toplevel.destroy (sz={})", sz);
+                        return None;
+                    }
                 } else if op == 2 {
                     if let Some(ref pfx) = policy.title_prefix {
-                        match wl_decode_string(msg, 8) {
+                        match wl_decode_string_lossy(msg, 8) {
                             Some((raw_title, next_off)) if next_off == sz => {
-                                let safe = sanitize_window_title(raw_title, pfx);
+                                let safe = sanitize_window_title(&raw_title, pfx);
                                 rewritten = Some(encode_wl_string_request(obj, 2, &safe));
                             }
                             _ => {
@@ -750,9 +833,9 @@ fn filter_wayland_frames(
                     }
                 } else if op == 3 {
                     if let Some(ref pfx) = policy.app_id_prefix {
-                        match wl_decode_string(msg, 8) {
+                        match wl_decode_string_lossy(msg, 8) {
                             Some((raw_id, next_off)) if next_off == sz => {
-                                let safe = sanitize_window_app_id(raw_id, pfx);
+                                let safe = sanitize_window_app_id(&raw_id, pfx);
                                 rewritten = Some(encode_wl_string_request(obj, 3, &safe));
                             }
                             _ => {
@@ -765,7 +848,7 @@ fn filter_wayland_frames(
             }
         } else if obj == 1 && op == 1 && sz == 12 {
             let del_id = read_u32_ne(msg, 8);
-            pair.del_registry_id(del_id);
+            pair.on_server_delete_id(del_id);
         } else if pair.has_registry_id(obj) && op == 0 && sz >= 20 {
             let gname = read_u32_ne(msg, 8);
             if let Some((giface, next_off)) = wl_decode_string(msg, 12) {
@@ -788,6 +871,9 @@ fn filter_wayland_frames(
             out.extend_from_slice(&rf);
         } else if !drop_frame {
             out.extend_from_slice(msg);
+        }
+        for ef in extra_frames {
+            out.extend_from_slice(&ef);
         }
         pos += sz;
     }
@@ -1141,8 +1227,8 @@ fn test_no_gpu_and_xdg_sanitization() -> Result<(), String> {
 
     let out_c = filter_wayland_frames(&mut pair, true, &pol, &mut a_rx).ok_or("xdg filter failed")?;
     let mut p = 0usize;
-    let mut saw_title = false;
-    let mut saw_appid = false;
+    let mut titles: Vec<String> = Vec::new();
+    let mut app_ids: Vec<String> = Vec::new();
     while p + 8 <= out_c.len() {
         let obj = read_u32_ne(&out_c, p);
         let sz_op = read_u32_ne(&out_c, p + 4);
@@ -1150,24 +1236,71 @@ fn test_no_gpu_and_xdg_sanitization() -> Result<(), String> {
         let sz = (sz_op >> 16) as usize;
         if obj == 22 && op == 2 {
             let (t, _) = wl_decode_string(&out_c[p..p + sz], 8).ok_or("bad rewritten title")?;
-            if t != "[antigravity] Host[31mLock" {
-                return Err(format!("title sanitization mismatch: {:?}", t));
-            }
-            saw_title = true;
+            titles.push(t.to_string());
         } else if obj == 22 && op == 3 {
             let (id, _) = wl_decode_string(&out_c[p..p + sz], 8).ok_or("bad rewritten app_id")?;
-            if id != "kikko-vm.antigravity.org.hyprland.hyprlock....evil" {
-                return Err(format!("app_id sanitization mismatch: {:?}", id));
-            }
-            saw_appid = true;
+            app_ids.push(id.to_string());
         }
         p += sz;
     }
-    if !saw_title || !saw_appid {
-        return Err("missing rewritten xdg_toplevel frames".into());
+    // Frame-0 default synthesis + rewritten client frames must both be present
+    if titles != vec!["[antigravity] ", "[antigravity] Host[31mLock"] {
+        return Err(format!("title sequence mismatch: {:?}", titles));
+    }
+    if app_ids != vec!["kikko-vm.antigravity.app", "kikko-vm.antigravity.org.hyprland.hyprlock....evil"] {
+        return Err(format!("app_id sequence mismatch: {:?}", app_ids));
     }
 
-    // 4. Direct bind on zwp_linux_dmabuf_v1 must fail closed
+    // 4. Async wl_display.delete_id(2) must NEVER evict live wl_registry(2) or live xdg_toplevel(22)
+    b_rx.data.clear();
+    push_u32_ne(&mut b_rx.data, 1);
+    push_u32_ne(&mut b_rx.data, (12u32 << 16) | 1);
+    push_u32_ne(&mut b_rx.data, 2);
+    push_u32_ne(&mut b_rx.data, 1);
+    push_u32_ne(&mut b_rx.data, (12u32 << 16) | 1);
+    push_u32_ne(&mut b_rx.data, 22);
+    filter_wayland_frames(&mut pair, false, &pol, &mut b_rx).ok_or("delete_id passthrough failed")?;
+    if !pair.has_registry_id(2) || !pair.xdg_toplevel_ids.contains(&22) {
+        return Err("async wl_display.delete_id evicted live registry/toplevel".into());
+    }
+
+    // 5. Non-UTF-8 Latin-1 title must be lossy-sanitized rather than disconnecting client
+    a_rx.data.clear();
+    let latin1 = b"caf\xe9\0";
+    let lpad = (latin1.len() + 3) & !3;
+    let lsz = (12 + lpad) as u32;
+    push_u32_ne(&mut a_rx.data, 22);
+    push_u32_ne(&mut a_rx.data, (lsz << 16) | 2);
+    push_u32_ne(&mut a_rx.data, latin1.len() as u32);
+    a_rx.data.extend_from_slice(latin1);
+    a_rx.data.resize(a_rx.data.len() + (lpad - latin1.len()), 0);
+    let out_l1 = filter_wayland_frames(&mut pair, true, &pol, &mut a_rx)
+        .ok_or("non-UTF-8 set_title disconnected client instead of lossy sanitizing")?;
+    let (l1_title, _) = wl_decode_string(&out_l1, 8).ok_or("missing lossy title")?;
+    if !l1_title.starts_with("[antigravity] caf") {
+        return Err(format!("lossy title mismatch: {:?}", l1_title));
+    }
+
+    // 6. Padded xdg_wm_base.get_xdg_surface (sz=20) and xdg_surface.get_toplevel (sz=16) must fail closed
+    a_rx.data.clear();
+    push_u32_ne(&mut a_rx.data, 20);
+    push_u32_ne(&mut a_rx.data, (20u32 << 16) | 2);
+    push_u32_ne(&mut a_rx.data, 25);
+    push_u32_ne(&mut a_rx.data, 5);
+    push_u32_ne(&mut a_rx.data, 0);
+    if filter_wayland_frames(&mut pair, true, &pol, &mut a_rx).is_some() {
+        return Err("padded xdg_wm_base.get_xdg_surface was not rejected".into());
+    }
+    a_rx.data.clear();
+    push_u32_ne(&mut a_rx.data, 21);
+    push_u32_ne(&mut a_rx.data, (16u32 << 16) | 1);
+    push_u32_ne(&mut a_rx.data, 26);
+    push_u32_ne(&mut a_rx.data, 0);
+    if filter_wayland_frames(&mut pair, true, &pol, &mut a_rx).is_some() {
+        return Err("padded xdg_surface.get_toplevel was not rejected".into());
+    }
+
+    // 7. Direct bind on zwp_linux_dmabuf_v1 must fail closed (even after spoofed delete_id(2))
     a_rx.data.clear();
     push_u32_ne(&mut a_rx.data, 2);
     push_u32_ne(&mut a_rx.data, 0);
@@ -1464,6 +1597,7 @@ fn main() {
     let listen_path = args[argi].clone();
     let upstream_path = args[argi + 1].clone();
 
+    let _ = sys::harden_process();
     sys::ignore_sigpipe();
     let _ = sys::install_signal_handler(SIGINT, on_stop_sig, 0);
     let _ = sys::install_signal_handler(SIGTERM, on_stop_sig, 0);
@@ -1535,13 +1669,23 @@ fn main() {
             next_lstat = now + Duration::from_secs(1);
         }
 
-        let mut pfds = Vec::with_capacity(1 + MAX_PAIRS * 2);
-        let mut pair_map = Vec::with_capacity(1 + MAX_PAIRS * 2);
-        let mut side_map = Vec::with_capacity(1 + MAX_PAIRS * 2);
+        let mut pfds = Vec::with_capacity(2 + MAX_PAIRS * 2);
+        let mut pair_map = Vec::with_capacity(2 + MAX_PAIRS * 2);
+        let mut side_map = Vec::with_capacity(2 + MAX_PAIRS * 2);
 
         pfds.push(PollFd { fd: listen_fd.as_raw_fd(), events: POLLIN, revents: 0 });
         pair_map.push(usize::MAX);
         side_map.push(0u8);
+
+        let secctx_pfd_idx = if let Some(ref cwr) = secctx_close_wr {
+            let idx = pfds.len();
+            pfds.push(PollFd { fd: cwr.as_raw_fd(), events: 0, revents: 0 });
+            pair_map.push(usize::MAX);
+            side_map.push(0u8);
+            Some(idx)
+        } else {
+            None
+        };
 
         for (i, slot) in pairs.iter_mut().enumerate() {
             let mut drop_pair = false;
@@ -1591,6 +1735,13 @@ fn main() {
             continue;
         }
 
+        if let Some(sidx) = secctx_pfd_idx {
+            if (pfds[sidx].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                // Compositor closed the security-context close_fd (Hyprland exited/restarted)
+                break;
+            }
+        }
+
         if (pfds[0].revents & POLLIN) != 0 {
             loop {
                 let cfd_raw = unsafe {
@@ -1634,7 +1785,8 @@ fn main() {
             }
         }
 
-        for k in 1..pfds.len() {
+        let first_pair_k = if secctx_pfd_idx.is_some() { 2 } else { 1 };
+        for k in first_pair_k..pfds.len() {
             let rev = pfds[k].revents;
             if rev == 0 {
                 continue;

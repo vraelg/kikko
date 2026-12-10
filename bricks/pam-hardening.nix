@@ -39,7 +39,8 @@ let
     pwqualityEnable     = false;      # Opt-in `pam_pwquality` complexity checks on `passwd`
     pwqualityMinlen     = 14;         # Minimum password length when `pwqualityEnable = true`
     pwqualityMinclass   = 3;          # Minimum character classes (0..4) when `pwqualityEnable = true`
-    u2fEnable           = false;      # Opt-in hardware FIDO2/U2F scoped to interactive login/sudo/doas/hyprlock
+    u2fEnable           = false;          # Opt-in hardware FIDO2/U2F scoped to interactive login/su/sudo/doas/hyprlock
+    u2fAuthFile         = "/etc/u2f_keys"; # Root-owned pam_u2f mapping file (never user-writable ~/.config/Yubico/u2f_keys)
   };
   # --- /config.h ---
 
@@ -90,6 +91,27 @@ let
     rules.auth    = (mkFaillockAuth svc) // extraAuth;
     rules.account = mkFaillockAcct svc;
   } // extraOpts;
+  hardenedPasswordRules = {
+    # Pass `enforce_for_root` inline because Nixpkgs' `libpwquality` reads `$out/etc/security`.
+    pwquality = lib.mkIf cfg.pwqualityEnable {
+      enable     = true;
+      order      = 10100;
+      control    = "requisite";
+      modulePath = "${pkgs.libpwquality}/lib/security/pam_pwquality.so";
+      args       = [
+        "retry=3"
+        "minlen=${toString cfg.pwqualityMinlen}"
+        "minclass=${toString cfg.pwqualityMinclass}"
+        "enforce_for_root"
+      ];
+    };
+    unix.settings = {
+      nullok      = lib.mkForce false;
+      use_authtok = lib.mkIf cfg.pwqualityEnable true;
+      yescrypt    = lib.mkForce (cfg.passwordHash == "yescrypt");
+      sha512      = lib.mkForce (cfg.passwordHash == "sha512");
+    };
+  };
 in
 {
   options.kikko.bricks.pamHardening = {
@@ -102,11 +124,12 @@ in
     faillockUnlockSec   = mkOpt lib.types.int  "faillockUnlockSec"   "Lockout duration in seconds.";
     failDelayMicros     = mkOpt lib.types.int  "failDelayMicros"     "Microsecond delay after failed login (`0` disables).";
     umask               = mkOpt lib.types.str  "umask"               "Default login session umask in `/etc/login.defs`.";
-    passwordHash        = mkOpt (lib.types.enum [ "yescrypt" "sha512" ]) "passwordHash" "Password hashing algorithm in `/etc/login.defs` and `passwd` PAM stack.";
-    pwqualityEnable     = mkOpt lib.types.bool "pwqualityEnable"     "Opt-in `pam_pwquality` rules (`use_authtok`, `enforce_for_root`) on `passwd`.";
+    passwordHash        = mkOpt (lib.types.enum [ "yescrypt" "sha512" ]) "passwordHash" "Password hashing algorithm in `/etc/login.defs` and `passwd`/`login` PAM stacks.";
+    pwqualityEnable     = mkOpt lib.types.bool "pwqualityEnable"     "Opt-in `pam_pwquality` rules (`use_authtok`, `enforce_for_root`) on `passwd` and `login`.";
     pwqualityMinlen     = mkOpt lib.types.int  "pwqualityMinlen"     "Minimum password length for `pam_pwquality`.";
     pwqualityMinclass   = mkOpt lib.types.int  "pwqualityMinclass"   "Minimum character classes (0..4) for `pam_pwquality`.";
-    u2fEnable           = mkOpt lib.types.bool "u2fEnable"           "Opt-in hardware FIDO2/U2F scoped strictly to interactive auth (`login`, `sudo`, `doas`, `hyprlock`).";
+    u2fEnable           = mkOpt lib.types.bool "u2fEnable"           "Opt-in hardware FIDO2/U2F scoped strictly to interactive auth (`login`, `su`, `sudo`, `doas`, `hyprlock`).";
+    u2fAuthFile         = mkOpt lib.types.str  "u2fAuthFile"         "Root-owned `pam_u2f` `authfile` path (default `/etc/u2f_keys`; prevents compromised user processes from appending attacker keys).";
   };
 
   config = lib.mkIf cfg.enable {
@@ -151,12 +174,19 @@ in
       ];
 
       # Scope `pam_u2f` via per-service `u2f.enable` (never global `u2f.enable = true`,
-      # which injects mandatory FIDO2 touch into non-interactive services like `passwd`).
-      u2f.control = lib.mkIf cfg.u2fEnable "required";
+      # which injects mandatory FIDO2 touch into non-interactive services like `passwd`),
+      # and pin `authfile` to root-owned `/etc/u2f_keys` rather than user-writable `$HOME`.
+      u2f = lib.mkIf cfg.u2fEnable {
+        control           = "required";
+        settings.authfile = cfg.u2fAuthFile;
+      };
 
       services = {
         login = mkHardenedAuthSvc "login" {
-          extraOpts.u2f.enable = cfg.u2fEnable;
+          extraOpts = {
+            u2f.enable     = cfg.u2fEnable;
+            rules.password = hardenedPasswordRules;
+          };
           extraAuth = lib.optionalAttrs cfg.denyRootConsole {
             securetty = {
               enable     = true;
@@ -169,7 +199,10 @@ in
         };
 
         su = mkHardenedAuthSvc "su" {
-          extraOpts.requireWheel = cfg.wheelOnlySu;
+          extraOpts = {
+            requireWheel = cfg.wheelOnlySu;
+            u2f.enable   = cfg.u2fEnable;
+          };
         };
 
         sudo = mkHardenedAuthSvc "sudo" {
@@ -184,29 +217,7 @@ in
           extraOpts.u2f.enable = cfg.u2fEnable;
         });
 
-        passwd = {
-          rules.password = {
-            # Pass `enforce_for_root` inline because Nixpkgs' `libpwquality` reads `$out/etc/security`.
-            pwquality = lib.mkIf cfg.pwqualityEnable {
-              enable     = true;
-              order      = 10100;
-              control    = "requisite";
-              modulePath = "${pkgs.libpwquality}/lib/security/pam_pwquality.so";
-              args       = [
-                "retry=3"
-                "minlen=${toString cfg.pwqualityMinlen}"
-                "minclass=${toString cfg.pwqualityMinclass}"
-                "enforce_for_root"
-              ];
-            };
-            unix.settings = {
-              nullok      = lib.mkForce false;
-              use_authtok = lib.mkIf cfg.pwqualityEnable true;
-              yescrypt    = lib.mkForce (cfg.passwordHash == "yescrypt");
-              sha512      = lib.mkForce (cfg.passwordHash == "sha512");
-            };
-          };
-        };
+        passwd.rules.password = hardenedPasswordRules;
       };
     };
 

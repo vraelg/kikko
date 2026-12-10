@@ -1,9 +1,11 @@
 //! Kikko Guest-Side Static-PIE AF_VSOCK IPC & Broker Suite (`kikko-guest-ipc`):
-//!   `kikko-open`, `xdg-open`, `kikko-clip`, `kikko-guest-clip-daemon`.
+//!   `kikko-open`, `xdg-open`, `kikko-clip`, `kikko-guest-clip-daemon`, `wayland-clip-proxy`.
 //!
 //! Pure static-PIE `musl` Rust (zero embedded scripting VM, zero Bash, zero `socat`),
 //! reading root-owned `/etc/kikko/guest-broker.json` via `kikko-json` and streaming
 //! clipboard secrets exclusively through guard-paged, `MADV_WIPEONFORK`-scrubbed `SecBuf`.
+
+mod wl_clip;
 
 use std::ffi::{CString, c_int, c_void};
 use std::fs::{self, File};
@@ -67,6 +69,7 @@ struct GuestConfig {
     enable_clipboard: bool,
     is_app_vm: bool,
     is_crosvm_gpu: bool,
+    waypipe_managed_by_systemd: bool,
     dev_user: String,
     app_command: String,
     bin_wl_copy: String,
@@ -89,6 +92,7 @@ impl Default for GuestConfig {
             enable_clipboard: false,
             is_app_vm: false,
             is_crosvm_gpu: false,
+            waypipe_managed_by_systemd: false,
             dev_user: "dev".into(),
             app_command: String::new(),
             bin_wl_copy: "wl-copy".into(),
@@ -129,6 +133,7 @@ impl GuestConfig {
         if let Some(b) = val.get_bool("enableClipboard") { cfg.enable_clipboard = b; }
         if let Some(b) = val.get_bool("isAppVm") { cfg.is_app_vm = b; }
         if let Some(b) = val.get_bool("isCrosvmGpu") { cfg.is_crosvm_gpu = b; }
+        if let Some(b) = val.get_bool("waypipeManagedBySystemd") { cfg.waypipe_managed_by_systemd = b; }
         if let Some(s) = val.get_str("devUser") { cfg.dev_user = s.to_string(); }
         if let Some(s) = val.get_str("appCommand") { cfg.app_command = s.to_string(); }
         if let Some(bins) = val.get("bins") {
@@ -579,6 +584,7 @@ fn store_secbuf_to_clip(
     wl_copy_bin: &str,
     mime: &str,
     timeout_ms: i32,
+    require_wayland: bool,
 ) -> bool {
     let clean_mime = if valid_clip_mime(mime) { mime } else { "text/plain;charset=utf-8" };
     let env = wl_env();
@@ -591,7 +597,7 @@ fn store_secbuf_to_clip(
             let _ = fs::remove_file(CLIP_MIME_FILE);
         }
     }
-    if !stored {
+    if !stored && !require_wayland {
         if kikko_secbuf::write_file_atomic(Path::new(CLIP_FILE), sb.as_slice(), 0o600).is_ok() {
             let _ = fs::write(CLIP_MIME_FILE, format!("{}\n", clean_mime));
             stored = true;
@@ -683,7 +689,7 @@ fn handle_guest_clip_cli(cfg: &GuestConfig, args: &[String]) -> i32 {
             if sb.read_fd(STDIN_FILENO, MAX_CLIP_BYTES, -1).is_err() {
                 return 1;
             }
-            if store_secbuf_to_clip(&sb, &cfg.bin_wl_copy, "text/plain;charset=utf-8", 5000) { 0 } else { 1 }
+            if store_secbuf_to_clip(&sb, &cfg.bin_wl_copy, "text/plain;charset=utf-8", 5000, false) { 0 } else { 1 }
         }
         "paste" | "get" | "out" => {
             let Ok(mut sb) = SecBuf::alloc(MAX_CLIP_BYTES) else { return 1; };
@@ -744,7 +750,27 @@ fn build_guest_waypipe_argv(cfg: &GuestConfig, app_port: u32) -> Vec<String> {
     ]
 }
 
+fn wayland_sock_connectable() -> bool {
+    sys::connect_unix_stream_timeout(WL_SOCK, true, 250).is_ok()
+}
+
 fn ensure_guest_waypipe_server(cfg: &GuestConfig) -> bool {
+    if cfg.waypipe_managed_by_systemd {
+        // Waypipe and (in explicit mode) wayland-clip-proxy are supervised by dedicated
+        // systemd units; never unlink WL_SOCK or spawn a competing waypipe process.
+        let dl = Instant::now() + Duration::from_millis(15000);
+        while Instant::now() < dl {
+            if wayland_sock_connectable() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        return wayland_sock_connectable();
+    }
+    if wayland_sock_connectable() {
+        return true;
+    }
+
     let lock_path = format!("{}/.waypipe.lock", WL_DIR);
     let pid_path = format!("{}/.waypipe.pid", WL_DIR);
     let Ok(lfd) = sys::open_fd(Path::new(&lock_path), O_CREAT | O_WRONLY | O_CLOEXEC, 0o600) else {
@@ -760,8 +786,8 @@ fn ensure_guest_waypipe_server(cfg: &GuestConfig) -> bool {
         .ok()
         .and_then(|s| s.trim().parse::<i32>().ok())
         .filter(|&p| p > 0);
-    let alive = socket_exists(WL_SOCK)
-        && wp_pid.map(|p| unsafe { sys::kill(p, 0) } == 0).unwrap_or(false);
+    let alive = wayland_sock_connectable()
+        || (socket_exists(WL_SOCK) && wp_pid.map(|p| unsafe { sys::kill(p, 0) } == 0).unwrap_or(false));
 
     if !alive {
         let _ = fs::remove_file(WL_SOCK);
@@ -898,21 +924,41 @@ fn handle_clip_daemon(cfg: &GuestConfig) -> i32 {
             let reply: &[u8] = if ok { b"OK\n" } else { b"ERR\n" };
             let _ = kikko_secbuf::write_fd(raw_fd, reply, 5000);
             unsafe { sys::shutdown(raw_fd, SHUT_WR) };
-        } else if enable_clip && (cmd == "PUSH" || cmd.starts_with("PUSH ")) {
-            let req_mime = cmd
-                .strip_prefix("PUSH ")
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| valid_clip_mime(s))
-                .unwrap_or_else(|| "text/plain;charset=utf-8".to_string());
-            let stored = match SecBuf::alloc(MAX_CLIP_BYTES) {
-                Ok(mut sb) => {
-                    if sb.read_fd(raw_fd, MAX_CLIP_BYTES, 5000).is_ok() {
-                        store_secbuf_to_clip(&sb, &cfg.bin_wl_copy, &req_mime, 5000)
-                    } else {
-                        false
+        } else if enable_clip && (cmd == "PUSH" || cmd.starts_with("PUSH ") || cmd.starts_with("PUSH_LEN ")) {
+            let (exact_len, req_mime) = if let Some(rest) = cmd.strip_prefix("PUSH_LEN ") {
+                let mut parts = rest.trim().splitn(2, ' ');
+                let n = parts.next().and_then(|s| s.parse::<usize>().ok());
+                let mime = parts
+                    .next()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| valid_clip_mime(s))
+                    .unwrap_or_else(|| "text/plain;charset=utf-8".to_string());
+                (n, mime)
+            } else {
+                let mime = cmd
+                    .strip_prefix("PUSH ")
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| valid_clip_mime(s))
+                    .unwrap_or_else(|| "text/plain;charset=utf-8".to_string());
+                (None, mime)
+            };
+            let stored = if cmd.starts_with("PUSH_LEN ") && exact_len.is_none() {
+                false
+            } else {
+                match SecBuf::alloc(MAX_CLIP_BYTES) {
+                    Ok(mut sb) => {
+                        let read_res = match exact_len {
+                            Some(n) => sb.read_exact_fd(raw_fd, n, MAX_CLIP_BYTES, 5000),
+                            None => sb.read_fd(raw_fd, MAX_CLIP_BYTES, 5000),
+                        };
+                        if read_res.is_ok() {
+                            store_secbuf_to_clip(&sb, &cfg.bin_wl_copy, &req_mime, 5000, cfg.is_app_vm)
+                        } else {
+                            false
+                        }
                     }
+                    Err(_) => false,
                 }
-                Err(_) => false,
             };
             let reply: &[u8] = if stored { b"OK\n" } else { b"ERR\n" };
             let _ = kikko_secbuf::write_fd(raw_fd, reply, 5000);
@@ -935,10 +981,38 @@ fn handle_clip_daemon(cfg: &GuestConfig) -> i32 {
                 }
             }
             unsafe { sys::shutdown(raw_fd, SHUT_WR) };
-        } else if enable_launch && cmd == "LAUNCH" {
-            let raw_args = fd_read_bounded(raw_fd, MAX_LAUNCH_BYTES, 2000);
-            let extra_args = parse_nul_args(&raw_args);
-            let reply: &[u8] = if spawn_guest_app(cfg, &extra_args) { b"OK\n" } else { b"ERR\n" };
+        } else if enable_launch && (cmd == "LAUNCH" || cmd.starts_with("LAUNCH_LEN ")) {
+            let raw_args_opt = if let Some(rest) = cmd.strip_prefix("LAUNCH_LEN ") {
+                match rest.trim().parse::<usize>() {
+                    Ok(n) if n <= MAX_LAUNCH_BYTES => {
+                        if n == 0 {
+                            Some(Vec::new())
+                        } else {
+                            match SecBuf::alloc(MAX_LAUNCH_BYTES) {
+                                Ok(mut sb) => {
+                                    if sb.read_exact_fd(raw_fd, n, MAX_LAUNCH_BYTES, 2000).is_ok() {
+                                        Some(sb.as_slice().to_vec())
+                                    } else {
+                                        None
+                                    }
+                                }
+                                Err(_) => None,
+                            }
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                Some(fd_read_bounded(raw_fd, MAX_LAUNCH_BYTES, 2000))
+            };
+            let ok = match raw_args_opt {
+                Some(raw_args) => {
+                    let extra_args = parse_nul_args(&raw_args);
+                    spawn_guest_app(cfg, &extra_args)
+                }
+                None => false,
+            };
+            let reply: &[u8] = if ok { b"OK\n" } else { b"ERR\n" };
             let _ = kikko_secbuf::write_fd(raw_fd, reply, 5000);
             unsafe { sys::shutdown(raw_fd, SHUT_WR) };
         }
@@ -1124,6 +1198,24 @@ fn run_self_test() -> Result<(), String> {
         return Err("build_guest_waypipe_argv missing --no-gpu or vsock target".into());
     }
 
+    // Verify length-prefixed read_exact_fd completes WITHOUT peer SHUT_WR (vhost-device-vsock v0.3.0)
+    let (sp0, sp1) = sys::socketpair_unix(sys::SOCK_CLOEXEC).map_err(|e| format!("sp {}", e))?;
+    kikko_secbuf::write_fd(sp0.as_raw_fd(), b"EXACT12BYTES", 2000).map_err(|e| format!("wr {:?}", e))?;
+    let mut sb_ex = SecBuf::alloc(64).map_err(|e| format!("alloc {:?}", e))?;
+    sb_ex
+        .read_exact_fd(sp1.as_raw_fd(), 12, 64, 2000)
+        .map_err(|e| format!("read_exact_fd without SHUT_WR failed: {:?}", e))?;
+    if sb_ex.as_slice() != b"EXACT12BYTES" {
+        return Err("read_exact_fd payload mismatch".into());
+    }
+    drop((sp0, sp1));
+
+    // App-VM fail-closed PUSH guard: require_wayland = true must return false if wl-copy unavailable
+    if store_secbuf_to_clip(&sb_ex, "", "text/plain;charset=utf-8", 1000, true) {
+        return Err("store_secbuf_to_clip(require_wayland=true) must fail closed without wl-copy".into());
+    }
+
+    wl_clip::run_self_test().map_err(|e| format!("wl_clip: {}", e))?;
     kikko_secbuf::self_test()?;
     println!("kikko-guest-ipc self-test ok");
     Ok(())
@@ -1195,6 +1287,14 @@ fn main() {
         "clip-daemon" => handle_clip_daemon(&cfg),
         "audio-proxy" => handle_audio_proxy(&cfg),
         "dev-preview" => handle_dev_preview(&cfg),
+        "wayland-clip-proxy" => {
+            if clean.len() != 2 {
+                eprintln!("Usage: kikko-guest-ipc --mode=wayland-clip-proxy <listen-sock> <upstream-sock>");
+                2
+            } else {
+                wl_clip::run_wayland_clip_proxy(&clean[0], &clean[1])
+            }
+        }
         _ => {
             eprintln!("kikko-guest-ipc: unknown mode '{}'", mode);
             2

@@ -388,7 +388,7 @@ let
     # Type
 
     ```nix
-    mkWhittledHardenedLtsPackagesEx :: { pkgs :: AttrSet, toolchain ? String, structuredExtraConfig :: AttrSet, enableHardenedPatchset ? Bool, patchKconfigOverrides ? AttrSet } -> AttrSet
+    mkWhittledHardenedLtsPackagesEx :: { pkgs :: AttrSet, toolchain ? String, structuredExtraConfig :: AttrSet, enableHardenedPatchset ? Bool, patchKconfigOverrides ? AttrSet, extraKernelPatches ? [ AttrSet ] } -> AttrSet
     ```
   */
   mkWhittledHardenedLtsPackagesEx =
@@ -397,6 +397,7 @@ let
     , structuredExtraConfig
     , enableHardenedPatchset ? true
     , patchKconfigOverrides ? {}
+    , extraKernelPatches ? []
     }:
     let
       basePkgs        = resolveBaseHardenedLtsPackages pkgs;
@@ -426,6 +427,9 @@ let
           llvmCc = pkgs.llvmPackages.clang.override { bintools = pkgs.llvmPackages.bintools; };
         in
         pkgs.stdenvAdapters.overrideCC pkgs.llvmPackages.stdenv llvmCc;
+      addedPatches =
+        lib.optional applyPatchset { inherit (lhEntry) name patch; }
+        ++ extraKernelPatches;
       whittledKernel = builtins.seq _checkPatch (baseKernel.override (
         {
           structuredExtraConfig = lib.mapAttrs (
@@ -434,12 +438,10 @@ let
           ) mergedCfg;
           ignoreConfigErrors = false;
         }
+        // lib.optionalAttrs (addedPatches != []) {
+          kernelPatches = (baseKernel.kernelPatches or []) ++ addedPatches;
+        }
         // lib.optionalAttrs applyPatchset {
-          kernelPatches = (baseKernel.kernelPatches or []) ++ [
-            {
-              inherit (lhEntry) name patch;
-            }
-          ];
           argsOverride = {
             version       = "${baseVer}${lhEntry.extraSuffix}";
             modDirVersion = "${baseModDirVer}${lhEntry.extraSuffix}";

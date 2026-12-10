@@ -101,17 +101,27 @@ let
     && (first != "home" || builtins.length segs >= 3);
   sharedDirs = builtins.filter (d: d != null) (map (vm: vm.sharedDir) vmValues);
 
-  # Runtime preflight before launching virtiofsd: reject symlinked or sensitive directories
-  # (e.g. a bind that accidentally resolved to $HOME, ~/.ssh, or /etc) and clear stale sockets.
+  # Pre-namespace Host preflight run BEFORE virtiofsd mounts `BindPaths=`: walks every
+  # path component rejecting symlinks (which systemd `BindPaths=` would otherwise dereference)
+  # and rejects sensitive credential/config entries before exposing `sharedDir` to any Guest.
   checkSharedDirBin = pkgs.writeShellScript "kikko-check-shared-dir" ''
     set -euo pipefail
     DIR="$1"
     SOCK="$2"
-    if [ -L "$DIR" ] || [ ! -d "$DIR" ]; then
+    if [ ! -d "$DIR" ] || [ -L "$DIR" ]; then
       echo "kikko-check-shared-dir: refusing non-directory or symlink '$DIR'" >&2
       exit 1
     fi
-    for bad in .ssh .gnupg .config .bashrc .profile id_ed25519 id_rsa authorized_keys shadow; do
+    CUR="$DIR"
+    while [ "$CUR" != "/" ] && [ -n "$CUR" ]; do
+      if [ -L "$CUR" ]; then
+        echo "kikko-check-shared-dir: refusing symlink component '$CUR' in '$DIR'" >&2
+        exit 1
+      fi
+      CUR="''${CUR%/*}"
+      [ -z "$CUR" ] && CUR="/"
+    done
+    for bad in .ssh .gnupg .config .bashrc .profile .aws .kube .pki .netrc id_ed25519 id_rsa authorized_keys shadow passwd; do
       if [ -e "$DIR/$bad" ]; then
         echo "kikko-check-shared-dir: refusing '$DIR' (contains sensitive entry '$bad')" >&2
         exit 1
@@ -134,24 +144,62 @@ let
     "~@swap"
   ];
 
-  # Single parameterized socket-readiness helper shared across all virtiofsd/passt units.
-  # Note: under `PrivatePIDs=yes` (`systemd.exec(5)`), `ExecStartPost` runs as PID 1 in its
-  # own private PID namespace where host `$MAINPID` does not exist; only probe `$MAINPID`
-  # when running in a shared PID namespace (`$$ != 1`).
+  # Shared sandbox baseline factored across kikko-vm-*, kikko-vsock-*, kikko-virtiofs-*,
+  # and kikko-passt-* units (blocks /run/dbus & /run/systemd AF_UNIX reachability too).
+  hardenedSvc = u: {
+    Slice                   = "kikko-vm.slice";
+    User                    = u;
+    Group                   = u;
+    UMask                   = "0077";
+    OOMScoreAdjust          = 500;
+    CapabilityBoundingSet   = "";
+    NoNewPrivileges         = true;
+    PrivateTmp              = true;
+    PrivatePIDs             = true;
+    DevicePolicy            = "closed";
+    ProtectSystem           = "strict";
+    ProtectHome             = "tmpfs";
+    ProtectHostname         = true;
+    ProtectClock            = true;
+    ProtectKernelTunables   = true;
+    ProtectKernelModules    = true;
+    ProtectKernelLogs       = true;
+    ProtectControlGroups    = true;
+    ProtectProc             = "invisible";
+    InaccessiblePaths       = [ "-/run/dbus" "-/run/systemd" ];
+    LockPersonality         = true;
+    RestrictRealtime        = true;
+    RestrictSUIDSGID        = true;
+    SystemCallArchitectures = "native";
+    SystemCallFilter        = commonSyscallDeny;
+  };
+
+  # Single parameterized socket-readiness helper shared across virtiofsd/passt/vhost-vsock units.
+  # Traps SIGTERM/SIGINT explicitly so PID-1 under `PrivatePIDs=yes` exits immediately on stop.
   waitSockBin = pkgs.writeShellScript "kikko-wait-sock" ''
     set -euo pipefail
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
     LABEL="$1"
-    SOCK="$2"
-    for ((i = 0; i < 100; i++)); do
-      [ -S "$SOCK" ] && exit 0
-      if [ "$$" -ne 1 ] && [ -n "''${MAINPID:-}" ] && ! kill -0 "$MAINPID" 2>/dev/null; then
-        echo "kikko-wait-sock ($LABEL): daemon exited before creating $SOCK" >&2
+    shift
+    for SOCK in "$@"; do
+      ok=0
+      for ((i = 0; i < 100; i++)); do
+        if [ -S "$SOCK" ]; then
+          ok=1
+          break
+        fi
+        if [ "$$" -ne 1 ] && [ -n "''${MAINPID:-}" ] && ! kill -0 "$MAINPID" 2>/dev/null; then
+          echo "kikko-wait-sock ($LABEL): daemon exited before creating $SOCK" >&2
+          exit 1
+        fi
+        ${pkgs.coreutils}/bin/sleep 0.05
+      done
+      if [ "$ok" -ne 1 ]; then
+        echo "kikko-wait-sock ($LABEL): timed out waiting for $SOCK" >&2
         exit 1
       fi
-      ${pkgs.coreutils}/bin/sleep 0.05
     done
-    echo "kikko-wait-sock ($LABEL): timed out waiting for $SOCK" >&2
-    exit 1
   '';
 in
 {
@@ -166,8 +214,8 @@ in
     disableIpv6      = mkOpt lib.types.bool "disableIpv6" "Pass `-4` to `passt` bridges when `enablePasst = true`.";
     qemuPackage = lib.mkOption {
       type        = lib.types.package;
-      default     = pkgs.qemu_kvm;
-      description = "QEMU package providing `qemu-system-<arch>` (defaults to cached `pkgs.qemu_kvm`; override e.g. with headless QEMU if desired).";
+      default     = pkgs.qemu_test;
+      description = "Headless QEMU package providing `qemu-system-<arch>` (defaults to Hydra-cached `pkgs.qemu_test`, zero GTK/X11/audio/3D closure).";
     };
     vhostVsockPackage = lib.mkOption {
       type        = lib.types.package;
@@ -233,7 +281,7 @@ in
       lib.nameValuePair u { gid = vm.uid; }
     ) cfg.vms;
 
-    users.users =
+    users.users = lib.mkMerge [
       (lib.mapAttrs' (name: vm:
         let u = vmUserOf name vm; in
         lib.nameValuePair u {
@@ -244,14 +292,15 @@ in
           description  = "Isolated QEMU/KVM account for VM ${name}";
         }
       ) cfg.vms)
-      // (lib.optionalAttrs (anyUserVsock && cfg.bridgeUsers != []) (
+      (lib.mkIf (anyUserVsock && cfg.bridgeUsers != []) (
         let
           vsockGroups = lib.mapAttrsToList vmUserOf (lib.filterAttrs (_: vm: vm.cid != null) cfg.vms);
         in
         lib.genAttrs (lib.unique cfg.bridgeUsers) (_: {
           extraGroups = vsockGroups;
         })
-      ));
+      ))
+    ];
 
     systemd.tmpfiles.rules =
       [
@@ -266,8 +315,9 @@ in
         ++ lib.optional (vm.enablePasst && !vm.offline) "d /run/kikko-net-${name} 0700 ${u} ${u} -"
         ++ lib.optionals (vm.cid != null && cfg.vsockBackend == "vhost-user") [
           "d /run/kikko-vsock-${name} 0700 ${u} ${u} -"
-          # Sticky+setgid 3770: ONLY this VM user + Host bridgeUsers can access sockets here; neither can unlink the other's socket.
-          "d /run/kikko-vsock-bridge-${name} 3770 ${u} ${u} -"
+          # Root-owned sticky+setgid 3770: ONLY this VM user + Host bridgeUsers can access sockets here;
+          # because root (not ${u}) owns the dir, neither side can unlink/squat the other's socket.
+          "d /run/kikko-vsock-bridge-${name} 3770 root ${u} -"
         ]
       ) cfg.vms);
 
@@ -299,6 +349,9 @@ in
             "-serial" "stdio"
             "-drive" "file=${vm.diskImage},if=virtio,cache=none,aio=threads"
           ]
+          ++ lib.optionals hostPlat.isAarch64 [
+            "-bios" "${pkgs.OVMF.fd}/FV/QEMU_EFI.fd"
+          ]
           ++ lib.optionals hasSharedMem [
             "-object" "memory-backend-memfd,id=mem,size=${toString vm.memoryMiB}M,share=on"
           ]
@@ -323,39 +376,16 @@ in
           description = "Isolated QEMU/KVM Guest (${name})";
           requires    = deps;
           after       = [ "network.target" ] ++ deps;
-          serviceConfig = {
-            Slice                   = "kikko-vm.slice";
-            User                    = u;
-            Group                   = u;
-            SupplementaryGroups     = [ "kvm" ];
-            UMask                   = "0077";
-            ExecStart               = if vm.execStart != null then "${vm.execStart}" else lib.escapeShellArgs qemuArgs;
-            CapabilityBoundingSet   = "";
-            NoNewPrivileges         = true;
-            PrivateTmp              = true;
-            PrivatePIDs             = true;
-            ProtectSystem           = "strict";
-            ProtectHome             = "tmpfs";
-            ProtectHostname         = true;
-            ProtectClock            = true;
-            ProtectKernelTunables   = true;
-            ProtectKernelModules    = true;
-            ProtectKernelLogs       = true;
-            ProtectControlGroups    = true;
-            ProtectProc             = "invisible";
-            LockPersonality         = true;
-            RestrictNamespaces      = true;
-            RestrictRealtime        = true;
-            RestrictSUIDSGID        = true;
-            SystemCallArchitectures = "native";
-            SystemCallFilter        = commonSyscallDeny ++ lib.optional isNetCaged "~@mount";
+          serviceConfig = (hardenedSvc u) // {
+            SupplementaryGroups = [ "kvm" ];
+            ExecStart           = if vm.execStart != null then "${vm.execStart}" else lib.escapeShellArgs qemuArgs;
+            RestrictNamespaces  = true;
+            SystemCallFilter    = commonSyscallDeny ++ lib.optional isNetCaged "~@mount";
             ReadWritePaths = [ "${cfg.stateDir}/${name}" ]
               ++ lib.optional hasVfs "/run/kikko-vfs-${name}"
               ++ lib.optional hasPasst "/run/kikko-net-${name}"
               ++ lib.optional hasUserVsock "/run/kikko-vsock-${name}";
-            DevicePolicy            = "closed";
-            OOMPolicy               = "kill";
-            OOMScoreAdjust          = 500;
+            OOMPolicy   = "kill";
             # Default vhost-user backend grants ONLY /dev/kvm (zero /dev/vhost-vsock CID race).
             DeviceAllow = [ "/dev/kvm rw" ] ++ lib.optional hasKernelVsock "/dev/vhost-vsock rw";
           } // lib.optionalAttrs isNetCaged {
@@ -374,66 +404,55 @@ in
             in {
               description = "Per-VM Isolated vhost-device-vsock Daemon (${name})";
               partOf      = [ "kikko-vm-${name}.service" ];
-              serviceConfig = {
-                Slice                   = "kikko-vm.slice";
-                User                    = u;
-                Group                   = u;
-                # 0007 keeps bridgeSock 0660 for u:u inside 3770 bridge dir; vhostSock stays strictly private inside 0700 /run/kikko-vsock-<name>.
-                UMask                   = "0007";
-                ExecStartPre            = "${pkgs.coreutils}/bin/rm -f ${vhostSock} ${bridgeSock}";
-                ExecStart               = lib.escapeShellArgs [
+              serviceConfig = (hardenedSvc u) // {
+                # 0007 keeps bridgeSock 0660 for u:u inside root-owned 3770 bridge dir; vhostSock stays inside 0700 /run/kikko-vsock-<name>.
+                UMask                    = "0007";
+                RuntimeDirectory         = "kikko-vsock-${name}";
+                RuntimeDirectoryMode     = "0700";
+                RuntimeDirectoryPreserve = "yes";
+                ExecStartPre             = "${pkgs.coreutils}/bin/rm -f ${vhostSock} ${bridgeSock}";
+                ExecStart                = lib.escapeShellArgs [
                   "${cfg.vhostVsockPackage}/bin/vhost-device-vsock"
                   "--vm" "guest-cid=${toString vm.cid},socket=${vhostSock},uds-path=${bridgeSock}"
                 ];
-                ExecStartPost           = lib.escapeShellArgs [ "${waitSockBin}" "vsock-${name}" vhostSock ];
-                TasksMax                = 64;
-                MemoryMax               = "128M";
-                OOMScoreAdjust          = 500;
-                CapabilityBoundingSet   = "";
-                NoNewPrivileges         = true;
-                PrivateTmp              = true;
-                PrivatePIDs             = true;
-                PrivateNetwork          = true;
-                DevicePolicy            = "closed";
-                ProtectSystem           = "strict";
-                ProtectHome             = "tmpfs";
-                ProtectHostname         = true;
-                ProtectClock            = true;
-                ProtectKernelTunables   = true;
-                ProtectKernelModules    = true;
-                ProtectKernelLogs       = true;
-                ProtectControlGroups    = true;
-                ProtectProc             = "invisible";
-                ReadWritePaths          = [ "/run/kikko-vsock-${name}" "/run/kikko-vsock-bridge-${name}" ];
-                LockPersonality         = true;
-                RestrictNamespaces      = true;
-                RestrictRealtime        = true;
-                RestrictSUIDSGID        = true;
-                RestrictAddressFamilies = [ "AF_UNIX" ];
-                SystemCallArchitectures = "native";
-                SystemCallFilter        = commonSyscallDeny ++ [ "~@mount" ];
+                ExecStartPost            = lib.escapeShellArgs [ "${waitSockBin}" "vsock-${name}" vhostSock bridgeSock ];
+                ExecStopPost             = "-${pkgs.coreutils}/bin/rm -f ${vhostSock} ${bridgeSock}";
+                TasksMax                 = 64;
+                MemoryMax                = "128M";
+                PrivateNetwork           = true;
+                ReadWritePaths           = [ "/run/kikko-vsock-${name}" "/run/kikko-vsock-bridge-${name}" ];
+                RestrictNamespaces       = true;
+                RestrictAddressFamilies  = [ "AF_UNIX" ];
+                SystemCallFilter         = commonSyscallDeny ++ [ "~@mount" ];
               };
             };
         }
       ) cfg.vms)
       // (lib.concatMapAttrs (name: vm:
-        lib.optionalAttrs (vm.sharedDir != null) {
-          "kikko-virtiofs-${name}" =
-            let
-              u       = vmUserOf name vm;
-              vfsSock = "/run/kikko-vfs-${name}/workspace.sock";
-            in {
+        lib.optionalAttrs (vm.sharedDir != null) (
+          let
+            u       = vmUserOf name vm;
+            vfsSock = "/run/kikko-vfs-${name}/workspace.sock";
+          in {
+            # Pre-namespace preflight validates the real Host `sharedDir` before `BindPaths=` runs.
+            "kikko-vfs-preflight-${name}" = {
+              description = "Pre-Namespace sharedDir Symlink & Sensitive-Entry Check (${name})";
+              serviceConfig = {
+                Type            = "oneshot";
+                ExecStart       = lib.escapeShellArgs [ "${checkSharedDirBin}" vm.sharedDir vfsSock ];
+                NoNewPrivileges = true;
+                PrivateNetwork  = true;
+              };
+            };
+            "kikko-virtiofs-${name}" = {
               description = "Namespace-Sandboxed virtiofsd for VM (${name})";
+              requires    = [ "kikko-vfs-preflight-${name}.service" ];
+              after       = [ "kikko-vfs-preflight-${name}.service" ];
               partOf      = [ "kikko-vm-${name}.service" ];
-              serviceConfig = ({
-                Slice                    = "kikko-vm.slice";
-                User                     = u;
-                Group                    = u;
-                UMask                    = "0077";
+              serviceConfig = (hardenedSvc u) // {
                 RuntimeDirectory         = "kikko-vfs-${name}";
                 RuntimeDirectoryMode     = "0700";
                 RuntimeDirectoryPreserve = "yes";
-                ExecStartPre             = lib.escapeShellArgs [ "${checkSharedDirBin}" vm.sharedDir vfsSock ];
                 ExecStart                = lib.escapeShellArgs ([
                   "${pkgs.virtiofsd}/bin/virtiofsd"
                   "--socket-path=${vfsSock}"
@@ -455,34 +474,16 @@ in
                 LimitNOFILE             = 16384;
                 TasksMax                = 64;
                 MemoryMax               = "512M";
-                OOMScoreAdjust          = 500;
-                CapabilityBoundingSet   = "";
-                NoNewPrivileges         = true;
-                PrivateTmp              = true;
-                PrivatePIDs             = true;
                 PrivateNetwork          = true;
-                DevicePolicy            = "closed";
-                ProtectSystem           = "strict";
-                ProtectHome             = "tmpfs";
-                ProtectHostname         = true;
-                ProtectClock            = true;
-                ProtectKernelTunables   = true;
-                ProtectKernelModules    = true;
-                ProtectKernelLogs       = true;
-                ProtectControlGroups    = true;
-                ProtectProc             = "invisible";
-                LockPersonality         = true;
-                RestrictRealtime        = true;
-                RestrictSUIDSGID        = true;
-                SystemCallArchitectures = "native";
-                SystemCallFilter        = commonSyscallDeny;
+                RestrictAddressFamilies = [ "AF_UNIX" ];
               } // (if vm.sharedDirReadOnly then {
                 BindReadOnlyPaths = [ vm.sharedDir ];
               } else {
                 BindPaths = [ vm.sharedDir ];
-              }));
+              });
             };
-        }
+          }
+        )
       ) cfg.vms)
       // (lib.concatMapAttrs (name: vm:
         lib.optionalAttrs (vm.enablePasst && !vm.offline) {
@@ -493,11 +494,7 @@ in
             in {
               description = "Unprivileged passt Network Bridge for VM (${name})";
               partOf      = [ "kikko-vm-${name}.service" ];
-              serviceConfig = {
-                Slice                    = "kikko-vm.slice";
-                User                     = u;
-                Group                    = u;
-                UMask                    = "0077";
+              serviceConfig = (hardenedSvc u) // {
                 RuntimeDirectory         = "kikko-net-${name}";
                 RuntimeDirectoryMode     = "0700";
                 RuntimeDirectoryPreserve = "yes";
@@ -514,27 +511,7 @@ in
                 ExecStartPost           = lib.escapeShellArgs [ "${waitSockBin}" "net-${name}" netSock ];
                 TasksMax                = 64;
                 MemoryMax               = "256M";
-                OOMScoreAdjust          = 500;
-                CapabilityBoundingSet   = "";
-                NoNewPrivileges         = true;
-                PrivateTmp              = true;
-                PrivatePIDs             = true;
-                ProtectSystem           = "strict";
-                ProtectHome             = "tmpfs";
-                ProtectHostname         = true;
-                ProtectClock            = true;
-                ProtectKernelTunables   = true;
-                ProtectKernelModules    = true;
-                ProtectKernelLogs       = true;
-                ProtectControlGroups    = true;
-                ProtectProc             = "invisible";
-                DevicePolicy            = "closed";
-                LockPersonality         = true;
-                RestrictRealtime        = true;
-                RestrictSUIDSGID        = true;
                 RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_NETLINK" ] ++ lib.optional (!cfg.disableIpv6) "AF_INET6";
-                SystemCallArchitectures = "native";
-                SystemCallFilter        = commonSyscallDeny;
               };
             };
         }

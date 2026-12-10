@@ -2,7 +2,7 @@
 default:
   @just --list
 
-# Run the full fast verification suite (< 400 ms: janet, shell, nix-parse, nixdoc, eval, docs)
+# Run the full 5-stage verification suite (janet, shell/rust, nix-parse, nixdoc, eval, docs)
 alias check := verify
 alias test := verify
 verify *FLAGS:

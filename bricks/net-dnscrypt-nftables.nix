@@ -28,7 +28,7 @@ let
   defaults = {
     enable            = true;  # Enable dnscrypt-proxy (127.0.0.1:53), NTS chrony, and default-deny nftables
     disableIpv6       = true;  # Disable IPv6 networking stack and block IPv6 DNS responses in dnscrypt-proxy
-    dnscryptUid       = 301;   # Static system UID/GID pinned for dnscrypt-proxy fail-closed DNS egress filter
+    dnscryptUid       = 391;   # Static system UID/GID pinned for dnscrypt-proxy fail-closed DNS egress filter
     blockDirectDns    = true;  # Reject non-loopback outbound TCP/UDP port 53 from all UIDs except dnscryptUid
     dnscryptForceTcp           = true;  # Force upstream DNSCrypt/DoH queries over TCP
     dnscryptCache              = false; # Enable in-memory DNS response cache inside dnscrypt-proxy
@@ -55,7 +55,7 @@ in
   options.kikko.bricks.netDnscryptNftables = {
     enable            = mkOpt lib.types.bool                  "enable"            "Enable dnscrypt-proxy (127.0.0.1:53), NTS chrony, and default-deny nftables.";
     disableIpv6       = mkOpt lib.types.bool                  "disableIpv6"       "Disable IPv6 networking stack and block IPv6 DNS responses in dnscrypt-proxy.";
-    dnscryptUid       = mkOpt lib.types.int                   "dnscryptUid"       "Static system UID/GID pinned for `dnscrypt-proxy` (`1..999`, `!= 300`) so `nftables` can enforce fail-closed direct DNS egress blocking.";
+    dnscryptUid       = mkOpt lib.types.int                   "dnscryptUid"       "Static system UID/GID pinned for `dnscrypt-proxy` (`1..999`, `!= 300/301`) so `nftables` can enforce fail-closed direct DNS egress blocking.";
     blockDirectDns    = mkOpt lib.types.bool                  "blockDirectDns"    "Reject non-loopback direct outbound TCP/UDP port 53 from all UIDs except `dnscrypt-proxy` (`dnscryptUid`).";
     dnscryptForceTcp           = mkOpt lib.types.bool                    "dnscryptForceTcp"           "Force upstream DNSCrypt/DoH queries over TCP.";
     dnscryptCache              = mkOpt lib.types.bool                    "dnscryptCache"              "Enable in-memory DNS response cache inside dnscrypt-proxy.";
@@ -72,8 +72,8 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = cfg.dnscryptUid > 0 && cfg.dnscryptUid < 1000 && cfg.dnscryptUid != 300;
-        message   = "kikko.bricks.netDnscryptNftables.dnscryptUid must be a system UID in 1..999 (and != 300 reserved for proc).";
+        assertion = cfg.dnscryptUid > 0 && cfg.dnscryptUid < 1000 && cfg.dnscryptUid != 300 && cfg.dnscryptUid != 301;
+        message   = "kikko.bricks.netDnscryptNftables.dnscryptUid must be a system UID in 1..999 (excluding 300 proc and 301 qemu-libvirtd).";
       }
     ];
 
@@ -134,6 +134,7 @@ in
       };
     };
 
+    services.resolved.enable  = lib.mkDefault false;
     services.timesyncd.enable = false;
     services.chrony = {
       enable    = true;

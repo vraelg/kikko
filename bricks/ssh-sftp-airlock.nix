@@ -64,7 +64,8 @@ let
     "hmac-sha2-256-etm@openssh.com"
     "umac-128-etm@openssh.com"
   ];
-  listenAddrs = [ "0.0.0.0" ] ++ lib.optional (!effDisableIpv6) "::";
+  listenAddrs     = [ "0.0.0.0" ] ++ lib.optional (!effDisableIpv6) "::";
+  opensshAddrs    = [ "0.0.0.0" ] ++ lib.optional (!effDisableIpv6) "[::]";
 
   sshdConfigSftp = pkgs.writeText "sshd_config_sftp" ''
     Port ${toString cfg.port}
@@ -88,8 +89,8 @@ let
     MaxAuthTries 3
     MaxSessions 2
     PubkeyAuthentication yes
-    PasswordAuthentication ${if cfg.passwordAuth then "yes" else "no"}
-    ${lib.optionalString (!cfg.passwordAuth) "AuthenticationMethods publickey"}
+    PasswordAuthentication no
+    AuthenticationMethods publickey
     PermitEmptyPasswords no
     KbdInteractiveAuthentication no
     UsePAM no
@@ -131,20 +132,21 @@ in
     warnings =
       lib.optional (cfg.allowedUsers == [])
         "kikko.bricks.sshSftpAirlock: allowedUsers is empty; set allowedUsers = [ \"admin\" ] to restrict sshd logins explicitly."
-      ++ lib.optional (cfg.enableSftpDropbox && cfg.sftpAuthorizedKeys == [] && !cfg.passwordAuth)
-        "kikko.bricks.sshSftpAirlock: enableSftpDropbox = true with empty sftpAuthorizedKeys and passwordAuth = false; sshd-sftp will reject all logins until keys are added.";
+      ++ lib.optional (cfg.enableSftpDropbox && cfg.sftpAuthorizedKeys == [])
+        "kikko.bricks.sshSftpAirlock: enableSftpDropbox = true with empty sftpAuthorizedKeys; sshd-sftp enforces publickey-only auth and will reject all logins until keys are added.";
 
     services.openssh = {
       enable          = true;
       startWhenNeeded = false;
       openFirewall    = false;
       ports           = [ cfg.port ];
-      listenAddresses = map (addr: { inherit addr; inherit (cfg) port; }) listenAddrs;
+      listenAddresses = map (addr: { inherit addr; inherit (cfg) port; }) opensshAddrs;
       hostKeys = [
         { path = "/etc/ssh/ssh_host_ed25519_key"; type = "ed25519"; }
         { path = "/etc/ssh/ssh_host_rsa_key"; type = "rsa"; bits = 4096; }
       ];
       settings = {
+        AddressFamily                = if effDisableIpv6 then "inet" else "any";
         KexAlgorithms                = kexAlgorithms;
         Ciphers                      = ciphers;
         Macs                         = macs;

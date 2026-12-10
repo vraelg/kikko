@@ -258,6 +258,85 @@ impl SecBuf {
         }
     }
 
+    /// Read `exact_bytes` directly from `fd` into `SecBuf` within `timeout_ms`, without
+    /// waiting for peer EOF (`SHUT_WR`). Fails closed with `TooLarge` if `exact_bytes > max_bytes`,
+    /// `Io(EIO)` on premature EOF, or `Timeout` on wall-clock expiration.
+    pub fn read_exact_fd(
+        &mut self,
+        fd: RawFd,
+        exact_bytes: usize,
+        max_bytes: usize,
+        timeout_ms: i32,
+    ) -> Result<(), ReadError> {
+        let limit = max_bytes.min(self.data_cap);
+        self.clear();
+        if exact_bytes > limit {
+            return Err(ReadError::TooLarge);
+        }
+        if exact_bytes == 0 {
+            return Ok(());
+        }
+        let deadline = if timeout_ms > 0 {
+            Some(Instant::now() + Duration::from_millis(timeout_ms as u64))
+        } else {
+            None
+        };
+        while self.len < exact_bytes {
+            if timeout_ms >= 0 {
+                let rem = match deadline {
+                    Some(dl) => {
+                        let now = Instant::now();
+                        if now >= dl {
+                            self.clear();
+                            return Err(ReadError::Timeout);
+                        }
+                        dl.duration_since(now).as_millis().min(i32::MAX as u128) as i32
+                    }
+                    None => 0,
+                };
+                match wait_fd(fd, POLLIN, rem) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.clear();
+                        return Err(ReadError::Timeout);
+                    }
+                    Err(e) => {
+                        self.clear();
+                        return Err(ReadError::Io(e));
+                    }
+                }
+            }
+            let want = (exact_bytes - self.len).min(65536);
+            let n = unsafe { sys::read(fd, self.data.add(self.len) as *mut c_void, want) };
+            if n < 0 {
+                let err = sys::last_errno();
+                if err == EINTR {
+                    continue;
+                }
+                if err == EAGAIN || err == EWOULDBLOCK {
+                    if timeout_ms < 0 {
+                        match wait_fd(fd, POLLIN, -1) {
+                            Ok(true) => continue,
+                            _ => {
+                                self.clear();
+                                return Err(ReadError::Io(err));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                self.clear();
+                return Err(ReadError::Io(err));
+            }
+            if n == 0 {
+                self.clear();
+                return Err(ReadError::Io(sys::EIO));
+            }
+            self.len += n as usize;
+        }
+        Ok(())
+    }
+
     pub fn read_file(&mut self, path: &Path, max_bytes: usize, nofollow: bool) -> Result<(), ReadError> {
         let limit = max_bytes.min(self.data_cap);
         self.clear();
