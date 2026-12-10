@@ -721,6 +721,29 @@ fn handle_guest_clip_cli(cfg: &GuestConfig, args: &[String]) -> i32 {
 // 3. GUEST `kikko-guest-clip-daemon` (DIRECT AF_VSOCK, CID == 2 ENFORCED)
 // =============================================================================
 
+fn parse_valid_vsock_port(cmdline: &str, key: &str, fallback: u32) -> u32 {
+    parse_cmdline_param(cmdline, key)
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(fallback)
+}
+
+fn build_guest_waypipe_argv(cfg: &GuestConfig, app_port: u32) -> Vec<String> {
+    vec![
+        cfg.bin_waypipe.clone(),
+        "--no-gpu".into(),
+        "--vsock".into(),
+        "-s".into(),
+        format!("2:{}", app_port),
+        "--display".into(),
+        "wayland-0".into(),
+        "server".into(),
+        "--".into(),
+        cfg.bin_sleep.clone(),
+        "infinity".into(),
+    ]
+}
+
 fn ensure_guest_waypipe_server(cfg: &GuestConfig) -> bool {
     let lock_path = format!("{}/.waypipe.lock", WL_DIR);
     let pid_path = format!("{}/.waypipe.pid", WL_DIR);
@@ -743,23 +766,8 @@ fn ensure_guest_waypipe_server(cfg: &GuestConfig) -> bool {
     if !alive {
         let _ = fs::remove_file(WL_SOCK);
         let _ = fs::remove_file(&pid_path);
-        let app_port = parse_cmdline_param(&read_proc_cmdline(), "kikko.vsock_port")
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|&p| p > 0)
-            .unwrap_or(cfg.default_vsock_port);
-        let argv = vec![
-            cfg.bin_waypipe.clone(),
-            "--no-gpu".into(),
-            "--vsock".into(),
-            "-s".into(),
-            format!("2:{}", app_port),
-            "--display".into(),
-            "wayland-0".into(),
-            "server".into(),
-            "--".into(),
-            cfg.bin_sleep.clone(),
-            "infinity".into(),
-        ];
+        let app_port = parse_valid_vsock_port(&read_proc_cmdline(), "kikko.vsock_port", cfg.default_vsock_port);
+        let argv = build_guest_waypipe_argv(cfg, app_port);
         let env = vec![("XDG_RUNTIME_DIR".into(), WL_DIR.into())];
         if let Some(new_pid) = spawn_detached(&argv, &env, None) {
             let _ = fs::write(&pid_path, format!("{}\n", new_pid));
@@ -1104,6 +1112,16 @@ fn run_self_test() -> Result<(), String> {
     let cfg = GuestConfig::from_json(&parsed);
     if cfg.vm_name != "dev" || cfg.default_clip_port != 8201 || !cfg.enable_clipboard || cfg.bin_wl_copy != "/bin/wl-copy" {
         return Err("GuestConfig JSON decode mismatch".into());
+    }
+    if parse_valid_vsock_port("kikko.vsock_port=0", "kikko.vsock_port", 8100) != 8100
+        || parse_valid_vsock_port("kikko.vsock_port=abc", "kikko.vsock_port", 8100) != 8100
+        || parse_valid_vsock_port("kikko.vsock_port=8199", "kikko.vsock_port", 8100) != 8199
+    {
+        return Err("parse_valid_vsock_port validation failed".into());
+    }
+    let wp_argv = build_guest_waypipe_argv(&cfg, 8199);
+    if !wp_argv.iter().any(|a| a == "--no-gpu") || !wp_argv.iter().any(|a| a == "2:8199") {
+        return Err("build_guest_waypipe_argv missing --no-gpu or vsock target".into());
     }
 
     kikko_secbuf::self_test()?;

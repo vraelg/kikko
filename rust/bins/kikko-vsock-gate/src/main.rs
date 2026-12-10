@@ -1,11 +1,12 @@
-//! Kikko Static-PIE musl Kernel-Authenticated AF_VSOCK Gatekeeper & Stream Mux.
+//! Kikko Static-PIE musl Kernel-Authenticated AF_VSOCK & Per-VM UDS Gatekeeper.
 //!
 //! Modes:
-//!   1. `kikko-vsock-gate --listen <vsock_port> <expected_cid|any> --unix <unix_sock>`
-//!   2. `kikko-vsock-gate --listen <vsock_port> <expected_cid|any> --exec <prog> [args...]`
-//!   3. `kikko-vsock-gate --peer-cid`
-//!   4. `kikko-vsock-gate --ch-connect <ch_vsock_uds> <port>`
-//!   5. `kikko-vsock-gate <expected_cid> <unix_sock>`
+//!   1. `kikko-vsock-gate --listen <vsock_port> <expected_cid|any> [--max-children N] [--rate-limit-ms MS] {--unix <sock> | --exec <prog> [args...]}`
+//!   2. `kikko-vsock-gate --listen-unix <uds_path> <expected_uid|any> [--mode 0600|0660] [--max-children N] [--rate-limit-ms MS] {--unix <sock> | --exec <prog> [args...]}`
+//!   3. `kikko-vsock-gate --connect <cid> <port> [--timeout-ms MS] [--max-bytes N]`
+//!   4. `kikko-vsock-gate --ch-connect <ch_vsock_uds> <port> [--timeout-ms MS] [--max-bytes N]`
+//!   5. `kikko-vsock-gate --peer-cid`
+//!   6. `kikko-vsock-gate <expected_cid> <unix_sock>`
 
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::fs;
@@ -21,12 +22,19 @@ use std::time::{Duration, Instant};
 
 use kikko_sys::{
     self as sys, AF_VSOCK, EAGAIN, EINTR, ENOTSOCK, EWOULDBLOCK, F_GETFL, F_SETFL, O_NONBLOCK,
-    POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, SA_NOCLDSTOP, SHUT_WR, SIGCHLD, SIGPIPE,
-    SOCK_CLOEXEC, SOCK_NONBLOCK, STDIN_FILENO, STDOUT_FILENO, SockaddrStorage, SockaddrVm, WNOHANG,
+    POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, SA_NOCLDSTOP, SHUT_WR, SIGCHLD, SIGINT,
+    SIGPIPE, SIGTERM, SOCK_CLOEXEC, SOCK_NONBLOCK, STDIN_FILENO, STDOUT_FILENO, SockaddrStorage,
+    SockaddrVm, WNOHANG,
 };
 
 const MAX_CONCURRENT_CHILDREN: usize = 64;
 const HALF_CLOSE_DRAIN_TIMEOUT_MS: u64 = 30_000;
+
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_stop_signal(_sig: c_int) {
+    STOP_REQUESTED.store(true, Ordering::Release);
+}
 
 fn resolve_exec_path(prog: &str) -> Option<CString> {
     if prog.contains('/') {
@@ -50,17 +58,17 @@ fn resolve_exec_path(prog: &str) -> Option<CString> {
     None
 }
 
-fn build_envp_with_cid(peer_cid: u32) -> Option<Vec<CString>> {
+fn build_envp_with_peer(key: &str, val: u32) -> Option<Vec<CString>> {
     let mut entries = Vec::new();
     for (k, v) in std::env::vars() {
-        if k == "KIKKO_VERIFIED_PEER_CID" {
+        if k == key {
             continue;
         }
         if let Ok(cs) = CString::new(format!("{}={}", k, v)) {
             entries.push(cs);
         }
     }
-    entries.push(CString::new(format!("KIKKO_VERIFIED_PEER_CID={}", peer_cid)).ok()?);
+    entries.push(CString::new(format!("{}={}", key, val)).ok()?);
     Some(entries)
 }
 
@@ -71,6 +79,13 @@ fn parse_u32_strict(s: &str) -> Option<u32> {
     s.parse::<u32>().ok()
 }
 
+fn parse_u64_strict(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
 fn check_vsock_peer(want_cid: &str, ss: &SockaddrStorage, len: u32) -> Option<u32> {
     let peer_cid = sys::extract_vsock_cid(ss, len)?;
     if want_cid == "any" {
@@ -78,6 +93,15 @@ fn check_vsock_peer(want_cid: &str, ss: &SockaddrStorage, len: u32) -> Option<u3
     }
     let want = parse_u32_strict(want_cid)?;
     if peer_cid == want { Some(peer_cid) } else { None }
+}
+
+fn check_unix_peer_uid(want_uid: &str, fd: RawFd) -> Option<u32> {
+    let cred = sys::get_peer_cred(fd).ok()?;
+    if want_uid == "any" {
+        return Some(cred.uid);
+    }
+    let want = parse_u32_strict(want_uid)?;
+    if cred.uid == want { Some(cred.uid) } else { None }
 }
 
 fn half_close_output(out_fd: RawFd, in_fd: RawFd, out_closed: &mut bool) {
@@ -125,13 +149,15 @@ fn write_full_fd(fd: RawFd, buf: &[u8]) -> bool {
 }
 
 /// Full-duplex non-blocking stream pump between `(in_a, out_a)` and `sock_b`
-/// with symmetric half-close drain and optional un-resettable wall-clock limit.
+/// with symmetric half-close drain, optional un-resettable wall-clock limit,
+/// and optional per-direction byte limit (`max_bytes`, capped on Guest -> Host reads).
 /// Returns `true` on clean completion, `false` if `max_wall_ms` expired.
-fn pump_bidirectional_with_timeout(
+fn pump_bidirectional_with_limits(
     in_a: RawFd,
     out_a: RawFd,
     sock_b: RawFd,
     max_wall_ms: Option<u64>,
+    max_bytes: Option<u64>,
 ) -> bool {
     let mut a_to_b = vec![0u8; 32768];
     let mut a2b_off = 0usize;
@@ -139,6 +165,7 @@ fn pump_bidirectional_with_timeout(
     let mut b_to_a = vec![0u8; 32768];
     let mut b2a_off = 0usize;
     let mut b2a_len = 0usize;
+    let mut b_read_total = 0u64;
 
     let _ = sys::set_nonblock(in_a);
     if out_a != in_a {
@@ -279,18 +306,36 @@ fn pump_bidirectional_with_timeout(
                 if (rev & POLLNVAL) != 0 {
                     b_eof = true;
                 } else if !b_eof && b2a_len < b_to_a.len() {
-                    let nr = unsafe {
-                        sys::read(sock_b, b_to_a[b2a_len..].as_mut_ptr() as *mut c_void, b_to_a.len() - b2a_len)
-                    };
-                    if nr > 0 {
-                        b2a_len += nr as usize;
-                        made_progress = true;
-                    } else if nr == 0 {
-                        b_eof = true;
-                    } else {
-                        let err = sys::last_errno();
-                        if err != EINTR && err != EAGAIN && err != EWOULDBLOCK {
+                    let mut cap = b_to_a.len() - b2a_len;
+                    if let Some(lim) = max_bytes {
+                        let rem = lim.saturating_sub(b_read_total);
+                        if rem == 0 {
                             b_eof = true;
+                            cap = 0;
+                        } else {
+                            cap = cap.min(rem as usize);
+                        }
+                    }
+                    if cap > 0 {
+                        let nr = unsafe {
+                            sys::read(sock_b, b_to_a[b2a_len..].as_mut_ptr() as *mut c_void, cap)
+                        };
+                        if nr > 0 {
+                            b2a_len += nr as usize;
+                            b_read_total += nr as u64;
+                            if let Some(lim) = max_bytes {
+                                if b_read_total >= lim {
+                                    b_eof = true;
+                                }
+                            }
+                            made_progress = true;
+                        } else if nr == 0 {
+                            b_eof = true;
+                        } else {
+                            let err = sys::last_errno();
+                            if err != EINTR && err != EAGAIN && err != EWOULDBLOCK {
+                                b_eof = true;
+                            }
                         }
                     }
                 }
@@ -353,7 +398,7 @@ fn pump_bidirectional_with_timeout(
 }
 
 fn pump_bidirectional(in_a: RawFd, out_a: RawFd, sock_b: RawFd) {
-    let _ = pump_bidirectional_with_timeout(in_a, out_a, sock_b, None);
+    let _ = pump_bidirectional_with_limits(in_a, out_a, sock_b, None, None);
 }
 
 fn cmd_peer_cid() -> i32 {
@@ -366,7 +411,7 @@ fn cmd_peer_cid() -> i32 {
     }
 }
 
-fn cmd_connect(cid_str: &str, port_str: &str, max_wall_ms: Option<u64>) -> i32 {
+fn cmd_connect(cid_str: &str, port_str: &str, max_wall_ms: Option<u64>, max_bytes: Option<u64>) -> i32 {
     let Some(cid) = parse_u32_strict(cid_str).filter(|&c| c >= 3) else {
         eprintln!("kikko-vsock-gate: invalid Guest CID '{}'", cid_str);
         return 2;
@@ -383,16 +428,16 @@ fn cmd_connect(cid_str: &str, port_str: &str, max_wall_ms: Option<u64>) -> i32 {
     if fl >= 0 {
         let _ = unsafe { sys::fcntl(sock.as_raw_fd(), F_SETFL, fl & !O_NONBLOCK) };
     }
-    if pump_bidirectional_with_timeout(STDIN_FILENO, STDOUT_FILENO, sock.as_raw_fd(), max_wall_ms) {
+    if pump_bidirectional_with_limits(STDIN_FILENO, STDOUT_FILENO, sock.as_raw_fd(), max_wall_ms, max_bytes) {
         0
     } else {
         124
     }
 }
 
-fn cmd_ch_connect(uds_path: &str, port_str: &str) -> i32 {
+fn cmd_ch_connect(uds_path: &str, port_str: &str, max_wall_ms: Option<u64>, max_bytes: Option<u64>) -> i32 {
     let Some(port) = parse_u32_strict(port_str).filter(|&p| p > 0) else {
-        return 1;
+        return 2;
     };
     let Ok(sock) = sys::connect_unix_stream(uds_path, false) else {
         return 1;
@@ -403,21 +448,27 @@ fn cmd_ch_connect(uds_path: &str, port_str: &str) -> i32 {
         return 1;
     }
 
-    // Read Cloud-Hypervisor handshake line (`OK <host_port>\n`) byte-by-byte
+    // Read hybrid-vsock handshake line (`OK <host_port>\n`) byte-by-byte within bounded wall time
+    let ack_dl = Instant::now() + Duration::from_millis(max_wall_ms.map(|m| m.min(5000)).unwrap_or(2000));
     let mut ack = [0u8; 64];
     let mut pos = 0usize;
     while pos + 1 < ack.len() {
+        let now = Instant::now();
+        if now >= ack_dl {
+            return 124;
+        }
+        let rem = ack_dl.duration_since(now).as_millis().min(i32::MAX as u128) as c_int;
         let mut pfd = PollFd { fd: s, events: POLLIN, revents: 0 };
         let pr = loop {
             pfd.revents = 0;
-            let r = unsafe { sys::poll(&mut pfd, 1, 2000) };
+            let r = unsafe { sys::poll(&mut pfd, 1, rem) };
             if r < 0 && sys::last_errno() == EINTR {
                 continue;
             }
             break r;
         };
         if pr <= 0 {
-            return 1;
+            return if pr == 0 { 124 } else { 1 };
         }
         let mut ch = 0u8;
         let nr = loop {
@@ -440,8 +491,11 @@ fn cmd_ch_connect(uds_path: &str, port_str: &str) -> i32 {
         return 1;
     }
 
-    pump_bidirectional(STDIN_FILENO, STDOUT_FILENO, s);
-    0
+    if pump_bidirectional_with_limits(STDIN_FILENO, STDOUT_FILENO, s, max_wall_ms, max_bytes) {
+        0
+    } else {
+        124
+    }
 }
 
 static CHLD_PENDING: AtomicBool = AtomicBool::new(false);
@@ -457,15 +511,17 @@ fn reap_children(active: &mut usize) {
     }
 }
 
-fn run_listen_loop(port_str: &str, want_cid: &str, mode: &str, target: &[String]) -> i32 {
-    let Some(port) = parse_u32_strict(port_str).filter(|&p| p > 0) else {
-        eprintln!("kikko-vsock-gate: invalid AF_VSOCK port '{}'", port_str);
-        return 2;
-    };
-    if want_cid != "any" && parse_u32_strict(want_cid).is_none() {
-        eprintln!("kikko-vsock-gate: invalid expected CID '{}'", want_cid);
-        return 2;
-    }
+enum ListenKind<'a> {
+    Vsock { port_str: &'a str, want_cid: &'a str },
+    Unix { path: &'a str, want_uid: &'a str, mode: u32 },
+}
+
+struct ListenOpts {
+    max_children: usize,
+    rate_limit_ms: u64,
+}
+
+fn run_listen_loop(kind: ListenKind<'_>, opts: ListenOpts, mode: &str, target: &[String]) -> i32 {
     let c_target: Vec<CString> = match target
         .iter()
         .map(|s| CString::new(s.as_str()))
@@ -475,11 +531,42 @@ fn run_listen_loop(port_str: &str, want_cid: &str, mode: &str, target: &[String]
         _ => return 2,
     };
 
-    let srv = match sys::vsock_listen(port, 64) {
-        Ok(fd) => fd,
-        Err(e) => {
-            eprintln!("kikko-vsock-gate: listen(AF_VSOCK port {}): errno {}", port, e);
-            return 1;
+    let mut bound_unix: Option<(String, u64, u64)> = None;
+    let srv = match kind {
+        ListenKind::Vsock { port_str, want_cid } => {
+            let Some(port) = parse_u32_strict(port_str).filter(|&p| p > 0) else {
+                eprintln!("kikko-vsock-gate: invalid AF_VSOCK port '{}'", port_str);
+                return 2;
+            };
+            if want_cid != "any" && parse_u32_strict(want_cid).is_none() {
+                eprintln!("kikko-vsock-gate: invalid expected CID '{}'", want_cid);
+                return 2;
+            }
+            match sys::vsock_listen(port, 64) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    eprintln!("kikko-vsock-gate: listen(AF_VSOCK port {}): errno {}", port, e);
+                    return 1;
+                }
+            }
+        }
+        ListenKind::Unix { path, want_uid, mode: sock_mode } => {
+            if want_uid != "any" && parse_u32_strict(want_uid).is_none() {
+                eprintln!("kikko-vsock-gate: invalid expected UID '{}'", want_uid);
+                return 2;
+            }
+            match sys::bind_unix_listener(path, sock_mode, 64) {
+                Ok(fd) => {
+                    if let Ok(meta) = fs::symlink_metadata(path) {
+                        bound_unix = Some((path.to_string(), meta.dev(), meta.ino()));
+                    }
+                    fd
+                }
+                Err(e) => {
+                    eprintln!("kikko-vsock-gate: bind(AF_UNIX '{}'): errno {}", path, e);
+                    return 1;
+                }
+            }
         }
     };
     let srv_fl = unsafe { sys::fcntl(srv.as_raw_fd(), F_GETFL) };
@@ -489,10 +576,21 @@ fn run_listen_loop(port_str: &str, want_cid: &str, mode: &str, target: &[String]
 
     sys::ignore_sigpipe();
     CHLD_PENDING.store(false, Ordering::Release);
+    STOP_REQUESTED.store(false, Ordering::Release);
     let _ = sys::install_signal_handler(SIGCHLD, on_sigchld, SA_NOCLDSTOP);
+    let _ = sys::install_signal_handler(SIGINT, on_stop_signal, 0);
+    let _ = sys::install_signal_handler(SIGTERM, on_stop_signal, 0);
 
+    let max_children = opts.max_children.clamp(1, MAX_CONCURRENT_CHILDREN);
+    let rate_limit = if opts.rate_limit_ms > 0 {
+        Some(Duration::from_millis(opts.rate_limit_ms))
+    } else {
+        None
+    };
+    let mut last_accepted: Option<Instant> = None;
     let mut active_children = 0usize;
-    loop {
+
+    while !STOP_REQUESTED.load(Ordering::Acquire) {
         if CHLD_PENDING.swap(false, Ordering::AcqRel) {
             reap_children(&mut active_children);
         }
@@ -540,11 +638,27 @@ fn run_listen_loop(port_str: &str, want_cid: &str, mode: &str, target: &[String]
         }
         reap_children(&mut active_children);
 
-        let Some(peer_cid) = check_vsock_peer(want_cid, &peer_ss, peer_len) else {
-            continue;
+        let (peer_env_key, peer_id) = match kind {
+            ListenKind::Vsock { want_cid, .. } => match check_vsock_peer(want_cid, &peer_ss, peer_len) {
+                Some(cid) => ("KIKKO_VERIFIED_PEER_CID", cid),
+                None => continue,
+            },
+            ListenKind::Unix { want_uid, .. } => match check_unix_peer_uid(want_uid, cli.as_raw_fd()) {
+                Some(uid) => ("KIKKO_VERIFIED_PEER_UID", uid),
+                None => continue,
+            },
         };
-        if active_children >= MAX_CONCURRENT_CHILDREN {
+        if active_children >= max_children {
             continue;
+        }
+        if let Some(min_iv) = rate_limit {
+            let now = Instant::now();
+            if let Some(prev) = last_accepted {
+                if now.duration_since(prev) < min_iv {
+                    continue;
+                }
+            }
+            last_accepted = Some(now);
         }
 
         // Pre-resolve executable path & merged envp BEFORE fork() so child only calls
@@ -553,7 +667,7 @@ fn run_listen_loop(port_str: &str, want_cid: &str, mode: &str, target: &[String]
             let Some(prog_c) = resolve_exec_path(&target[0]) else {
                 continue;
             };
-            let Some(envp_c) = build_envp_with_cid(peer_cid) else {
+            let Some(envp_c) = build_envp_with_peer(peer_env_key, peer_id) else {
                 continue;
             };
             let mut argv_ptrs: Vec<*const c_char> = c_target.iter().map(|s| s.as_ptr()).collect();
@@ -581,6 +695,8 @@ fn run_listen_loop(port_str: &str, want_cid: &str, mode: &str, target: &[String]
             let cli_fd = cli.as_raw_fd();
             drop(srv);
             sys::reset_signal_default(SIGCHLD);
+            sys::reset_signal_default(SIGINT);
+            sys::reset_signal_default(SIGTERM);
             if mode == "--unix" {
                 // Retry briefly on ENOENT/ECONNREFUSED so concurrent peer startup (e.g. waypipe
                 // binding its UDS during App VM boot) never drops an early guest connection.
@@ -632,6 +748,16 @@ fn run_listen_loop(port_str: &str, want_cid: &str, mode: &str, target: &[String]
         }
         drop(cli);
     }
+
+    drop(srv);
+    if let Some((ref path, dev, ino)) = bound_unix {
+        if let Ok(cur) = fs::symlink_metadata(path) {
+            if cur.dev() == dev && cur.ino() == ino {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    0
 }
 
 fn run_self_test() -> Result<(), String> {
@@ -737,7 +863,7 @@ fn run_self_test() -> Result<(), String> {
         unsafe {
             sys::dup2(in_r.as_raw_fd(), STDIN_FILENO);
             sys::dup2(out_w.as_raw_fd(), STDOUT_FILENO);
-            sys::_exit(cmd_ch_connect(&uds, "8200"));
+            sys::_exit(cmd_ch_connect(&uds, "8200", Some(5000), Some(64)));
         }
     }
     drop(in_r);
@@ -759,22 +885,113 @@ fn run_self_test() -> Result<(), String> {
         return Err("ch-connect self-test failed".into());
     }
 
-    if cmd_connect("2", "8200", None) != 2 || cmd_connect("200", "0", None) != 2 {
+    if cmd_connect("2", "8200", None, None) != 2 || cmd_connect("200", "0", None, None) != 2 {
         return Err("cmd_connect validation failed".into());
     }
+
+    // Kernel SO_PEERCRED UID verification for --listen-unix
+    let (u0, u1) = sys::socketpair_unix(SOCK_CLOEXEC).map_err(|e| format!("sp uid {}", e))?;
+    let my_uid = sys::get_peer_cred(u0.as_raw_fd()).map_err(|e| format!("peercred {}", e))?.uid;
+    let my_uid_s = my_uid.to_string();
+    let other_uid_s = my_uid.wrapping_add(1).to_string();
+    if check_unix_peer_uid(&my_uid_s, u0.as_raw_fd()) != Some(my_uid) {
+        return Err("check_unix_peer_uid rejected matching UID".into());
+    }
+    if check_unix_peer_uid(&other_uid_s, u0.as_raw_fd()).is_some() {
+        return Err("check_unix_peer_uid accepted mismatched UID".into());
+    }
+    drop((u0, u1));
 
     // Wall-clock timeout bounds stalled peers (closes infinite hang & Slowloris)
     let (sa0, sa1) = sys::socketpair_unix(SOCK_CLOEXEC).map_err(|e| format!("sp stall a {}", e))?;
     let (sb0, sb1) = sys::socketpair_unix(SOCK_CLOEXEC).map_err(|e| format!("sp stall b {}", e))?;
     let t0 = Instant::now();
-    let completed = pump_bidirectional_with_timeout(sa1.as_raw_fd(), sa1.as_raw_fd(), sb1.as_raw_fd(), Some(60));
+    let completed = pump_bidirectional_with_limits(sa1.as_raw_fd(), sa1.as_raw_fd(), sb1.as_raw_fd(), Some(60), None);
     drop((sa0, sa1, sb0, sb1));
     if completed || t0.elapsed() > Duration::from_millis(1500) {
-        return Err("pump_bidirectional_with_timeout failed to enforce wall-clock deadline".into());
+        return Err("pump_bidirectional_with_limits failed to enforce wall-clock deadline".into());
+    }
+
+    // Byte cap truncates oversized Guest -> Host response cleanly
+    let (ca0, ca1) = sys::socketpair_unix(SOCK_CLOEXEC).map_err(|e| format!("sp cap a {}", e))?;
+    let (cb0, cb1) = sys::socketpair_unix(SOCK_CLOEXEC).map_err(|e| format!("sp cap b {}", e))?;
+    unsafe { sys::shutdown(ca0.as_raw_fd(), SHUT_WR) };
+    let _ = write_full_fd(cb0.as_raw_fd(), b"0123456789ABCDEF");
+    unsafe { sys::shutdown(cb0.as_raw_fd(), SHUT_WR) };
+    if !pump_bidirectional_with_limits(ca1.as_raw_fd(), ca1.as_raw_fd(), cb1.as_raw_fd(), Some(2000), Some(6)) {
+        return Err("byte-capped pump timed out".into());
+    }
+    drop((ca1, cb1));
+    let mut cap_rx = [0u8; 32];
+    let cap_n = unsafe { sys::read(ca0.as_raw_fd(), cap_rx.as_mut_ptr() as *mut c_void, cap_rx.len()) };
+    drop((ca0, cb0));
+    if cap_n != 6 || &cap_rx[..6] != b"012345" {
+        return Err(format!("byte-cap mismatch (n={})", cap_n));
     }
 
     println!("kikko-vsock-gate self-test ok");
     Ok(())
+}
+
+fn parse_connect_limits(tail: &[String]) -> Result<(Option<u64>, Option<u64>), String> {
+    let mut timeout_ms: Option<u64> = None;
+    let mut max_bytes: Option<u64> = None;
+    let mut i = 0usize;
+    while i < tail.len() {
+        match tail[i].as_str() {
+            "--timeout-ms" if i + 1 < tail.len() => {
+                let Some(ms) = parse_u64_strict(&tail[i + 1]).filter(|&m| m > 0) else {
+                    return Err(format!("invalid --timeout-ms '{}'", tail[i + 1]));
+                };
+                timeout_ms = Some(ms);
+                i += 2;
+            }
+            "--max-bytes" if i + 1 < tail.len() => {
+                let Some(nb) = parse_u64_strict(&tail[i + 1]).filter(|&n| n > 0) else {
+                    return Err(format!("invalid --max-bytes '{}'", tail[i + 1]));
+                };
+                max_bytes = Some(nb);
+                i += 2;
+            }
+            other => return Err(format!("unknown connect flag '{}'", other)),
+        }
+    }
+    Ok((timeout_ms, max_bytes))
+}
+
+fn parse_listen_flags(tail: &[String]) -> Result<(ListenOpts, u32, usize), String> {
+    let mut opts = ListenOpts { max_children: MAX_CONCURRENT_CHILDREN, rate_limit_ms: 0 };
+    let mut sock_mode: u32 = 0o660;
+    let mut i = 0usize;
+    while i < tail.len() {
+        match tail[i].as_str() {
+            "--unix" | "--exec" => return Ok((opts, sock_mode, i)),
+            "--mode" if i + 1 < tail.len() => {
+                sock_mode = match tail[i + 1].as_str() {
+                    "0600" => 0o600,
+                    "0660" => 0o660,
+                    bad => return Err(format!("invalid --mode '{}'", bad)),
+                };
+                i += 2;
+            }
+            "--max-children" if i + 1 < tail.len() => {
+                let Some(mc) = parse_u32_strict(&tail[i + 1]).filter(|&v| v > 0) else {
+                    return Err(format!("invalid --max-children '{}'", tail[i + 1]));
+                };
+                opts.max_children = mc as usize;
+                i += 2;
+            }
+            "--rate-limit-ms" if i + 1 < tail.len() => {
+                let Some(rl) = parse_u64_strict(&tail[i + 1]) else {
+                    return Err(format!("invalid --rate-limit-ms '{}'", tail[i + 1]));
+                };
+                opts.rate_limit_ms = rl;
+                i += 2;
+            }
+            other => return Err(format!("unknown listen flag '{}'", other)),
+        }
+    }
+    Err("missing --unix or --exec".into())
 }
 
 fn main() {
@@ -791,26 +1008,39 @@ fn main() {
     if args.len() == 2 && args[1] == "--peer-cid" {
         process::exit(cmd_peer_cid());
     }
-    if args.len() == 4 && args[1] == "--connect" {
-        process::exit(cmd_connect(&args[2], &args[3], None));
-    }
-    if args.len() == 6 && args[1] == "--connect" && args[4] == "--timeout-ms" {
-        let Some(ms) = parse_u32_strict(&args[5]).filter(|&m| m > 0) else {
-            eprintln!("kikko-vsock-gate: invalid --timeout-ms '{}'", args[5]);
-            process::exit(2);
+    if args.len() >= 4 && (args[1] == "--connect" || args[1] == "--ch-connect") {
+        let (timeout_ms, max_bytes) = match parse_connect_limits(&args[4..]) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("kikko-vsock-gate: {}", e);
+                process::exit(2);
+            }
         };
-        process::exit(cmd_connect(&args[2], &args[3], Some(ms as u64)));
-    }
-    if args.len() == 4 && args[1] == "--ch-connect" {
-        process::exit(cmd_ch_connect(&args[2], &args[3]));
-    }
-    if args.len() >= 6 && args[1] == "--listen" {
-        let mode = args[4].as_str();
-        if mode == "--unix" || mode == "--exec" {
-            process::exit(run_listen_loop(&args[2], &args[3], mode, &args[5..]));
+        if args[1] == "--connect" {
+            process::exit(cmd_connect(&args[2], &args[3], timeout_ms, max_bytes));
+        } else {
+            process::exit(cmd_ch_connect(&args[2], &args[3], timeout_ms, max_bytes));
         }
-        eprintln!("Usage: kikko-vsock-gate --listen <port> <cid|any> {{--unix <sock> | --exec <cmd> [args...]}}");
-        process::exit(2);
+    }
+    if args.len() >= 6 && (args[1] == "--listen" || args[1] == "--listen-unix") {
+        let (opts, sock_mode, mode_rel) = match parse_listen_flags(&args[4..]) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("kikko-vsock-gate: {}", e);
+                process::exit(2);
+            }
+        };
+        let mode_idx = 4 + mode_rel;
+        if mode_idx + 1 >= args.len() {
+            eprintln!("kikko-vsock-gate: missing target after {}", args[mode_idx]);
+            process::exit(2);
+        }
+        let kind = if args[1] == "--listen" {
+            ListenKind::Vsock { port_str: &args[2], want_cid: &args[3] }
+        } else {
+            ListenKind::Unix { path: &args[2], want_uid: &args[3], mode: sock_mode }
+        };
+        process::exit(run_listen_loop(kind, opts, &args[mode_idx], &args[mode_idx + 1..]));
     }
     if args.len() == 3 {
         let mut ss: SockaddrStorage = unsafe { zeroed() };
@@ -829,7 +1059,7 @@ fn main() {
     }
 
     eprintln!(
-        "Usage:\n  kikko-vsock-gate --listen <port> <cid|any> {{--unix <sock> | --exec <cmd> [args...]}}\n  kikko-vsock-gate --connect <cid> <port>\n  kikko-vsock-gate --peer-cid\n  kikko-vsock-gate --ch-connect <ch_vsock_uds> <port>\n  kikko-vsock-gate <expected_cid> <target_unix_sock>"
+        "Usage:\n  kikko-vsock-gate --listen <port> <cid|any> [--max-children N] [--rate-limit-ms MS] {{--unix <sock> | --exec <cmd> [args...]}}\n  kikko-vsock-gate --listen-unix <uds> <uid|any> [--mode 0600|0660] [--max-children N] [--rate-limit-ms MS] {{--unix <sock> | --exec <cmd> [args...]}}\n  kikko-vsock-gate --connect <cid> <port> [--timeout-ms MS] [--max-bytes N]\n  kikko-vsock-gate --ch-connect <ch_vsock_uds> <port> [--timeout-ms MS] [--max-bytes N]\n  kikko-vsock-gate --peer-cid\n  kikko-vsock-gate <expected_cid> <target_unix_sock>"
     );
     process::exit(2);
 }

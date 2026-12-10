@@ -19,7 +19,7 @@ use std::path::Path;
 use std::process;
 use std::ptr;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kikko_sys::{
     self as sys, EAGAIN, EINTR, EINVAL, EIO, EWOULDBLOCK, LOCK_EX, LOCK_NB, O_CLOEXEC, O_CREAT,
@@ -679,7 +679,7 @@ fn classify_ctaphid_packet_with_policy(pkt: &[u8; CTAPHID_PACKET_LEN], allow_u2f
                 }
             }
             0x08 => PacketClass::Ceremony("GetNextAssertion".to_string()),
-            0x0B => PacketClass::Allow,
+            0x0B => PacketClass::Ceremony("AuthenticatorSelection (Key Selection)".to_string()),
             _ => PacketClass::DenyCbor,
         };
     }
@@ -830,6 +830,43 @@ fn verify_peer_vsock_cid(
     } else {
         false
     }
+}
+
+fn verify_peer_unix_uid(expected_uid: Option<&str>, kernel_uid: Option<u32>) -> bool {
+    let Some(exp) = expected_uid.filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if !exp.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(want) = exp.parse::<u32>() else {
+        return false;
+    };
+    kernel_uid == Some(want)
+}
+
+const FIDO2_DENIAL_COOLDOWN_SECS: u64 = 5;
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn denial_cooldown_path(vm_label: &str) -> Option<String> {
+    let xdg = std::env::var("XDG_RUNTIME_DIR").ok().filter(|s| !s.is_empty())?;
+    Some(format!("{}/.kikko-fido2-{}.deny", xdg.trim_end_matches('/'), vm_label))
+}
+
+fn denial_cooldown_active(path: &str, now_sec: u64) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(prev) = raw.trim().parse::<u64>() else {
+        return false;
+    };
+    now_sec >= prev && now_sec.saturating_sub(prev) < FIDO2_DENIAL_COOLDOWN_SECS
 }
 
 fn sanitize_label(s: Option<&str>) -> String {
@@ -1410,6 +1447,12 @@ fn prompt_ceremony_approval(vm_label: &str, ceremony_desc: &str, cid4: Option<[u
     if std::env::var("WAYLAND_DISPLAY").ok().unwrap_or_default().is_empty() {
         return false;
     }
+    let cooldown_file = denial_cooldown_path(vm_label);
+    if let Some(ref cp) = cooldown_file {
+        if denial_cooldown_active(cp, now_epoch_secs()) {
+            return false;
+        }
+    }
     let fuzzel_bin = std::env::var("KIKKO_FUZZEL_BIN")
         .ok()
         .filter(|s| !s.is_empty())
@@ -1440,6 +1483,9 @@ fn prompt_ceremony_approval(vm_label: &str, ceremony_desc: &str, cid4: Option<[u
         spawn_ui_cmd_detached(&n_argv);
         true
     } else {
+        if let Some(ref cp) = cooldown_file {
+            let _ = fs::write(cp, format!("{}\n", now_epoch_secs()));
+        }
         false
     }
 }
@@ -1464,11 +1510,18 @@ struct OpenHid {
 
 fn run_broker() -> i32 {
     let kernel_cid = sys::getpeername_vsock_cid(STDIN_FILENO);
+    let kernel_uid = sys::get_peer_cred(STDIN_FILENO).ok().map(|c| c.uid);
     let expected_cid = std::env::var("KIKKO_EXPECTED_CID").ok();
+    let expected_uid = std::env::var("KIKKO_EXPECTED_UID").ok();
     let verified_env = std::env::var("KIKKO_VERIFIED_PEER_CID").ok();
     let allow_unix = std::env::var("KIKKO_ALLOW_UNIX_PEER").ok().as_deref() == Some("1");
 
-    if !verify_peer_vsock_cid(
+    if expected_uid.as_deref().is_some_and(|s| !s.is_empty()) {
+        if !allow_unix || !verify_peer_unix_uid(expected_uid.as_deref(), kernel_uid) {
+            eprintln!("kikko-fido2-broker: rejected unauthorized AF_UNIX peer UID (SO_PEERCRED)");
+            return 1;
+        }
+    } else if !verify_peer_vsock_cid(
         expected_cid.as_deref(),
         kernel_cid,
         verified_env.as_deref(),
@@ -2068,6 +2121,26 @@ fn run_self_test() -> Result<(), String> {
     if classify_ctaphid_packet(&credmgmt_pkt) != PacketClass::DenyCbor { return Err("CredentialManagement must deny".into()); }
     if classify_ctaphid_packet(&vendor_cbor_pkt) != PacketClass::DenyCbor { return Err("vendor CBOR must deny".into()); }
     if classify_ctaphid_packet(&vendor_pkt) != PacketClass::DenyCmd { return Err("vendor cmd must deny".into()); }
+    let sel_pkt = pad_pkt64(b"\x12\x34\x56\x78\x90\x00\x01\x0b");
+    if !matches!(classify_ctaphid_packet(&sel_pkt), PacketClass::Ceremony(_)) {
+        return Err("CTAP2 0x0B authenticatorSelection must require ceremony approval".into());
+    }
+    if !verify_peer_unix_uid(Some("10201"), Some(10201))
+        || verify_peer_unix_uid(Some("10201"), Some(10200))
+        || verify_peer_unix_uid(Some("10201"), None)
+        || verify_peer_unix_uid(Some("bad"), Some(10201))
+    {
+        return Err("verify_peer_unix_uid matrix mismatch".into());
+    }
+    let cd_path = std::env::temp_dir().join(format!("kikko-fido2-cd-test-{}.deny", unsafe { sys::getpid() }));
+    let cd_s = cd_path.to_string_lossy().to_string();
+    let _ = fs::write(&cd_path, "1000\n");
+    let cd_hit = denial_cooldown_active(&cd_s, 1004);
+    let cd_exp = denial_cooldown_active(&cd_s, 1005);
+    let _ = fs::remove_file(&cd_path);
+    if !cd_hit || cd_exp {
+        return Err("denial_cooldown_active timing window mismatch".into());
+    }
     if classify_ctaphid_packet(&cont_pkt) != PacketClass::Cont { return Err("continuation mismatch".into()); }
 
     let mut st = CidState::new();
