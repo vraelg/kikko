@@ -29,7 +29,7 @@
     # };
   };
 
-  outputs = { nixpkgs, disko, ... }:
+  outputs = { nixpkgs, disko, ... }@inputs:
     let
       # --- config.h ---
       hostName = "myhost";

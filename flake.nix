@@ -606,7 +606,8 @@
       mkHostWorkstation     = mkWorkstationForPhase "stage2a-host";
       mkHostFullWorkstation = mkWorkstationForPhase "stage2b-host-full";
 
-      diskoPkg = disko.packages.x86_64-linux.disko;
+      diskoPkg        = disko.packages.x86_64-linux.disko;
+      diskoPkgAarch64 = disko.packages.aarch64-linux.disko;
 
       effectiveOverlayPkgs =
         if (kikkoVars.allowPrebuiltBinaries or false) then pkgs else pkgsSourceOnly;
@@ -893,13 +894,14 @@
       # and `verify-tools` `buildEnv` packages for persistent `nix profile add`).
       devSystems = [ "x86_64-linux" "aarch64-linux" ];
 
-      # Always pull `x86_64-linux` OVMF UEFI Secure Boot + TPM 2.0 firmware even on
-      # `aarch64-linux` hosts, since Kikko target VMs run under `qemu-system-x86_64`.
+      # Use Secure Boot + TPM 2.0 `OVMFFull.fd` on `x86_64-linux`, and native
+      # `devPkgs.OVMF.fd` on `aarch64-linux` (never cross-importing `x86_64` OVMF into ARM64 closures).
       ovmfFullX86Fd = nixpkgs.legacyPackages.x86_64-linux.OVMFFull.fd;
 
       mkDevTooling = devSystem:
         let
           devPkgs = nixpkgs.legacyPackages.${devSystem};
+          ovmfFd  = if devSystem == "x86_64-linux" then ovmfFullX86Fd else devPkgs.OVMF.fd;
           kikkoKernelPkg     = mkKikkoKernelPkg devPkgs;
           kikkoSyncBundlePkg = mkKikkoSyncBundlePkg devPkgs;
           kikkoHydratePkg    = mkKikkoHydratePkg devPkgs;
@@ -931,7 +933,7 @@
             devPkgs.socat      # QMP / `virtio-console` / serial UNIX socket scripting
             devPkgs.xorriso    # Custom ISO / seed-media assembly for unattended bootstrap tests
             devPkgs.mtools     # Rootless FAT32 ESP / seed-disk image manipulation
-            ovmfFullX86Fd      # `x86_64` UEFI firmware with Secure Boot + TPM 2.0 (`FV/OVMF_{CODE,VARS}.fd`)
+            ovmfFd             # Native UEFI firmware (`OVMFFull.fd` on x86_64, `OVMF.fd` on aarch64)
           ];
 
           # Extra hermetic utilities scoped strictly to `nix develop` devShells so
@@ -966,15 +968,18 @@
             packages = verifyProfilePackages ++ shellOnlyPackages;
           };
 
-          devShell = devPkgs.mkShell {
+          devShell = devPkgs.mkShell ({
             name = "kikko-dev-shell";
             packages = verifyProfilePackages ++ vmTestProfilePackages ++ shellOnlyPackages;
-            KIKKO_OVMF_DIR     = "${ovmfFullX86Fd}/FV";
-            KIKKO_OVMF_CODE    = "${ovmfFullX86Fd}/FV/OVMF_CODE.fd";
-            KIKKO_OVMF_VARS    = "${ovmfFullX86Fd}/FV/OVMF_VARS.fd";
-            KIKKO_OVMF_CODE_MS = "${ovmfFullX86Fd}/FV/OVMF_CODE.ms.fd";
-            KIKKO_OVMF_VARS_MS = "${ovmfFullX86Fd}/FV/OVMF_VARS.ms.fd";
-          };
+            KIKKO_OVMF_DIR = "${ovmfFd}/FV";
+          } // (if devSystem == "x86_64-linux" then {
+            KIKKO_OVMF_CODE    = "${ovmfFd}/FV/OVMF_CODE.fd";
+            KIKKO_OVMF_VARS    = "${ovmfFd}/FV/OVMF_VARS.fd";
+            KIKKO_OVMF_CODE_MS = "${ovmfFd}/FV/OVMF_CODE.ms.fd";
+            KIKKO_OVMF_VARS_MS = "${ovmfFd}/FV/OVMF_VARS.ms.fd";
+          } else {
+            KIKKO_OVMF_CODE    = "${ovmfFd}/FV/QEMU_EFI.fd";
+          }));
         in
         {
           inherit verifyToolsPkg devToolsPkg verifyShell devShell kikkoKernelPkg kikkoSyncBundlePkg kikkoHydratePkg;
@@ -1048,6 +1053,7 @@
           // kernelMatrixBundles;
         aarch64-linux = {
           default             = devToolingBySystem.aarch64-linux.devToolsPkg;
+          disko               = diskoPkgAarch64;
           dev-tools           = devToolingBySystem.aarch64-linux.devToolsPkg;
           verify-tools        = devToolingBySystem.aarch64-linux.verifyToolsPkg;
           kikko-kernel        = devToolingBySystem.aarch64-linux.kikkoKernelPkg;
@@ -1095,6 +1101,10 @@
           };
         };
         aarch64-linux = {
+          disko = {
+            type = "app";
+            program = "${diskoPkgAarch64}/bin/disko";
+          };
           kikko-kernel = {
             type = "app";
             program = "${devToolingBySystem.aarch64-linux.kikkoKernelPkg}/bin/kikko-kernel";

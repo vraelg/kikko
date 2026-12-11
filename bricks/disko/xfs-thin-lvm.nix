@@ -103,12 +103,10 @@ else
         boot.thin.enable = true;
         dmeventd.enable  = true;
       };
-      # Upstream LVM2 defaults threshold=100 (disabled); explicitly enable auto-extension.
+      # Upstream LVM2 defaults threshold=100 (disabled); use NixOS slash notation so it merges cleanly with services.lvm.
       environment.etc."lvm/lvm.conf".text = ''
-        activation {
-          thin_pool_autoextend_threshold = 80
-          thin_pool_autoextend_percent = 20
-        }
+        activation/thin_pool_autoextend_threshold = 80
+        activation/thin_pool_autoextend_percent = 20
       '';
       disko.devices = mkDevices config.kikko.disko;
     };

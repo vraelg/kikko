@@ -285,6 +285,128 @@
         (error (string "failed to evaluate bricks/appliances.nix:\n" (get r :stderr))))
       (json/decode (get r :stdout)))))
 
+(def- hex64-peg (peg/compile ~(* (repeat 64 (+ (range "09") (range "af"))) -1)))
+(def- bare-ident-peg (peg/compile ~(* (+ (range "az" "AZ") "_") (any (+ (range "az" "AZ" "09") (set "_-"))) -1)))
+
+(defn- format-pkg-ref
+  [pkg-name]
+  (if (truthy? (peg/match bare-ident-peg pkg-name))
+    (string "p." pkg-name)
+    (string "p." (nix-quote-str pkg-name))))
+
+(defn- derive-zfs-host-id
+  [host-name disk-dev]
+  (def h (string/slice (sha256-str (string "kikko-zfs-hostid:" host-name ":" disk-dev)) 0 8))
+  (if (= h "8425e349") "a1b2c3d4" h))
+
+(defn- build-vendored-flake-lock
+  [repo-root]
+  (def lock-src (common/path-join repo-root "flake.lock"))
+  (when (common/file-exists? lock-src)
+    (def parsed (json/decode (slurp lock-src)))
+    (def nodes (get parsed "nodes"))
+    (when (and (dictionary? nodes) (get nodes "nixpkgs") (get nodes "disko"))
+      {"nodes"   {"disko"   (get nodes "disko")
+                  "nixpkgs" (get nodes "nixpkgs")
+                  "root"    {"inputs" {"disko" "disko" "nixpkgs" "nixpkgs"}}}
+       "root"    "root"
+       "version" 7})))
+
+(defn- render-flake-linked-nix
+  [app-name host-name sys-arch kikko-url selected]
+  (string/join
+    ["{"
+     (string "  description = " (nix-quote-str (string "Kikko flake-linked NixOS host (" app-name ")")) ";")
+     ""
+     "  inputs = {"
+     "    nixpkgs.url = \"github:NixOS/nixpkgs/nixos-26.05\";"
+     "    disko = {"
+     "      url = \"github:nix-community/disko\";"
+     "      inputs.nixpkgs.follows = \"nixpkgs\";"
+     "    };"
+     "    kikko = {"
+     (string "      url = " (nix-quote-str kikko-url) ";")
+     "      inputs.nixpkgs.follows = \"nixpkgs\";"
+     "      inputs.disko.follows = \"disko\";"
+     "    };"
+     "  };"
+     ""
+     "  outputs = { nixpkgs, disko, kikko, ... }:"
+     "    let"
+     "      # --- config.h ---"
+     (string "      hostName = " (nix-quote-str host-name) ";")
+     (string "      system   = " (nix-quote-str sys-arch) ";")
+     (string "      bricks   = " (format-nix-lit selected) ";")
+     "      # --- /config.h ---"
+     "    in"
+     "    {"
+     "      packages.${system}.disko = disko.packages.${system}.disko;"
+     ""
+     "      nixosConfigurations.${hostName} = nixpkgs.lib.nixosSystem {"
+     "        inherit system;"
+     "        modules = ["
+     "          disko.nixosModules.disko"
+     "          ./disko.nix"
+     "          ./configuration.nix"
+     "          ./kikko-bricks.nix"
+     "        ] ++ map (b: kikko.nixosModules.${b}) bricks;"
+     "      };"
+     "    };"
+     "}"
+     ""]
+    "\n"))
+
+(defn- render-kikko-bricks-nix
+  [catalog selected patches user-name selected-apps]
+  (def out @[])
+  (defn w [& xs] (array/push out (string ;xs)))
+  (w "# kikko-bricks.nix — plain NixOS option wiring emitted by kikko-brick.janet (flake-linked mode)")
+  (w "{ ... }:")
+  (w "{")
+  (each b selected
+    (def root (get-in catalog ["bricks" b "optionRoot"]))
+    (def kvs (sort-by first (pairs (get patches b))))
+    (each [k v] kvs
+      (w "  " root "." k " = " v ";")))
+  (when (> (length selected-apps) 0)
+    (w "")
+    (w "  kikko.bricks.vmAppGuests.apps = {")
+    (each aname selected-apps
+      (def ca (get-in catalog ["isolation" "containedApps" aname]))
+      (def sdir (get ca "sharedDirDefault"))
+      (def eff-sdir (if (and (string? sdir) (> (length sdir) 0))
+                      (string/replace-all "<user>" user-name sdir)
+                      nil))
+      (def pkgs-list (map format-pkg-ref (get ca "packages")))
+      (w "    " aname " = {")
+      (w "      uid                 = " (format-nix-lit (get ca "uid")) ";")
+      (w "      cid                 = " (format-nix-lit (get ca "cid")) ";")
+      (w "      allowUnfree         = " (format-nix-lit (get ca "allowUnfree")) ";")
+      (w "      allowUnfreePackages = " (format-nix-lit (get ca "allowUnfreePackages")) ";")
+      (w "      offline             = " (format-nix-lit (get ca "offline")) ";")
+      (w "      ephemeral           = " (format-nix-lit (get ca "ephemeral")) ";")
+      (w "      clipboardMode       = " (format-nix-lit (get ca "clipboardMode")) ";")
+      (w "      audio               = " (format-nix-lit (get ca "audio")) ";")
+      (w "      fido2               = " (format-nix-lit (get ca "fido2")) ";")
+      (w "      urlBroker           = " (format-nix-lit (get ca "urlBroker")) ";")
+      (w "      memoryMiB           = " (format-nix-lit (get ca "memoryMiB")) ";")
+      (w "      vcpus               = " (format-nix-lit (get ca "vcpus")) ";")
+      (w "      diskSizeGiB         = " (format-nix-lit (get ca "diskSizeGiB")) ";")
+      (when eff-sdir
+        (w "      sharedDir           = " (nix-quote-str eff-sdir) ";")
+        (w "      sharedDirReadOnly   = " (format-nix-lit (get ca "sharedDirReadOnly")) ";"))
+      (when-let [bc (get ca "borderColor")]
+        (when (string? bc)
+          (w "      borderColor         = " (nix-quote-str bc) ";")))
+      (w "      command             = " (nix-quote-str (get ca "command")) ";")
+      (w "      desktopName         = " (nix-quote-str (get ca "desktopName")) ";")
+      (w "      packages            = p: [ " (string/join pkgs-list " ") " ];")
+      (w "    };"))
+    (w "  };"))
+  (w "}")
+  (w "")
+  (string/join out "\n"))
+
 (defn- subst-recovery-str
   [s subs]
   (var out s)
@@ -301,12 +423,17 @@
   (w "# Offline LiveUSB Recovery & Provenance (" (get prov "hostName") ")")
   (w "")
   (w "- **Stage**: `" (get prov "stage") "`")
+  (w "- **Emit mode**: `" (or (get prov "emitMode") "vendored") "`")
   (w "- **Disko layout**: `" disko-name "` (`" (get disko-meta "filesystem") "`, encryption: `" (get rec "encryption") "`)")
   (w "- **Pinned `nixpkgs`**: `" (get-in prov ["pinnedInputs" "nixpkgs" "rev"]) "` (`" (get-in prov ["pinnedInputs" "nixpkgs" "narHash"]) "`)")
   (w "- **Pinned `disko`**: `" (get-in prov ["pinnedInputs" "disko" "rev"]) "` (`" (get-in prov ["pinnedInputs" "disko" "narHash"]) "`)")
   (w "- **`flake.lock` SHA-256**: `" (let [v (get prov "flakeLockSha256")] (if (or (nil? v) (= v :null)) "PENDING (run seal after nix flake lock)" v)) "`")
   (w "- **Installed `toplevel`**: `" (let [v (get prov "toplevelStorePath")] (if (or (nil? v) (= v :null)) "PENDING (run seal after nixos-install)" v)) "`")
   (w "- **Boot asset SHA-256**: `" (let [v (get prov "bootAssetSha256")] (if (or (nil? v) (= v :null)) "PENDING (run seal after nixos-install)" v)) "`")
+  (when-let [allowlists (get prov "guestUnfreeAllowlists")]
+    (when (and (dictionary? allowlists) (> (length allowlists) 0))
+      (def parts (map (fn [[k vs]] (string k "=[" (string/join vs ",") "]")) (sort-by first (pairs allowlists))))
+      (w "- **Guest unfree allowlists (Host remains 100% free)**: `" (string/join parts "; ") "`")))
   (when-let [pkgs (get rec "liveUsbPackages")]
     (when (and (indexed? pkgs) (> (length pkgs) 0))
       (w "- **LiveUSB tools**: `" (string/join pkgs "`, `") "`")))
@@ -354,7 +481,7 @@
   (each s (get rec "teardownSteps") (w (subst-recovery-str s subs)))
   (w "```")
   (w "")
-  (w "## 6. Vendored Brick `bodySha256` Digests")
+  (w "## 6. Emitted File `bodySha256` Digests")
   (each [rel entry] (sort-by first (pairs (get prov "vendoredBrickDigests")))
     (w "- `" rel "`: `bodySha256=" (get entry "bodySha256") "` (`localSha256=" (get entry "localSha256") "`)"))
   (string buf))
@@ -380,10 +507,16 @@
   (def host-name (or (get opts :host) "myhost"))
   (def user-name (or (get opts :user) "admin"))
   (def disk-dev  (or (get opts :disk) "/dev/nvme0n1"))
+  (def sys-arch  (or (get opts :system) "x86_64-linux"))
+  (def req-mode  (or (get opts :mode) "auto"))
+  (def kikko-url (or (get opts :kikko-url) "github:vraelg/kikko"))
   (def extra-bricks (or (get opts :bricks) @[]))
+  (def extra-apps   (or (get opts :apps) @[]))
   (def raw-sets (or (get opts :sets) @[]))
+  (when (not (or (= req-mode "auto") (= req-mode "vendored") (= req-mode "flake-linked")))
+    (error (string "invalid --mode '" req-mode "' (expected auto, vendored, or flake-linked)")))
 
-  # Resolve brick closure (appliance + --brick + implies) and verify conflicts & copyability
+  # Resolve brick closure (appliance + --brick + --app implies vm-app-guests)
   (def selected @[])
   (def seen @{})
   (defn add-brick [bname]
@@ -394,6 +527,25 @@
       (array/push selected bname)))
   (each b (get app "bricks") (add-brick b))
   (each b extra-bricks (add-brick b))
+  (when (> (length extra-apps) 0) (add-brick "vm-app-guests"))
+
+  # Resolve containedApps (explicit --app overrides appliance defaults)
+  (def selected-apps
+    (if (> (length extra-apps) 0)
+      extra-apps
+      (or (get app "defaultContainedApps") @[])))
+  (def guest-unfree-allowlists @{})
+  (each aname selected-apps
+    (def ca (or (get-in catalog ["isolation" "containedApps" aname])
+                (error (string "unknown containedApp: " aname))))
+    (when (not (get seen "vm-app-guests"))
+      (error (string "containedApp '" aname "' requires brick vm-app-guests")))
+    (def allow-pkgs (or (get ca "allowUnfreePackages") @[]))
+    (when (and (get ca "allowUnfree") (> (length allow-pkgs) 0))
+      (put guest-unfree-allowlists aname allow-pkgs)))
+
+  # Check conflicts and whether any brick depends on the Rust workspace
+  (var rust-brick nil)
   (each b selected
     (def bmeta (get-in catalog ["bricks" b]))
     (each c (get bmeta "conflicts")
@@ -401,16 +553,23 @@
     (when (not (get bmeta "standaloneCopy"))
       (each tf (keys (get bmeta "transitiveFiles"))
         (when (or (= tf "pkgs/ipc-helpers.nix") (= tf "rust/Cargo.lock"))
-          (error (string "brick '" b "' depends on the Rust workspace (" tf ") and cannot be vendored standalone; use flake-linked mode or pass custom packages.*"))))))
+          (set rust-brick [b tf])))))
+  (when (and (= req-mode "vendored") rust-brick)
+    (error (string "brick '" (first rust-brick) "' depends on the Rust workspace (" (get rust-brick 1)
+                   ") and cannot be vendored standalone; use --mode flake-linked (or --mode auto)")))
+  (def emit-mode (if (= req-mode "auto") (if rust-brick "flake-linked" "vendored") req-mode))
 
   # Build per-target patch maps
   (def patches @{"flake" @{} "disko" @{} "config" @{}})
   (each b selected (put patches b @{}))
   (put (get patches "flake")  "hostName" (nix-quote-str host-name))
+  (put (get patches "flake")  "system"   (nix-quote-str sys-arch))
   (put (get patches "flake")  "bricks"   (format-nix-lit selected))
   (put (get patches "config") "hostName" (nix-quote-str host-name))
   (put (get patches "config") "user"     (nix-quote-str user-name))
   (put (get patches "disko")  "disk"     (nix-quote-str disk-dev))
+  (when (= disko-name "zfs-native")
+    (put (get patches "disko") "zfsHostId" (nix-quote-str (derive-zfs-host-id host-name disk-dev))))
 
   # Apply userKnob defaults from catalog
   (each b selected
@@ -454,9 +613,9 @@
 
   # Materialize files and record provenance
   (mkdir-p out-dir)
-  (when (> (length selected) 0) (mkdir-p (common/path-join out-dir "bricks")))
   (def digests @{})
   (def transitive-digests @{})
+  (def linked-digests @{})
 
   (defn emit-one [src-rel dst-rel target-key]
     (def raw (slurp (common/path-join repo-root src-rel)))
@@ -472,18 +631,47 @@
           "localSha256"    (get-in res [:after :sha256])
           "allowedKeys"    (get-in res [:before :order])}))
 
-  (emit-one "templates/bare/flake.nix"         "flake.nix"         "flake")
+  (defn emit-generated [gen-label dst-rel content]
+    (def info (analyze-file content dst-rel))
+    (def dst-abs (common/path-join out-dir dst-rel))
+    (mkdir-p (common/parent-dir dst-abs))
+    (spit dst-abs content)
+    (put digests dst-rel
+         {"sourceRel"      gen-label
+          "upstreamSha256" (get info :sha256)
+          "bodySha256"     (get info :body-sha256)
+          "localSha256"    (get info :sha256)
+          "allowedKeys"    (get info :order)}))
+
   (emit-one (get disko-meta "file")            "disko.nix"         "disko")
   (emit-one "templates/bare/configuration.nix" "configuration.nix" "config")
-  (each b selected
-    (def bmeta (get-in catalog ["bricks" b]))
-    (emit-one (get bmeta "file") (string "bricks/" b ".nix") b)
-    (each [trel tsha] (pairs (get bmeta "transitiveFiles"))
-      (def raw (slurp (common/path-join repo-root trel)))
-      (def dst (common/path-join out-dir trel))
-      (mkdir-p (common/parent-dir dst))
-      (spit dst raw)
-      (put transitive-digests trel {"sha256" (sha256-str raw) "catalogSha256" tsha})))
+
+  (if (= emit-mode "vendored")
+    (do
+      (when (> (length selected) 0) (mkdir-p (common/path-join out-dir "bricks")))
+      (emit-one "templates/bare/flake.nix" "flake.nix" "flake")
+      (each b selected
+        (def bmeta (get-in catalog ["bricks" b]))
+        (emit-one (get bmeta "file") (string "bricks/" b ".nix") b)
+        (each [trel tsha] (pairs (get bmeta "transitiveFiles"))
+          (def raw (slurp (common/path-join repo-root trel)))
+          (def dst (common/path-join out-dir trel))
+          (mkdir-p (common/parent-dir dst))
+          (spit dst raw)
+          (put transitive-digests trel {"sha256" (sha256-str raw) "catalogSha256" tsha})))
+      # Seed a valid v7 flake.lock pinned to Kikko's exact nixpkgs & disko nodes so offline builds and --strict-sealed work cleanly.
+      (when-let [seed-lock (build-vendored-flake-lock repo-root)]
+        (spit (common/path-join out-dir "flake.lock") (string (json/encode seed-lock) "\n"))))
+    (do
+      (emit-generated "generated:flake-linked/flake.nix" "flake.nix"
+        (render-flake-linked-nix app-name host-name sys-arch kikko-url selected))
+      (emit-generated "generated:flake-linked/kikko-bricks.nix" "kikko-bricks.nix"
+        (render-kikko-bricks-nix catalog selected patches user-name selected-apps))
+      (each b selected
+        (def bmeta (get-in catalog ["bricks" b]))
+        (put linked-digests b {"file" (get bmeta "file")
+                               "sha256" (get bmeta "sha256")
+                               "bodySha256" (get bmeta "bodySha256")}))))
 
   # Compute effective Disko knobs for RECOVERY.md & PROVENANCE.json parity
   (def disko-info (analyze-file (slurp (common/path-join out-dir "disko.nix")) "disko.nix"))
@@ -500,29 +688,33 @@
   (def rec (get disko-meta "recovery"))
 
   (def prov
-    {"schemaVersion"        1
-     "stage"                "emitted"
-     "appliance"            app-name
-     "hostName"             host-name
-     "diskoLayout"          disko-name
-     "bricks"               selected
-     "pinnedInputs"         (get-in catalog ["bootstrapContract" "pinnedInputs"])
-     "flakeLockSha256"      :null
-     "toplevelStorePath"    :null
-     "bootAssetSha256"      :null
-     "vendoredBrickDigests" digests
-     "transitiveDigests"    transitive-digests
-     "unlockSteps"          (map |(subst-recovery-str $ subs) (get rec "unlockSteps"))
-     "mounts"               (map (fn [m]
-                                   {"device"  (subst-recovery-str (get m "device") subs)
-                                    "fsType"  (get m "fsType")
-                                    "target"  (get m "target")
-                                    "options" (map |(subst-recovery-str $ subs) (get m "options"))})
-                                 (get rec "mounts"))
-     "diskoMountCmd"        (get rec "diskoMountCmd")
-     "teardownSteps"        (map |(subst-recovery-str $ subs) (get rec "teardownSteps"))
-     "luksOrZpoolMetadata"  {"encryption" (get rec "encryption") "mapperName" eff-mapper "vgName" eff-vg "thinPoolName" eff-thin "poolName" eff-pool "compress" eff-compress}
-     "guestUnfreeAllowlists" {}})
+    {"schemaVersion"         2
+     "stage"                 "emitted"
+     "emitMode"              emit-mode
+     "appliance"             app-name
+     "hostName"              host-name
+     "diskoLayout"           disko-name
+     "bricks"                selected
+     "containedApps"         selected-apps
+     "pinnedInputs"          (get-in catalog ["bootstrapContract" "pinnedInputs"])
+     "flakeLockSha256"       :null
+     "toplevelStorePath"     :null
+     "bootAssetSha256"       :null
+     "vendoredBrickDigests"  digests
+     "linkedBrickDigests"    linked-digests
+     "transitiveDigests"     transitive-digests
+     "recoverySpec"          {"filesystem" (get disko-meta "filesystem") "recovery" rec}
+     "unlockSteps"           (map |(subst-recovery-str $ subs) (get rec "unlockSteps"))
+     "mounts"                (map (fn [m]
+                                    {"device"  (subst-recovery-str (get m "device") subs)
+                                     "fsType"  (get m "fsType")
+                                     "target"  (get m "target")
+                                     "options" (map |(subst-recovery-str $ subs) (get m "options"))})
+                                  (get rec "mounts"))
+     "diskoMountCmd"         (get rec "diskoMountCmd")
+     "teardownSteps"         (map |(subst-recovery-str $ subs) (get rec "teardownSteps"))
+     "luksOrZpoolMetadata"   {"encryption" (get rec "encryption") "mapperName" eff-mapper "vgName" eff-vg "thinPoolName" eff-thin "poolName" eff-pool "compress" eff-compress}
+     "guestUnfreeAllowlists" guest-unfree-allowlists})
 
   (spit (common/path-join out-dir "PROVENANCE.json") (string (json/encode prov) "\n"))
   (spit (common/path-join out-dir "RECOVERY.md") (render-recovery-md prov disko-name disko-meta subs))
@@ -534,12 +726,34 @@
       (some (fn [[_ v]] (when (= (get v "file") src-rel) (get v "bodySha256"))) (pairs (get catalog "bricks")))
       (some (fn [[_ v]] (when (= (get v "file") src-rel) (get v "bodySha256"))) (pairs (get catalog "diskoModules")))))
 
-(defn- cmd-verify
-  [dir catalog strict-sealed?]
-  (def prov-path (common/path-join dir "PROVENANCE.json"))
-  (when (not (common/file-exists? prov-path))
-    (error (string "missing PROVENANCE.json in " dir)))
-  (def prov (json/decode (slurp prov-path)))
+(defn- verify-flake-lock-inputs
+  [lock-raw pinned-inputs]
+  (def locked (try (json/decode lock-raw)
+                   ([err] (error (string "flake.lock is not valid JSON: " err)))))
+  (when (not (dictionary? locked))
+    (error "flake.lock top-level JSON must be an object"))
+  (def nodes (get locked "nodes"))
+  (when (not (dictionary? nodes))
+    (error "flake.lock missing required 'nodes' object"))
+  (when (or (not (dictionary? pinned-inputs)) (= (length pinned-inputs) 0))
+    (error "PROVENANCE.json missing non-empty pinnedInputs"))
+  (each [iname expected] (pairs pinned-inputs)
+    (def node (get nodes iname))
+    (when (not (dictionary? node))
+      (error (string "flake.lock missing required pinned input node '" iname "'")))
+    (def l (get node "locked"))
+    (when (not (dictionary? l))
+      (error (string "flake.lock input '" iname "' missing 'locked' metadata")))
+    (def rev (get l "rev"))
+    (def nar (get l "narHash"))
+    (when (or (not (string? rev)) (not= rev (get expected "rev")))
+      (error (string "flake.lock input '" iname "' rev '" (or rev "nil") "' differs from pinnedInputs '" (get expected "rev") "'")))
+    (when (or (not (string? nar)) (not= nar (get expected "narHash")))
+      (error (string "flake.lock input '" iname "' narHash '" (or nar "nil") "' differs from pinnedInputs '" (get expected "narHash") "'"))))
+  locked)
+
+(defn- verify-core
+  [dir prov catalog check-disko-sync?]
   (when (not (common/file-exists? (common/path-join dir "RECOVERY.md")))
     (error (string "missing RECOVERY.md in " dir)))
 
@@ -549,7 +763,9 @@
       (when (not (has-key? prov req))
         (error (string "PROVENANCE.json missing requiredRecoveryField: " req)))))
 
-  # Verify every vendored file: strict literal grammar, allowed keys, bodySha256 vs PROVENANCE + catalog
+  (def emit-mode (or (get prov "emitMode") "vendored"))
+
+  # Verify every tracked file: strict literal grammar, exact allowedKeys set, bodySha256 vs PROVENANCE + catalog
   (def parsed @{})
   (each [rel entry] (pairs (get prov "vendoredBrickDigests"))
     (def abs (common/path-join dir rel))
@@ -559,24 +775,33 @@
     (put parsed rel info)
     (when (not= (get info :body-sha256) (get entry "bodySha256"))
       (error (string rel ": bodySha256 mismatch (expected " (get entry "bodySha256") ", got " (get info :body-sha256) ")")))
-    (when catalog
-      (def cat-sha (catalog-body-sha catalog (get entry "sourceRel")))
+    (def src-rel (get entry "sourceRel"))
+    (when (and catalog (string? src-rel) (not (string/has-prefix? "generated:" src-rel)))
+      (def cat-sha (catalog-body-sha catalog src-rel))
       (when (and cat-sha (not= (get info :body-sha256) cat-sha))
-        (error (string rel ": bodySha256 drifted from catalog for " (get entry "sourceRel")))))
+        (error (string rel ": bodySha256 drifted from catalog for " src-rel))))
     (def allowed @{})
-    (each k (get entry "allowedKeys") (put allowed k true))
+    (def allowed-list (or (get entry "allowedKeys") @[]))
+    (each k allowed-list (put allowed k true))
+    (def present @{})
     (each k (get info :order)
+      (put present k true)
       (when (not (get allowed k))
-        (error (string rel ": unauthorized config.h key '" k "'")))))
+        (error (string rel ": unauthorized config.h key '" k "'"))))
+    (each k allowed-list
+      (when (not (get present k))
+        (error (string rel ": required config.h key '" k "' was deleted")))))
 
-  # Verify transitive files
+  # Verify transitive files against both PROVENANCE and catalogSha256
   (each [trel tentry] (pairs (or (get prov "transitiveDigests") {}))
     (def abs (common/path-join dir trel))
     (when (not (common/file-exists? abs))
       (error (string "missing transitive file: " trel)))
     (def actual (sha256-str (slurp abs)))
     (when (not= actual (get tentry "sha256"))
-      (error (string trel ": transitive file sha256 mismatch"))))
+      (error (string trel ": transitive file sha256 mismatch")))
+    (when (and catalog (get tentry "catalogSha256") (not= actual (get tentry "catalogSha256")))
+      (error (string trel ": transitive file drifted from catalogSha256"))))
 
   # Cross-file consistency: flake.nix:hostName == configuration.nix:hostName & bricks list matches
   (def f-host (get-in parsed ["flake.nix" :bindings "hostName" :lit]))
@@ -584,29 +809,42 @@
   (when (not= f-host c-host)
     (error (string "hostName desync: flake.nix=" f-host " vs configuration.nix=" c-host)))
   (def f-bricks (parse-nix-str-list (get-in parsed ["flake.nix" :bindings "bricks" :lit])))
-  (each b f-bricks
-    (when (not (common/file-exists? (common/path-join dir "bricks" (string b ".nix"))))
-      (error (string "flake.nix lists brick '" b "' but bricks/" b ".nix is missing"))))
+  (if (= emit-mode "vendored")
+    (each b f-bricks
+      (when (not (common/file-exists? (common/path-join dir "bricks" (string b ".nix"))))
+        (error (string "flake.nix lists brick '" b "' but bricks/" b ".nix is missing"))))
+    (when (not (common/file-exists? (common/path-join dir "kikko-bricks.nix")))
+      (error "flake-linked tree missing kikko-bricks.nix")))
   (def p-bricks (or (get prov "bricks") @[]))
   (when (not= (string/join f-bricks ",") (string/join p-bricks ","))
     (error (string "flake.nix bricks [" (string/join f-bricks ",") "] diverged from PROVENANCE.json [" (string/join p-bricks ",") "]")))
 
-  # Verify live disko.nix config.h knobs match PROVENANCE.json luksOrZpoolMetadata & RECOVERY.md
-  (def rec-md (slurp (common/path-join dir "RECOVERY.md")))
-  (def meta (get prov "luksOrZpoolMetadata"))
-  (def d-binds (get-in parsed ["disko.nix" :bindings]))
-  (defn check-disko-sync [k]
-    (when-let [e (get d-binds k)]
-      (def live (or (unquote-nix-str (get e :lit)) (get e :lit)))
-      (def want (get meta k))
-      (when (and want (not= live want))
-        (error (string "disko.nix " k "='" live "' diverged from PROVENANCE.json/RECOVERY.md ('" want "'); re-run seal")))))
-  (each k ["mapperName" "vgName" "thinPoolName" "poolName" "compress"] (check-disko-sync k))
-  (if (= (get meta "encryption") "zfs-native")
-    (when (not (string/find (get meta "poolName") rec-md))
-      (error (string "RECOVERY.md missing effective zpool name: " (get meta "poolName"))))
-    (when (not (string/find (get meta "mapperName") rec-md))
-      (error (string "RECOVERY.md missing effective LUKS mapperName: " (get meta "mapperName")))))
+  (when check-disko-sync?
+    # Verify live disko.nix config.h knobs match PROVENANCE.json luksOrZpoolMetadata & RECOVERY.md
+    (def rec-md (slurp (common/path-join dir "RECOVERY.md")))
+    (def meta (get prov "luksOrZpoolMetadata"))
+    (def d-binds (get-in parsed ["disko.nix" :bindings]))
+    (defn check-disko-sync [k]
+      (when-let [e (get d-binds k)]
+        (def live (or (unquote-nix-str (get e :lit)) (get e :lit)))
+        (def want (get meta k))
+        (when (and want (not= live want))
+          (error (string "disko.nix " k "='" live "' diverged from PROVENANCE.json/RECOVERY.md ('" want "'); re-run seal")))))
+    (each k ["mapperName" "vgName" "thinPoolName" "poolName" "compress"] (check-disko-sync k))
+    (if (= (get meta "encryption") "zfs-native")
+      (when (not (string/find (get meta "poolName") rec-md))
+        (error (string "RECOVERY.md missing effective zpool name: " (get meta "poolName"))))
+      (when (not (string/find (get meta "mapperName") rec-md))
+        (error (string "RECOVERY.md missing effective LUKS mapperName: " (get meta "mapperName"))))))
+  parsed)
+
+(defn- cmd-verify
+  [dir catalog strict-sealed?]
+  (def prov-path (common/path-join dir "PROVENANCE.json"))
+  (when (not (common/file-exists? prov-path))
+    (error (string "missing PROVENANCE.json in " dir)))
+  (def prov (json/decode (slurp prov-path)))
+  (def parsed (verify-core dir prov catalog true))
 
   # Strict sealed check (verifies exact localSha256 of every file + flake.lock digest & pinned inputs)
   (when strict-sealed?
@@ -620,55 +858,87 @@
       (def v (get prov k))
       (when (or (nil? v) (= v :null) (= v ""))
         (error (string "sealed provenance missing " k))))
+    (when (nil? (peg/match hex64-peg (get prov "bootAssetSha256")))
+      (error "sealed bootAssetSha256 must be 64 lowercase hex characters"))
     (def lock-p (common/path-join dir "flake.lock"))
     (when (not (common/file-exists? lock-p))
       (error "missing flake.lock for --strict-sealed verification"))
     (def lock-raw (slurp lock-p))
     (when (not= (sha256-str lock-raw) (get prov "flakeLockSha256"))
       (error "flake.lock sha256 does not match sealed flakeLockSha256"))
-    (when-let [locked (try (json/decode lock-raw) ([_] nil))]
-      (when-let [nodes (get locked "nodes")]
-        (each [iname expected] (pairs (or (get prov "pinnedInputs") {}))
-          (when-let [node (get nodes iname)]
-            (def rev (get-in node ["locked" "rev"]))
-            (when (and rev (not= rev (get expected "rev")))
-              (error (string "flake.lock input '" iname "' rev '" rev "' differs from pinnedInputs '" (get expected "rev") "'"))))))))
+    (verify-flake-lock-inputs lock-raw (get prov "pinnedInputs")))
   true)
 
 (defn- cmd-seal
-  [dir catalog toplevel boot-sha]
+  [dir catalog toplevel boot-sha &opt allow-lock-refresh?]
   (def prov-path (common/path-join dir "PROVENANCE.json"))
   (def lock-path (common/path-join dir "flake.lock"))
   (when (not (common/file-exists? prov-path)) (error "missing PROVENANCE.json"))
   (when (not (common/file-exists? lock-path)) (error "missing flake.lock — run `nix flake lock` first"))
   (when (or (nil? toplevel) (not (string/has-prefix? "/nix/store/" toplevel)))
     (error "seal requires --toplevel /nix/store/..."))
-  (when (or (nil? boot-sha) (not= (length boot-sha) 64))
-    (error "seal requires --boot-sha256 <64-hex-chars>"))
+  (when (or (nil? boot-sha) (nil? (peg/match hex64-peg boot-sha)))
+    (error "seal requires --boot-sha256 <64-lowercase-hex-chars>"))
   (def prov (json/decode (slurp prov-path)))
-  # Refresh localSha256 of every vendored file and effective Disko metadata before sealing
+  # Run full core tamper/key/host/transitive checks BEFORE sealing
+  (def parsed (verify-core dir prov catalog false))
+
+  # Verify flake.lock against pinnedInputs (or explicitly refresh pinnedInputs when --allow-lock-refresh)
+  (def lock-raw (slurp lock-path))
+  (if allow-lock-refresh?
+    (do
+      (def locked (try (json/decode lock-raw)
+                       ([err] (error (string "flake.lock is not valid JSON: " err)))))
+      (def nodes (get locked "nodes"))
+      (when (not (dictionary? nodes)) (error "flake.lock missing 'nodes' object"))
+      (def refreshed @{})
+      (each [iname _] (pairs (or (get prov "pinnedInputs") {}))
+        (def node (or (get nodes iname) (error (string "flake.lock missing input node '" iname "'"))))
+        (def l (or (get node "locked") (error (string "flake.lock input '" iname "' missing 'locked'"))))
+        (put refreshed iname {"owner" (get l "owner")
+                              "repo" (get l "repo")
+                              "ref" (get-in node ["original" "ref"])
+                              "rev" (or (get l "rev") (error (string "flake.lock input '" iname "' missing rev")))
+                              "narHash" (or (get l "narHash") (error (string "flake.lock input '" iname "' missing narHash")))}))
+      (put prov "pinnedInputs" refreshed))
+    (verify-flake-lock-inputs lock-raw (get prov "pinnedInputs")))
+
+  # Refresh localSha256 of every tracked file and effective Disko metadata + recovery steps
   (each [rel entry] (pairs (get prov "vendoredBrickDigests"))
-    (def abs (common/path-join dir rel))
-    (when (not (common/file-exists? abs)) (error (string "missing emitted file during seal: " rel)))
-    (def info (analyze-file (slurp abs) rel))
-    (when (not= (get info :body-sha256) (get entry "bodySha256"))
-      (error (string rel ": refusing to seal file with mutated bodySha256")))
+    (def info (get parsed rel))
     (put entry "localSha256" (get info :sha256)))
-  (def disko-info (analyze-file (slurp (common/path-join dir "disko.nix")) "disko.nix"))
+  (def disko-info (get parsed "disko.nix"))
   (def m (get prov "luksOrZpoolMetadata"))
   (each k ["mapperName" "vgName" "thinPoolName" "poolName" "compress"]
     (when-let [e (get-in disko-info [:bindings k])]
       (put m k (or (unquote-nix-str (get e :lit)) (get e :lit)))))
+  (def subs [["crypted-root" (get m "mapperName")]
+             ["zstd:3"       (get m "compress")]
+             ["vg0"          (get m "vgName")]
+             ["thinpool"     (get m "thinPoolName")]
+             ["rpool"        (get m "poolName")]])
+  (def dn (get prov "diskoLayout"))
+  (def dm (or (when catalog (get-in catalog ["foundation" "diskoModules" dn]))
+              (get prov "recoverySpec")))
+  (when (nil? dm)
+    (error (string "cannot regenerate RECOVERY.md: missing catalog and PROVENANCE.json recoverySpec for " dn)))
+  (def rec (get dm "recovery"))
+  (put prov "unlockSteps" (map |(subst-recovery-str $ subs) (get rec "unlockSteps")))
+  (put prov "mounts" (map (fn [mt]
+                            {"device"  (subst-recovery-str (get mt "device") subs)
+                             "fsType"  (get mt "fsType")
+                             "target"  (get mt "target")
+                             "options" (map |(subst-recovery-str $ subs) (get mt "options"))})
+                          (get rec "mounts")))
+  (put prov "teardownSteps" (map |(subst-recovery-str $ subs) (get rec "teardownSteps")))
   (put prov "stage" "sealed")
-  (put prov "flakeLockSha256" (sha256-str (slurp lock-path)))
+  (put prov "flakeLockSha256" (sha256-str lock-raw))
   (put prov "toplevelStorePath" toplevel)
   (put prov "bootAssetSha256" boot-sha)
   (spit prov-path (string (json/encode prov) "\n"))
-  (when catalog
-    (def dn (get prov "diskoLayout"))
-    (def dm (get-in catalog ["foundation" "diskoModules" dn]))
-    (def subs [["crypted-root" (get m "mapperName")] ["zstd:3" (get m "compress")] ["vg0" (get m "vgName")] ["thinpool" (get m "thinPoolName")] ["rpool" (get m "poolName")]])
-    (spit (common/path-join dir "RECOVERY.md") (render-recovery-md prov dn dm subs)))
+  (spit (common/path-join dir "RECOVERY.md") (render-recovery-md prov dn dm subs))
+  # Post-seal self-check under --strict-sealed guarantees consistency
+  (cmd-verify dir catalog true)
   prov)
 
 (defn- expect-err
@@ -727,7 +997,26 @@
     (when (not= (get-in kh2 [:bindings "filesystem" :lit]) "\"btrfs\"")
       (error "crossBrickRules alignDisko did not align kernel-hardened.filesystem"))
 
-    # 4. Tamper & smuggling rejections
+    (def d3 (common/path-join tmp-base "app-hv"))
+    (def p3 (cmd-emit repo-root cat {:out d3 :appliance "app-hypervisor" :host "workstation" :user "alice"
+                                     :disk "/dev/nvme0n1" :kikko-url (string "path:" repo-root)}))
+    (when (not= (get p3 "emitMode") "flake-linked")
+      (error "app-hypervisor did not auto-select flake-linked mode"))
+    (when (not= (get-in p3 ["guestUnfreeAllowlists" "antigravity" 0]) "antigravity")
+      (error "app-hypervisor did not populate guestUnfreeAllowlists for antigravity"))
+    (cmd-verify d3 cat false)
+    (each rel (common/walk-files d3 (fn [r _] (string/has-suffix? ".nix" r)))
+      (def pr (common/run-proc ["nix-instantiate" "--parse" (common/path-join d3 rel)]))
+      (when (not= (get pr :exit-code) 0) (error (string "nix-instantiate --parse failed on app-hv " rel))))
+
+    (def d4 (common/path-join tmp-base "zfs"))
+    (cmd-emit repo-root cat {:out d4 :appliance "bare" :disko "zfs-native" :host "zbox" :user "ops" :disk "/dev/vda"})
+    (cmd-verify d4 cat false)
+    (def zd4 (analyze-file (slurp (common/path-join d4 "disko.nix")) "zfs-disko"))
+    (when (= (get-in zd4 [:bindings "zfsHostId" :lit]) "\"8425e349\"")
+      (error "zfs-native emit left colliding Minimal ISO hostId 8425e349"))
+
+    # 4. Tamper, deleted-key & smuggling rejections
     (def p-pol (common/path-join d1 "bricks/polkit-ban.nix"))
     (def orig-pol (slurp p-pol))
     (spit p-pol (string orig-pol "\n# tampered\n"))
@@ -738,6 +1027,8 @@
     (def orig-pam (slurp p-pam))
     (spit p-pam (string/replace "umask               = \"0027\";" "umask               = \"${builtins.currentTime}\";" orig-pam))
     (expect-err "header-smuggle" |(cmd-verify d1 cat false))
+    (spit p-pam (string/replace "    umask               = \"0027\";" "    # deleted key" orig-pam))
+    (expect-err "deleted-config-key" |(cmd-verify d1 cat false))
     (spit p-pam orig-pam)
 
     (def p-cfg (common/path-join d1 "configuration.nix"))
@@ -752,29 +1043,65 @@
     (expect-err "transitive-tamper" |(cmd-verify d2 cat false))
     (spit p-tr orig-tr)
 
-    # 5. Refuse vendoring Rust-workspace non-standalone brick
+    # 5. Refuse explicit --mode vendored on Rust-workspace non-standalone brick
     (expect-err "rust-brick-vendor"
-      |(cmd-emit repo-root cat {:out (common/path-join tmp-base "bad") :appliance "bare" :bricks @["vm-gui-wayland"]}))
+      |(cmd-emit repo-root cat {:out (common/path-join tmp-base "bad") :mode "vendored" :appliance "bare" :bricks @["vm-gui-wayland"]}))
 
-    # 6. Type-preserving all-digit string patch + Seal + --strict-sealed lifecycle
+    # 6. Type-preserving patch, fail-closed flake.lock checks, strict hex boot-sha256, and offline seal (catalog=nil)
     (def p-pam2 (common/path-join d1 "bricks/pam-hardening.nix"))
     (def patched-pam (patch-content (slurp p-pam2) "pam-hardening.nix" [["umask" "0077"]]))
     (when (not= (get-in patched-pam [:after :bindings "umask" :lit]) "\"0077\"")
       (error "patch-content failed to keep all-digit string knob quoted (umask=0077)"))
     (spit p-pam2 (get patched-pam :content))
 
-    (spit (common/path-join d1 "flake.lock") "{\"version\":7}\n")
+    (def lock-p (common/path-join d1 "flake.lock"))
+    (when (not (common/file-exists? lock-p))
+      (error "vendored emit did not seed pinned flake.lock"))
+    (def good-lock (slurp lock-p))
+    (def good-top "/nix/store/00000000000000000000000000000000-nixos-system-bastion")
+    (def good-sha "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+
     (expect-err "unsealed-strict" |(cmd-verify d1 cat true))
-    (cmd-seal d1 cat "/nix/store/00000000000000000000000000000000-nixos-system-bastion"
-              "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    (expect-err "bad-boot-hex"    |(cmd-seal d1 nil good-top "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"))
+    (expect-err "upper-boot-hex"  |(cmd-seal d1 nil good-top "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"))
+
+    # Fail-closed flake.lock negative cases (corrupt JSON, missing nodes, bad rev, bad narHash)
+    (spit lock-p "{not-json")
+    (expect-err "corrupt-lock-seal" |(cmd-seal d1 nil good-top good-sha))
+    (spit lock-p "{\"version\":7}\n")
+    (expect-err "empty-lock-seal" |(cmd-seal d1 nil good-top good-sha))
+    (def bad-rev-lock (string/replace (get-in cat ["bootstrapContract" "pinnedInputs" "nixpkgs" "rev"]) "0000000000000000000000000000000000000000" good-lock))
+    (spit lock-p bad-rev-lock)
+    (expect-err "bad-rev-lock-seal" |(cmd-seal d1 nil good-top good-sha))
+    (def bad-nar-lock (string/replace (get-in cat ["bootstrapContract" "pinnedInputs" "nixpkgs" "narHash"]) "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" good-lock))
+    (spit lock-p bad-nar-lock)
+    (expect-err "bad-nar-lock-seal" |(cmd-seal d1 nil good-top good-sha))
+    (spit lock-p good-lock)
+
+    # Edit disko.nix mapperName before offline seal (catalog = nil!) and verify RECOVERY.md + PROVENANCE.json refresh
+    (def p-disk1 (common/path-join d1 "disko.nix"))
+    (spit p-disk1 (get (patch-content (slurp p-disk1) "disko.nix" [["mapperName" "sealed-luks"]]) :content))
+    (cmd-seal d1 nil good-top good-sha)
+    (cmd-verify d1 nil true)
     (cmd-verify d1 cat true)
+    (def rec1 (slurp (common/path-join d1 "RECOVERY.md")))
+    (when (or (not (string/find "sealed-luks" rec1)) (string/find "crypted-root" rec1))
+      (error "offline cmd-seal (catalog=nil) failed to regenerate RECOVERY.md with updated mapperName"))
+
+    # Explicit --allow-lock-refresh re-pins pinnedInputs cleanly
+    (spit lock-p bad-rev-lock)
+    (expect-err "mutated-lock-strict" |(cmd-verify d1 nil true))
+    (cmd-seal d1 nil good-top good-sha true)
+    (cmd-verify d1 nil true)
+    (spit lock-p good-lock)
+    (cmd-seal d1 nil good-top good-sha true)
 
     # Post-seal config.h edit preserves bodySha256 but must fail --strict-sealed localSha256
     (def sealed-pam (slurp p-pam2))
     (spit p-pam2 (get (patch-content sealed-pam "pam-hardening.nix" [["umask" "0027"]]) :content))
     (expect-err "post-seal-header-tamper" |(cmd-verify d1 cat true))
     (spit p-pam2 sealed-pam))
-  (print (string "[PASS] kikko-brick.janet --self-test (" checked " cataloged files byte-verified + emit/patch/verify/tamper/seal checks passed).")))
+  (print (string "[PASS] kikko-brick.janet --self-test (" checked " cataloged files byte-verified + vendored/flake-linked/app-hypervisor/fail-closed-lock/offline-seal checks passed).")))
 
 (defn main
   [& argv]
@@ -800,7 +1127,8 @@
                            "appliances"    (sort (keys (get cat "appliances")))
                            "diskoModules"  (sort (keys (get cat "diskoModules")))
                            "foundation"    (sort (keys (get-in cat ["foundation" "bricks"])))
-                           "isolation"     (sort (keys (get-in cat ["isolation" "bricks"])))})))
+                           "isolation"     (sort (keys (get-in cat ["isolation" "bricks"])))
+                           "containedApps" (sort (keys (get-in cat ["isolation" "containedApps"])))})))
 
     "inspect"
     (do
@@ -829,7 +1157,7 @@
 
     "emit"
     (do
-      (def opts @{:bricks @[] :sets @[]})
+      (def opts @{:bricks @[] :apps @[] :sets @[]})
       (var cat-p nil)
       (var i 0)
       (while (< i (length rest))
@@ -838,6 +1166,10 @@
           "--appliance" (do (++ i) (put opts :appliance (get rest i)))
           "--disko"     (do (++ i) (put opts :disko (get rest i)))
           "--brick"     (do (++ i) (array/push (get opts :bricks) (get rest i)))
+          "--app"       (do (++ i) (array/push (get opts :apps) (get rest i)))
+          "--mode"      (do (++ i) (put opts :mode (get rest i)))
+          "--system"    (do (++ i) (put opts :system (get rest i)))
+          "--kikko-url" (do (++ i) (put opts :kikko-url (get rest i)))
           "--host"      (do (++ i) (put opts :host (get rest i)))
           "--user"      (do (++ i) (put opts :user (get rest i)))
           "--disk"      (do (++ i) (put opts :disk (get rest i)))
@@ -846,7 +1178,9 @@
           (error (string "unknown emit flag: " (get rest i))))
         (++ i))
       (def prov (cmd-emit repo-root (load-catalog repo-root cat-p) opts))
-      (print (json/encode {"ok" true "out" (get opts :out) "stage" (get prov "stage") "bricks" (get prov "bricks")})))
+      (print (json/encode {"ok" true "out" (get opts :out) "emitMode" (get prov "emitMode")
+                           "stage" (get prov "stage") "bricks" (get prov "bricks")
+                           "containedApps" (get prov "containedApps")})))
 
     "verify"
     (do
@@ -870,16 +1204,18 @@
       (var toplevel nil)
       (var boot-sha nil)
       (var cat-p nil)
+      (var allow-lock-refresh false)
       (var i 1)
       (while (< i (length rest))
         (case (get rest i)
-          "--toplevel"    (do (++ i) (set toplevel (get rest i)))
-          "--boot-sha256" (do (++ i) (set boot-sha (get rest i)))
-          "--catalog"     (do (++ i) (set cat-p (get rest i)))
+          "--toplevel"           (do (++ i) (set toplevel (get rest i)))
+          "--boot-sha256"        (do (++ i) (set boot-sha (get rest i)))
+          "--allow-lock-refresh" (set allow-lock-refresh true)
+          "--catalog"            (do (++ i) (set cat-p (get rest i)))
           (error (string "unknown seal flag: " (get rest i))))
         (++ i))
       (def cat (if cat-p (load-catalog repo-root cat-p) (try (load-catalog repo-root nil) ([_] nil))))
-      (def prov (cmd-seal dir cat toplevel boot-sha))
+      (def prov (cmd-seal dir cat toplevel boot-sha allow-lock-refresh))
       (print (json/encode {"ok" true "stage" (get prov "stage") "flakeLockSha256" (get prov "flakeLockSha256")})))
 
     (error (string "unknown subcommand: " cmd))))

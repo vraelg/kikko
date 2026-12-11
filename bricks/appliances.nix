@@ -190,7 +190,7 @@ let
       userOption           = null;
       implies              = [];
       conflicts            = [];
-      description          = "Local encrypted DNS (dnscrypt-proxy + fail-closed direct port-53 reject), client-only NTS chrony, Ethernet MAC randomization, loopback anti-spoofing, and composable table inet kikko_filter firewall.";
+      description          = "Local encrypted DNS (dnscrypt-proxy + fail-closed direct port-53 & DoT/DoQ-853 reject), client-only NTS chrony, Ethernet MAC randomization, loopback anti-spoofing, and composable table inet kikko_filter firewall.";
     };
     ssh-sftp-airlock = withProvenance {
       realm                = "foundation";
@@ -229,7 +229,7 @@ let
       userKnob             = "users";
       implies              = [];
       conflicts            = [];
-      description          = "Polkit-free seatd + Hyprland (no display manager, no UWSM) + PipeWire (rtkit off) + fnott + kikko-hyprland TTY session wrapper.";
+      description          = "Polkit-free seatd + Hyprland (TTY default via kikko-hyprland with auto-sourced VM borders, plus opt-in Polkit-free/X11-free tuigreet/ly/agreety display managers) + PipeWire (rtkit off) + fnott.";
     };
   };
 
@@ -253,13 +253,13 @@ let
       optionRoot           = "kikko.bricks.vmGuiWayland";
       layer                = "vm";
       standaloneCopy       = false;
-      transitiveFileList   = [ "pkgs/ipc-helpers.nix" "rust/Cargo.lock" ];
+      transitiveFileList   = hostGuiRustFiles;
       requiresBuildOrCache = true;
       userOption           = "kikko.bricks.vmGuiWayland.users";
       userKnob             = "users";
       implies              = [];
       conflicts            = [];
-      description          = "Host per-VM UDS/vsock Wayland bridge (isolated kikko-wp-* waypipe --no-gpu UID + kikko-wayland-relay --secctx/--no-gpu/--peer-uid/xdg anti-spoof + SO_PEERCRED --upstream-uid kikko-vsock-gate + PUSH_LEN kikko-gui-clip + optional audio/FIDO2/SSRF URL gate).";
+      description          = "Host per-VM UDS/vsock Wayland bridge (isolated kikko-wp-* waypipe --no-gpu UID + kikko-wayland-relay --allowlist --no-fullscreen --secctx --no-gpu --peer-uid + SO_PEERCRED kikko-vsock-gate + linear Rust --scrub-clip/--validate-url + optional audio/FIDO2).";
     };
     vm-app-guests = withProvenance {
       realm                = "isolation";
@@ -267,7 +267,7 @@ let
       optionRoot           = "kikko.bricks.vmAppGuests";
       layer                = "vm";
       standaloneCopy       = false;
-      transitiveFileList   = [ "bricks/vm-isolated-host.nix" "bricks/vm-gui-wayland.nix" "pkgs/ipc-helpers.nix" "rust/Cargo.lock" ];
+      transitiveFileList   = [ "bricks/vm-isolated-host.nix" "bricks/vm-gui-wayland.nix" ] ++ appGuestRustFiles;
       requiresBuildOrCache = true;
       userOption           = "kikko.bricks.vmAppGuests.users";
       userKnob             = "users";
@@ -386,7 +386,7 @@ let
         preMountSteps = [
           "sudo mkdir -p /mnt/home /mnt/nix /mnt/var/log /mnt/boot"
         ];
-        repairHint = "Inspect thin-pool utilization with `sudo lvs -a -o +data_percent,metadata_percent vg0`; if metadata is damaged, boot media with thin-provisioning-tools and run `sudo lvconvert --repair vg0/thinpool`.";
+        repairHint = "Inspect thin-pool utilization with `sudo lvs -a -o +data_percent,metadata_percent vg0`; note the stock NixOS Minimal LiveUSB omits `thin-provisioning-tools` (why unlock passes `thin_check_executable=\"\"`), so offline `sudo lvconvert --repair vg0/thinpool` requires rescue media with `thin-provisioning-tools` (or `LVM_SYSTEM_DIR` pointing at mounted `/mnt/etc/lvm`).";
         mounts = [
           { device = "/dev/vg0/root";                     fsType = "xfs";  target = "/mnt";         options = [ "noatime" ]; }
           { device = "/dev/vg0/home";                     fsType = "xfs";  target = "/mnt/home";    options = [ "noatime" "nodev" "nosuid" ]; }
@@ -426,7 +426,7 @@ let
         preMountSteps = [
           "sudo mkdir -p /mnt/home /mnt/nix /mnt/var/log /mnt/boot"
         ];
-        bootEscapeHatch = "Because boot.zfs.forceImportRoot = false, always run `sudo umount -R /mnt && sudo zpool export rpool` before rebooting from a LiveUSB; if boot #1 drops to initrd on hostId mismatch, press 'e' in GRUB and append `zfs_force=1`.";
+        bootEscapeHatch = "Set a unique 8-hex zfsHostId distinct from the NixOS Minimal ISO (8425e349) and always run `sudo umount -R /mnt && sudo zpool export rpool` before rebooting from a LiveUSB (boot.zfs.forceImportRoot = false); if boot #1 drops to initrd on hostId mismatch, press 'e' in GRUB and append `zfs_force=1`.";
         mounts = [
           { device = "rpool/root";                        fsType = "zfs";  target = "/mnt";         options = [ "zfsutil" ]; }
           { device = "rpool/home";                        fsType = "zfs";  target = "/mnt/home";    options = [ "zfsutil" ]; }
@@ -444,10 +444,33 @@ let
   };
 
   sharedRustCrateFiles = [
+    "pkgs/ipc-helpers.nix"
+    "rust/Cargo.toml"
+    "rust/Cargo.lock"
+    "rust/crates/kikko-sys/Cargo.toml"
     "rust/crates/kikko-sys/src/lib.rs"
     "rust/crates/kikko-sys/src/ops.rs"
+    "rust/crates/kikko-secbuf/Cargo.toml"
     "rust/crates/kikko-secbuf/src/lib.rs"
+    "rust/crates/kikko-json/Cargo.toml"
     "rust/crates/kikko-json/src/lib.rs"
+  ];
+
+  hostGuiRustFiles = sharedRustCrateFiles ++ [
+    "rust/bins/kikko-wayland-relay/Cargo.toml"
+    "rust/bins/kikko-wayland-relay/src/main.rs"
+    "rust/bins/kikko-vsock-gate/Cargo.toml"
+    "rust/bins/kikko-vsock-gate/src/main.rs"
+    "rust/bins/kikko-fido2-broker/Cargo.toml"
+    "rust/bins/kikko-fido2-broker/src/main.rs"
+  ];
+
+  appGuestRustFiles = hostGuiRustFiles ++ [
+    "rust/bins/kikko-guest-ipc/Cargo.toml"
+    "rust/bins/kikko-guest-ipc/src/main.rs"
+    "rust/bins/kikko-guest-ipc/src/wl_clip.rs"
+    "rust/bins/kikko-fido2-guest/Cargo.toml"
+    "rust/bins/kikko-fido2-guest/src/main.rs"
   ];
 
   mkRustTool = packageAttr: extraSources: role: {
@@ -459,13 +482,13 @@ let
   };
 
   isolationRustTools = {
-    kikko-fido2-broker  = mkRustTool "kikko-fido2-broker"  [ "rust/bins/kikko-fido2-broker/src/main.rs" ]  "Host CTAPHID/CBOR FIDO2 hardware-key broker (per-VM AF_UNIX SO_PEERCRED + 0x0B/WINK ceremony gate + 5s cooldown; AF_VSOCK legacy fallback)";
-    kikko-fido2-guest   = mkRustTool "kikko-fido2-guest"   [ "rust/bins/kikko-fido2-guest/src/main.rs" ]   "Guest uhid virtual FIDO2/CTAPHID client over AF_VSOCK";
-    kikko-wayland-relay = mkRustTool "kikko-wayland-relay" [ "rust/bins/kikko-wayland-relay/src/main.rs" ] "Host Wayland wp_security_context_v1 / --no-clipboard / --no-gpu / --peer-uid / xdg_toplevel anti-spoofing relay";
-    kikko-vsock-gate    = mkRustTool "kikko-vsock-gate"    [ "rust/bins/kikko-vsock-gate/src/main.rs" ]    "Host SO_PEERCRED --listen-unix / --ch-connect / --upstream-uid symlink-safe gate & bounded client (AF_VSOCK legacy fallback)";
-    kikko-guest-ipc     = mkRustTool "kikko-guest-ipc"     [ "rust/bins/kikko-guest-ipc/src/main.rs" "rust/bins/kikko-guest-ipc/src/wl_clip.rs" ] "Guest IPC helper (URL opener, PUSH_LEN/LAUNCH_LEN clipboard/launch daemon, audio proxy, and Guest-local wayland-clip-proxy)";
-    kikko-serial-hub    = mkRustTool "kikko-serial-hub"    [ "rust/bins/kikko-serial-hub/src/main.rs" ]    "Multi-client Unix-socket serial console hub for VM ttyS0";
-    kikko-mcast-join    = mkRustTool "kikko-mcast-join"    [ "rust/bins/kikko-mcast-join/src/main.rs" ]    "Minimal multicast group join helper for isolated LAN discovery";
+    kikko-fido2-broker  = mkRustTool "kikko-fido2-broker"  [ "rust/bins/kikko-fido2-broker/Cargo.toml"  "rust/bins/kikko-fido2-broker/src/main.rs" ]  "Host CTAPHID/CBOR FIDO2 hardware-key broker (per-VM AF_UNIX SO_PEERCRED + 0x0B/WINK ceremony gate + rpId/perms display + 5s cooldown; AF_VSOCK legacy fallback)";
+    kikko-fido2-guest   = mkRustTool "kikko-fido2-guest"   [ "rust/bins/kikko-fido2-guest/Cargo.toml"   "rust/bins/kikko-fido2-guest/src/main.rs" ]   "Guest uhid virtual FIDO2/CTAPHID client over AF_VSOCK";
+    kikko-wayland-relay = mkRustTool "kikko-wayland-relay" [ "rust/bins/kikko-wayland-relay/Cargo.toml" "rust/bins/kikko-wayland-relay/src/main.rs" ] "Host Wayland strict --allowlist / --no-fullscreen / wp_security_context_v1 / --no-clipboard / --no-gpu / --peer-uid / 28-FD cap / xdg_toplevel anti-spoofing relay";
+    kikko-vsock-gate    = mkRustTool "kikko-vsock-gate"    [ "rust/bins/kikko-vsock-gate/Cargo.toml"    "rust/bins/kikko-vsock-gate/src/main.rs" ]    "Host SO_PEERCRED --listen-unix / --ch-connect / --upstream-uid symlink-safe gate, bounded client & linear --scrub-clip / --validate-url filters";
+    kikko-guest-ipc     = mkRustTool "kikko-guest-ipc"     [ "rust/bins/kikko-guest-ipc/Cargo.toml"     "rust/bins/kikko-guest-ipc/src/main.rs" "rust/bins/kikko-guest-ipc/src/wl_clip.rs" ] "Guest IPC helper (URL opener, PUSH_LEN/LAUNCH_LEN clipboard/launch daemon, audio proxy, and Guest-local wayland-clip-proxy)";
+    kikko-serial-hub    = mkRustTool "kikko-serial-hub"    [ "rust/bins/kikko-serial-hub/Cargo.toml"    "rust/bins/kikko-serial-hub/src/main.rs" ]    "Multi-client Unix-socket serial console hub for VM ttyS0";
+    kikko-mcast-join    = mkRustTool "kikko-mcast-join"    [ "rust/bins/kikko-mcast-join/Cargo.toml"    "rust/bins/kikko-mcast-join/src/main.rs" ]    "Minimal multicast group join helper for isolated LAN discovery";
   };
 
   containedApps = {

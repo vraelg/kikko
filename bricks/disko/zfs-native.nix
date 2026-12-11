@@ -21,7 +21,7 @@
 
   ```nix
   imports = [ disko.nixosModules.disko kikko.diskoModules.zfs-native ];
-  kikko.disko = { disk = "/dev/nvme0n1"; zfsHostId = "8425e349"; };
+  kikko.disko = { disk = "/dev/nvme0n1"; zfsHostId = "a1b2c3d4"; };
   ```
 */
 args@{ config ? null, lib, ... }:
@@ -32,7 +32,7 @@ let
     espSize   = "1G";           # EFI System Partition size mounted at `/boot`
     poolName  = "rpool";        # OpenZFS root pool name
     ashift    = 12;             # ZFS pool ashift (`12` = 4K sectors)
-    zfsHostId = "8425e349";     # Unique 8-hex hostId (`head -c4 /dev/urandom | od -An -tx4 | tr -d ' \n'`)
+    zfsHostId = "a1b2c3d4";     # Unique 8-hex hostId (`head -c4 /dev/urandom | od -An -tx4 | tr -d ' \n'`; never 8425e349)
   };
   # --- /config.h ---
 
@@ -102,6 +102,13 @@ else
     };
 
     config = {
+      assertions = [
+        {
+          assertion = builtins.match "[0-9a-fA-F]{8}" config.kikko.disko.zfsHostId != null
+            && lib.toLower config.kikko.disko.zfsHostId != "8425e349";
+          message = "kikko.disko.zfsHostId must be an 8-hex-digit ID distinct from the NixOS Minimal ISO default (8425e349).";
+        }
+      ];
       networking.hostId             = lib.mkDefault config.kikko.disko.zfsHostId;
       boot.supportedFilesystems     = [ "zfs" ];
       boot.zfs.devNodes             = lib.mkDefault "/dev/disk/by-partlabel";
