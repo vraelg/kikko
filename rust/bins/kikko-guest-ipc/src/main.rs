@@ -284,12 +284,16 @@ fn wl_env() -> Vec<(String, Option<String>)> {
 fn fd_read_line(fd: RawFd, max_len: usize, timeout_ms: i32) -> Option<String> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
     let mut out = Vec::with_capacity(64);
-    while out.len() < max_len {
+    let mut saw_nl = false;
+    let mut saw_eof = false;
+    // Loop up to `max_len + 1` bytes so over-long lines fail closed instead of silently
+    // truncating and leaving the remainder unread to desync PUSH_LEN / LAUNCH_LEN bodies.
+    while out.len() <= max_len {
         let now = Instant::now();
         if now >= deadline {
             return None;
         }
-        let rem = deadline.duration_since(now).as_millis().min(i32::MAX as u128) as c_int;
+        let rem = deadline.duration_since(now).as_millis().min(i32::MAX as u128).max(1) as c_int;
         let mut pfd = PollFd { fd, events: POLLIN, revents: 0 };
         let pr = loop {
             pfd.revents = 0;
@@ -310,16 +314,22 @@ fn fd_read_line(fd: RawFd, max_len: usize, timeout_ms: i32) -> Option<String> {
             return None;
         }
         if n == 0 {
+            saw_eof = true;
             break;
         }
         if ch == b'\n' {
+            saw_nl = true;
             break;
         }
-        if ch != b'\r' {
-            out.push(ch);
+        if ch == b'\r' {
+            continue;
         }
+        if out.len() >= max_len {
+            return None;
+        }
+        out.push(ch);
     }
-    if out.is_empty() {
+    if (!saw_nl && !saw_eof) || out.is_empty() {
         return None;
     }
     String::from_utf8(out).ok()
@@ -1044,7 +1054,13 @@ fn pump_pair(a: RawFd, b: RawFd) {
         }
         if !a_eof && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
             let n = unsafe { sys::read(a, buf.as_mut_ptr() as *mut c_void, buf.len()) };
-            if n <= 0 {
+            if n < 0 {
+                let err = sys::last_errno();
+                if err != EINTR && err != EAGAIN && err != EWOULDBLOCK {
+                    a_eof = true;
+                    unsafe { sys::shutdown(b, SHUT_WR) };
+                }
+            } else if n == 0 {
                 a_eof = true;
                 unsafe { sys::shutdown(b, SHUT_WR) };
             } else if kikko_secbuf::write_fd(b, &buf[..n as usize], 10_000).is_err() {
@@ -1053,7 +1069,13 @@ fn pump_pair(a: RawFd, b: RawFd) {
         }
         if !b_eof && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
             let n = unsafe { sys::read(b, buf.as_mut_ptr() as *mut c_void, buf.len()) };
-            if n <= 0 {
+            if n < 0 {
+                let err = sys::last_errno();
+                if err != EINTR && err != EAGAIN && err != EWOULDBLOCK {
+                    b_eof = true;
+                    unsafe { sys::shutdown(a, SHUT_WR) };
+                }
+            } else if n == 0 {
                 b_eof = true;
                 unsafe { sys::shutdown(a, SHUT_WR) };
             } else if kikko_secbuf::write_fd(a, &buf[..n as usize], 10_000).is_err() {
@@ -1078,6 +1100,11 @@ fn handle_audio_proxy(cfg: &GuestConfig) -> i32 {
         }
     };
     loop {
+        let mut pfd = PollFd { fd: lfd.as_raw_fd(), events: POLLIN, revents: 0 };
+        let pr = unsafe { sys::poll(&mut pfd, 1, 5000) };
+        if pr <= 0 {
+            continue;
+        }
         let mut ss: SockaddrStorage = unsafe { zeroed() };
         let mut len = size_of::<SockaddrStorage>() as u32;
         let cfd_raw = unsafe {
@@ -1089,7 +1116,8 @@ fn handle_audio_proxy(cfg: &GuestConfig) -> i32 {
             )
         };
         if cfd_raw < 0 {
-            if sys::last_errno() == EINTR {
+            let err = sys::last_errno();
+            if err == EINTR || err == EAGAIN || err == EWOULDBLOCK {
                 continue;
             }
             thread::sleep(Duration::from_millis(50));

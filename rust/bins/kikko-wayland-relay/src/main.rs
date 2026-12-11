@@ -131,25 +131,72 @@ fn is_gpu_interface(iface: &str) -> bool {
     )
 }
 
+/// Audited Host Wayland global allowlist for isolated `waypipe --no-gpu` Guests.
+/// Explicitly excludes `wp_color_manager_v1` (ICC FDs into Host `lcms2`),
+/// `xdg_activation_v1` (focus stealing), `zwp_idle_inhibit_manager_v1` (blocks
+/// Host lockscreen), `zwp_keyboard_shortcuts_inhibit_manager_v1`, `zwlr_layer_shell_v1`,
+/// screencopy/capture, virtual-input, foreign-toplevel, and all GPU/DMABUF/DRM globals.
+fn is_allowed_host_core_interface(iface: &str) -> bool {
+    matches!(
+        iface,
+        "wl_compositor"
+            | "wl_subcompositor"
+            | "wl_shm"
+            | "wl_output"
+            | "wl_seat"
+            | "xdg_wm_base"
+            | "zxdg_decoration_manager_v1"
+            | "zxdg_output_manager_v1"
+            | "xdg_wm_dialog_v1"
+            | "xdg_toplevel_icon_manager_v1"
+            | "wp_viewporter"
+            | "wp_fractional_scale_manager_v1"
+            | "wp_presentation"
+            | "wp_single_pixel_buffer_manager_v1"
+            | "wp_alpha_modifier_v1"
+            | "wp_tearing_control_manager_v1"
+            | "wp_cursor_shape_manager_v1"
+            | "zwp_relative_pointer_manager_v1"
+            | "zwp_pointer_constraints_v1"
+            | "zwp_pointer_gestures_v1"
+            | "zwp_text_input_manager_v3"
+            | "zwp_text_input_manager_v1"
+            | "wp_content_type_manager_v1"
+            | "zwp_primary_selection_device_manager_v1"
+            | "wl_data_device_manager"
+    )
+}
+
 #[derive(Clone, Default)]
 struct RelayPolicy {
+    allowlist: bool,
     no_clipboard: bool,
     no_gpu: bool,
+    no_fullscreen: bool,
     title_prefix: Option<String>,
     app_id_prefix: Option<String>,
 }
 
 impl RelayPolicy {
     fn is_filtering(&self) -> bool {
-        self.no_clipboard
+        self.allowlist
+            || self.no_clipboard
             || self.no_gpu
+            || self.no_fullscreen
             || self.title_prefix.is_some()
             || self.app_id_prefix.is_some()
     }
 
     fn is_blocked_interface(&self, iface: &str) -> bool {
-        (self.no_clipboard && is_clipboard_interface(iface))
+        if (self.no_clipboard && is_clipboard_interface(iface))
             || (self.no_gpu && is_gpu_interface(iface))
+        {
+            return true;
+        }
+        if self.allowlist {
+            return !is_allowed_host_core_interface(iface);
+        }
+        false
     }
 }
 
@@ -597,11 +644,23 @@ fn setup_security_context(
     app_id: &str,
     instance_id: &str,
 ) -> Result<(String, OwnedFd), String> {
+    use std::os::unix::fs::PermissionsExt;
     let pid = unsafe { sys::getpid() };
-    let sock_path = match std::env::var("XDG_RUNTIME_DIR") {
-        Ok(xdg) if xdg.starts_with('/') => format!("{}/.kikko-secctx-{}.sock", xdg, pid),
-        _ => format!("/tmp/.kikko-secctx-{}-{}.sock", unsafe { sys::getuid() }, pid),
-    };
+    let uid = unsafe { sys::getuid() };
+    let xdg = std::env::var("XDG_RUNTIME_DIR")
+        .map_err(|_| "XDG_RUNTIME_DIR is unset (refusing predictable /tmp secctx socket fallback)".to_string())?;
+    if !xdg.starts_with('/') {
+        return Err("XDG_RUNTIME_DIR must be an absolute path".into());
+    }
+    let xdg_meta = fs::symlink_metadata(&xdg)
+        .map_err(|e| format!("lstat XDG_RUNTIME_DIR '{}': {}", xdg, e))?;
+    if xdg_meta.file_type().is_symlink() || !xdg_meta.is_dir() {
+        return Err("XDG_RUNTIME_DIR must be a real directory (not a symlink)".into());
+    }
+    if xdg_meta.uid() != uid || (xdg_meta.permissions().mode() & 0o077) != 0 {
+        return Err("XDG_RUNTIME_DIR must be owned by current UID with mode 0700".into());
+    }
+    let sock_path = format!("{}/.kikko-secctx-{}.sock", xdg.trim_end_matches('/'), pid);
     if sock_path.len() >= 108 {
         return Err("secctx socket path too long".into());
     }
@@ -614,7 +673,7 @@ fn setup_security_context(
             return Err(format!("pipe2 failed: errno {}", e));
         }
     };
-    let wl_fd = match sys::connect_unix_stream(upstream_path, true) {
+    let wl_fd = match sys::connect_unix_stream_verified(upstream_path, true, 2000, Some(uid)) {
         Ok(fd) => fd,
         Err(_) => {
             let _ = fs::remove_file(&sock_path);
@@ -650,18 +709,36 @@ enum FlushRes {
     Error,
 }
 
+/// Match `libwayland-server`'s `MAX_FDS_OUT = 28` (`src/connection.c`) so batched
+/// `SCM_RIGHTS` flushes NEVER trigger `MSG_CTRUNC` in the Host compositor.
+const LIBWAYLAND_MAX_FDS_OUT: usize = 28;
+
 fn flush_queue(dst_fd: RawFd, q: &mut OutQueue) -> FlushRes {
     while q.has_pending() {
         let slice = if q.off < q.data.len() { &q.data[q.off..] } else { &[] };
-        let raw_fds: Vec<RawFd> = q.fds.iter().map(|f| f.as_raw_fd()).collect();
-        match sys::sendmsg_with_fds(dst_fd, slice, &raw_fds) {
+        let fd_batch = q.fds.len().min(LIBWAYLAND_MAX_FDS_OUT);
+        let needs_more_fd_batches = q.fds.len() > fd_batch;
+        // Linux requires >= 1 byte per sendmsg carrying SCM_RIGHTS. When splitting >28 FDs
+        // across multiple sendmsg calls, reserve at least 1 byte for each subsequent batch.
+        let send_slice = if needs_more_fd_batches {
+            let rem_batches = (q.fds.len() - fd_batch + LIBWAYLAND_MAX_FDS_OUT - 1) / LIBWAYLAND_MAX_FDS_OUT;
+            if slice.len() <= rem_batches {
+                q.clear();
+                return FlushRes::Error;
+            }
+            &slice[..1]
+        } else {
+            slice
+        };
+        let raw_fds: Vec<RawFd> = q.fds[..fd_batch].iter().map(|f| f.as_raw_fd()).collect();
+        match sys::sendmsg_with_fds(dst_fd, send_slice, &raw_fds) {
             Ok(w) => {
-                if w == 0 && !slice.is_empty() {
+                if w == 0 && !send_slice.is_empty() {
                     q.clear();
                     return FlushRes::Error;
                 }
-                if !q.fds.is_empty() {
-                    q.fds.clear();
+                if fd_batch > 0 {
+                    q.fds.drain(..fd_batch);
                 }
                 q.off += w;
                 if q.off >= q.data.len() && q.fds.is_empty() {
@@ -687,7 +764,7 @@ fn filter_wayland_frames(
 ) -> Option<Vec<u8>> {
     let mut pos = 0usize;
     let mut out = Vec::with_capacity(sb.data.len());
-    let track_xdg = policy.title_prefix.is_some() || policy.app_id_prefix.is_some();
+    let track_xdg = policy.title_prefix.is_some() || policy.app_id_prefix.is_some() || policy.no_fullscreen;
 
     while pos + 8 <= sb.data.len() {
         let obj = read_u32_ne(&sb.data, pos);
@@ -844,6 +921,14 @@ fn filter_wayland_frames(
                             }
                         }
                     }
+                } else if op == 11 && policy.no_fullscreen {
+                    // xdg_toplevel.set_fullscreen(nullable output): 12 bytes, zero new_id, zero FDs.
+                    // Strip so hostile Guests cannot hide VM trust borders or spoof lockscreen/launcher.
+                    if sz != 12 {
+                        eprintln!("kikko-wayland-relay: rejected malformed xdg_toplevel.set_fullscreen (sz={})", sz);
+                        return None;
+                    }
+                    drop_frame = true;
                 }
             }
         } else if obj == 1 && op == 1 && sz == 12 {
@@ -1178,6 +1263,7 @@ fn test_no_gpu_and_xdg_sanitization() -> Result<(), String> {
         no_gpu: true,
         title_prefix: Some("[antigravity] ".into()),
         app_id_prefix: Some("kikko-vm.antigravity.".into()),
+        ..RelayPolicy::default()
     };
 
     // 1. Register wl_registry(2)
@@ -1498,19 +1584,154 @@ fn test_secctx_handshake() -> Result<(), String> {
     Ok(())
 }
 
+fn test_allowlist_no_fullscreen_and_28fd_cap() -> Result<(), String> {
+    // 1. Strict --allowlist + --no-clipboard + --no-gpu + --no-fullscreen
+    let pol = RelayPolicy {
+        allowlist: true,
+        no_clipboard: true,
+        no_gpu: true,
+        no_fullscreen: true,
+        title_prefix: Some("[vm] ".into()),
+        app_id_prefix: Some("kikko-vm.vm.".into()),
+    };
+    let (a0, _a1) = sys::socketpair_unix(SOCK_CLOEXEC | SOCK_NONBLOCK).map_err(|e| format!("{}", e))?;
+    let (b0, _b1) = sys::socketpair_unix(SOCK_CLOEXEC | SOCK_NONBLOCK).map_err(|e| format!("{}", e))?;
+    let mut pair = RelayPair::new(a0, b0);
+
+    // Client requests registry id=2
+    let mut cli_sb = WlStreamBuf::new();
+    push_u32_ne(&mut cli_sb.data, 1);
+    push_u32_ne(&mut cli_sb.data, (12 << 16) | 1);
+    push_u32_ne(&mut cli_sb.data, 2);
+    if filter_wayland_frames(&mut pair, true, &pol, &mut cli_sb).is_none() {
+        return Err("get_registry rejected".into());
+    }
+
+    // Server advertises wl_compositor (allowed), wp_color_manager_v1 (blocked),
+    // zwp_idle_inhibit_manager_v1 (blocked), xdg_activation_v1 (blocked), xdg_wm_base (allowed).
+    let mut srv_sb = WlStreamBuf::new();
+    srv_sb.data.extend(build_wl_global_event(2, 1, "wl_compositor", 5));
+    srv_sb.data.extend(build_wl_global_event(2, 2, "wp_color_manager_v1", 1));
+    srv_sb.data.extend(build_wl_global_event(2, 3, "zwp_idle_inhibit_manager_v1", 1));
+    srv_sb.data.extend(build_wl_global_event(2, 4, "xdg_activation_v1", 1));
+    srv_sb.data.extend(build_wl_global_event(2, 5, "xdg_wm_base", 5));
+    let filtered_srv = filter_wayland_frames(&mut pair, false, &pol, &mut srv_sb)
+        .ok_or_else(|| "server allowlist filter failed".to_string())?;
+    let expected_len = build_wl_global_event(2, 1, "wl_compositor", 5).len()
+        + build_wl_global_event(2, 5, "xdg_wm_base", 5).len();
+    if filtered_srv.len() != expected_len {
+        return Err(format!("allowlist failed to strip dangerous globals (got {}, want {})", filtered_srv.len(), expected_len));
+    }
+
+    // Client binds xdg_wm_base(id=10), get_xdg_surface(11, surf=9), get_toplevel(12), set_fullscreen(output=0)
+    let mut cli_xdg = WlStreamBuf::new();
+    let mut bind_xdg = Vec::new();
+    push_u32_ne(&mut bind_xdg, 2);
+    push_u32_ne(&mut bind_xdg, 0);
+    push_u32_ne(&mut bind_xdg, 5);
+    wl_push_string(&mut bind_xdg, "xdg_wm_base");
+    push_u32_ne(&mut bind_xdg, 5);
+    push_u32_ne(&mut bind_xdg, 10);
+    let bsz = (bind_xdg.len() as u32) << 16;
+    bind_xdg[4..8].copy_from_slice(&bsz.to_ne_bytes());
+    cli_xdg.data.extend(bind_xdg);
+    // xdg_wm_base(10).get_xdg_surface(id=11, surface=9)
+    push_u32_ne(&mut cli_xdg.data, 10);
+    push_u32_ne(&mut cli_xdg.data, (16 << 16) | 2);
+    push_u32_ne(&mut cli_xdg.data, 11);
+    push_u32_ne(&mut cli_xdg.data, 9);
+    // xdg_surface(11).get_toplevel(id=12)
+    push_u32_ne(&mut cli_xdg.data, 11);
+    push_u32_ne(&mut cli_xdg.data, (12 << 16) | 1);
+    push_u32_ne(&mut cli_xdg.data, 12);
+    // xdg_toplevel(12).set_fullscreen(output=0) -> op 11, sz 12 -> MUST BE STRIPPED
+    push_u32_ne(&mut cli_xdg.data, 12);
+    push_u32_ne(&mut cli_xdg.data, (12 << 16) | 11);
+    push_u32_ne(&mut cli_xdg.data, 0);
+    let out_xdg = filter_wayland_frames(&mut pair, true, &pol, &mut cli_xdg)
+        .ok_or_else(|| "xdg fullscreen strip failed".to_string())?;
+    // Scan emitted frames to ensure op 11 on obj 12 was stripped while frame-0 set_title/set_app_id exist
+    let mut p = 0;
+    let mut saw_fs = false;
+    let mut saw_title = false;
+    while p + 8 <= out_xdg.len() {
+        let o = read_u32_ne(&out_xdg, p);
+        let so = read_u32_ne(&out_xdg, p + 4);
+        let op = (so & 0xFFFF) as u16;
+        let sz = (so >> 16) as usize;
+        if o == 12 && op == 11 { saw_fs = true; }
+        if o == 12 && op == 2 { saw_title = true; }
+        p += sz;
+    }
+    if saw_fs || !saw_title {
+        return Err(format!("set_fullscreen strip check failed (saw_fs={} saw_title={})", saw_fs, saw_title));
+    }
+
+    // 2. Verify >28 FD burst splits into <=28-FD sendmsg calls without MSG_CTRUNC
+    let (tx_fd, rx_fd) = sys::socketpair_unix(SOCK_CLOEXEC | SOCK_NONBLOCK).map_err(|e| format!("{}", e))?;
+    let mut q = OutQueue::new();
+    q.data = vec![b'A'; 64];
+    for _ in 0..34 {
+        let (pr, _pw) = sys::pipe2_cloexec().map_err(|e| format!("{}", e))?;
+        q.fds.push(pr);
+    }
+    match flush_queue(tx_fd.as_raw_fd(), &mut q) {
+        FlushRes::Done => {}
+        _ => return Err("34-FD flush_queue failed".into()),
+    }
+    let mut total_rx_fds = 0usize;
+    let mut total_rx_bytes = 0usize;
+    let mut tmp = [0u8; 128];
+    for _ in 0..8 {
+        match sys::recvmsg_with_fds(rx_fd.as_raw_fd(), &mut tmp) {
+            Ok(r) => {
+                if r.ctrunc { return Err("34-FD burst triggered MSG_CTRUNC".into()); }
+                if r.fds.len() > LIBWAYLAND_MAX_FDS_OUT {
+                    return Err(format!("received {} FDs in one recvmsg (>28)", r.fds.len()));
+                }
+                total_rx_fds += r.fds.len();
+                total_rx_bytes += r.nbytes;
+                if total_rx_bytes >= 64 && total_rx_fds >= 34 { break; }
+            }
+            Err(EAGAIN) => break,
+            Err(e) => return Err(format!("recvmsg err {}", e)),
+        }
+    }
+    if total_rx_fds != 34 || total_rx_bytes != 64 {
+        return Err(format!("34-FD burst mismatch: fds={} bytes={}", total_rx_fds, total_rx_bytes));
+    }
+
+    // 3. Fuzz-corpus malformed wire frames must fail closed (never panic)
+    let bad_frames: &[&[u8]] = &[
+        &[1, 0, 0, 0, 0, 0, 4, 0],                   // sz=4 (<8)
+        &[1, 0, 0, 0, 0, 0, 9, 0, 0],                // unaligned sz=9
+        &[1, 0, 0, 0, 1, 0, 16, 0, 2, 0, 0, 0, 0, 0, 0, 0], // padded get_registry sz=16
+        &[12, 0, 0, 0, 11, 0, 8, 0],                 // truncated set_fullscreen sz=8
+    ];
+    for bf in bad_frames {
+        let mut sb = WlStreamBuf::new();
+        sb.data.extend_from_slice(bf);
+        if filter_wayland_frames(&mut pair, true, &pol, &mut sb).is_some() {
+            return Err("malformed wire frame was not rejected".into());
+        }
+    }
+    Ok(())
+}
+
 fn run_self_test() -> Result<(), String> {
     test_scm_rights_passthrough().map_err(|e| format!("scm_rights_passthrough: {}", e))?;
     test_no_clipboard_filter().map_err(|e| format!("no_clipboard_filter: {}", e))?;
     test_no_gpu_and_xdg_sanitization().map_err(|e| format!("no_gpu_and_xdg_sanitization: {}", e))?;
     test_no_clipboard_split_scm_rights().map_err(|e| format!("no_clipboard_split_scm_rights: {}", e))?;
     test_secctx_handshake().map_err(|e| format!("secctx_handshake: {}", e))?;
+    test_allowlist_no_fullscreen_and_28fd_cap().map_err(|e| format!("allowlist_no_fullscreen_and_28fd_cap: {}", e))?;
     println!("kikko-wayland-relay self-test passed");
     Ok(())
 }
 
 fn print_usage() {
     eprintln!(
-        "Usage: kikko-wayland-relay [--secctx <engine>:<app_id>:<instance_id>] [--no-clipboard] [--no-gpu] [--title-prefix <pfx>] [--app-id-prefix <pfx>] [--mode <0600|0660>] [--peer-uid <uid>] <listen-sock> <upstream-wayland-sock>"
+        "Usage: kikko-wayland-relay [--secctx <engine>:<app_id>:<instance_id>] [--allowlist] [--no-clipboard] [--no-gpu] [--no-fullscreen] [--title-prefix <pfx>] [--app-id-prefix <pfx>] [--mode <0600|0660>] [--peer-uid <uid>] <listen-sock> <upstream-wayland-sock>"
     );
 }
 
@@ -1532,12 +1753,20 @@ fn main() {
 
     while argi < args.len() && args[argi].starts_with('-') {
         match args[argi].as_str() {
+            "--allowlist" => {
+                policy.allowlist = true;
+                argi += 1;
+            }
             "--no-clipboard" => {
                 policy.no_clipboard = true;
                 argi += 1;
             }
             "--no-gpu" => {
                 policy.no_gpu = true;
+                argi += 1;
+            }
+            "--no-fullscreen" => {
+                policy.no_fullscreen = true;
                 argi += 1;
             }
             "--title-prefix" if argi + 1 < args.len() => {
@@ -1778,7 +2007,7 @@ fn main() {
                 let Some(free_slot) = pairs.iter_mut().find(|s| s.is_none()) else {
                     continue;
                 };
-                let Ok(ufd) = sys::connect_unix_stream(&effective_upstream, true) else {
+                let Ok(ufd) = sys::connect_unix_stream_verified(&effective_upstream, true, 2000, Some(unsafe { sys::getuid() })) else {
                     continue;
                 };
                 *free_slot = Some(RelayPair::new(cfd, ufd));

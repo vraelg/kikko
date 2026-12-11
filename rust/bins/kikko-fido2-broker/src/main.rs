@@ -541,7 +541,8 @@ fn format_ceremony_desc(base: &str, rp_id: Option<&str>) -> String {
 /// Validate complete CTAP2 ClientPIN (0x06) CBOR map payload (excluding leading 0x06 byte).
 /// Rejects duplicate keys, trailing bytes, `0x04` (pinUvAuthParam), `0x05` (newPinEnc),
 /// elevated `0x09` (`permissions` outside `0x01|0x02` mc/ga), and disallowed `subCommand` (`0x02`).
-fn inspect_client_pin_cbor(cbor: &[u8]) -> Option<u64> {
+/// Returns `(subCommand, optional_sanitized_rpId, optional_perms)` so Fuzzel prompts expose scope.
+fn inspect_client_pin_cbor_detail(cbor: &[u8]) -> Option<(u64, Option<String>, Option<u64>)> {
     if cbor.len() < 3 || cbor.len() > MAX_CLIENT_PIN_CBOR_LEN {
         return None;
     }
@@ -556,6 +557,8 @@ fn inspect_client_pin_cbor(cbor: &[u8]) -> Option<u64> {
     let mut p = 1usize;
     let mut seen_keys: Vec<u64> = Vec::with_capacity(n_pairs);
     let mut subcmd: Option<u64> = None;
+    let mut perms_opt: Option<u64> = None;
+    let mut rp_opt: Option<String> = None;
 
     for _ in 0..n_pairs {
         let (k, next_p) = cbor_read_uint(cbor, p)?;
@@ -574,6 +577,13 @@ fn inspect_client_pin_cbor(cbor: &[u8]) -> Option<u64> {
             if perms == 0 || (perms & !0x03) != 0 {
                 return None;
             }
+            perms_opt = Some(perms);
+            p = after;
+        } else if k == 0x0A {
+            // CTAP 2.1 permissionsRPID (0x0A): validate strictly via RFC 1035 / Pango sanitizer
+            let (raw_rp, after) = cbor_read_text(cbor, next_p)?;
+            let safe_rp = sanitize_rp_id(raw_rp)?;
+            rp_opt = Some(safe_rp);
             p = after;
         } else {
             p = cbor_skip_item(cbor, next_p, 0)?;
@@ -584,7 +594,24 @@ fn inspect_client_pin_cbor(cbor: &[u8]) -> Option<u64> {
     }
     let sc = subcmd?;
     allowed_client_pin_label(sc)?;
-    Some(sc)
+    Some((sc, rp_opt, perms_opt))
+}
+
+fn inspect_client_pin_cbor(cbor: &[u8]) -> Option<u64> {
+    inspect_client_pin_cbor_detail(cbor).map(|(sc, _, _)| sc)
+}
+
+fn format_client_pin_desc(cbor: &[u8]) -> Option<String> {
+    let (sc, rp_opt, perms_opt) = inspect_client_pin_cbor_detail(cbor)?;
+    let lbl = allowed_client_pin_label(sc)?;
+    let perm_tag = match perms_opt {
+        Some(0x01) => " [mc]",
+        Some(0x02) => " [ga]",
+        Some(0x03) => " [mc+ga]",
+        _ => "",
+    };
+    let base = format!("{}{}", lbl, perm_tag);
+    Some(format_ceremony_desc(&base, rp_opt.as_deref()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -627,6 +654,11 @@ fn classify_ctaphid_packet_with_policy(pkt: &[u8; CTAPHID_PACKET_LEN], allow_u2f
         } else {
             PacketClass::DenyCmd
         };
+    }
+    if cmd == CTAPHID_PING {
+        // Bound unprompted PING to a single 57-byte packet to prevent cross-VM HID lock DoS.
+        let bcnt = u16::from_be_bytes([pkt[5], pkt[6]]) as usize;
+        return if bcnt <= 57 { PacketClass::Allow } else { PacketClass::DenyCmd };
     }
     if cmd == CTAPHID_WINK {
         return PacketClass::Ceremony("Wink (Locate Security Key)".to_string());
@@ -677,8 +709,8 @@ fn classify_ctaphid_packet_with_policy(pkt: &[u8; CTAPHID_PACKET_LEN], allow_u2f
                     PacketClass::ReassembleCbor(PendingKind::ClientPin, bcnt)
                 } else {
                     let cbor = &pkt[8..7 + bcnt];
-                    match inspect_client_pin_cbor(cbor).and_then(allowed_client_pin_label) {
-                        Some(lbl) => PacketClass::Ceremony(lbl.to_string()),
+                    match format_client_pin_desc(cbor) {
+                        Some(desc) => PacketClass::Ceremony(desc),
                         None => PacketClass::DenyCbor,
                     }
                 }
@@ -1110,7 +1142,15 @@ fn open_hid_lock_file() -> Option<OwnedFd> {
             O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW,
             0o600,
         ) {
-            return Some(fd);
+            let file = fs::File::from(fd);
+            use std::os::unix::fs::MetadataExt;
+            let ok_owner = file
+                .metadata()
+                .map(|m| m.file_type().is_file() && m.uid() == uid)
+                .unwrap_or(false);
+            if ok_owner {
+                return Some(OwnedFd::from(file));
+            }
         }
     }
     None
@@ -1501,7 +1541,16 @@ fn prompt_ceremony_approval(vm_label: &str, ceremony_desc: &str, cid4: Option<[u
         true
     } else {
         if let Some(ref cp) = cooldown_file {
-            let _ = fs::write(cp, format!("{}\n", now_epoch_secs()));
+            if let Ok(cfd) = sys::open_fd(
+                Path::new(cp),
+                O_CREAT | sys::O_WRONLY | sys::O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
+                0o600,
+            ) {
+                let ts = format!("{}\n", now_epoch_secs());
+                let _ = unsafe {
+                    sys::write(cfd.as_raw_fd(), ts.as_ptr() as *const c_void, ts.len())
+                };
+            }
         }
         false
     }
@@ -1526,6 +1575,7 @@ struct OpenHid {
 }
 
 fn run_broker() -> i32 {
+    let _ = sys::harden_process();
     let kernel_cid = sys::getpeername_vsock_cid(STDIN_FILENO);
     let kernel_uid = sys::get_peer_cred(STDIN_FILENO).ok().map(|c| c.uid);
     let expected_cid = std::env::var("KIKKO_EXPECTED_CID").ok();
@@ -1573,16 +1623,20 @@ fn run_broker() -> i32 {
 
     let ensure_lock = |hid_lock: &mut Option<OwnedFd>,
                        tx_deadline: &mut Option<Instant>,
-                       cid4: [u8; 4]|
+                       cid4: [u8; 4],
+                       lock_secs: u64,
+                       extend: bool|
      -> bool {
         if hid_lock.is_some() {
-            *tx_deadline = Some(Instant::now() + Duration::from_secs(35));
+            if extend {
+                *tx_deadline = Some(Instant::now() + Duration::from_secs(lock_secs));
+            }
             return true;
         }
         match acquire_hid_lock(Some(cid4), Duration::from_secs(15)) {
             LockResult::Acquired(fd) => {
                 *hid_lock = Some(fd);
-                *tx_deadline = Some(Instant::now() + Duration::from_secs(35));
+                *tx_deadline = Some(Instant::now() + Duration::from_secs(lock_secs));
                 true
             }
             // Fail closed if the Host lock directory/file is unavailable so two VMs
@@ -1676,7 +1730,7 @@ fn run_broker() -> i32 {
                         });
                     }
                     PacketClass::Ceremony(desc) => {
-                        if !ensure_lock(&mut hid_lock, &mut tx_deadline, cid4) {
+                        if !ensure_lock(&mut hid_lock, &mut tx_deadline, cid4, 35, true) {
                             active_tx_cid = None;
                             if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_OTHER)) {
                                 break;
@@ -1722,7 +1776,7 @@ fn run_broker() -> i32 {
                             if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_INVALID_LEN)) {
                                 break;
                             }
-                        } else if !ensure_lock(&mut hid_lock, &mut tx_deadline, cid4) {
+                        } else if !ensure_lock(&mut hid_lock, &mut tx_deadline, cid4, 2, false) {
                             active_tx_cid = None;
                             if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_OTHER)) {
                                 break;
@@ -1766,9 +1820,7 @@ fn run_broker() -> i32 {
                                     let cbor = &pend.buf[..pend.need];
                                     let (ceremony_desc, deny_status): (Option<String>, u8) = match pend.kind {
                                         PendingKind::ClientPin => (
-                                            inspect_client_pin_cbor(cbor)
-                                                .and_then(allowed_client_pin_label)
-                                                .map(String::from),
+                                            format_client_pin_desc(cbor),
                                             CTAP2_ERR_OP_DENIED,
                                         ),
                                         PendingKind::MakeCredential => (
@@ -1801,7 +1853,7 @@ fn run_broker() -> i32 {
                                             }
                                         }
                                         Some(desc) => {
-                                            if !ensure_lock(&mut hid_lock, &mut tx_deadline, cid4) {
+                                            if !ensure_lock(&mut hid_lock, &mut tx_deadline, cid4, 35, true) {
                                                 active_tx_cid = None;
                                                 if !write_stdout_all(&build_ctaphid_error(
                                                     cid4,
@@ -2145,6 +2197,21 @@ fn run_self_test() -> Result<(), String> {
     let wink_pkt = pad_pkt64(b"\x12\x34\x56\x78\x88\x00\x00");
     if !matches!(classify_ctaphid_packet(&wink_pkt), PacketClass::Ceremony(_)) {
         return Err("CTAPHID_WINK must require ceremony approval".into());
+    }
+    let ping_ok = pad_pkt64(b"\x12\x34\x56\x78\x81\x00\x08ABCDEFGH");
+    let ping_oversize = pad_pkt64(b"\x12\x34\x56\x78\x81\x01\x00ABCDEFGH");
+    if classify_ctaphid_packet(&ping_ok) != PacketClass::Allow
+        || classify_ctaphid_packet(&ping_oversize) != PacketClass::DenyCmd
+    {
+        return Err("CTAPHID_PING size cap check failed".into());
+    }
+    // ClientPIN with permissions (0x09=0x02 ga) + permissionsRPID (0x0A="github.com") exposes scope in prompt
+    let pin_scoped = b"\xa4\x01\x01\x02\x09\x09\x02\x0a\x6agithub.com";
+    let Some(pin_desc) = format_client_pin_desc(pin_scoped) else {
+        return Err("format_client_pin_desc rejected scoped ClientPIN".into());
+    };
+    if !pin_desc.contains("github.com") || !pin_desc.contains("[ga]") {
+        return Err(format!("ClientPIN prompt hid scope: {}", pin_desc));
     }
     let info_oversize = pad_pkt64(b"\x12\x34\x56\x78\x90\x00\x80\x04");
     let next_oversize = pad_pkt64(b"\x12\x34\x56\x78\x90\x00\x80\x08");

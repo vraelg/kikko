@@ -35,8 +35,8 @@ use kikko_sys::{
 };
 
 const MAX_CLIENTS: usize = 64;
-const MAX_SYNTH_OBJS: usize = 128;
-const MAX_OFFERS: usize = 32;
+const MAX_SYNTH_OBJS: usize = 512;
+const MAX_OFFERS: usize = 256;
 const MAX_MIMES: usize = 64;
 const MAX_MIME_LEN: usize = 256;
 const MAX_OUT_CHUNKS: usize = 256;
@@ -453,7 +453,16 @@ impl ClientConn {
 
     fn alloc_server_id(&mut self) -> Option<u32> {
         if self.offers.len() >= MAX_OFFERS {
-            return None;
+            // Evict the oldest stale offer (leaving its server ID unrecycled until destroy)
+            // instead of violently disconnecting busy GTK4/Qt6/Electron/Firefox clients.
+            if let Some((oldest_idx, _)) = self
+                .offers
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, o)| o.generation)
+            {
+                self.offers.swap_remove(oldest_idx);
+            }
         }
         if let Some(id) = self.free_server_ids.pop() {
             return Some(id);
@@ -780,12 +789,7 @@ fn process_client_frames(
                         }
                     }
                 }
-                2 if sz == 8 => {
-                    if let Some(p) = c.data_dev_mgrs.iter().position(|&x| x == obj) {
-                        c.data_dev_mgrs.swap_remove(p);
-                    }
-                    if !c.destroy_placeholder(obj) { return false; }
-                }
+                // wayland.xml defines only op 0 (create_data_source) and op 1 (get_data_device)
                 _ => return false,
             }
             continue;
@@ -957,10 +961,18 @@ fn process_client_frames(
             }
             continue;
         }
+        // Fail closed on unknown/destroyed synthetic server-allocated offer IDs (>= 0xFF00_0000):
+        // NEVER forward them upstream where they would desync SCM_RIGHTS FDs or trigger INVALID_OBJECT.
+        if obj >= SERVER_ID_BASE {
+            return false;
+        }
 
         // 9. Track upstream wl_shm (exact 1-FD accounting for create_pool)
         if c.shm_ids.contains(&obj) {
-            if op == 0 && sz == 16 {
+            if op == 0 {
+                if sz != 16 {
+                    return false;
+                }
                 let Some(fd) = c.cli_rx.fds.pop_front() else {
                     return false;
                 };
@@ -1040,14 +1052,11 @@ fn process_upstream_frames(c: &mut ClientConn, cur_owner: Option<&SelectionOwner
             continue;
         }
 
-        // 2. Intercept wl_display.delete_id for placeholder syncs & retire dying keyboards
+        // 2. Intercept wl_display.delete_id for placeholder syncs & retire dying keyboards only
         if obj == 1 && op == 1 && sz == 12 {
             let del_id = read_u32_ne(&msg, 8);
             if let Some(p) = c.dying_kbd_ids.iter().position(|&x| x == del_id) {
                 c.dying_kbd_ids.swap_remove(p);
-            }
-            if let Some(p) = c.kbd_ids.iter().position(|&x| x == del_id) {
-                c.kbd_ids.swap_remove(p);
             }
             if let Some(p) = c.placeholder_syncs.iter().position(|ps| ps.id == del_id) {
                 if c.placeholder_syncs[p].client_destroyed {
@@ -1082,7 +1091,9 @@ fn process_upstream_frames(c: &mut ClientConn, cur_owner: Option<&SelectionOwner
             }
         } else if c.registries.contains(&obj) && op == 1 && sz == 12 {
             let gname = read_u32_ne(&msg, 8);
-            if !c.allowed_globals.iter().any(|(n, _)| *n == gname) {
+            if let Some(pos) = c.allowed_globals.iter().position(|(n, _)| *n == gname) {
+                c.allowed_globals.swap_remove(pos);
+            } else {
                 continue;
             }
         }

@@ -35,6 +35,7 @@ pub const O_RDWR: c_int = 2;
 pub const O_CREAT: c_int = 0x40;
 pub const O_EXCL: c_int = 0x80;
 pub const O_NOCTTY: c_int = 0x100;
+pub const O_TRUNC: c_int = 0x200;
 pub const O_NONBLOCK: c_int = 0x800;
 pub const O_CLOEXEC: c_int = 0x80000;
 
@@ -105,6 +106,7 @@ pub const MADV_DONTDUMP: c_int = 16;
 pub const MADV_WIPEONFORK: c_int = 18;
 
 pub const PR_SET_DUMPABLE: c_int = 4;
+pub const PR_SET_NO_NEW_PRIVS: c_int = 38;
 pub const RLIMIT_CORE: c_int = 4;
 pub const RLIMIT_MEMLOCK: c_int = 8;
 
@@ -497,10 +499,16 @@ pub fn install_signal_handler(sig: c_int, handler: extern "C" fn(c_int), flags: 
     }
 }
 
-/// Disable core dumps, set `PR_SET_DUMPABLE = 0`, and ignore `SIGPIPE`.
+/// Enforce `PR_SET_NO_NEW_PRIVS = 1`, `PR_SET_DUMPABLE = 0`, `RLIMIT_CORE = 0`,
+/// and ignore `SIGPIPE`. Prevents ptrace attachment, core dumps, and setuid/setgid
+/// privilege escalation (e.g. `sudo`/`doas`) in-process even if a wrapper omits
+/// systemd `NoNewPrivileges=true`.
 pub fn harden_process() -> bool {
     ignore_sigpipe();
     let mut ok = true;
+    if unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1 as c_ulong, 0 as c_ulong, 0 as c_ulong, 0 as c_ulong) } != 0 {
+        ok = false;
+    }
     if unsafe { prctl(PR_SET_DUMPABLE, 0 as c_ulong, 0 as c_ulong, 0 as c_ulong, 0 as c_ulong) } != 0 {
         ok = false;
     }
@@ -706,9 +714,10 @@ pub fn connect_unix_stream(path: &str, nonblock: bool) -> Result<OwnedFd, c_int>
     connect_unix_stream_timeout(path, nonblock, 2000)
 }
 
-/// Connect to an `AF_UNIX` stream socket while rejecting symlinks on the socket
-/// leaf and parent directory (`lstat`) and atomically enforcing kernel `SO_PEERCRED`
-/// (`cred.uid == expected_uid`) immediately after `connect()` before any I/O.
+/// Connect to an `AF_UNIX` stream socket while rejecting symlinks on EVERY
+/// ancestor directory component and the socket leaf (`lstat`), and atomically
+/// enforcing kernel `SO_PEERCRED` (`cred.uid == expected_uid`) immediately
+/// after `connect()` before any I/O.
 pub fn connect_unix_stream_verified(
     path: &str,
     nonblock: bool,
@@ -716,11 +725,17 @@ pub fn connect_unix_stream_verified(
     expected_uid: Option<u32>,
 ) -> Result<OwnedFd, c_int> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::path::PathBuf;
     let p = Path::new(path);
-    // Reject symlinks on the socket leaf and immediate parent directory prior to connect()
+    // Reject symlinks on every ancestor directory component from `/` down to the socket parent
     if let Some(parent) = p.parent() {
-        if !parent.as_os_str().is_empty() {
-            let pmeta = std::fs::symlink_metadata(parent).map_err(|e| e.raw_os_error().unwrap_or(EACCES))?;
+        let mut cur = PathBuf::new();
+        for comp in parent.components() {
+            cur.push(comp);
+            if cur.as_os_str() == "/" || cur.as_os_str().is_empty() {
+                continue;
+            }
+            let pmeta = std::fs::symlink_metadata(&cur).map_err(|e| e.raw_os_error().unwrap_or(EACCES))?;
             if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
                 return Err(ELOOP);
             }
@@ -1095,5 +1110,24 @@ mod tests {
         let nr = unsafe { read(res.fds[0].as_raw_fd(), tok.as_mut_ptr() as *mut c_void, tok.len()) };
         assert_eq!(nr, 8);
         assert_eq!(&tok[..8], b"TOKEN_99");
+    }
+
+    #[test]
+    fn harden_process_sets_no_new_privs_and_rlimit_core_zero() {
+        // Fork so PR_SET_NO_NEW_PRIVS / PR_SET_DUMPABLE do not alter the parent cargo test runner.
+        let pid = unsafe { fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            let ok = harden_process();
+            let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let has_nnp = status.lines().any(|l| l.trim() == "NoNewPrivs:\t1");
+            let core_zero = get_rlimit(RLIMIT_CORE)
+                .map(|rl| rl.rlim_cur == 0 && rl.rlim_max == 0)
+                .unwrap_or(false);
+            unsafe { _exit(if ok && has_nnp && core_zero { 0 } else { 1 }) };
+        }
+        let mut st = 0;
+        while unsafe { waitpid(pid, &mut st, 0) } < 0 && last_errno() == EINTR {}
+        assert!(w_if_exited(st) && w_exit_status(st) == 0, "harden_process child check failed");
     }
 }

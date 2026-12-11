@@ -6,14 +6,15 @@
 //!   3. `kikko-vsock-gate --connect <cid> <port> [--timeout-ms MS] [--max-bytes N]`
 //!   4. `kikko-vsock-gate --ch-connect <ch_vsock_uds> <port> [--upstream-uid UID] [--timeout-ms MS] [--max-bytes N]`
 //!   5. `kikko-vsock-gate --peer-cid`
-//!   6. `kikko-vsock-gate <expected_cid> <unix_sock>`
+//!   6. `kikko-vsock-gate --scrub-clip` (linear O(N) UTF-8/C0/C1/CR/bidi/Unicode-Tag clipboard scrubber)
+//!   7. `kikko-vsock-gate --validate-url` (strict RFC 3986 + SSRF validator printing URL & full preview)
+//!   8. `kikko-vsock-gate <expected_cid> <unix_sock>`
 
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::fs;
 use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
 use std::process;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,9 +52,6 @@ fn resolve_exec_path(prog: &str) -> Option<CString> {
                 return CString::new(cand).ok();
             }
         }
-    }
-    if Path::new(prog).exists() {
-        return CString::new(prog).ok();
     }
     None
 }
@@ -167,13 +165,20 @@ fn write_full_fd(fd: RawFd, buf: &[u8]) -> bool {
 /// with symmetric half-close drain, optional un-resettable wall-clock limit,
 /// and optional per-direction byte limit (`max_bytes`, capped on Guest -> Host reads).
 /// Returns `true` on clean completion, `false` if `max_wall_ms` expired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PumpOutcome {
+    Ok,
+    TimedOut,
+    Truncated,
+}
+
 fn pump_bidirectional_with_limits(
     in_a: RawFd,
     out_a: RawFd,
     sock_b: RawFd,
     max_wall_ms: Option<u64>,
     max_bytes: Option<u64>,
-) -> bool {
+) -> PumpOutcome {
     let mut a_to_b = vec![0u8; 32768];
     let mut a2b_off = 0usize;
     let mut a2b_len = 0usize;
@@ -195,6 +200,7 @@ fn pump_bidirectional_with_limits(
     let mut drain_deadline: Option<Instant> = None;
     let wall_deadline: Option<Instant> = max_wall_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
     let mut timed_out = false;
+    let mut truncated = false;
 
     while !b_wr_closed || !a_wr_closed {
         if a_eof && a2b_off == a2b_len && !b_wr_closed {
@@ -323,12 +329,14 @@ fn pump_bidirectional_with_limits(
                 } else if !b_eof && b2a_len < b_to_a.len() {
                     let mut cap = b_to_a.len() - b2a_len;
                     if let Some(lim) = max_bytes {
-                        let rem = lim.saturating_sub(b_read_total);
-                        if rem == 0 {
+                        // Allow reading 1 probe byte beyond `lim` so exact-size payloads pass
+                        // while any oversized peer payload fails closed with `PumpOutcome::Truncated`.
+                        let probe_cap = lim.saturating_add(1).saturating_sub(b_read_total);
+                        if probe_cap == 0 {
                             b_eof = true;
                             cap = 0;
                         } else {
-                            cap = cap.min(rem as usize);
+                            cap = cap.min(probe_cap as usize);
                         }
                     }
                     if cap > 0 {
@@ -336,12 +344,19 @@ fn pump_bidirectional_with_limits(
                             sys::read(sock_b, b_to_a[b2a_len..].as_mut_ptr() as *mut c_void, cap)
                         };
                         if nr > 0 {
-                            b2a_len += nr as usize;
-                            b_read_total += nr as u64;
+                            let got = nr as usize;
                             if let Some(lim) = max_bytes {
-                                if b_read_total >= lim {
+                                let rem_allowed = lim.saturating_sub(b_read_total) as usize;
+                                let keep = got.min(rem_allowed);
+                                b2a_len += keep;
+                                b_read_total = b_read_total.saturating_add(got as u64);
+                                if b_read_total > lim {
+                                    truncated = true;
                                     b_eof = true;
                                 }
+                            } else {
+                                b2a_len += got;
+                                b_read_total = b_read_total.saturating_add(got as u64);
                             }
                             made_progress = true;
                         } else if nr == 0 {
@@ -409,11 +424,317 @@ fn pump_bidirectional_with_limits(
             drain_deadline = Some(Instant::now() + Duration::from_millis(HALF_CLOSE_DRAIN_TIMEOUT_MS));
         }
     }
-    !timed_out
+    if timed_out {
+        PumpOutcome::TimedOut
+    } else if truncated {
+        PumpOutcome::Truncated
+    } else {
+        PumpOutcome::Ok
+    }
 }
 
 fn pump_bidirectional(in_a: RawFd, out_a: RawFd, sock_b: RawFd) {
     let _ = pump_bidirectional_with_limits(in_a, out_a, sock_b, None, None);
+}
+
+// =============================================================================
+// Linear O(N) Clipboard Scrubber & Strict Rust URL/SSRF Validator
+// =============================================================================
+
+const MAX_CLIP_SCRUB_BYTES: usize = 4 * 1024 * 1024;
+const MAX_URL_LEN: usize = 2048;
+
+fn is_forbidden_clip_char(ch: char) -> bool {
+    let cp = ch as u32;
+    if ch == '\t' || ch == '\n' {
+        return false;
+    }
+    cp < 0x20
+        || cp == 0x7F
+        || (0x80..=0x9F).contains(&cp)
+        || (0x200B..=0x200F).contains(&cp)
+        || (0x2028..=0x202E).contains(&cp)
+        || (0x2066..=0x2069).contains(&cp)
+        || (0xE0000..=0xE007F).contains(&cp)
+        || matches!(cp, 0x034F | 0x061C | 0xFEFF)
+}
+
+/// Single-pass strict `O(N)` clipboard sanitizer.
+/// Strips ANSI CSI/OSC escape sequences, C0 controls (including `\r` and `ESC`,
+/// preserving only `\t` and `\n`), DEL, C1 (`U+0080..U+009F`), bidi/zero-width
+/// spoofing controls, BOM, Unicode Tags (`U+E0000..U+E007F`), and raw invalid
+/// UTF-8 byte sequences (making interleaved byte-reassembly attacks impossible).
+fn scrub_clipboard_bytes(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0usize;
+    let n = input.len();
+    while i < n {
+        let b = input[i];
+        // Strip ANSI escape sequences in O(N) before decoding characters
+        if b == 0x1B {
+            if i + 1 < n && input[i + 1] == b'[' {
+                // CSI: ESC [ params intermediates final(0x40..=0x7E)
+                i += 2;
+                while i < n && !(0x40..=0x7E).contains(&input[i]) {
+                    i += 1;
+                }
+                if i < n {
+                    i += 1;
+                }
+                continue;
+            } else if i + 1 < n && input[i + 1] == b']' {
+                // OSC: ESC ] ... (BEL | ESC \)
+                i += 2;
+                while i < n {
+                    if input[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if input[i] == 0x1B && i + 1 < n && input[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if b < 0x80 {
+            let ch = b as char;
+            if !is_forbidden_clip_char(ch) {
+                out.push(b);
+            }
+            i += 1;
+            continue;
+        }
+        // Decode one valid UTF-8 codepoint directly from `&input[i..]`; drop invalid bytes immediately.
+        let max_w = (n - i).min(4);
+        let mut matched: Option<(char, usize)> = None;
+        for w in 2..=max_w {
+            if let Ok(s) = std::str::from_utf8(&input[i..i + w]) {
+                if let Some(ch) = s.chars().next() {
+                    if ch.len_utf8() == w {
+                        matched = Some((ch, w));
+                    }
+                }
+                break;
+            }
+        }
+        if let Some((ch, w)) = matched {
+            if !is_forbidden_clip_char(ch) {
+                out.extend_from_slice(&input[i..i + w]);
+            }
+            i += w;
+        } else {
+            // Invalid UTF-8 lead or stray continuation byte: drop immediately so it can
+            // never recombine with subsequent bytes into a C1/bidi sequence.
+            i += 1;
+        }
+    }
+    out
+}
+
+fn cmd_scrub_clip() -> i32 {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 32768];
+    loop {
+        let nr = unsafe { sys::read(STDIN_FILENO, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+        if nr < 0 {
+            if sys::last_errno() == EINTR {
+                continue;
+            }
+            return 1;
+        }
+        if nr == 0 {
+            break;
+        }
+        let got = nr as usize;
+        if raw.len().saturating_add(got) > MAX_CLIP_SCRUB_BYTES {
+            eprintln!("kikko-vsock-gate: clipboard payload exceeds 4 MiB limit");
+            return 3;
+        }
+        raw.extend_from_slice(&buf[..got]);
+    }
+    let clean = scrub_clipboard_bytes(&raw);
+    if !write_full_fd(STDOUT_FILENO, &clean) {
+        return 1;
+    }
+    0
+}
+
+fn is_valid_rfc3986_tail_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'.' | b'_' | b'~' | b'-' | b':' | b'/' | b'?' | b'#' | b'[' | b']'
+                | b'@' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+'
+                | b',' | b';' | b'=' | b'%'
+        )
+}
+
+fn parse_strict_ipv4(host: &str) -> Option<[u8; 4]> {
+    let mut parts = host.split('.');
+    let mut octs = [0u8; 4];
+    for slot in &mut octs {
+        let s = parts.next()?;
+        if s.is_empty() || s.len() > 3 || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if s.len() > 1 && s.starts_with('0') {
+            return None;
+        }
+        *slot = s.parse::<u8>().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(octs)
+}
+
+fn is_blocked_ipv4(o: [u8; 4]) -> bool {
+    o[0] == 0
+        || o[0] == 10
+        || o[0] == 127
+        || o[0] >= 224
+        || (o[0] == 100 && (64..=127).contains(&o[1]))
+        || (o[0] == 169 && o[1] == 254)
+        || (o[0] == 172 && (16..=31).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 168)
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+}
+
+fn is_valid_public_fqdn(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    let tld = labels[labels.len() - 1];
+    if tld.len() < 2 || tld.len() > 63 || !tld.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    for lab in &labels {
+        if lab.is_empty() || lab.len() > 63 {
+            return false;
+        }
+        let bs = lab.as_bytes();
+        if !bs[0].is_ascii_alphanumeric() || !bs[bs.len() - 1].is_ascii_alphanumeric() {
+            return false;
+        }
+        if !bs.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-') {
+            return false;
+        }
+    }
+    !matches!(tld, "localhost" | "local" | "localdomain" | "internal" | "lan" | "arpa")
+}
+
+/// Strictly validate an untrusted Guest URL and produce `(canonical_url, preview)`.
+/// Note: syntactic SSRF checks block literal private/local/reserved targets;
+/// DNS-rebinding protection requires Guest/Host resolver/egress filtering.
+fn validate_url_strict(raw_line: &str) -> Option<(String, String)> {
+    let trimmed = raw_line.trim_end_matches(&['\r', '\n'][..]);
+    let url = trimmed.strip_prefix("OPEN ").unwrap_or(trimmed);
+    if url.is_empty() || url.len() > MAX_URL_LEN {
+        return None;
+    }
+    if url.bytes().any(|b| b <= 0x20 || b >= 0x7F || b == b'\\') {
+        return None;
+    }
+    let rest = if let Some(r) = url.strip_prefix("https://") {
+        r
+    } else if let Some(r) = url.strip_prefix("http://") {
+        r
+    } else {
+        return None;
+    };
+    let split_idx = rest.find(&['/', '?', '#'][..]).unwrap_or(rest.len());
+    let authority = &rest[..split_idx];
+    let tail = &rest[split_idx..];
+    if authority.is_empty() || authority.contains('@') || authority.contains('[') || authority.contains(']') {
+        return None;
+    }
+    if !tail.bytes().all(is_valid_rfc3986_tail_byte) {
+        return None;
+    }
+
+    let (host_raw, port_opt) = match authority.find(':') {
+        Some(ci) => {
+            let pstr = &authority[ci + 1..];
+            if pstr.is_empty() || pstr.len() > 5 || pstr.starts_with('0') || !pstr.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let port_num: u32 = pstr.parse().ok()?;
+            if port_num == 0 || port_num > 65535 {
+                return None;
+            }
+            (&authority[..ci], Some(port_num))
+        }
+        None => (authority, None),
+    };
+    if host_raw.is_empty() || !host_raw.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')) {
+        return None;
+    }
+    let host_lower = host_raw.to_ascii_lowercase();
+    let host_only = host_lower.strip_suffix('.').unwrap_or(&host_lower);
+
+    if let Some(octs) = parse_strict_ipv4(host_only) {
+        if is_blocked_ipv4(octs) {
+            return None;
+        }
+    } else if host_only.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        // Reject malformed/octal/shortened numeric IPv4 forms (e.g. 0177.0.0.1, 2130706433)
+        return None;
+    } else if !is_valid_public_fqdn(host_only) {
+        return None;
+    }
+
+    // Build human-auditable preview showing scheme+authority AND path/query head (never hiding 2 KB tail)
+    let scheme_end = url.find("://")? + 3;
+    let host_part = &url[..scheme_end + authority.len()];
+    let _ = port_opt;
+    let preview = if url.len() <= 96 {
+        url.to_string()
+    } else if host_part.len() >= 64 {
+        format!("...{}{}", &host_part[host_part.len() - 56..], if tail.is_empty() { "" } else { "/..." })
+    } else {
+        let tail_room = 93usize.saturating_sub(host_part.len());
+        let tail_head = &tail[..tail.len().min(tail_room)];
+        format!("{}{}...", host_part, tail_head)
+    };
+    Some((url.to_string(), preview))
+}
+
+fn cmd_validate_url() -> i32 {
+    let mut raw = Vec::with_capacity(256);
+    let mut b = [0u8; 1];
+    while raw.len() < MAX_URL_LEN + 16 {
+        let nr = unsafe { sys::read(STDIN_FILENO, b.as_mut_ptr() as *mut c_void, 1) };
+        if nr < 0 {
+            if sys::last_errno() == EINTR {
+                continue;
+            }
+            return 1;
+        }
+        if nr == 0 || b[0] == b'\n' {
+            break;
+        }
+        raw.push(b[0]);
+    }
+    let Ok(line) = std::str::from_utf8(&raw) else {
+        return 1;
+    };
+    let Some((url, preview)) = validate_url_strict(line) else {
+        return 1;
+    };
+    let out = format!("{}\n{}\n", url, preview);
+    if !write_full_fd(STDOUT_FILENO, out.as_bytes()) {
+        return 1;
+    }
+    0
 }
 
 fn cmd_peer_cid() -> i32 {
@@ -443,10 +764,10 @@ fn cmd_connect(cid_str: &str, port_str: &str, max_wall_ms: Option<u64>, max_byte
     if fl >= 0 {
         let _ = unsafe { sys::fcntl(sock.as_raw_fd(), F_SETFL, fl & !O_NONBLOCK) };
     }
-    if pump_bidirectional_with_limits(STDIN_FILENO, STDOUT_FILENO, sock.as_raw_fd(), max_wall_ms, max_bytes) {
-        0
-    } else {
-        124
+    match pump_bidirectional_with_limits(STDIN_FILENO, STDOUT_FILENO, sock.as_raw_fd(), max_wall_ms, max_bytes) {
+        PumpOutcome::Ok => 0,
+        PumpOutcome::Truncated => 3,
+        PumpOutcome::TimedOut => 124,
     }
 }
 
@@ -531,10 +852,10 @@ fn cmd_ch_connect(
         }
         None => None,
     };
-    if pump_bidirectional_with_limits(STDIN_FILENO, STDOUT_FILENO, s, rem_wall_ms, max_bytes) {
-        0
-    } else {
-        124
+    match pump_bidirectional_with_limits(STDIN_FILENO, STDOUT_FILENO, s, rem_wall_ms, max_bytes) {
+        PumpOutcome::Ok => 0,
+        PumpOutcome::Truncated => 3,
+        PumpOutcome::TimedOut => 124,
     }
 }
 
@@ -544,10 +865,16 @@ extern "C" fn on_sigchld(_sig: c_int) {
     CHLD_PENDING.store(true, Ordering::Release);
 }
 
-fn reap_children(active: &mut usize) {
+fn reap_children(children: &mut Vec<i32>) {
     let mut status: c_int = 0;
-    while unsafe { sys::waitpid(-1, &mut status, WNOHANG) } > 0 {
-        *active = active.saturating_sub(1);
+    loop {
+        let p = unsafe { sys::waitpid(-1, &mut status, WNOHANG) };
+        if p <= 0 {
+            break;
+        }
+        if let Some(idx) = children.iter().position(|&c| c == p) {
+            children.swap_remove(idx);
+        }
     }
 }
 
@@ -629,12 +956,12 @@ fn run_listen_loop(kind: ListenKind<'_>, opts: ListenOpts, mode: &str, target: &
         None
     };
     let mut last_accepted: Option<Instant> = None;
-    let mut active_children = 0usize;
+    let mut child_pids: Vec<i32> = Vec::with_capacity(max_children);
     let mut next_lstat = Instant::now() + Duration::from_secs(1);
 
     while !STOP_REQUESTED.load(Ordering::Acquire) {
         if CHLD_PENDING.swap(false, Ordering::AcqRel) {
-            reap_children(&mut active_children);
+            reap_children(&mut child_pids);
         }
         if let Some((ref path, dev, ino)) = bound_unix {
             let now = Instant::now();
@@ -652,14 +979,14 @@ fn run_listen_loop(kind: ListenKind<'_>, opts: ListenOpts, mode: &str, target: &
         let pr = unsafe { sys::poll(&mut pfd, 1, 1000) };
         if pr < 0 {
             if sys::last_errno() == EINTR {
-                reap_children(&mut active_children);
+                reap_children(&mut child_pids);
                 continue;
             }
             thread::sleep(Duration::from_millis(50));
             continue;
         }
         if pr == 0 {
-            reap_children(&mut active_children);
+            reap_children(&mut child_pids);
             continue;
         }
 
@@ -676,7 +1003,7 @@ fn run_listen_loop(kind: ListenKind<'_>, opts: ListenOpts, mode: &str, target: &
         if cli_raw < 0 {
             let e = sys::last_errno();
             if e == EINTR || e == EAGAIN || e == EWOULDBLOCK {
-                reap_children(&mut active_children);
+                reap_children(&mut child_pids);
                 continue;
             }
             thread::sleep(Duration::from_millis(50));
@@ -688,7 +1015,7 @@ fn run_listen_loop(kind: ListenKind<'_>, opts: ListenOpts, mode: &str, target: &
         if cli_fl >= 0 {
             let _ = unsafe { sys::fcntl(cli.as_raw_fd(), F_SETFL, cli_fl & !O_NONBLOCK) };
         }
-        reap_children(&mut active_children);
+        reap_children(&mut child_pids);
 
         let (peer_env_key, peer_id) = match kind {
             ListenKind::Vsock { want_cid, .. } => match check_vsock_peer(want_cid, &peer_ss, peer_len) {
@@ -700,7 +1027,7 @@ fn run_listen_loop(kind: ListenKind<'_>, opts: ListenOpts, mode: &str, target: &
                 None => continue,
             },
         };
-        if active_children >= max_children {
+        if child_pids.len() >= max_children {
             drop(cli);
             thread::sleep(Duration::from_millis(20));
             continue;
@@ -806,7 +1133,7 @@ fn run_listen_loop(kind: ListenKind<'_>, opts: ListenOpts, mode: &str, target: &
             }
             unsafe { sys::_exit(2) };
         }
-        active_children += 1;
+        child_pids.push(pid);
         if let Some(m) = old_mask {
             sys::restore_signals(&m);
         }
@@ -814,6 +1141,10 @@ fn run_listen_loop(kind: ListenKind<'_>, opts: ListenOpts, mode: &str, target: &
     }
 
     drop(srv);
+    for &cpid in &child_pids {
+        let _ = unsafe { sys::kill(cpid, SIGTERM) };
+    }
+    reap_children(&mut child_pids);
     if let Some((ref path, dev, ino)) = bound_unix {
         if let Ok(cur) = fs::symlink_metadata(path) {
             if cur.dev() == dev && cur.ino() == ino {
@@ -995,20 +1326,20 @@ fn run_self_test() -> Result<(), String> {
     let (sa0, sa1) = sys::socketpair_unix(SOCK_CLOEXEC).map_err(|e| format!("sp stall a {}", e))?;
     let (sb0, sb1) = sys::socketpair_unix(SOCK_CLOEXEC).map_err(|e| format!("sp stall b {}", e))?;
     let t0 = Instant::now();
-    let completed = pump_bidirectional_with_limits(sa1.as_raw_fd(), sa1.as_raw_fd(), sb1.as_raw_fd(), Some(60), None);
+    let outcome = pump_bidirectional_with_limits(sa1.as_raw_fd(), sa1.as_raw_fd(), sb1.as_raw_fd(), Some(60), None);
     drop((sa0, sa1, sb0, sb1));
-    if completed || t0.elapsed() > Duration::from_millis(1500) {
+    if outcome != PumpOutcome::TimedOut || t0.elapsed() > Duration::from_millis(1500) {
         return Err("pump_bidirectional_with_limits failed to enforce wall-clock deadline".into());
     }
 
-    // Byte cap truncates oversized Guest -> Host response cleanly
+    // Byte cap fails closed with PumpOutcome::Truncated when peer exceeds limit
     let (ca0, ca1) = sys::socketpair_unix(SOCK_CLOEXEC).map_err(|e| format!("sp cap a {}", e))?;
     let (cb0, cb1) = sys::socketpair_unix(SOCK_CLOEXEC).map_err(|e| format!("sp cap b {}", e))?;
     unsafe { sys::shutdown(ca0.as_raw_fd(), SHUT_WR) };
     let _ = write_full_fd(cb0.as_raw_fd(), b"0123456789ABCDEF");
     unsafe { sys::shutdown(cb0.as_raw_fd(), SHUT_WR) };
-    if !pump_bidirectional_with_limits(ca1.as_raw_fd(), ca1.as_raw_fd(), cb1.as_raw_fd(), Some(2000), Some(6)) {
-        return Err("byte-capped pump timed out".into());
+    if pump_bidirectional_with_limits(ca1.as_raw_fd(), ca1.as_raw_fd(), cb1.as_raw_fd(), Some(2000), Some(6)) != PumpOutcome::Truncated {
+        return Err("oversized byte-capped pump did not return PumpOutcome::Truncated".into());
     }
     drop((ca1, cb1));
     let mut cap_rx = [0u8; 32];
@@ -1016,6 +1347,63 @@ fn run_self_test() -> Result<(), String> {
     drop((ca0, cb0));
     if cap_n != 6 || &cap_rx[..6] != b"012345" {
         return Err(format!("byte-cap mismatch (n={})", cap_n));
+    }
+
+    // Linear O(N) clipboard scrubber: nested C1/bidi/CR/ANSI/Unicode-Tags + 256 KiB DoS benchmark
+    let nasty = b"A\xc2\xd8\x9c\x9bB\xe2\x80\xe2\x81\xa6\xaeC\r\x1b[31mD\x1b]0;title\x07E\xf3\xa0\x80\x81F\t\n";
+    let clean = scrub_clipboard_bytes(nasty);
+    if clean != b"ABCDEF\t\n" {
+        return Err(format!("scrub_clipboard_bytes mismatch: {:?}", String::from_utf8_lossy(&clean)));
+    }
+    let mut dos = Vec::with_capacity(262_144);
+    dos.resize(131_072, 0xC2);
+    dos.resize(262_144, 0x9B);
+    let t_scrub = Instant::now();
+    let dos_clean = scrub_clipboard_bytes(&dos);
+    if !dos_clean.is_empty() || t_scrub.elapsed() > Duration::from_millis(250) {
+        return Err("scrub_clipboard_bytes failed O(N) quadratic-DoS test".into());
+    }
+
+    // Strict Rust URL/SSRF validator
+    for good in [
+        "OPEN https://example.com/path?x=1#top",
+        "https://github.com:443/nixos/nixpkgs?a=[1]&b=2",
+        "http://1.1.1.1/dns-query",
+        "https://EXAMPLE.COM./a/b",
+    ] {
+        let Some((_, prev)) = validate_url_strict(good) else {
+            return Err(format!("validate_url_strict rejected valid URL: {}", good));
+        };
+        if !prev.contains("http") {
+            return Err("validate_url_strict empty preview".into());
+        }
+    }
+    if let Some((_, prev)) = validate_url_strict("https://example.com/oauth/callback?code=secret123") {
+        if !prev.contains("/oauth/callback") {
+            return Err("validate_url_strict preview hid URL path/query".into());
+        }
+    } else {
+        return Err("validate_url_strict rejected oauth URL".into());
+    }
+    for bad in [
+        "http://127.0.0.1/",
+        "http://0177.0.0.1/",
+        "http://2130706433/",
+        "http://169.254.169.254/latest",
+        "http://198.18.0.1/",
+        "http://240.0.0.1/",
+        "https://foo.localdomain/x",
+        "https://a.internal",
+        "https://example.com:0/",
+        "https://example.com:00080/",
+        "https://example.com:65536/",
+        "https://user@example.com/",
+        "http://[::1]/",
+        "javascript:alert(1)",
+    ] {
+        if validate_url_strict(bad).is_some() {
+            return Err(format!("validate_url_strict allowed forbidden URL: {}", bad));
+        }
     }
 
     println!("kikko-vsock-gate self-test ok");
@@ -1116,6 +1504,12 @@ fn main() {
     let _ = sys::harden_process();
     if args.len() == 2 && args[1] == "--peer-cid" {
         process::exit(cmd_peer_cid());
+    }
+    if args.len() == 2 && args[1] == "--scrub-clip" {
+        process::exit(cmd_scrub_clip());
+    }
+    if args.len() == 2 && args[1] == "--validate-url" {
+        process::exit(cmd_validate_url());
     }
     if args.len() >= 4 && (args[1] == "--connect" || args[1] == "--ch-connect") {
         let (timeout_ms, max_bytes, upstream_uid) = match parse_connect_limits(&args[4..]) {

@@ -158,12 +158,17 @@ in
         #define _GNU_SOURCE
         #include <errno.h>
         #include <fcntl.h>
+        #include <net/if.h>
+        #include <netinet/in.h>
+        #include <poll.h>
         #include <signal.h>
         #include <stddef.h>
         #include <sys/file.h>
         #include <sys/inotify.h>
         #include <sys/ioctl.h>
         #include <sys/mount.h>
+        #include <sys/prctl.h>
+        #include <sys/resource.h>
         #include <sys/socket.h>
         #include <sys/statfs.h>
         #include <sys/statvfs.h>
@@ -182,6 +187,7 @@ in
         _Static_assert(O_CREAT == 0x40, "O_CREAT mismatch");
         _Static_assert(O_EXCL == 0x80, "O_EXCL mismatch");
         _Static_assert(O_NOCTTY == 0x100, "O_NOCTTY mismatch");
+        _Static_assert(O_TRUNC == 0x200, "O_TRUNC mismatch");
         _Static_assert(O_NONBLOCK == 0x800, "O_NONBLOCK mismatch");
         _Static_assert(O_CLOEXEC == 0x80000, "O_CLOEXEC mismatch");
         _Static_assert(O_PATH == 0x200000, "O_PATH mismatch");
@@ -204,6 +210,7 @@ in
         _Static_assert(AF_VSOCK == 40, "AF_VSOCK mismatch");
         _Static_assert(SOCK_SEQPACKET == 5, "SOCK_SEQPACKET mismatch");
         _Static_assert(EACCES == 13 && ELOOP == 40 && EPROTOTYPE == 91, "errno mismatch");
+        _Static_assert(PR_SET_DUMPABLE == 4 && PR_SET_NO_NEW_PRIVS == 38, "PR_SET_* mismatch");
         _Static_assert(SO_PEERCRED == 17, "SO_PEERCRED mismatch");
         _Static_assert(SCM_RIGHTS == 1, "SCM_RIGHTS mismatch");
         _Static_assert(LOCK_EX == 2 && LOCK_NB == 4 && LOCK_UN == 8, "flock constants mismatch");
@@ -211,6 +218,9 @@ in
         _Static_assert(SIGWINCH == 28, "SIGWINCH mismatch");
         _Static_assert(MS_RDONLY == 1 && MS_NOSUID == 2 && MS_NODEV == 4 && MS_NOEXEC == 8 && MS_NOATIME == 1024 && MS_RELATIME == (1UL << 21), "MS_* mismatch");
         _Static_assert(ST_RDONLY == 1 && ST_NOSUID == 2 && ST_NODEV == 4 && ST_NOEXEC == 8 && ST_NOATIME == 1024 && ST_RELATIME == 4096, "ST_* mismatch");
+        _Static_assert(sizeof(struct pollfd) == 8 && sizeof(struct rlimit) == 16, "pollfd/rlimit size mismatch");
+        _Static_assert(sizeof(struct ifreq) == 40 && sizeof(struct ip_mreq) == 8, "ifreq/ip_mreq size mismatch");
+        _Static_assert((unsigned int)SIOCGIFFLAGS == 0x8913U, "SIOCGIFFLAGS mismatch");
         _Static_assert(sizeof(struct sockaddr_vm) == 16, "sockaddr_vm size mismatch");
         _Static_assert(sizeof(struct sockaddr_un) == 110, "sockaddr_un size mismatch");
         _Static_assert(sizeof(struct sockaddr_nl) == 12, "sockaddr_nl size mismatch");
@@ -312,7 +322,11 @@ in
             echo "FAIL: installed ''${name} missing BIND_NOW (full RELRO)" >&2
             exit 1
           fi
-          if readelf -W -l "$bin" | grep 'GNU_STACK' | grep -Eq 'RWE|[[:space:]]E[[:space:]]'; then
+          if ! readelf -W -l "$bin" | grep -q 'GNU_STACK'; then
+            echo "FAIL: installed ''${name} missing PT_GNU_STACK (defaults to executable stack)" >&2
+            exit 1
+          fi
+          if readelf -W -l "$bin" | grep 'GNU_STACK' | grep -Eq 'RWE|[[:space:]]WE[[:space:]]|[[:space:]]E[[:space:]]'; then
             echo "FAIL: installed ''${name} has executable GNU_STACK" >&2
             exit 1
           fi
