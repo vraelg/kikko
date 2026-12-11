@@ -855,8 +855,8 @@ in
       throw "ssh-sftp-airlock must keep sshd closed by default (wantedBy == [])!"
     else if (cfg.services.openssh.settings.DisableForwarding or false) != true || (cfg.users.users.sftp.hashedPassword or "") != "*" then
       throw "ssh-sftp-airlock missing DisableForwarding = true or sftp hashedPassword = *!"
-    else if !(cfg.systemd.network.links ? "10-kikko-ether-mac") || !(flake.inputs.nixpkgs.lib.hasInfix "th dport 53 reject" (cfg.networking.nftables.tables.kikko_filter.content or "")) then
-      throw "net-dnscrypt-nftables missing systemd.network.links MAC policy or fail-closed direct DNS egress block!"
+    else if !(cfg.systemd.network.links ? "10-kikko-ether-mac") || !(flake.inputs.nixpkgs.lib.hasInfix "th dport { 53, 853 } reject" (cfg.networking.nftables.tables.kikko_filter.content or "")) then
+      throw "net-dnscrypt-nftables missing systemd.network.links MAC policy or fail-closed direct DNS/DoT egress block!"
     else if cfg.programs.hyprland.enable != true || cfg.services.seatd.enable != true then
       throw "desktop-hyprland-seatd brick did not enable Polkit-free Hyprland + seatd!"
     else if !(cfg.systemd.services ? kikko-vm-sandbox) || !(cfg.systemd.services ? kikko-virtiofs-sandbox) then

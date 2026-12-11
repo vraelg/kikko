@@ -117,15 +117,24 @@ let
   fido2GuestBin = "${fido2GuestPkg}/bin/kikko-fido2-guest";
 
   # Memoize scoped unfree nixpkgs evaluations by canonical sorted package allowlist,
-  # and evaluate free-only Guests against an explicit `allowUnfree = false` instance
-  # if the Host has `pkgs.config.allowUnfree == true` (zero Host-to-Guest leakage).
-  hostAllowsUnfree = (pkgs.config.allowUnfree or false) == true;
+  # and evaluate free-only Guests against an explicit `allowUnfree = false` + deny-all
+  # `allowUnfreePredicate` instance whenever the Host has ANY unfree/insecure policy.
+  hostAllowsUnfree =
+    (pkgs.config.allowUnfree or false) == true
+    || (pkgs.config ? allowUnfreePredicate)
+    || ((pkgs.config.permittedInsecurePackages or []) != [])
+    || ((pkgs.config.allowBroken or false) == true);
   freeGuestPkgs =
     if hostAllowsUnfree then
       import pkgs.path {
         system   = hostPlat.system;
         overlays = pkgs.overlays;
-        config   = { allowUnfree = false; };
+        config   = {
+          allowUnfree               = false;
+          allowUnfreePredicate      = _: false;
+          permittedInsecurePackages = [];
+          allowBroken               = false;
+        };
       }
     else
       pkgs;
@@ -350,6 +359,7 @@ let
             description = "Kikko Guest Persistent waypipe Server (${wpDisplay})";
             wantedBy    = [ "multi-user.target" ];
             after       = [ "local-fs.target" ];
+            unitConfig.StartLimitIntervalSec = 0;
             serviceConfig = {
               Type                     = "simple";
               User                     = app.guestUser;
@@ -371,6 +381,7 @@ let
                 "server" "--"
                 "${gPkgs.coreutils}/bin/sleep" "infinity"
               ];
+              ExecStopPost             = "-${gPkgs.coreutils}/bin/rm -f /run/kikko-wayland/${wpDisplay}";
             };
           };
 
@@ -383,6 +394,7 @@ let
             wantedBy    = [ "multi-user.target" ];
             requires    = [ "kikko-guest-waypipe.service" ];
             after       = [ "kikko-guest-waypipe.service" ];
+            unitConfig.StartLimitIntervalSec = 0;
             serviceConfig = {
               Type                     = "simple";
               User                     = app.guestUser;
@@ -406,6 +418,7 @@ let
             wantedBy    = [ "multi-user.target" ];
             after       = [ "kikko-guest-waypipe.service" ]
               ++ lib.optional isExplicit "kikko-guest-wayland-clip.service";
+            unitConfig.StartLimitIntervalSec = 0;
             serviceConfig = {
               Type                     = "simple";
               User                     = app.guestUser;
@@ -452,6 +465,7 @@ let
             description = "Kikko Guest PipeWire-Pulse AF_VSOCK Proxy";
             wantedBy    = [ "multi-user.target" ];
             after       = [ "local-fs.target" ];
+            unitConfig.StartLimitIntervalSec = 0;
             serviceConfig = {
               Type                 = "simple";
               User                 = app.guestUser;
@@ -469,6 +483,7 @@ let
             description = "Kikko Guest Virtual CTAPHID/FIDO2 UHID Client";
             wantedBy    = [ "multi-user.target" ];
             after       = [ "systemd-udevd.service" "systemd-modules-load.service" ];
+            unitConfig.StartLimitIntervalSec = 0;
             serviceConfig = {
               Type            = "simple";
               User            = "kikko-uhid";

@@ -155,7 +155,6 @@ let
     CapabilityBoundingSet   = "";
     NoNewPrivileges         = true;
     PrivateTmp              = true;
-    PrivatePIDs             = true;
     DevicePolicy            = "closed";
     ProtectSystem           = "strict";
     ProtectHome             = "tmpfs";
@@ -330,7 +329,9 @@ in
           hasUserVsock   = vm.cid != null && cfg.vsockBackend == "vhost-user";
           hasKernelVsock = vm.cid != null && cfg.vsockBackend == "kernel";
           hasSharedMem   = hasVfs || hasUserVsock;
-          isNetCaged     = vm.offline || hasPasst;
+          # Always network-cage QEMU itself (even when offline=false && enablePasst=false)
+          # because all legitimate Guest networking flows over Unix sockets to rootless passt.
+          isNetCaged     = true;
           vfsSock        = "/run/kikko-vfs-${name}/workspace.sock";
           netSock        = "/run/kikko-net-${name}/passt.sock";
           vsockVhostSock = "/run/kikko-vsock-${name}/vhost.sock";
@@ -377,6 +378,7 @@ in
           requires    = deps;
           after       = [ "network.target" ] ++ deps;
           serviceConfig = (hardenedSvc u) // {
+            PrivatePIDs         = true;
             SupplementaryGroups = [ "kvm" ];
             ExecStart           = if vm.execStart != null then "${vm.execStart}" else lib.escapeShellArgs qemuArgs;
             RestrictNamespaces  = true;
@@ -471,6 +473,7 @@ in
                   "--translate-gid=squash-guest:0:0:4294967295"
                 ] ++ lib.optional vm.sharedDirReadOnly "--readonly");
                 ExecStartPost           = lib.escapeShellArgs [ "${waitSockBin}" "vfs-${name}" vfsSock ];
+                ExecStopPost            = "-${pkgs.coreutils}/bin/rm -f ${vfsSock}";
                 LimitNOFILE             = 16384;
                 TasksMax                = 64;
                 MemoryMax               = "512M";
@@ -503,12 +506,14 @@ in
                   [
                     "${pkgs.passt}/bin/passt" "-f" "-q"
                     "--no-map-gw" "--map-host-loopback" "none" "--no-dhcp-search"
+                    "-a" "10.0.2.15" "-n" "24" "-g" "10.0.2.2"
                     "--dns-forward" "169.254.0.53"
                   ]
-                  ++ lib.optional cfg.disableIpv6 "-4"
+                  ++ (if cfg.disableIpv6 then [ "-4" ] else [ "-a" "fd00::2" "--dns-forward" "fd00::53" ])
                   ++ [ "--socket" netSock ]
                 );
                 ExecStartPost           = lib.escapeShellArgs [ "${waitSockBin}" "net-${name}" netSock ];
+                ExecStopPost            = "-${pkgs.coreutils}/bin/rm -f ${netSock}";
                 TasksMax                = 64;
                 MemoryMax               = "256M";
                 RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_NETLINK" ] ++ lib.optional (!cfg.disableIpv6) "AF_INET6";
@@ -529,8 +534,8 @@ in
             oifname "lo" meta skuid { ${lib.concatStringsSep ", " vmUids} } ip6 daddr ::1 meta l4proto { tcp, udp } th dport 53 accept
           ''}
             meta skuid { ${lib.concatStringsSep ", " vmUids} } fib daddr type { local, broadcast, anycast, multicast } reject
-            meta skuid { ${lib.concatStringsSep ", " vmUids} } ip daddr { 0.0.0.0/8, 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10, 224.0.0.0/4, 255.255.255.255 } reject
-            meta skuid { ${lib.concatStringsSep ", " vmUids} } ip6 daddr { ::/128, ::1/128, ::ffff:0:0/96, fc00::/7, fe80::/10, ff00::/8 } reject
+            meta skuid { ${lib.concatStringsSep ", " vmUids} } ip daddr { 0.0.0.0/8, 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4, 255.255.255.255 } reject
+            meta skuid { ${lib.concatStringsSep ", " vmUids} } ip6 daddr { ::/128, ::1/128, ::ffff:0:0/96, 64:ff9b::/96, 64:ff9b:1::/48, fc00::/7, fe80::/10, fec0::/10, ff00::/8 } reject
           }
         '';
       };

@@ -1,10 +1,11 @@
 # bricks/desktop-hyprland-seatd.nix
 /**
   Standalone Kikko utility brick: Polkit-free Wayland desktop plumbing
-  (`seatd` + `Hyprland` without UWSM or display manager + `PipeWire` with
-  `rtkit` off by default + `xdg-desktop-portal` + `hyprlock` PAM + `fnott`
-  user notification daemon + coherent typography + `kikko-hyprland` TTY
-  session wrapper managing `graphical-session.target`).
+  (`seatd` + `Hyprland` without UWSM + optional minimalist Polkit-free display
+  manager `"none" | "tuigreet" | "ly" | "agreety"` + `PipeWire` with `rtkit`
+  off by default + `xdg-desktop-portal` + `hyprlock` PAM + `fnott` user
+  notification daemon + coherent typography + `kikko-hyprland` TTY session
+  wrapper managing `graphical-session.target` and auto-loading VM border chrome).
 
   Edit `# --- config.h ---` directly when vendored into `./bricks/`.
 
@@ -28,11 +29,12 @@
 let
   # --- config.h ---
   defaults = {
-    enable         = true;  # Enable Polkit-free seatd + Hyprland + PipeWire desktop baseline
-    users          = [];    # Desktop users granted seat/video/audio/render groups (never input)
-    enableXwayland = false; # Keep bare-metal Host pure Wayland unless rootless XWayland is needed
-    enablePipewire = true;  # Enable PipeWire + WirePlumber user audio plumbing
-    enableRtkit    = false; # Enable RealtimeKit (requires Polkit; false keeps desktop Polkit-free)
+    enable         = true;   # Enable Polkit-free seatd + Hyprland + PipeWire desktop baseline
+    users          = [];     # Desktop users granted seat/video/audio/render groups (never input)
+    displayManager = "none"; # "none" (TTY + kikko-hyprland) | "tuigreet" (Rust TUI) | "ly" (Zig TUI) | "agreety" (minimal text)
+    enableXwayland = false;  # Keep bare-metal Host pure Wayland unless rootless XWayland is needed
+    enablePipewire = true;   # Enable PipeWire + WirePlumber user audio plumbing
+    enableRtkit    = false;  # Enable RealtimeKit (requires Polkit; false keeps desktop Polkit-free)
     fontPackages   = [ "ibm-plex" "jetbrains-mono" "noto-fonts-color-emoji" ]; # Nixpkgs font attrs shared with Guests
   };
   # --- /config.h ---
@@ -44,10 +46,22 @@ let
   # XWayland never leaks an XWayland-enabled second Hyprland derivation into the closure.
   hyprlandPkg = config.programs.hyprland.package;
 
-  # Clean TTY session wrapper: runs Hyprland in the foreground (preventing POSIX
+  # Wayland desktop session entry so minimalist display managers (`ly`) launch `kikko-hyprland` cleanly.
+  kikkoHyprlandSessionPkg = (pkgs.writeTextDir "share/wayland-sessions/kikko-hyprland.desktop" ''
+    [Desktop Entry]
+    Name=Kikko Hyprland
+    Comment=Kikko Polkit-free Hyprland session (seatd + graphical-session.target)
+    Exec=${kikkoHyprlandCli}/bin/kikko-hyprland
+    Type=Application
+  '').overrideAttrs (_: {
+    passthru.providedSessions = [ "kikko-hyprland" ];
+  });
+
+  # Clean TTY/greeter session wrapper: runs Hyprland in the foreground (preventing POSIX
   # background `SIG_IGN` inheritance across the desktop session), watches for its
-  # new Wayland socket in a short-lived helper to propagate env & start
-  # `graphical-session.target`, and cleanly tears down user units on exit.
+  # NEW Wayland socket & Hyprland signature in a short-lived helper (reaped cleanly
+  # without zombies), auto-sources `/etc/kikko/hypr-vm-borders.conf` on the live
+  # compositor so VM trust chrome always renders, and tears down user units on exit.
   kikkoHyprlandCli = pkgs.writeShellScriptBin "kikko-hyprland" ''
     set -euo pipefail
     shopt -s nullglob
@@ -57,10 +71,15 @@ let
     export XDG_RUNTIME_DIR="''${XDG_RUNTIME_DIR:-/run/user/$UID}"
 
     WPID=""
+    HYPR_PID=""
     cleanup() {
       if [ -n "$WPID" ]; then
         kill "$WPID" 2>/dev/null || true
         wait "$WPID" 2>/dev/null || true
+      fi
+      if [ -n "$HYPR_PID" ]; then
+        kill "$HYPR_PID" 2>/dev/null || true
+        wait "$HYPR_PID" 2>/dev/null || true
       fi
       ${pkgs.systemd}/bin/systemctl --user stop graphical-session.target 2>/dev/null || true
       ${pkgs.systemd}/bin/systemctl --user unset-environment WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE 2>/dev/null || true
@@ -70,7 +89,7 @@ let
     trap 'exit 143' TERM
     trap 'exit 129' HUP
 
-    # Snapshot any stale pre-existing wayland-* sockets and Hyprland instances so we latch onto the live one.
+    # Snapshot pre-existing sockets/instances so we ONLY latch onto this session's fresh sockets.
     declare -A PRE_SOCKS=()
     for cand in "$XDG_RUNTIME_DIR"/wayland-[0-9]*; do
       [ -S "$cand" ] && PRE_SOCKS["$cand"]=1
@@ -82,31 +101,27 @@ let
 
     watch_wayland() {
       local parent_pid="$1" i cand base hdir found="" sig=""
-      for ((i = 0; i < 100; i++)); do
+      for ((i = 0; i < 150; i++)); do
         kill -0 "$parent_pid" 2>/dev/null || return 0
-        for cand in "$XDG_RUNTIME_DIR"/wayland-[0-9]*; do
-          base="''${cand##*/}"
-          if [[ "$base" =~ ^wayland-[0-9]+$ ]] && [ -S "$cand" ] && [ -z "''${PRE_SOCKS[$cand]+x}" ]; then
-            found="$base"
-            break 2
-          fi
-        done
-        ${pkgs.coreutils}/bin/sleep 0.1
-      done
-      if [ -z "$found" ]; then
-        for cand in "$XDG_RUNTIME_DIR"/wayland-[0-9]*; do
-          base="''${cand##*/}"
-          if [[ "$base" =~ ^wayland-[0-9]+$ ]] && [ -S "$cand" ]; then
-            found="$base"
-            break
-          fi
-        done
-      fi
-      for hdir in "$XDG_RUNTIME_DIR"/hypr/*; do
-        if [ -d "$hdir" ] && [ -z "''${PRE_HYPR[$hdir]+x}" ]; then
-          sig="''${hdir##*/}"
-          break
+        if [ -z "$found" ]; then
+          for cand in "$XDG_RUNTIME_DIR"/wayland-[0-9]*; do
+            base="''${cand##*/}"
+            if [[ "$base" =~ ^wayland-[0-9]+$ ]] && [ -S "$cand" ] && [ -z "''${PRE_SOCKS[$cand]+x}" ]; then
+              found="$base"
+              break
+            fi
+          done
         fi
+        if [ -z "$sig" ]; then
+          for hdir in "$XDG_RUNTIME_DIR"/hypr/*; do
+            if [ -d "$hdir" ] && [ -z "''${PRE_HYPR[$hdir]+x}" ] && [ -S "$hdir/.socket.sock" ]; then
+              sig="''${hdir##*/}"
+              break
+            fi
+          done
+        fi
+        [ -n "$found" ] && [ -n "$sig" ] && break
+        ${pkgs.coreutils}/bin/sleep 0.1
       done
       if [ -n "$found" ]; then
         export WAYLAND_DISPLAY="$found"
@@ -114,18 +129,26 @@ let
         if [ -n "$sig" ]; then
           export HYPRLAND_INSTANCE_SIGNATURE="$sig"
           ENV_VARS+=(HYPRLAND_INSTANCE_SIGNATURE)
+          # Auto-source Kikko VM trust borders into the live compositor even if the user's
+          # custom ~/.config/hypr/hyprland.conf omitted `source = /etc/kikko/hypr-vm-borders.conf`.
+          if [ -r /etc/kikko/hypr-vm-borders.conf ]; then
+            ${hyprlandPkg}/bin/hyprctl keyword source /etc/kikko/hypr-vm-borders.conf >/dev/null 2>&1 || true
+          fi
         fi
         ${pkgs.dbus}/bin/dbus-update-activation-environment --systemd "''${ENV_VARS[@]}" 2>/dev/null || true
         ${pkgs.systemd}/bin/systemctl --user start graphical-session.target 2>/dev/null || true
       fi
     }
 
-    watch_wayland "$$" &
+    # Run watcher in a detached subshell so it never leaves a zombie in this wrapper.
+    ( watch_wayland "$$" ) </dev/null >/dev/null 2>&1 &
     WPID="$!"
     HYPR_BIN="${hyprlandPkg}/bin/Hyprland"
     [ -x /run/wrappers/bin/Hyprland ] && HYPR_BIN="/run/wrappers/bin/Hyprland"
     rc=0
     "$HYPR_BIN" "$@" || rc=$?
+    wait "$WPID" 2>/dev/null || true
+    WPID=""
     exit "$rc"
   '';
 in
@@ -133,6 +156,7 @@ in
   options.kikko.bricks.desktopHyprlandSeatd = {
     enable         = mkOpt lib.types.bool                   "enable"         "Enable Polkit-free seatd + Hyprland + PipeWire desktop baseline (launch from TTY with `kikko-hyprland`).";
     users          = mkOpt (lib.types.listOf lib.types.str) "users"          "Desktop users granted `seat`, `video`, `audio`, and `render` groups (never `input`).";
+    displayManager = mkOpt (lib.types.enum [ "none" "tuigreet" "ly" "agreety" ]) "displayManager" "Optional Polkit-free, X11-free login manager (`none` = pure TTY + `kikko-hyprland`; `tuigreet` = Rust TUI over `greetd`; `ly` = Zig TUI display manager; `agreety` = minimal plain-text `greetd` greeter).";
     enableXwayland = mkOpt lib.types.bool                   "enableXwayland" "Enable rootless XWayland bridge inside Hyprland (`false` keeps bare-metal Host pure Wayland).";
     enablePipewire = mkOpt lib.types.bool                   "enablePipewire" "Enable PipeWire + WirePlumber user audio plumbing (Polkit-free when `enableRtkit = false`).";
     enableRtkit    = mkOpt lib.types.bool                   "enableRtkit"    "Enable RealtimeKit (`security.rtkit.enable`); requires Polkit (`false` keeps desktop Polkit-free).";
@@ -155,6 +179,31 @@ in
 
     # Required so `hyprlock` can authenticate and unlock the session.
     security.pam.services.hyprlock = {};
+
+    # Optional minimalist Polkit-free, X11-free TUI/TTY display managers (default "none" = pure TTY).
+    services.greetd = lib.mkIf (cfg.displayManager == "tuigreet" || cfg.displayManager == "agreety") {
+      enable = true;
+      settings.default_session = {
+        user    = "greeter";
+        command =
+          if cfg.displayManager == "tuigreet" then
+            "${pkgs.tuigreet}/bin/tuigreet --time --remember-session --cmd ${kikkoHyprlandCli}/bin/kikko-hyprland"
+          else
+            "${pkgs.greetd}/bin/agreety --cmd ${kikkoHyprlandCli}/bin/kikko-hyprland";
+      };
+    };
+
+    services.displayManager = lib.mkIf (cfg.displayManager == "ly") {
+      sessionPackages = [ kikkoHyprlandSessionPkg ];
+      ly = {
+        enable     = true;
+        x11Support = false;
+        settings = {
+          load = false;
+          save = false;
+        };
+      };
+    };
 
     programs.hyprland = {
       enable          = true;

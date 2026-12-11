@@ -198,6 +198,9 @@ let
       STOPPING=0
       on_stop() {
         STOPPING=1
+        ${lib.optionalString iso ''
+          ${privBin} ${pkgs.systemd}/bin/systemctl stop kikko-waypipe-${name}.service >/dev/null 2>&1 || true
+        ''}
         local p
         for p in "''${PIDS[@]}"; do
           kill "$p" 2>/dev/null || true
@@ -223,7 +226,9 @@ let
       trap cleanup EXIT
 
       RELAY_ARGS=(
+        --allowlist
         --no-gpu
+        --no-fullscreen
         --secctx ${lib.escapeShellArg "kikko:kikko.${name}:${name}"}
         --title-prefix ${lib.escapeShellArg vm.titlePrefix}
         --app-id-prefix ${lib.escapeShellArg "kikko-vm.${name}."}
@@ -257,12 +262,18 @@ let
       ${if iso then ''
         WP_SOCK="/run/kikko-wp-${name}/waypipe.sock"
         GATE_UP_ARGS=(--upstream-uid ${toString vm.waypipeUid})
+        # Always restart the isolated kikko-waypipe-* system unit once relay.sock is bound
+        # so both initial startup and systemd auto-restart reliably bring waypipe.sock online.
+        if ! ${privBin} ${pkgs.systemd}/bin/systemctl restart kikko-waypipe-${name}.service >/dev/null 2>&1; then
+          echo "kikko-vm-wayland-${name}: failed to start kikko-waypipe-${name}.service" >&2
+          exit 1
+        fi
       '' else ''
         WP_SOCK="$XDG_DIR/.kikko-waypipe-${name}.sock"
         GATE_UP_ARGS=()
         ${pkgs.coreutils}/bin/rm -f "$WP_SOCK"
         CLEANUP+=("$WP_SOCK")
-        WAYLAND_DISPLAY="$RELAY_NAME" ${pkgs.waypipe}/bin/waypipe --no-gpu --threads 4 -s "$WP_SOCK" --title-prefix ${lib.escapeShellArg vm.titlePrefix} client &
+        WAYLAND_DISPLAY="$RELAY_NAME" ${pkgs.waypipe}/bin/waypipe --no-gpu --threads 4 -s "$WP_SOCK" client &
         WP_PID="$!"
         PIDS+=("$WP_PID")
         for ((i = 0; i < 100; i++)); do
@@ -322,47 +333,15 @@ let
         *) deny ;;
       esac
 
-      # POSIX ERE: ']' first and '-' last inside bracket expressions (zero backslashes).
-      URL_RE='^(https?://[A-Za-z0-9._~-]+(:[0-9]{1,5})?)([/?#][][A-Za-z0-9._~:/?#@!$&'"'"'()*+,;=%-]*)?$'
-      [ "''${#URL}" -le 2048 ] && [[ "$URL" =~ $URL_RE ]] || deny
-      HOST_PART="''${BASH_REMATCH[1]}"
-      PORT_PART="''${BASH_REMATCH[2]:-}"
-      if [ -n "$PORT_PART" ]; then
-        PORT_NUM="''${PORT_PART#:}"
-        [[ "$PORT_NUM" =~ ^[1-9][0-9]{0,4}$ ]] || deny
-        [ "$((10#$PORT_NUM))" -le 65535 ] || deny
-      fi
-
-      HOST_LOWER="''${HOST_PART#*://}"
-      HOST_LOWER="''${HOST_LOWER,,}"
-      HOST_ONLY="''${HOST_LOWER%%:*}"
-      HOST_ONLY="''${HOST_ONLY%.}"
-      IPV4_RE='^([1-9][0-9]{0,2}|0)\.([1-9][0-9]{0,2}|0)\.([1-9][0-9]{0,2}|0)\.([1-9][0-9]{0,2}|0)$'
-      FQDN_RE='^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$'
-      if [[ "$HOST_ONLY" =~ $IPV4_RE ]]; then
-        O1="''${BASH_REMATCH[1]}"; O2="''${BASH_REMATCH[2]}"; O3="''${BASH_REMATCH[3]}"; O4="''${BASH_REMATCH[4]}"
-        if [ "$O1" -gt 255 ] || [ "$O2" -gt 255 ] || [ "$O3" -gt 255 ] || [ "$O4" -gt 255 ] \
-          || [ "$O1" -eq 0 ] || [ "$O1" -eq 10 ] || [ "$O1" -eq 127 ] || [ "$O1" -ge 224 ] \
-          || { [ "$O1" -eq 100 ] && [ "$O2" -ge 64 ] && [ "$O2" -le 127 ]; } \
-          || { [ "$O1" -eq 169 ] && [ "$O2" -eq 254 ]; } \
-          || { [ "$O1" -eq 172 ] && [ "$O2" -ge 16 ] && [ "$O2" -le 31 ]; } \
-          || { [ "$O1" -eq 192 ] && [ "$O2" -eq 168 ]; } \
-          || { [ "$O1" -eq 198 ] && { [ "$O2" -eq 18 ] || [ "$O2" -eq 19 ]; }; }; then
-          deny
-        fi
-      elif [[ "$HOST_ONLY" =~ $FQDN_RE ]]; then
-        case "$HOST_ONLY" in
-          *.localhost|*.local|*.localdomain|*.internal|*.home.arpa|*.lan|*.arpa) deny ;;
-        esac
-      else
-        deny
-      fi
-
-      if [ "''${#HOST_PART}" -gt 72 ]; then
-        PREVIEW="...''${HOST_PART: -69}"
-      else
-        PREVIEW="$HOST_PART"
-      fi
+      # Delegate strict RFC 3986 + SSRF validation & full host+path/query preview to static Rust.
+      VAL_OUT="$(printf '%s\n' "$URL" | ${gateBin} --validate-url 2>/dev/null)" || deny
+      URL=""
+      PREVIEW=""
+      {
+        IFS= read -r URL || deny
+        IFS= read -r PREVIEW || deny
+      } <<< "$VAL_OUT"
+      [ -n "$URL" ] && [ -n "$PREVIEW" ] || deny
 
       # Serialize BOTH cooldown check/write and fuzzel prompt under the same non-blocking lock.
       COOLDOWN_FILE="$XDG_DIR/.kikko-url-gate-${name}.deny"
@@ -385,9 +364,9 @@ let
       fi
 
       ${if vm.urlBroker.openCommand != "" then ''
-        CHOICE="$(printf 'Deny\nCopy URL\nOpen URL\n' | ${pkgs.fuzzel}/bin/fuzzel --dmenu --width 84 --lines 3 -p "[${name}] ''${PREVIEW} > " 2>/dev/null || true)"
+        CHOICE="$(printf 'Deny\nCopy URL\nOpen URL\n' | ${pkgs.fuzzel}/bin/fuzzel --dmenu --width 96 --lines 3 -p "[${name}] ''${PREVIEW} > " 2>/dev/null || true)"
       '' else ''
-        CHOICE="$(printf 'Deny\nCopy URL\n' | ${pkgs.fuzzel}/bin/fuzzel --dmenu --width 84 --lines 2 -p "[${name}] ''${PREVIEW} > " 2>/dev/null || true)"
+        CHOICE="$(printf 'Deny\nCopy URL\n' | ${pkgs.fuzzel}/bin/fuzzel --dmenu --width 96 --lines 2 -p "[${name}] ''${PREVIEW} > " 2>/dev/null || true)"
       ''}
       case "$CHOICE" in
         "Copy URL"|"Open URL")
@@ -413,7 +392,10 @@ let
               echo "kikko-vm-url-handler-${name}: openCommand not executable: ''${OPEN_CMD[0]:-empty}" >&2
               deny
             fi
-            "''${OPEN_CMD[@]}" "$URL" </dev/null >/dev/null 2>&1 &
+            # Launch outside this service's cgroup so restarting kikko-vm-url-gate-* never kills the browser.
+            if ! ${pkgs.systemd}/bin/systemd-run --user --scope --quiet -- "''${OPEN_CMD[@]}" "$URL" </dev/null >/dev/null 2>&1 & then
+              "''${OPEN_CMD[@]}" "$URL" </dev/null >/dev/null 2>&1 &
+            fi
             ${pkgs.libnotify}/bin/notify-send "Kikko URL Gate [${name}]" "Opened: ''${PREVIEW}" >/dev/null 2>&1 || true
             printf 'OK\n'
           '' else ''
@@ -498,15 +480,15 @@ let
         ${pkgs.libnotify}/bin/notify-send "Kikko Clipboard" "Pushed Host clipboard -> [$NAME]" >/dev/null 2>&1 || true
         ;;
       pull)
-        # Fail closed on non-zero gate exit and loop sed (:a ... ta) to defeat interleaved C1/bidi reassembly.
-        gate_rc=0
-        printf 'PULL\n' \
-          | gate_connect 4194304 \
-          | LC_ALL=C ${pkgs.coreutils}/bin/tr -d '\000-\010\013\014\016-\037\177' \
-          | LC_ALL=C ${pkgs.gnused}/bin/sed ':a; s/\xc2[\x80-\x9f]//g; s/\xd8\x9c//g; s/\xe2\x80[\x8b-\x8f]//g; s/\xe2\x80[\xa8-\xae]//g; s/\xe2\x81[\xa6-\xa9]//g; s/\xef\xbb\xbf//g; ta' \
-          > "$TMP_DATA" || gate_rc=$?
-        if [ "$gate_rc" -ne 0 ]; then
-          echo "kikko-gui-clip: pull from $NAME failed or timed out (exit=$gate_rc)" >&2
+        # Fail closed on non-zero gate exit (incl. exit 3 >4 MiB truncation) and scrub in linear O(N) Rust.
+        set +e
+        printf 'PULL\n' | gate_connect 4194304 | ${gateBin} --scrub-clip > "$TMP_DATA"
+        ps=("''${PIPESTATUS[@]}")
+        set -e
+        gate_rc="''${ps[1]:-1}"
+        scrub_rc="''${ps[2]:-1}"
+        if [ "$gate_rc" -ne 0 ] || [ "$scrub_rc" -ne 0 ]; then
+          echo "kikko-gui-clip: pull from $NAME failed, truncated, or timed out (gate=$gate_rc scrub=$scrub_rc)" >&2
           exit 1
         fi
         if [ ! -s "$TMP_DATA" ]; then
@@ -669,6 +651,13 @@ in
         assertion = !(cfg.isolateWaypipeUid && uniqUsers != [] && cfg.vms != {}) || (useDoas || useSudo || useSudoRs);
         message   = "kikko.bricks.vmGuiWayland: isolateWaypipeUid = true with users requires security.doas, security.sudo, or security.sudo-rs.";
       }
+      {
+        assertion = builtins.all (v:
+          v.borderColor == null
+          || builtins.match "(rgba\\([0-9a-fA-F]{8}\\)|rgb\\([0-9a-fA-F]{6}\\))( (rgba\\([0-9a-fA-F]{8}\\)|rgb\\([0-9a-fA-F]{6}\\)))?" v.borderColor != null
+        ) vmList;
+        message   = "kikko.bricks.vmGuiWayland.vms: borderColor must be null or 1-2 Hyprland rgb(RRGGBB)/rgba(RRGGBBAA) tokens.";
+      }
     ];
 
     users.groups = lib.mkMerge [
@@ -730,7 +719,8 @@ in
             RuntimeDirectoryMode    = "0700";
             Environment             = [ "XDG_RUNTIME_DIR=/run/kikko-wp-run-${name}" "WAYLAND_DISPLAY=${relaySock}" ];
             ExecStartPre            = lib.escapeShellArgs [ "${wpPreflightBin}" relaySock wpSock ];
-            ExecStart               = lib.escapeShellArgs [ "${pkgs.waypipe}/bin/waypipe" "--no-gpu" "--threads" "4" "-s" wpSock "--title-prefix" vm.titlePrefix "client" ];
+            # Title prefix is enforced at the trusted Host boundary by kikko-wayland-relay (avoid double prefix).
+            ExecStart               = lib.escapeShellArgs [ "${pkgs.waypipe}/bin/waypipe" "--no-gpu" "--threads" "4" "-s" wpSock "client" ];
             ExecStartPost           = lib.escapeShellArgs [ "${wpWaitSockBin}" wpSock ];
             ExecStopPost            = "-${pkgs.coreutils}/bin/rm -f ${wpSock}";
             Restart                 = "always";
@@ -738,7 +728,6 @@ in
             CapabilityBoundingSet   = "";
             NoNewPrivileges         = true;
             PrivateTmp              = true;
-            PrivatePIDs             = true;
             PrivateNetwork          = true;
             DevicePolicy            = "closed";
             ProtectSystem           = "strict";
@@ -792,11 +781,14 @@ in
         "kikko-vm-wayland-${name}" = {
           description = "Kikko Wayland/Waypipe Bridge (${name}, CID ${toString vm.cid})";
           partOf      = [ "graphical-session.target" ];
-          unitConfig.StartLimitIntervalSec = 0;
-          # When `isolateWaypipeUid = true`, `cleanup()` invokes narrow NOPASSWD `sudo`/`doas`
-          # to stop `kikko-waypipe-${name}.service`, which requires omitting `NoNewPrivileges`
-          # on the supervisor wrapper (both `kikko-wayland-relay` and `kikko-vsock-gate`
-          # enforce `PR_SET_NO_NEW_PRIVS` + `PR_SET_DUMPABLE=0` in-process via `harden_process`).
+          unitConfig  = {
+            StartLimitIntervalSec = 30;
+            StartLimitBurst       = 5;
+          };
+          # When `isolateWaypipeUid = true`, the supervisor invokes narrow NOPASSWD `sudo`/`doas`
+          # to start/stop `kikko-waypipe-${name}.service`; both Rust boundary daemons
+          # (`kikko-wayland-relay` & `kikko-vsock-gate`) enforce kernel `PR_SET_NO_NEW_PRIVS = 1`
+          # + `PR_SET_DUMPABLE = 0` + `RLIMIT_CORE = 0` in-process via `sys::harden_process()`.
           serviceConfig = (if cfg.isolateWaypipeUid then builtins.removeAttrs userHardening [ "NoNewPrivileges" ] else userHardening) // {
             Type         = "simple";
             ExecStartPre = lib.optionalString cfg.isolateWaypipeUid "-${pkgs.coreutils}/bin/rm -f /run/kikko-wp-${name}/relay.sock";
@@ -835,6 +827,7 @@ in
           };
           serviceConfig = userHardening // {
             Type       = "simple";
+            LimitCORE  = 0;
             ExecStart  = "${lib.escapeShellArgs (mkGateListenArgs vm vm.fido2.port 2 500)} --exec ${fido2ExecBin}";
             Restart    = "on-failure";
             RestartSec = 2;
