@@ -29,12 +29,12 @@ let
   # --- config.h ---
   defaults = {
     enable               = true;  # Apply protective mounts and fail-closed group assertions
-    procGid              = 300;   # Numeric GID reserved for `proc` (/proc hidepid=2 bypass)
+    procGid              = 21;    # Numeric GID reserved for `proc` (matches NixOS ids.gids.proc; avoids 300 cassandra)
     tmpOnTmpfs           = true;  # Mount `/tmp` on `tmpfs`
     tmpNoexec            = true;  # Add `noexec` to `/tmp` tmpfs
     tmpSize              = "25%"; # Maximum `tmpfs` size for `/tmp`
-    varTmpNoexecTmpfs    = true;  # Mount `/var/tmp` on `noexec,nosuid,nodev` tmpfs (eliminates exec scratchpad)
-    varTmpSize           = "10%"; # Maximum `tmpfs` size for `/var/tmp`
+    varTmpNoexecTmpfs    = false; # Opt-in `noexec,nosuid,nodev` tmpfs for `/var/tmp` (off by default to honor FHS persistence)
+    varTmpSize           = "10%"; # Maximum `tmpfs` size for `/var/tmp` when `varTmpNoexecTmpfs = true`
     allowInputGroupUsers = [];    # Fail-closed allowlist: normal users NOT listed here are forbidden from `input`
     banInputGroupUsers   = [];    # Additional explicit usernames forbidden from `input` group
     allowProcGroupUsers  = [];    # Fail-closed allowlist: normal users NOT listed here are forbidden from `proc`
@@ -112,10 +112,20 @@ in
       options = [ "mode=1777" "strictatime" "nosuid" "nodev" "noexec" "size=${cfg.varTmpSize}" ];
     };
 
+    # Grant `proc` visibility to logind AND D-Bus daemons so `hidepid=2` never breaks
+    # peer credential inspection in NixOS 26.05's default `dbus-broker` (`messagebus`).
     systemd.services.systemd-logind.serviceConfig.SupplementaryGroups = [ "proc" ];
+    systemd.services.dbus-broker.serviceConfig.SupplementaryGroups    = [ "proc" ];
+    systemd.services.dbus.serviceConfig.SupplementaryGroups           = [ "proc" ];
 
     assertions =
-      mkGroupBanAssertions "input" "blocks /dev/input/event* keylogging" inputCheckedUsers
+      [
+        {
+          assertion = cfg.procGid != 300;
+          message   = "kikko.bricks.mountsSoftpanorama.procGid = 300 collides with NixOS ids.gids.cassandra; use 21 (ids.gids.proc).";
+        }
+      ]
+      ++ mkGroupBanAssertions "input" "blocks /dev/input/event* keylogging" inputCheckedUsers
       ++ mkGroupBanAssertions "proc" "preserves /proc hidepid=2" procCheckedUsers;
   };
 }

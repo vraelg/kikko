@@ -29,7 +29,7 @@ let
     enable            = true;  # Enable dnscrypt-proxy (127.0.0.1:53), NTS chrony, and default-deny nftables
     disableIpv6       = true;  # Disable IPv6 networking stack and block IPv6 DNS responses in dnscrypt-proxy
     dnscryptUid       = 391;   # Static system UID/GID pinned for dnscrypt-proxy fail-closed DNS egress filter
-    blockDirectDns    = true;  # Reject non-loopback outbound TCP/UDP port 53 from all UIDs except dnscryptUid
+    blockDirectDns    = true;  # Reject non-loopback outbound TCP/UDP port 53 & DoT/DoQ 853 from non-dnscrypt UIDs
     dnscryptForceTcp           = true;  # Force upstream DNSCrypt/DoH queries over TCP
     dnscryptCache              = false; # Enable in-memory DNS response cache inside dnscrypt-proxy
     dnscryptBootstrapResolvers = [ "9.9.9.9:53" "1.1.1.1:53" ]; # Plaintext bootstrap resolvers for initial server-list fetch
@@ -124,8 +124,11 @@ in
             chain output {
               type filter hook output priority filter; policy accept;
               ct state invalid drop
+          ${lib.optionalString cfg.disableIpv6 ''
+              meta nfproto ipv6 drop
+          ''}
           ${lib.optionalString cfg.blockDirectDns ''
-              oifname != "lo" meta skuid != ${toString cfg.dnscryptUid} meta l4proto { tcp, udp } th dport 53 reject
+              oifname != "lo" meta skuid != ${toString cfg.dnscryptUid} meta l4proto { tcp, udp } th dport { 53, 853 } reject
           ''}
           ${cfg.extraOutputRules}
             }

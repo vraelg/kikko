@@ -1,9 +1,10 @@
 # bricks/wifi-iwd-impala.nix
 /**
   Standalone Kikko utility brick: Polkit-free Wi-Fi stack using `iwd` (full
-  per-SSID MAC randomization) + `impala` TUI + hardened `dhcpcd` (no ARP, no
-  hostname leak, no rogue NTP hooks) + a least-privilege `kikko-wifi` D-Bus
-  group so non-`wheel` desktop users can manage Wi-Fi without `sudo` or Polkit.
+  per-SSID MAC randomization) + `impala` TUI + hardened `dhcpcd` (skips RFC 5227
+  IPv4 ARP conflict probing, no hostname leak, no rogue NTP hooks) + a least-privilege
+  `kikko-wifi` D-Bus group so non-`wheel` desktop users can manage Wi-Fi without
+  `sudo` or Polkit.
 
   Edit `# --- config.h ---` directly when vendored into `./bricks/`.
 
@@ -117,7 +118,8 @@ in
           noipv6rs
         '';
       } else {
-        enable = lib.mkForce false;
+        # Keep wired Ethernet DHCP working while preventing dhcpcd from racing iwd on Wi-Fi interfaces.
+        denyInterfaces = [ "wl*" ];
       };
 
     users.groups.${cfg.group} = {};

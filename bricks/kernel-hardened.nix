@@ -82,16 +82,12 @@ let
     inherit isAarch64;
   };
 
-  # Clearing `certs/Kconfig`'s default `"certs/signing_key.pem"` via a tiny patch
-  # gives Kconfig a genuine empty `CONFIG_MODULE_SIG_KEY=""` (and empty `auto.conf`)
-  # without hitting Nixpkgs `lib.kernel.freeform ""`'s literal `""` quoting crash.
   emptySigKeyPatch = {
     name  = "kikko-empty-module-sig-key";
     patch = pkgs.writeText "kikko-empty-module-sig-key.patch" ''
       --- a/certs/Kconfig
       +++ b/certs/Kconfig
-      @@ -3,7 +3,7 @@
-       
+      @@ -4,5 +4,5 @@
        config MODULE_SIG_KEY
        	string "File name or PKCS#11 URI of module signing key"
       -	default "certs/signing_key.pem"
@@ -145,31 +141,34 @@ let
 in
 {
   options.kikko.bricks.kernelHardened = {
-    enable = mkBool "enable" "Enable hardened Linux 6.18 LTS kernel, Lockdown LSM, sysctls, and blacklists.";
-    tier = mkOpt (lib.types.enum [ "strict" "balanced" "stock-6.18" ]) "tier" "Kernel tier: strict, balanced, or stock-6.18.";
-    toolchain = mkOpt (lib.types.enum [ "gcc" "clang-cfi" ]) "toolchain" "Custom kernel compiler toolchain (gcc or clang-cfi).";
-    signingMode = mkOpt (lib.types.enum [ "ephemeral" "reproducible-deferred" "reproducible-external" ]) "signingMode" "Module signing: ephemeral, reproducible-deferred, or reproducible-external.";
-    trustedCertFile = mkOpt (lib.types.nullOr lib.types.path) "trustedCertFile" "Public X.509 PEM certificate for CONFIG_SYSTEM_TRUSTED_KEYS (never private keys).";
-    externalModulesSigned = mkBool "externalModulesSigned" "Enforce early Lockdown under reproducible-external after offline .ko signing.";
-    enableHardenedPatchset = mkBool "enableHardenedPatchset" "Apply pinned anthraxx/linux-hardened v6.18.63-hardened1 patchset.";
-    filesystem = mkOpt (lib.types.enum [ "btrfs" "ext4" "xfs" "bcachefs" "zfs" ]) "filesystem" "Root filesystem compiled into the whittled kernel.";
-    enableLvm = mkBool "enableLvm" "Retain LVM2 / dm-thin kernel support.";
-    enableWifi = mkBool "enableWifi" "Retain Wi-Fi (cfg80211/mac80211) drivers.";
-    enableWebcam = mkBool "enableWebcam" "Opt-in USB UVC webcam support on strict tier.";
-    enableIntelMei = mkBool "enableIntelMei" "Opt-in Intel MEI (disabled by default).";
-    disableBluetooth = mkBool "disableBluetooth" "Compile out and blacklist Bluetooth drivers.";
-    disableThunderbolt = mkBool "disableThunderbolt" "Compile out and blacklist Thunderbolt/USB4 DMA.";
-    disableSmt = mkBool "disableSmt" "Disable CPU SMT (nosmt=force, l1tf=full,force).";
-    disableIpv6 = mkBool "disableIpv6" "Pass ipv6.disable=1 and suppress unprefixed NixOS IPv6 sysctls.";
-    allowUnprivilegedUserns = mkBool "allowUnprivilegedUserns" "Set kernel.unprivileged_userns_clone=1 (for virtiofsd/passt); default 0.";
-    hasOutOfTreeKmods = mkBool "hasOutOfTreeKmods" "Defer Lockdown latching to post-udev oneshot for out-of-tree kmods.";
+    enable = mkBool "enable" "Hardened Linux 6.18 LTS kernel, Lockdown LSM, sysctls, blacklists.";
+    tier = mkOpt (lib.types.enum [ "strict" "balanced" "stock-6.18" ]) "tier" "Tier: strict | balanced | stock-6.18.";
+    toolchain = mkOpt (lib.types.enum [ "gcc" "clang-cfi" ]) "toolchain" "Compiler: gcc | clang-cfi.";
+    signingMode = mkOpt (lib.types.enum [ "ephemeral" "reproducible-deferred" "reproducible-external" ]) "signingMode" "Signing: ephemeral | reproducible-deferred | reproducible-external.";
+    trustedCertFile = mkOpt (lib.types.nullOr lib.types.path) "trustedCertFile" "Public X.509 PEM cert for SYSTEM_TRUSTED_KEYS (no private keys).";
+    externalModulesSigned = mkBool "externalModulesSigned" "Early Lockdown under reproducible-external (needs signedKernelPackages).";
+    signedKernelPackages = lib.mkOption { type = lib.types.nullOr lib.types.attrs; default = null; description = "Offline-signed kernelPackages for externalModulesSigned = true."; };
+    enableHardenedPatchset = mkBool "enableHardenedPatchset" "Apply anthraxx/linux-hardened v6.18.63-hardened1.";
+    filesystem = mkOpt (lib.types.enum [ "btrfs" "ext4" "xfs" "bcachefs" "zfs" ]) "filesystem" "Root filesystem compiled into kernel.";
+    enableLvm = mkBool "enableLvm" "Retain LVM2 / dm-thin support.";
+    enableWifi = mkBool "enableWifi" "Retain Wi-Fi drivers.";
+    enableWebcam = mkBool "enableWebcam" "Opt-in USB UVC webcam on strict tier.";
+    enableIntelMei = mkBool "enableIntelMei" "Opt-in Intel MEI (default false).";
+    disableBluetooth = mkBool "disableBluetooth" "Strip and blacklist Bluetooth.";
+    disableThunderbolt = mkBool "disableThunderbolt" "Strip and blacklist Thunderbolt/USB4.";
+    disableSmt = mkBool "disableSmt" "Disable CPU SMT.";
+    disableIpv6 = mkBool "disableIpv6" "Pass ipv6.disable=1 and suppress IPv6 sysctls.";
+    allowUnprivilegedUserns = mkBool "allowUnprivilegedUserns" "Allow unprivileged userns (for virtiofsd/passt).";
+    hasOutOfTreeKmods = mkBool "hasOutOfTreeKmods" "Defer Lockdown post-udev for out-of-tree kmods.";
   };
 
   config = lib.mkIf cfg.enable {
-    boot.kernelPackages = selectedKernelPackages;
+    boot.kernelPackages =
+      if isReproExternal && cfg.externalModulesSigned && cfg.signedKernelPackages != null
+      then cfg.signedKernelPackages
+      else selectedKernelPackages;
 
-    # NixOS 26.05 emits `lsm=` from `security.lsm` AFTER raw `boot.kernelParams`;
-    # register Lockdown and Integrity via `security.lsm` so they are never clobbered.
+    # NixOS 26.05 emits `lsm=` from `security.lsm` AFTER raw `boot.kernelParams`.
     security.lsm = lib.mkIf (!isStock) [ "lockdown" "integrity" ];
 
     systemd.coredump.enable = lib.mkDefault false;
@@ -193,6 +192,7 @@ in
         "random.trust_cpu=off"
         "random.trust_bootloader=off"
       ]
+      ++ lib.optionals (!isAarch64) [ "intel_iommu=on" "amd_iommu=force_isolation" ]
       ++ lib.optional isStrict "debugfs=off"
       ++ lib.optional cfg.disableIpv6 "ipv6.disable=1"
       ++ lib.optional ((!isStock) && !kconfigInput.hasOutOfTreeKmods) "lockdown=${targetLockdown}"
@@ -209,8 +209,8 @@ in
     systemd.services.kikko-kernel-lockdown = lib.mkIf ((!isStock) && deferLockdown) {
       description = "Enforce Kernel ${targetLockdown} Lockdown Post-Module Load";
       wantedBy    = [ "multi-user.target" ];
-      before      = [ "systemd-user-sessions.service" "getty.target" "sshd.service" "sshd-sftp.service" "multi-user.target" ];
-      after       = [ "systemd-modules-load.service" "systemd-udev-trigger.service" "local-fs.target" ];
+      before      = [ "systemd-user-sessions.service" "getty.target" "display-manager.service" "greetd.service" "network.target" "sshd.service" "sshd-sftp.service" "multi-user.target" ];
+      after       = [ "systemd-modules-load.service" "systemd-udev-trigger.service" "local-fs.target" "zfs.target" ];
       onFailure   = [ "emergency.target" ];
       serviceConfig = {
         Type            = "oneshot";
@@ -242,10 +242,6 @@ in
         "fs.protected_symlinks"            = 1;
         "fs.protected_fifos"               = 2;
         "fs.protected_regular"             = 2;
-        # Override NixOS coredump.nix's default `kernel.core_pattern = "core"` so
-        # ASCII sort order never overwrites our fail-closed core pipe.
-        "kernel.core_pattern"              = lib.mkForce null;
-        "-kernel.core_pattern"             = "|${falseBin}";
         "kernel.kptr_restrict"             = if isBalanced then 1 else 2;
         "kernel.dmesg_restrict"            = 1;
         "-kernel.sysrq"                    = 0;
@@ -258,9 +254,16 @@ in
         "net.ipv4.tcp_syncookies"          = 1;
         "net.ipv4.tcp_rfc1337"             = 1;
         "vm.mmap_min_addr"                 = 65536;
-        "-vm.mmap_rnd_bits"                = 32;
-        "-vm.mmap_rnd_compat_bits"         = 16;
         "-vm.unprivileged_userfaultfd"     = 0;
+        "net.ipv4.conf.*.rp_filter"        = lib.mkForce 1;
+      }
+      // lib.optionalAttrs (!(config.systemd.coredump.enable or false)) {
+        "kernel.core_pattern"  = lib.mkForce null;
+        "-kernel.core_pattern" = "|${falseBin}";
+      }
+      // lib.optionalAttrs (!isAarch64) {
+        "-vm.mmap_rnd_bits"        = 32;
+        "-vm.mmap_rnd_compat_bits" = 16;
       }
       // mkIpv4Conf {
         rp_filter           = 1;
@@ -271,12 +274,13 @@ in
         log_martians        = 1;
       }
       // lib.optionalAttrs cfg.disableIpv6 {
-        # Suppress unprefixed NixOS IPv6 sysctls that fail systemd-sysctl with ENOENT under ipv6.disable=1.
         "net.ipv6.conf.all.disable_ipv6"     = lib.mkForce null;
         "net.ipv6.conf.default.disable_ipv6" = lib.mkForce null;
         "net.ipv6.conf.default.use_tempaddr" = lib.mkForce null;
       }
       // lib.optionalAttrs usesPatch {
+        # Suppress unprefixed key so ASCII `-` < `k` sort never lets security.unprivilegedUsernsClone win.
+        "kernel.unprivileged_userns_clone"    = lib.mkForce null;
         "-kernel.unprivileged_userns_clone"   = if cfg.allowUnprivilegedUserns then 1 else 0;
         "-kernel.tiocsti_restrict"            = 1;
         "-kernel.device_sidechannel_restrict" = 1;
@@ -318,6 +322,14 @@ in
           && !(lib.hasInfix "PRIVATE KEY" trustedCertText)
         );
         message   = "kernelHardened: trustedCertFile must be a public X.509 PEM certificate (never a PRIVATE KEY).";
+      }
+      {
+        assertion = !(isReproExternal && cfg.externalModulesSigned) || cfg.signedKernelPackages != null;
+        message   = "kernelHardened: externalModulesSigned = true requires signedKernelPackages (offline-signed .ko) so Stage-1 dm-crypt boots under early Lockdown.";
+      }
+      {
+        assertion = !(((config.kikko.bricks or {}).vmIsolatedHost or {}).enable or false) || cfg.allowUnprivilegedUserns;
+        message   = "kernelHardened: vm-isolated-host requires allowUnprivilegedUserns = true for virtiofsd/passt user namespaces.";
       }
     ];
   };

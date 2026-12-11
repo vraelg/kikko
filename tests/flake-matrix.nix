@@ -1210,6 +1210,7 @@ in
                 signingMode           = "reproducible-external";
                 trustedCertFile       = ./fixtures/dummy-kmod-cert.pem;
                 externalModulesSigned = true;
+                signedKernelPackages  = basePkgs.linuxPackages_6_18;
               };
             }
           ];
@@ -1249,7 +1250,7 @@ in
           ];
         };
         rdKcfg  = reproDeferredSys.config.boot.kernelPackages.kernel.configfile.moduleStructuredConfig.intermediateNixConfig;
-        reKcfg  = reproExternalSys.config.boot.kernelPackages.kernel.configfile.moduleStructuredConfig.intermediateNixConfig;
+        reKcfg  = reproExtDeferredSys.config.boot.kernelPackages.kernel.configfile.moduleStructuredConfig.intermediateNixConfig;
         armKcfg = aarch64KernelSys.config.boot.kernelPackages.kernel.configfile.moduleStructuredConfig.intermediateNixConfig;
       in
       if !(lib.hasInfix "MODULE_SIG_ALL n" rdKcfg) || (lib.hasInfix "MODULE_SIG_KEY \"\"" rdKcfg) || !(reproDeferredSys.config.systemd.services ? kikko-kernel-lockdown) then
@@ -1258,8 +1259,8 @@ in
         throw "kernel-hardened reproducible-external mode dropped Nix context on trustedCertFile or failed early-Lockdown toggle!"
       else if !(reproExtDeferredSys.config.systemd.services ? kikko-kernel-lockdown) || (builtins.elem "lockdown=confidentiality" reproExtDeferredSys.config.boot.kernelParams) then
         throw "kernel-hardened reproducible-external (externalModulesSigned=false) must defer Lockdown so unsigned Stage-1 dm-crypt boots!"
-      else if !(lib.hasInfix "KVM y" armKcfg) || !(lib.hasInfix "INTEL_IOMMU? n" armKcfg) then
-        throw "kernel-hardened aarch64-linux Kconfig failed to adapt x86-only symbols!"
+      else if !(lib.hasInfix "KVM y" armKcfg) || !(lib.hasInfix "INTEL_IOMMU? n" armKcfg) || !(lib.hasInfix "VMWARE_BALLOON? n" armKcfg) || !(lib.hasInfix "ARM64_PTR_AUTH? y" armKcfg) then
+        throw "kernel-hardened aarch64-linux Kconfig failed to adapt x86-only symbols or ARM64 hardening!"
       else if !(builtins.any (a: (a.addr or "") == "[::]") (sshIpv6Sys.config.services.openssh.listenAddresses or [])) || (sshIpv6Sys.config.services.openssh.settings.AddressFamily or "") != "any" then
         throw "ssh-sftp-airlock IPv6 mode did not bracket [::] or set AddressFamily=any!"
       else

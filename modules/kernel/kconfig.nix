@@ -440,12 +440,17 @@ let
       INTEL_MEI_ME                   = if enableIntelMei && !isAarch64 then module else lib.mkForce (option no);
       XEN                            = lib.mkForce no;
       HYPERV                         = lib.mkForce no;
-      VMWARE_BALLOON                 = lib.mkForce no;
+      VMWARE_BALLOON                 = if isAarch64 then lib.mkForce (option no) else lib.mkForce no;
       VBOXGUEST                      = lib.mkForce no;
       MEDIA_SUPPORT                  = if enableWebcam then module else lib.mkForce no;
       USB_VIDEO_CLASS                = if enableWebcam then module else lib.mkForce (option no);
       SLIP                           = lib.mkForce no;
       PPP                            = lib.mkForce no;
+    }
+    // lib.optionalAttrs isAarch64 {
+      ARM64_PTR_AUTH                 = option yes;
+      ARM64_BTI_KERNEL               = option yes;
+      ARM_SMMU_V3                    = option yes;
     }
     // lib.optionalAttrs enableWebcam {
       MEDIA_CAMERA_SUPPORT           = yes;

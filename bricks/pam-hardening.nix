@@ -80,22 +80,24 @@ let
     };
   };
 
-  mkHardenedAuthSvc = svc: { extraAuth ? {}, extraOpts ? {} }: {
-    allowNullPassword = lib.mkForce false;
-    logFailures       = lib.mkForce false;
-    enableUMask       = true;
-    failDelay = {
-      enable = cfg.failDelayMicros > 0;
-      delay  = cfg.failDelayMicros;
-    };
-    rules.auth    = (mkFaillockAuth svc) // extraAuth;
-    rules.account = mkFaillockAcct svc;
-  } // extraOpts;
+  mkHardenedAuthSvc = svc: { extraAuth ? {}, extraOpts ? {}, enableFaillock ? cfg.faillockEnable }:
+    lib.recursiveUpdate {
+      allowNullPassword = lib.mkForce false;
+      logFailures       = lib.mkForce false;
+      enableUMask       = true;
+      failDelay = {
+        enable = cfg.failDelayMicros > 0;
+        delay  = cfg.failDelayMicros;
+      };
+      rules.auth    = (lib.optionalAttrs enableFaillock (mkFaillockAuth svc)) // extraAuth;
+      rules.account = lib.optionalAttrs enableFaillock (mkFaillockAcct svc);
+    } extraOpts;
   hardenedPasswordRules = {
     # Pass `enforce_for_root` inline because Nixpkgs' `libpwquality` reads `$out/etc/security`.
+    # Order 10050 avoids colliding with NixOS `systemd_home` password rule at 10100.
     pwquality = lib.mkIf cfg.pwqualityEnable {
       enable     = true;
-      order      = 10100;
+      order      = 10050;
       control    = "requisite";
       modulePath = "${pkgs.libpwquality}/lib/security/pam_pwquality.so";
       args       = [
@@ -213,8 +215,37 @@ in
           extraOpts.u2f.enable = cfg.u2fEnable;
         });
 
+        # Unprivileged screen locker cannot write root-owned `/run/faillock/<user>`;
+        # retain `allowNullPassword = false`, `failDelay`, and opt-in `u2f`.
         hyprlock = lib.mkIf config.programs.hyprland.enable (mkHardenedAuthSvc "hyprlock" {
+          enableFaillock       = false;
           extraOpts.u2f.enable = cfg.u2fEnable;
+        });
+
+        greetd = lib.mkIf ((config.services.greetd or {}).enable or false) (mkHardenedAuthSvc "greetd" {
+          extraOpts.u2f.enable = cfg.u2fEnable;
+          extraAuth = lib.optionalAttrs cfg.denyRootConsole {
+            securetty = {
+              enable     = true;
+              order      = (preAuthOrder "greetd") - 10;
+              control    = "requisite";
+              modulePath = "${pamPkg}/lib/security/pam_securetty.so";
+              args       = [ "noconsole" ];
+            };
+          };
+        });
+
+        ly = lib.mkIf (((config.services.displayManager or {}).ly or {}).enable or false) (mkHardenedAuthSvc "ly" {
+          extraOpts.u2f.enable = cfg.u2fEnable;
+          extraAuth = lib.optionalAttrs cfg.denyRootConsole {
+            securetty = {
+              enable     = true;
+              order      = (preAuthOrder "ly") - 10;
+              control    = "requisite";
+              modulePath = "${pamPkg}/lib/security/pam_securetty.so";
+              args       = [ "noconsole" ];
+            };
+          };
         });
 
         passwd.rules.password = hardenedPasswordRules;

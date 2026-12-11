@@ -158,7 +158,10 @@ in
         PermitRootLogin              = "no";
         PasswordAuthentication       = cfg.passwordAuth;
         KbdInteractiveAuthentication = false;
-        UsePAM                       = false;
+        # Keep PAM active (with password & kbd-interactive disabled unless opted in) so
+        # passwordless NixOS accounts (`!` in `/etc/shadow`) can authenticate via pubkey
+        # and still traverse `pam-hardening` (`pam_faillock`/`pam_limits`/`pam_umask`).
+        UsePAM                       = true;
         DisableForwarding            = true;
         PermitUserRC                 = false;
         MaxAuthTries                 = 3;
@@ -221,7 +224,9 @@ in
         LockPersonality          = true;
         RestrictSUIDSGID         = true;
         RestrictNamespaces       = true;
+        RestrictAddressFamilies  = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
         SystemCallArchitectures  = "native";
+        SystemCallFilter         = [ "~@mount" "~@clock" "~@cpu-emulation" "~@debug" "~@module" "~@obsolete" "~@raw-io" "~@reboot" "~@swap" ];
         ReadWritePaths           = [ "${cfg.sftpChrootDir}/upload" ];
         CapabilityBoundingSet    = [
           "CAP_SYS_CHROOT"
@@ -229,10 +234,6 @@ in
           "CAP_SETGID"
           "CAP_NET_BIND_SERVICE"
           "CAP_DAC_READ_SEARCH"
-          "CAP_DAC_OVERRIDE"
-          "CAP_CHOWN"
-          "CAP_FOWNER"
-          "CAP_KILL"
         ];
       };
     };
