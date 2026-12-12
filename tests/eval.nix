@@ -6788,6 +6788,10 @@ let
             && hasSubstr "kikko-empty-module-sig-key" brickSrcs."kernel-hardened"
             && hasSubstr "@@ -4,5 +4,5 @@" brickSrcs."kernel-hardened"
             && hasSubstr "PRIVATE KEY" brickSrcs."kernel-hardened"
+            && hasSubstr "kikko-persist-audit" brickSrcs."ephemeral-root"
+            && hasSubstr "bsdtar --format mtree" brickSrcs."ephemeral-root"
+            && hasSubstr "users.mutableUsers == false" brickSrcs."ephemeral-root"
+            && hasSubstr "/var/lib/systemd/linger" brickSrcs."ephemeral-root"
             && hasSubstr "SUBSYSTEM==\"hidraw\", GROUP=\"fido\"" brickSrcs."vm-app-guests"
             && hasSubstr "GROUP=\"kikko-uhid\"" brickSrcs."vm-app-guests"
             && hasSubstr "allowUnfreePredicate" brickSrcs."vm-app-guests"
@@ -6889,7 +6893,9 @@ let
             && hasSubstr "noexecstack" ipcNixSrc
             && configHeaderNormalizedBricks
             && builtins.elem "RECOVERY.md" (catalog.bootstrapContract.emittedFiles or [])
-            && builtins.length foundationBrickNames == 8
+            && builtins.elem "SHA256SUMS" (catalog.bootstrapContract.emittedFiles or [])
+            && builtins.elem "baseline.tar" (catalog.bootstrapContract.emittedFiles or [])
+            && builtins.length foundationBrickNames == 9
             && builtins.length isolationBrickNames == 4
             && builtins.all (b: !(builtins.elem b isolationBrickNames)) foundationBrickNames
             && builtins.all (b: catalog.foundation.bricks.${b}.realm == "foundation") foundationBrickNames
@@ -6954,11 +6960,12 @@ let
             && builtins.elem "ssh-sftp-airlock" brickNames
             && builtins.elem "kernel-hardened" brickNames
             && builtins.elem "desktop-hyprland-seatd" brickNames
+            && builtins.elem "ephemeral-root" brickNames
             && builtins.elem "vm-isolated-host" brickNames
             && builtins.elem "vm-gui-wayland" brickNames
             && builtins.elem "vm-patch-airlock" brickNames
             && builtins.elem "vm-app-guests" brickNames
-            && builtins.length brickNames == 12
+            && builtins.length brickNames == 13
             && allBricksPureAndSmall
             && criticalBrickRegressionsGuarded;
 

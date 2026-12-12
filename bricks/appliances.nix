@@ -232,6 +232,18 @@ let
       conflicts            = [];
       description          = "Polkit-free seatd + Hyprland (TTY default via kikko-hyprland with auto-sourced VM borders, plus opt-in Polkit-free/X11-free tuigreet/ly/agreety display managers) + PipeWire (rtkit off) + fnott.";
     };
+    ephemeral-root = withProvenance {
+      realm                = "foundation";
+      file                 = "bricks/ephemeral-root.nix";
+      optionRoot           = "kikko.bricks.ephemeralRoot";
+      layer                = "storage";
+      standaloneCopy       = true;
+      requiresBuildOrCache = false;
+      userOption           = null;
+      implies              = [];
+      conflicts            = [];
+      description          = "Filesystem-agnostic ephemeral blank root (bounded tmpfs `/` across btrfs/ext4/xfs/zfs) with strict `/persist/static` vs `/persist/state` separation, `mutableUsers = false` lockout guard, and stock-CLI `kikko-persist-audit`.";
+    };
   };
 
   isolationBricks = {
@@ -702,6 +714,9 @@ in
         enable        = true;
         allowExecMode = false;
       };
+      ephemeral-root = {
+        enable = true;
+      };
     };
     substituterPolicy = {
       requireSignedPaths       = true;
@@ -717,6 +732,8 @@ in
       "hardware-configuration.nix"
       "RECOVERY.md"
       "PROVENANCE.json"
+      "SHA256SUMS"
+      "baseline.tar"
     ];
     requiredRecoveryFields = [
       "pinnedInputs"

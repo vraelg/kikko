@@ -1371,6 +1371,39 @@ in
 
       armDiskoDrv    = flake.packages.aarch64-linux.disko.drvPath;
       armDevNoX86Fd  = !(builtins.any (p: lib.hasInfix "OVMFFull" (p.name or "")) flake.packages.aarch64-linux.dev-tools.paths);
+
+      # Phase 4: Verify FS-agnostic ephemeral-root evaluates cleanly across ALL 4 Disko layouts!
+      mkEphemeralSys = layoutName: diskoMod: flake.inputs.nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          flake.inputs.disko.nixosModules.disko
+          diskoMod
+          ../templates/bare/configuration.nix
+          nm.ephemeral-root
+          {
+            kikko.bricks.ephemeralRoot.layout = layoutName;
+            users.users.admin.hashedPassword  = "$6$rounds=5000$test$test";
+          }
+        ];
+      };
+      ephBtrfs = (mkEphemeralSys "btrfs" flake.diskoModules.btrfs-luks2).config;
+      ephExt4  = (mkEphemeralSys "ext4"  flake.diskoModules.ext4-luks2).config;
+      ephXfs   = (mkEphemeralSys "xfs"   flake.diskoModules.xfs-thin-lvm).config;
+      ephZfs   = (mkEphemeralSys "zfs"   flake.diskoModules.zfs-native).config;
+      ephOk =
+        builtins.all (c:
+          (c.fileSystems."/".fsType or "") == "tmpfs"
+          && (c.fileSystems."/persist".neededForBoot or false) == true
+          && (c.fileSystems."/etc/nixos".device or "") == "/persist/static/nixos"
+          && (c.fileSystems."/var/lib/nixos".device or "") == "/persist/state/var/lib/nixos"
+          && c.users.mutableUsers == false
+          && c.boot.initrd.systemd.enable == true
+          && (builtins.filter (a: !a.assertion) c.assertions) == []
+        ) [ ephBtrfs ephExt4 ephXfs ephZfs ]
+        && ephBtrfs.services.btrfs.autoScrub.fileSystems == [ "/persist" ]
+        && (ephExt4.fileSystems."/nix".device or "") == "/persist/nix"
+        && (ephExt4.fileSystems."/nix".neededForBoot or false) == true
+        && (ephZfs.fileSystems."/persist".fsType or "") == "zfs";
     in
     if !(builtins.all dmChecks [ "none" "tuigreet" "ly" "agreety" ]) then
       throw "preAuditHardeningMatrix: displayManager / PAM / homed / dbus-broker proc check failed!"
@@ -1380,8 +1413,15 @@ in
       throw "preAuditHardeningMatrix: zfs-native failed to reject colliding Minimal ISO hostId 8425e349!"
     else if !armDevNoX86Fd then
       throw "preAuditHardeningMatrix: packages.aarch64-linux.dev-tools pulled x86_64 OVMFFull!"
+    else if !ephOk then
+      throw "preAuditHardeningMatrix: ephemeral-root failed cross-layout verification (btrfs/ext4/xfs/zfs)!"
     else
-      builtins.seq armDiskoDrv (mkDmSys "tuigreet").config.system.build.toplevel.drvPath;
+      builtins.seq armDiskoDrv
+        (builtins.seq ephBtrfs.system.build.toplevel.drvPath
+          (builtins.seq ephExt4.system.build.toplevel.drvPath
+            (builtins.seq ephXfs.system.build.toplevel.drvPath
+              (builtins.seq ephZfs.system.build.toplevel.drvPath
+                (mkDmSys "tuigreet").config.system.build.toplevel.drvPath))));
 
   defaultWorkstationGuard =
     let

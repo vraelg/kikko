@@ -17,6 +17,7 @@
 {
   polkit-ban             = ./polkit-ban.nix;
   mounts-softpanorama    = ./mounts-softpanorama.nix;
+  ephemeral-root         = ./ephemeral-root.nix;
   pam-hardening          = ./pam-hardening.nix;
   wifi-iwd-impala        = ./wifi-iwd-impala.nix;
   net-dnscrypt-nftables  = ./net-dnscrypt-nftables.nix;

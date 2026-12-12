@@ -10,8 +10,9 @@
 (import ./lib/common)
 (import ./lib/json)
 
-(def- config-sentinel "# --- config.h (redacted) ---")
-(def- sig-namespace   "kikko-provenance-v1")
+(def- config-sentinel    "# --- config.h (redacted) ---")
+(def- sig-namespace      "kikko-provenance-v1")
+(def- seal-sig-namespace "kikko-seal-v1")
 
 (def- linked-opt-line-peg
   (peg/compile
@@ -535,6 +536,20 @@
   (w "## 6. Emitted File `bodySha256` Digests")
   (each [rel entry] (sort-by first (pairs (get prov "vendoredBrickDigests")))
     (w "- `" rel "`: `bodySha256=" (get entry "bodySha256") "` (`localSha256=" (get entry "localSha256") "`)"))
+  (w "")
+  (w "## 7. Zero-Kikko Cryptographic Verification (Stock CLI Only)")
+  (w "Verify every sealed declarative file, boot asset, and `/persist/static` tree at 3am using ONLY stock OpenSSH, coreutils, tar, diffutils, and libarchive (zero Kikko code required):")
+  (w "```bash")
+  (w "# 1. Verify detached Ed25519 signature over SHA256SUMS (out-of-band allowed_signers on USB/paper):")
+  (w "ssh-keygen -Y verify -f /media/usb/allowed_signers -I kikko-operator -n kikko-seal-v1 -s SHA256SUMS.sig < SHA256SUMS")
+  (w "# 2. Verify every tracked file, PROVENANCE.json, RECOVERY.md, flake.lock, and baseline.tar:")
+  (w "sha256sum -c --strict SHA256SUMS")
+  (w "# 3. Inspect exact drift against the sealed declarative baseline (plain POSIX tar + diff):")
+  (w "TMP=$(mktemp -d) && tar -xf baseline.tar -C \"$TMP\" && LC_ALL=C diff -ruN \"$TMP\" . ; rm -rf \"$TMP\"")
+  (w "# 4. Optional: verify /boot (BOOT.sha256) and /persist/static (PERSIST-STATIC.mtree via stock bsdtar):")
+  (w "[ -f BOOT.sha256 ] && (cd /boot && sha256sum -c --strict /etc/nixos/BOOT.sha256)")
+  (w "[ -f PERSIST-STATIC.mtree ] && (cd /persist/static && LC_ALL=C bsdtar --format mtree --options '!all,type,uid,gid,mode,link,sha256digest' -cf - . | LC_ALL=C sort | diff -u /etc/nixos/PERSIST-STATIC.mtree -)")
+  (w "```")
   (string buf))
 
 (defn- parse-set-spec
@@ -768,18 +783,207 @@
           (put effective-acks ack-key live-lit)))))
   effective-acks)
 
-(defn- sign-provenance-file
-  [dir sign-key]
+(defn- sign-file-ssh
+  [dir target-name ns sign-key]
   (def safe-key (ensure-out-of-band-path dir sign-key "--sign-key"))
-  (def prov-path (common/path-join dir "PROVENANCE.json"))
+  (def target-path (common/path-join dir target-name))
+  (def sig-path (string target-path ".sig"))
+  (when (os/lstat sig-path) (os/rm sig-path))
   (def bin (or (common/which "ssh-keygen") (error "ssh-keygen not found on PATH")))
-  (def r (common/run-proc [bin "-Y" "sign" "-f" safe-key "-n" sig-namespace prov-path]))
+  (def r (common/run-proc [bin "-Y" "sign" "-f" safe-key "-n" ns target-path] :stdin-str ""))
   (when (not= (get r :exit-code) 0)
-    (error (string "ssh-keygen -Y sign failed: " (get r :stderr))))
-  (def sig-path (string prov-path ".sig"))
+    (error (string "ssh-keygen -Y sign failed for " target-name ": " (get r :stderr))))
   (when (not (common/file-exists? sig-path))
     (error (string "ssh-keygen -Y sign did not produce " sig-path)))
   sig-path)
+
+(defn- sign-provenance-file
+  [dir sign-key]
+  (sign-file-ssh dir "PROVENANCE.json" sig-namespace sign-key))
+
+(defn- scan-regular-files-sorted
+  "Recursively walk `root` rejecting symlinks and return LC_ALL=C sorted relative paths of regular files."
+  [root &opt skip-pred]
+  (def out @[])
+  (defn walk [pfx]
+    (def cur (if (= pfx "") root (common/path-join root pfx)))
+    (each entry (sort (os/dir cur))
+      (def rel (if (= pfx "") entry (string pfx "/" entry)))
+      (when (not (and skip-pred (skip-pred rel)))
+        (def abs (common/path-join cur entry))
+        (def st (os/lstat abs))
+        (when (nil? st) (error (string "cannot lstat: " abs)))
+        (case (get st :mode)
+          :link (error (string "refusing symlink while hashing tree: " rel))
+          :directory (walk rel)
+          :file (array/push out rel)
+          (error (string "refusing special file while hashing tree: " rel))))))
+  (walk "")
+  (sort out))
+
+(defn- build-sha256-manifest
+  [root rels]
+  (def lines @[])
+  (each rel (sort (array/slice rels))
+    (def abs (common/path-join root rel))
+    (array/push lines (string (sha256-str (slurp abs)) "  " rel)))
+  (if (= (length lines) 0)
+    ""
+    (string (string/join lines "\n") "\n")))
+
+(defn- write-deterministic-baseline-tar
+  "Emit a byte-deterministic POSIX ustar `baseline.tar` of declarative config files."
+  [dir rels]
+  (def tar-bin (or (common/which "tar") (error "tar not found on PATH")))
+  (def sorted-rels (sort (array/slice rels)))
+  (def tar-path (common/path-join dir "baseline.tar"))
+  (when (os/lstat tar-path) (os/rm tar-path))
+  (def argv @[tar-bin "--format=ustar" "--sort=name" "--mtime=@0"
+              "--owner=0" "--group=0" "--numeric-owner"
+              "-cf" tar-path "-C" dir])
+  (each r sorted-rels (array/push argv r))
+  (def r (common/run-proc argv :env {"LC_ALL" "C" "TZ" "UTC"}))
+  (when (not= (get r :exit-code) 0)
+    (error (string "deterministic baseline.tar creation failed: " (get r :stderr))))
+  tar-path)
+
+(defn- write-persist-static-mtree
+  "Generate a sorted POSIX mtree manifest of `persist-static-dir` using stock `bsdtar`."
+  [persist-static-dir out-path]
+  (def bsdtar (or (common/which "bsdtar") (error "bsdtar (libarchive) not found on PATH for --persist-static")))
+  (def r (common/run-proc [bsdtar "--format" "mtree" "--options" "!all,type,uid,gid,mode,link,sha256digest" "-cf" "-" "."]
+                          :cwd persist-static-dir
+                          :env {"LC_ALL" "C" "TZ" "UTC"}))
+  (when (not= (get r :exit-code) 0)
+    (error (string "bsdtar --format mtree failed: " (get r :stderr))))
+  (def lines (filter |(not= $ "") (string/split "\n" (get r :stdout))))
+  (def sorted-txt (string (string/join (sort lines) "\n") "\n"))
+  (spit out-path sorted-txt)
+  sorted-txt)
+
+(defn- scrub-terminal-escapes
+  "Strip ANSI CSI/OSC/ESC, C0 controls (except LF/TAB), DEL, CR, C1, and Unicode BiDi overrides from untrusted diff text."
+  [s]
+  (def out @"")
+  (def n (length s))
+  (var i 0)
+  (while (< i n)
+    (def b (get s i))
+    (cond
+      (= b 0x1b)
+      (do
+        (++ i)
+        (when (< i n)
+          (def nb (get s i))
+          (cond
+            (= nb (chr "["))
+            (do
+              (++ i)
+              (while (and (< i n) (or (< (get s i) 0x40) (> (get s i) 0x7e)))
+                (++ i))
+              (when (< i n) (++ i)))
+
+            (= nb (chr "]"))
+            (do
+              (++ i)
+              (while (< i n)
+                (def ob (get s i))
+                (cond
+                  (= ob 0x07) (do (++ i) (break))
+                  (and (= ob 0x1b) (< (+ i 1) n) (= (get s (+ i 1)) (chr "\\")))
+                  (do (set i (+ i 2)) (break))
+                  (++ i))))
+
+            (++ i))))
+
+      (and (= b 0xc2) (< (+ i 1) n) (>= (get s (+ i 1)) 0x80) (<= (get s (+ i 1)) 0x9f))
+      (set i (+ i 2))
+
+      (and (= b 0xe2) (< (+ i 2) n)
+           (or (and (= (get s (+ i 1)) 0x80)
+                    (or (= (get s (+ i 2)) 0x8e) (= (get s (+ i 2)) 0x8f)
+                        (and (>= (get s (+ i 2)) 0xaa) (<= (get s (+ i 2)) 0xae))))
+               (and (= (get s (+ i 1)) 0x81)
+                    (>= (get s (+ i 2)) 0xa6) (<= (get s (+ i 2)) 0xa9))))
+      (set i (+ i 3))
+
+      (or (= b 0x0a) (= b 0x09) (and (>= b 0x20) (<= b 0x7e)) (>= b 0x80))
+      (do (buffer/push-byte out b) (++ i))
+
+      (++ i)))
+  (string out))
+
+(defn- read-xdg-diff-config
+  "Read optional operator diff viewer preference strictly from `${XDG_CONFIG_HOME:-$HOME/.config}/kikko/config` (never target tree)."
+  []
+  (def xdg (or (let [x (os/getenv "XDG_CONFIG_HOME")] (when (and x (not= x "")) x))
+               (let [h (os/getenv "HOME")] (when (and h (not= h "")) (common/path-join h ".config")))))
+  (def cfg @{"diff-viewer" "auto" "diff-color" "auto"})
+  (when (and xdg (string/has-prefix? "/" xdg))
+    (def p (common/path-join xdg "kikko" "config"))
+    (def st (os/lstat p))
+    (when st
+      (when (not= (get st :mode) :file)
+        (error (string "refusing non-regular XDG config file (symlink/dir): " p)))
+      (def perms (or (get st :permissions) ""))
+      (when (and (>= (length perms) 9)
+                 (or (= (get perms 4) (chr "w")) (= (get perms 7) (chr "w"))))
+        (error (string "refusing group/world-writable XDG config file: " p " (" perms ")")))
+      (each raw-ln (string/split "\n" (slurp p))
+        (def ln (string/trim raw-ln))
+        (when (and (> (length ln) 0) (not (string/has-prefix? "#" ln)) (not (string/has-prefix? "[" ln)))
+          (when-let [eq (string/find "=" ln)]
+            (def k (string/trim (string/slice ln 0 eq)))
+            (def v (string/trim (string/slice ln (+ eq 1))))
+            (when (or (= k "diff-viewer") (= k "diff-color"))
+              (put cfg k v)))))))
+  cfg)
+
+(defn- resolve-diff-viewer
+  [explicit-viewer xdg-cfg]
+  (def choice (or explicit-viewer (get xdg-cfg "diff-viewer") "auto"))
+  (def allow @{"auto" true "delta" true "diffr" true "colordiff" true "diff" true})
+  (when (not (get allow choice))
+    (error (string "unsupported diff-viewer '" choice "' (allowed: auto, delta, diffr, colordiff, diff)")))
+  (if (= choice "auto")
+    (cond
+      (common/which "delta")     "delta"
+      (common/which "diffr")     "diffr"
+      (common/which "colordiff") "colordiff"
+      "diff")
+    choice))
+
+(defn- format-diff-output
+  "Render scrubbed unified diff through allowlisted viewer in a wiped `env -i` environment (no git, no pager)."
+  [scrubbed viewer]
+  (def env-bin (or (common/which "env") "/usr/bin/env"))
+  (def path-val (or (os/getenv "PATH") "/usr/bin:/bin"))
+  (def base-env @[env-bin "-i" (string "PATH=" path-val) "LC_ALL=C"
+                  "GIT_CONFIG_GLOBAL=/dev/null" "GIT_CONFIG_SYSTEM=/dev/null"
+                  "DELTA_PAGER=cat" "LESSSECURE=1" "LESSOPEN="])
+  (case viewer
+    "delta"
+    (if-let [bin (common/which "delta")]
+      (do
+        (def r (common/run-proc [;base-env bin "--no-gitconfig" "--paging=never" "--color-only"] :stdin-str scrubbed))
+        (if (= (get r :exit-code) 0) (get r :stdout) scrubbed))
+      scrubbed)
+
+    "diffr"
+    (if-let [bin (common/which "diffr")]
+      (do
+        (def r (common/run-proc [;base-env bin] :stdin-str scrubbed))
+        (if (= (get r :exit-code) 0) (get r :stdout) scrubbed))
+      scrubbed)
+
+    "colordiff"
+    (if-let [bin (common/which "colordiff")]
+      (do
+        (def r (common/run-proc [;base-env bin] :stdin-str scrubbed))
+        (if (= (get r :exit-code) 0) (get r :stdout) scrubbed))
+      scrubbed)
+
+    scrubbed))
 
 (defn- verify-provenance-signature
   [dir allowed-signers principal]
@@ -1388,6 +1592,104 @@
         (error (string "RECOVERY.md missing effective LUKS mapperName: " (get meta "mapperName"))))))
   {:parsed parsed :hw-sha hw-sha})
 
+(defn- run-drift-diff
+  "Snapshot live declarative files into a private 0700 tmpdir, compare against verified `baseline.tar`, scrub terminal escapes, and format via XDG viewer."
+  [dir &opt explicit-viewer]
+  (def tar-path (common/path-join dir "baseline.tar"))
+  (assert-regular-file tar-path "baseline.tar")
+  (def tar-bin (or (common/which "tar") (error "tar not found on PATH")))
+  (def diff-bin (or (common/which "diff") (error "diff not found on PATH")))
+  (def xdg-cfg (read-xdg-diff-config))
+  (def viewer (resolve-diff-viewer explicit-viewer xdg-cfg))
+  (def tmp (string "/tmp/kikko-diff-" (common/unique-tmp-tag)))
+  (os/mkdir tmp)
+  (os/chmod tmp 8r700)
+  (defer (rm-rf tmp)
+    (def base-dir (common/path-join tmp "baseline"))
+    (def live-dir (common/path-join tmp "live"))
+    (os/mkdir base-dir)
+    (os/mkdir live-dir)
+    (def xr (common/run-proc [tar-bin "--no-same-owner" "--no-same-permissions" "-xf" tar-path "-C" base-dir]))
+    (when (not= (get xr :exit-code) 0)
+      (error (string "failed to extract baseline.tar: " (get xr :stderr))))
+    (def skip-fn (fn [r]
+                   (or (= r ".git") (string/has-prefix? ".git/" r)
+                       (= r "PROVENANCE.json") (= r "PROVENANCE.json.sig")
+                       (= r "RECOVERY.md") (= r "SHA256SUMS") (= r "SHA256SUMS.sig")
+                       (= r "baseline.tar") (= r "BOOT.sha256")
+                       (= r "CLOSURE.sha256") (= r "PERSIST-STATIC.mtree"))))
+    (each rel (scan-regular-files-sorted dir skip-fn)
+      (def dst (common/path-join live-dir rel))
+      (mkdir-p (common/parent-dir dst))
+      (spit dst (slurp (common/path-join dir rel))))
+    (def dr (common/run-proc [diff-bin "-ruN" base-dir live-dir] :env {"LC_ALL" "C"}))
+    (def raw-diff (get dr :stdout))
+    (def clean-paths (string/replace-all (string live-dir "/") "live/"
+                       (string/replace-all (string base-dir "/") "sealed/" raw-diff)))
+    (def scrubbed (scrub-terminal-escapes clean-paths))
+    (def rendered (if (= scrubbed "") "" (format-diff-output scrubbed viewer)))
+    {:has-diff (not= (get dr :exit-code) 0)
+     :viewer   viewer
+     :raw      scrubbed
+     :rendered rendered}))
+
+(defn- run-sandboxed-emit
+  "Execute `emit` inside `bwrap --unshare-all --clearenv --new-session --die-with-parent` into an isolated staging dir and audit output."
+  [repo-root raw-args out-dir]
+  (def bwrap (or (common/which "bwrap")
+                 (error "--sandbox requested but `bwrap` (bubblewrap) was not found on PATH (refusing silent downgrade)")))
+  (def janet-bin (os/realpath (or (common/which "janet") (error "janet not found on PATH"))))
+  (def janet-dir (common/parent-dir janet-bin))
+  (def sha-dir (if-let [sb (common/which "sha256sum")] (common/parent-dir (os/realpath sb)) "/usr/bin"))
+  (def tmp (string "/tmp/kikko-bwrap-emit-" (common/unique-tmp-tag)))
+  (os/mkdir tmp)
+  (os/chmod tmp 8r700)
+  (defer (rm-rf tmp)
+    (def cat (load-catalog repo-root nil))
+    (def cat-file (common/path-join tmp "catalog.json"))
+    (spit cat-file (string (json/encode cat) "\n"))
+    (def stage-out (common/path-join tmp "out"))
+    (os/mkdir stage-out)
+    (def child-args @[])
+    (var i 0)
+    (while (< i (length raw-args))
+      (def a (get raw-args i))
+      (cond
+        (= a "--sandbox") nil
+        (= a "--out")     (++ i)
+        (= a "--catalog") (++ i)
+        (array/push child-args a))
+      (++ i))
+    (def sb-path (string janet-dir ":" sha-dir ":/usr/bin:/bin"))
+    (def argv @[bwrap "--unshare-all" "--clearenv" "--new-session" "--die-with-parent"
+                "--setenv" "PATH" sb-path "--setenv" "LC_ALL" "C"
+                "--ro-bind" repo-root "/repo"
+                "--ro-bind" cat-file "/catalog.json"
+                "--bind" stage-out "/out"
+                "--dev" "/dev" "--proc" "/proc" "--tmpfs" "/tmp"])
+    (each sys-dir ["/nix" "/usr" "/bin" "/lib" "/lib64" "/etc"]
+      (when (common/dir-exists? sys-dir)
+        (array/push argv "--ro-bind")
+        (array/push argv sys-dir)
+        (array/push argv sys-dir)))
+    (array/push argv "--chdir" "/repo" janet-bin "/repo/scripts/kikko-brick.janet"
+                "emit" "--catalog" "/catalog.json" "--out" "/out")
+    (each a child-args (array/push argv a))
+    (def r (common/run-proc argv))
+    (when (not= (get r :exit-code) 0)
+      (error (string "sandboxed emit failed (exit " (get r :exit-code) "): " (get r :stderr))))
+    (def produced (scan-regular-files-sorted stage-out))
+    (each rel produced
+      (each seg (string/split "/" rel)
+        (when (string/has-prefix? "." seg)
+          (error (string "sandboxed emit rejected hidden dotfile output: " rel)))))
+    (mkdir-p out-dir)
+    (each rel produced
+      (def dst (common/path-join out-dir rel))
+      (mkdir-p (common/parent-dir dst))
+      (spit dst (slurp (common/path-join stage-out rel))))
+    (get r :stdout)))
+
 (defn- cmd-verify
   [dir catalog strict-sealed? &opt vopts]
   (def prov-path (common/path-join dir "PROVENANCE.json"))
@@ -1442,6 +1744,11 @@
     (def lock-raw (slurp lock-p))
     (when (not= (sha256-str lock-raw) (get prov "flakeLockSha256"))
       (error "flake.lock sha256 does not match sealed flakeLockSha256"))
+    (when-let [bt-sha (get prov "baselineTarSha256")]
+      (def bt-path (common/path-join dir "baseline.tar"))
+      (assert-regular-file bt-path "baseline.tar")
+      (when (not= (sha256-str (slurp bt-path)) bt-sha)
+        (error "baseline.tar sha256 does not match sealed baselineTarSha256")))
     (verify-flake-lock-inputs lock-raw (get prov "pinnedInputs") (or (get prov "emitMode") "vendored")))
   true)
 
@@ -1449,6 +1756,9 @@
   [dir catalog toplevel boot-sha &opt allow-lock-refresh? sopts]
   (def opts (or sopts {}))
   (def sign-key (get opts :sign-key))
+  (def boot-dir (get opts :boot-dir))
+  (def closure-file (get opts :closure-file))
+  (def persist-static (get opts :persist-static))
   (def extra-acks (parse-ack-downgrades (get opts :acks)))
   (def prov-path (common/path-join dir "PROVENANCE.json"))
   (def lock-path (common/path-join dir "flake.lock"))
@@ -1460,8 +1770,14 @@
     (ensure-out-of-band-path dir sign-key "--sign-key"))
   (when (or (nil? toplevel) (not (string/has-prefix? "/nix/store/" toplevel)))
     (error "seal requires --toplevel /nix/store/..."))
-  (when (or (nil? boot-sha) (nil? (peg/match hex64-peg boot-sha)))
-    (error "seal requires --boot-sha256 <64-lowercase-hex-chars>"))
+  # Compute BOOT.sha256 if --boot-dir was supplied; auto-derive bootAssetSha256 if --boot-sha256 omitted
+  (var boot-manifest nil)
+  (when boot-dir
+    (def boot-rels (scan-regular-files-sorted boot-dir))
+    (set boot-manifest (build-sha256-manifest boot-dir boot-rels)))
+  (def eff-boot-sha (or boot-sha (when boot-manifest (sha256-str boot-manifest))))
+  (when (or (nil? eff-boot-sha) (nil? (peg/match hex64-peg eff-boot-sha)))
+    (error "seal requires --boot-sha256 <64-lowercase-hex-chars> (or --boot-dir <dir>)"))
   (def prov (json/decode (slurp prov-path)))
   # Run full core tamper/key/host/transitive/untracked-file checks AND securityPolicy enforcement BEFORE sealing
   (def core (verify-core dir prov catalog false true true))
@@ -1527,15 +1843,39 @@
   (put prov "stage" "sealed")
   (put prov "flakeLockSha256" (sha256-str lock-raw))
   (put prov "toplevelStorePath" toplevel)
-  (put prov "bootAssetSha256" boot-sha)
+  (put prov "bootAssetSha256" eff-boot-sha)
   (def rec-md (render-recovery-md prov dn dm subs))
   (put prov "recoveryMdSha256" (sha256-str rec-md))
   (spit (common/path-join dir "RECOVERY.md") rec-md)
+
+  # Emit deterministic zero-Kikko-code verification artifacts (baseline.tar, optional BOOT.sha256 /
+  # CLOSURE.sha256 / PERSIST-STATIC.mtree, plain-text SHA256SUMS, and detached SHA256SUMS.sig).
+  (def base-rels @["flake.lock"])
+  (each k (keys (get prov "vendoredBrickDigests")) (array/push base-rels k))
+  (each k (keys (or (get prov "transitiveDigests") {})) (array/push base-rels k))
+  (when hw-sha (array/push base-rels "hardware-configuration.nix"))
+  (write-deterministic-baseline-tar dir base-rels)
+  (put prov "baselineTarSha256" (sha256-str (slurp (common/path-join dir "baseline.tar"))))
+  (def extra-manifests @[])
+  (when boot-manifest
+    (spit (common/path-join dir "BOOT.sha256") boot-manifest)
+    (array/push extra-manifests "BOOT.sha256"))
+  (when closure-file
+    (assert-regular-file closure-file "--closure-file")
+    (spit (common/path-join dir "CLOSURE.sha256") (slurp closure-file))
+    (array/push extra-manifests "CLOSURE.sha256"))
+  (when persist-static
+    (write-persist-static-mtree persist-static (common/path-join dir "PERSIST-STATIC.mtree"))
+    (array/push extra-manifests "PERSIST-STATIC.mtree"))
   (spit prov-path (string (json/encode prov) "\n"))
+  (def sum-rels @[;base-rels "PROVENANCE.json" "RECOVERY.md" "baseline.tar" ;extra-manifests])
+  (spit (common/path-join dir "SHA256SUMS") (build-sha256-manifest dir sum-rels))
+
   # Post-seal self-check under --strict-sealed guarantees consistency BEFORE signing
   (cmd-verify dir catalog true)
   (when sign-key
-    (sign-provenance-file dir sign-key))
+    (sign-provenance-file dir sign-key)
+    (sign-file-ssh dir "SHA256SUMS" seal-sig-namespace sign-key))
   prov)
 
 (defn- expect-err
@@ -1543,6 +1883,100 @@
   (var failed false)
   (try (f) ([_] (set failed true)))
   (when (not failed) (error (string "self-test expected failure for: " label))))
+
+(defn- run-self-test-zero-kikko
+  [tmp-base d1 good-top]
+  # 11. Zero-Kikko stock CLI verification bundle (SHA256SUMS, SHA256SUMS.sig, deterministic baseline.tar,
+  #     BOOT.sha256, PERSIST-STATIC.mtree, terminal escape scrubbing, and XDG diff viewer).
+  (def fake-boot (common/path-join tmp-base "fake-boot"))
+  (mkdir-p (common/path-join fake-boot "EFI/nixos"))
+  (spit (common/path-join fake-boot "EFI/nixos/bzImage.efi") "FAKE-KERNEL-BYTES\n")
+  (spit (common/path-join fake-boot "EFI/nixos/initrd.efi") "FAKE-INITRD-BYTES\n")
+  (def fake-persist (common/path-join tmp-base "fake-persist-static"))
+  (mkdir-p (common/path-join fake-persist "ssh"))
+  (spit (common/path-join fake-persist "ssh/ssh_host_ed25519_key.pub") "ssh-ed25519 AAAATEST host\n")
+  (def has-bsdtar (truthy? (common/which "bsdtar")))
+
+  (def seal-opts @{:boot-dir fake-boot})
+  (when has-bsdtar (put seal-opts :persist-static fake-persist))
+  (def oob-dir2 (common/path-join tmp-base "oob-seal"))
+  (mkdir-p oob-dir2)
+  (def priv-key2 (common/path-join oob-dir2 "id_ed25519"))
+  (def ssh-keygen (common/which "ssh-keygen"))
+  (when ssh-keygen
+    (common/run-proc [ssh-keygen "-q" "-t" "ed25519" "-N" "" "-f" priv-key2])
+    (put seal-opts :sign-key priv-key2))
+  (cmd-seal d1 nil good-top nil false seal-opts)
+  (def bt-sha-1 (sha256-str (slurp (common/path-join d1 "baseline.tar"))))
+  # Re-sealing identical tree MUST produce byte-identical baseline.tar
+  (cmd-seal d1 nil good-top nil false seal-opts)
+  (def bt-sha-2 (sha256-str (slurp (common/path-join d1 "baseline.tar"))))
+  (when (not= bt-sha-1 bt-sha-2)
+    (error (string "baseline.tar is non-deterministic: " bt-sha-1 " vs " bt-sha-2)))
+  # Verify SHA256SUMS + SHA256SUMS.sig using ONLY stock OpenSSH + GNU coreutils (zero Kikko verifier!)
+  (def sha-bin (common/which "sha256sum"))
+  (def sr (common/run-proc [sha-bin "-c" "--strict" "--quiet" "SHA256SUMS"] :cwd d1))
+  (when (not= (get sr :exit-code) 0)
+    (error (string "stock sha256sum -c SHA256SUMS failed: " (get sr :stderr))))
+  (def br (common/run-proc [sha-bin "-c" "--strict" "--quiet" (common/path-join d1 "BOOT.sha256")] :cwd fake-boot))
+  (when (not= (get br :exit-code) 0)
+    (error (string "stock sha256sum -c BOOT.sha256 failed: " (get br :stderr))))
+  (when ssh-keygen
+    (def pub2 (string/trim (slurp (string priv-key2 ".pub"))))
+    (def as2 (common/path-join oob-dir2 "allowed_signers"))
+    (spit as2 (string "kikko-operator " pub2 "\n"))
+    (def vr (common/run-proc [ssh-keygen "-Y" "verify" "-f" as2 "-I" "kikko-operator"
+                              "-n" "kikko-seal-v1" "-s" (common/path-join d1 "SHA256SUMS.sig")]
+                             :stdin-str (string (slurp (common/path-join d1 "SHA256SUMS")))))
+    (when (not= (get vr :exit-code) 0)
+      (error (string "stock ssh-keygen -Y verify SHA256SUMS.sig failed: " (get vr :stderr)))))
+  (when has-bsdtar
+    (when (not (common/file-exists? (common/path-join d1 "PERSIST-STATIC.mtree")))
+      (error "seal --persist-static did not emit PERSIST-STATIC.mtree"))
+    (def mtree-orig (string (slurp (common/path-join d1 "PERSIST-STATIC.mtree"))))
+    (def mtree-recheck (common/path-join tmp-base "recheck.mtree"))
+    (write-persist-static-mtree fake-persist mtree-recheck)
+    (when (not= mtree-orig (string (slurp mtree-recheck)))
+      (error "PERSIST-STATIC.mtree did not match live directory")))
+
+  # Escape scrubbing & XDG diff viewer checks
+  (def dirty-diff "+\x1b[31mRED\x1b[0m \x1b]52;c;ZXZpbA==\x07\u202eBIDI\rOK\n")
+  (def clean-diff (scrub-terminal-escapes dirty-diff))
+  (when (or (string/find "\x1b" clean-diff) (string/find "\x07" clean-diff)
+            (string/find "\r" clean-diff) (string/find "\xe2\x80\xae" clean-diff)
+            (not (string/find "+RED BIDIOK\n" clean-diff)))
+    (error (string "scrub-terminal-escapes leaked control sequence: " (string/format "%q" clean-diff))))
+
+  # Tamper a file after seal -> run-drift-diff must report exact hunk while cmd-verify fails
+  (def p-pam-d1 (common/path-join d1 "bricks/pam-hardening.nix"))
+  (def orig-pam-d1 (string (slurp p-pam-d1)))
+  (spit p-pam-d1 (string orig-pam-d1 "# drifted-line-for-diff-test\n"))
+  (def dres (run-drift-diff d1 "diff"))
+  (when (or (not (get dres :has-diff)) (not (string/find "+# drifted-line-for-diff-test" (get dres :raw))))
+    (error "run-drift-diff failed to surface tampered hunk"))
+  (expect-err "tampered-file-still-fails-verify" |(cmd-verify d1 nil true))
+  (spit p-pam-d1 orig-pam-d1)
+  (def dclean (run-drift-diff d1 "diff"))
+  (when (get dclean :has-diff)
+    (error "run-drift-diff reported false drift on clean sealed tree"))
+
+  # XDG config safety: reject symlink & world-writable XDG config
+  (def fake-xdg (common/path-join tmp-base "xdg"))
+  (mkdir-p (common/path-join fake-xdg "kikko"))
+  (def xdg-cfg-p (common/path-join fake-xdg "kikko/config"))
+  (def old-xdg (os/getenv "XDG_CONFIG_HOME"))
+  (os/setenv "XDG_CONFIG_HOME" fake-xdg)
+  (defer (os/setenv "XDG_CONFIG_HOME" (or old-xdg ""))
+    (spit xdg-cfg-p "diff-viewer = diff\n")
+    (os/chmod xdg-cfg-p 8r600)
+    (when (not= (get (read-xdg-diff-config) "diff-viewer") "diff")
+      (error "read-xdg-diff-config did not parse valid 0600 config"))
+    (os/chmod xdg-cfg-p 8r666)
+    (expect-err "world-writable-xdg-config" |(read-xdg-diff-config))
+    (os/rm xdg-cfg-p)
+    (common/run-proc ["ln" "-s" "/etc/hostname" xdg-cfg-p])
+    (expect-err "symlink-xdg-config" |(read-xdg-diff-config))
+    (os/rm xdg-cfg-p)))
 
 (defn- run-self-test
   [repo-root]
@@ -1927,14 +2361,15 @@
     (expect-err "n3-e2e-nested-attrset-seal" |(cmd-seal d3 cat good-top good-sha))
     (spit d3-kb-p d3-kb-orig)
     (spit d3-prov-p d3-prov-orig)
-    (cmd-verify d3 cat true))
-  (print (string "[PASS] kikko-brick.janet --self-test (" checked " cataloged files byte-verified + vendored/flake-linked/securityPolicy/recoveryMdSha256/ssh-sig/offline-seal/N1-N3+N6 checks passed).")))
+    (cmd-verify d3 cat true)
+    (run-self-test-zero-kikko tmp-base d1 good-top))
+  (print (string "[PASS] kikko-brick.janet --self-test (" checked " cataloged files byte-verified + vendored/flake-linked/securityPolicy/recoveryMdSha256/ssh-sig/offline-seal/N1-N3+N6/zero-Kikko-SHA256SUMS+mtree+baseline.tar+XDG-diff checks passed).")))
 
 (defn main
   [& argv]
   (def args (array/slice argv 1))
   (when (= (length args) 0)
-    (eprint "Usage: kikko-brick.janet <list|inspect|patch|emit|verify|seal|--self-test> [options]")
+    (eprint "Usage: kikko-brick.janet <list|inspect|patch|emit|verify|diff|seal|--self-test> [options]")
     (os/exit 1))
   (def cmd (first args))
   (def rest (array/slice args 1))
@@ -1986,6 +2421,7 @@
     (do
       (def opts @{:bricks @[] :apps @[] :sets @[] :acks @[]})
       (var cat-p nil)
+      (var sandbox? false)
       (var i 0)
       (while (< i (length rest))
         (case (get rest i)
@@ -2003,33 +2439,69 @@
           "--set"           (do (++ i) (array/push (get opts :sets) (get rest i)))
           "--ack-downgrade" (do (++ i) (array/push (get opts :acks) (get rest i)))
           "--catalog"       (do (++ i) (set cat-p (get rest i)))
+          "--sandbox"       (set sandbox? true)
           (error (string "unknown emit flag: " (get rest i))))
         (++ i))
-      (def prov (cmd-emit repo-root (load-catalog repo-root cat-p) opts))
-      (print (json/encode {"ok" true "out" (get opts :out) "emitMode" (get prov "emitMode")
-                           "stage" (get prov "stage") "bricks" (get prov "bricks")
-                           "containedApps" (get prov "containedApps")
-                           "recoveryMdSha256" (get prov "recoveryMdSha256")
-                           "acceptedDowngrades" (get prov "acceptedDowngrades")})))
+      (if sandbox?
+        (do
+          (def out-dir (or (get opts :out) (error "emit --sandbox requires --out <dir>")))
+          (prin (run-sandboxed-emit repo-root rest out-dir)))
+        (do
+          (def prov (cmd-emit repo-root (load-catalog repo-root cat-p) opts))
+          (print (json/encode {"ok" true "out" (get opts :out) "emitMode" (get prov "emitMode")
+                               "stage" (get prov "stage") "bricks" (get prov "bricks")
+                               "containedApps" (get prov "containedApps")
+                               "recoveryMdSha256" (get prov "recoveryMdSha256")
+                               "acceptedDowngrades" (get prov "acceptedDowngrades")})))))
+
+    "diff"
+    (do
+      (def dir (or (first rest) (error "diff requires <dir>")))
+      (var viewer nil)
+      (var i 1)
+      (while (< i (length rest))
+        (case (get rest i)
+          "--diff-viewer" (do (++ i) (set viewer (get rest i)))
+          (error (string "unknown diff flag: " (get rest i))))
+        (++ i))
+      (def res (run-drift-diff dir viewer))
+      (when (get res :has-diff)
+        (prin (get res :rendered))
+        (os/exit 1))
+      (print (json/encode {"ok" true "dir" dir "drift" false "viewer" (get res :viewer)})))
 
     "verify"
     (do
       (def dir (or (first rest) (error "verify requires <dir>")))
       (var cat-p nil)
       (var strict false)
+      (var show-diff false)
+      (var diff-viewer nil)
       (def vopts @{})
       (var i 1)
       (while (< i (length rest))
         (case (get rest i)
           "--catalog"           (do (++ i) (set cat-p (get rest i)))
           "--strict-sealed"     (set strict true)
+          "--diff"              (set show-diff true)
+          "--diff-viewer"       (do (++ i) (set diff-viewer (get rest i)))
           "--allowed-signers"   (do (++ i) (put vopts :allowed-signers (get rest i)))
           "--principal"         (do (++ i) (put vopts :principal (get rest i)))
           "--require-signature" (put vopts :require-signature true)
           (error (string "unknown verify flag: " (get rest i))))
         (++ i))
       (def cat (if cat-p (load-catalog repo-root cat-p) (try (load-catalog repo-root nil) ([_] nil))))
-      (cmd-verify dir cat strict vopts)
+      (try
+        (cmd-verify dir cat strict vopts)
+        ([err]
+          (when (and show-diff (common/file-exists? (common/path-join dir "baseline.tar")))
+            (try
+              (let [dres (run-drift-diff dir diff-viewer)]
+                (when (get dres :has-diff)
+                  (eprint (string "--- Drift against sealed baseline.tar (viewer=" (get dres :viewer) ") ---"))
+                  (eprin (get dres :rendered))))
+              ([derr] (eprint (string "diff helper warning: " derr)))))
+          (error err)))
       (print (json/encode {"ok" true "dir" dir "strictSealed" strict
                            "signatureVerified" (truthy? (or (get vopts :require-signature) (get vopts :allowed-signers)))})))
 
@@ -2046,6 +2518,9 @@
         (case (get rest i)
           "--toplevel"           (do (++ i) (set toplevel (get rest i)))
           "--boot-sha256"        (do (++ i) (set boot-sha (get rest i)))
+          "--boot-dir"           (do (++ i) (put sopts :boot-dir (get rest i)))
+          "--closure-file"       (do (++ i) (put sopts :closure-file (get rest i)))
+          "--persist-static"     (do (++ i) (put sopts :persist-static (get rest i)))
           "--allow-lock-refresh" (set allow-lock-refresh true)
           "--sign-key"           (do (++ i) (put sopts :sign-key (get rest i)))
           "--ack-downgrade"      (do (++ i) (array/push (get sopts :acks) (get rest i)))
@@ -2057,6 +2532,7 @@
       (print (json/encode {"ok" true "stage" (get prov "stage")
                            "flakeLockSha256" (get prov "flakeLockSha256")
                            "recoveryMdSha256" (get prov "recoveryMdSha256")
+                           "baselineTarSha256" (get prov "baselineTarSha256")
                            "signed" (truthy? (get sopts :sign-key))})))
 
     (error (string "unknown subcommand: " cmd))))
