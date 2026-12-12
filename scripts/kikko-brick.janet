@@ -11,6 +11,24 @@
 (import ./lib/json)
 
 (def- config-sentinel "# --- config.h (redacted) ---")
+(def- sig-namespace   "kikko-provenance-v1")
+
+(def- linked-opt-line-peg
+  (peg/compile
+    ~{:ws (any (set " \t"))
+      :seg (* (+ (range "az" "AZ") "_") (any (+ (range "az" "AZ" "09") (set "_-"))))
+      :path (* :seg (some (* "." :seg)))
+      :esc (* "\\" (set "\"\\ntr"))
+      :schar (+ :esc (* (not (set "\"\\\n\r")) (not "${") 1))
+      :str (* "\"" (any :schar) "\"")
+      :int (* (? "-") (some (range "09")))
+      :kw (+ (* "true" (not (range "az" "AZ" "09" "__")))
+             (* "false" (not (range "az" "AZ" "09" "__")))
+             (* "null" (not (range "az" "AZ" "09" "__"))))
+      :scalar (+ :str :kw :int)
+      :list (* "[" :ws (? (* :scalar (any (* (some (set " \t")) :scalar)))) :ws "]")
+      :lit (+ :list :scalar)
+      :main (* :ws ':path :ws "=" :ws ':lit ";" :ws (? (* "#" (any 1))) -1)}))
 
 (def- start-marker-peg (peg/compile ~(* (any (set " \t")) "# --- config.h ---" (any (set " \t")) -1)))
 (def- end-marker-peg   (peg/compile ~(* (any (set " \t")) "# --- /config.h ---" (any (set " \t")) -1)))
@@ -434,6 +452,12 @@
     (when (and (dictionary? allowlists) (> (length allowlists) 0))
       (def parts (map (fn [[k vs]] (string k "=[" (string/join vs ",") "]")) (sort-by first (pairs allowlists))))
       (w "- **Guest unfree allowlists (Host remains 100% free)**: `" (string/join parts "; ") "`")))
+  (def downgrades (or (get prov "acceptedDowngrades") {}))
+  (if (and (dictionary? downgrades) (> (length downgrades) 0))
+    (do
+      (def dparts (map (fn [[k v]] (string k "=" v)) (sort-by first (pairs downgrades))))
+      (w "- **Security policy downgrades (explicitly accepted)**: `" (string/join dparts "; ") "`"))
+    (w "- **Security policy downgrades**: `none (all baseline invariants intact)`"))
   (when-let [pkgs (get rec "liveUsbPackages")]
     (when (and (indexed? pkgs) (> (length pkgs) 0))
       (w "- **LiveUSB tools**: `" (string/join pkgs "`, `") "`")))
@@ -497,6 +521,126 @@
   [raw-val]
   raw-val)
 
+(defn- canonical-path
+  [p]
+  (or (try (os/realpath p) ([_] nil))
+      (error (string "cannot resolve canonical path: " p))))
+
+(defn- ensure-out-of-band-path
+  [tree-dir candidate label]
+  (def c-dir (canonical-path tree-dir))
+  (def c-cand (canonical-path candidate))
+  (when (or (= c-cand c-dir)
+            (string/has-prefix? (string c-dir "/") c-cand))
+    (error (string "refusing in-tree " label " ('" candidate "') inside target directory '" tree-dir
+                   "' (trust anchor must live out-of-band)")))
+  c-cand)
+
+(defn- normalize-policy-ack-val
+  [want-lit raw-val]
+  (normalize-for-existing want-lit raw-val))
+
+(defn- parse-ack-downgrades
+  [raw-acks]
+  (def out @{})
+  (each spec (or raw-acks @[])
+    (def [lhs rhs] (parse-set-spec spec))
+    (def colon (string/find ":" lhs))
+    (when (or (nil? colon) (= colon 0) (= colon (- (length lhs) 1)))
+      (error (string "--ack-downgrade requires <brick>:<key>=<val>, got: " spec)))
+    (put out lhs rhs))
+  out)
+
+(defn- extract-linked-overrides
+  [raw]
+  (def out @{})
+  (each ln (string/split "\n" raw)
+    (when-let [m (peg/match linked-opt-line-peg ln)]
+      (put out (get m 0) (get m 1))))
+  out)
+
+(defn- enforce-security-policy
+  [dir prov parsed catalog extra-acks]
+  (def policy (or (when catalog (get-in catalog ["bootstrapContract" "securityPolicy"]))
+                  (get prov "securityPolicy")
+                  {}))
+  (def emit-mode (or (get prov "emitMode") "vendored"))
+  (def opt-roots
+    (let [m @{}]
+      (when (dictionary? (get prov "brickOptionRoots"))
+        (each [k v] (pairs (get prov "brickOptionRoots")) (put m k v)))
+      (when catalog
+        (each [b meta] (pairs (get catalog "bricks"))
+          (when-let [r (get meta "optionRoot")] (put m b r))))
+      m))
+  (def linked-ovs
+    (if (= emit-mode "flake-linked")
+      (let [kb (common/path-join dir "kikko-bricks.nix")]
+        (if (common/file-exists? kb) (extract-linked-overrides (slurp kb)) @{}))
+      @{}))
+  (def recorded (or (get prov "acceptedDowngrades") {}))
+  (def effective-acks @{})
+  (each b (or (get prov "bricks") @[])
+    (when-let [bpol (get policy b)]
+      (each [k expected-val] (sort-by first (pairs bpol))
+        (def want-lit (format-nix-lit expected-val))
+        (def live-lit
+          (if (= emit-mode "vendored")
+            (let [bfile (string "bricks/" b ".nix")]
+              (or (get-in parsed [bfile :bindings k :lit])
+                  (error (string bfile ": missing securityPolicy baseline key '" k "'"))))
+            (let [root (get opt-roots b)]
+              (if (and root (get linked-ovs (string root "." k)))
+                (get linked-ovs (string root "." k))
+                want-lit))))
+        (when (not= live-lit want-lit)
+          (def ack-key (string b ":" k))
+          (def raw-ack (or (get extra-acks ack-key) (get recorded ack-key)))
+          (def norm-ack (when (string? raw-ack) (normalize-policy-ack-val want-lit raw-ack)))
+          (when (not= norm-ack live-lit)
+            (error (string "securityPolicy violation: " ack-key " is " live-lit
+                           " (hardened baseline requires " want-lit "); pass --ack-downgrade "
+                           ack-key "=" live-lit " to explicitly accept and record this downgrade")))
+          (put effective-acks ack-key live-lit)))))
+  effective-acks)
+
+(defn- sign-provenance-file
+  [dir sign-key]
+  (when (not (common/file-exists? sign-key))
+    (error (string "signing key not found: " sign-key)))
+  (ensure-out-of-band-path dir sign-key "--sign-key")
+  (def prov-path (common/path-join dir "PROVENANCE.json"))
+  (def bin (or (common/which "ssh-keygen") (error "ssh-keygen not found on PATH")))
+  (def r (common/run-proc [bin "-Y" "sign" "-f" sign-key "-n" sig-namespace prov-path]))
+  (when (not= (get r :exit-code) 0)
+    (error (string "ssh-keygen -Y sign failed: " (get r :stderr))))
+  (def sig-path (string prov-path ".sig"))
+  (when (not (common/file-exists? sig-path))
+    (error (string "ssh-keygen -Y sign did not produce " sig-path)))
+  sig-path)
+
+(defn- verify-provenance-signature
+  [dir allowed-signers principal]
+  (when (or (nil? allowed-signers) (= allowed-signers ""))
+    (error "signature verification requires --allowed-signers <file>"))
+  (when (not (common/file-exists? allowed-signers))
+    (error (string "allowed-signers file not found: " allowed-signers)))
+  (ensure-out-of-band-path dir allowed-signers "--allowed-signers")
+  (when (or (nil? principal) (= principal ""))
+    (error "signature verification requires --principal <identity>"))
+  (def prov-path (common/path-join dir "PROVENANCE.json"))
+  (def sig-path (common/path-join dir "PROVENANCE.json.sig"))
+  (when (not (common/file-exists? sig-path))
+    (error (string "missing detached signature: " sig-path)))
+  (def bin (or (common/which "ssh-keygen") (error "ssh-keygen not found on PATH")))
+  (def prov-raw (slurp prov-path))
+  (def r (common/run-proc [bin "-Y" "verify" "-f" allowed-signers "-I" principal "-n" sig-namespace "-s" sig-path]
+                          :stdin-str prov-raw))
+  (when (not= (get r :exit-code) 0)
+    (error (string "detached OpenSSH signature verification FAILED for " prov-path ": "
+                   (string/trim (string (get r :stdout) " " (get r :stderr))))))
+  true)
+
 (defn- cmd-emit
   [repo-root catalog opts]
   (def out-dir (or (get opts :out) (error "emit requires --out <dir>")))
@@ -513,6 +657,7 @@
   (def extra-bricks (or (get opts :bricks) @[]))
   (def extra-apps   (or (get opts :apps) @[]))
   (def raw-sets (or (get opts :sets) @[]))
+  (def raw-acks (parse-ack-downgrades (get opts :acks)))
   (when (not (or (= req-mode "auto") (= req-mode "vendored") (= req-mode "flake-linked")))
     (error (string "invalid --mode '" req-mode "' (expected auto, vendored, or flake-linked)")))
 
@@ -702,37 +847,56 @@
   (def subs [["crypted-root" eff-mapper] ["zstd:3" eff-compress] ["vg0" eff-vg] ["thinpool" eff-thin] ["rpool" eff-pool]])
   (def rec (get disko-meta "recovery"))
 
-  (def prov
-    {"schemaVersion"         2
-     "stage"                 "emitted"
-     "emitMode"              emit-mode
-     "appliance"             app-name
-     "hostName"              host-name
-     "diskoLayout"           disko-name
-     "bricks"                selected
-     "containedApps"         selected-apps
-     "pinnedInputs"          (get-in catalog ["bootstrapContract" "pinnedInputs"])
-     "flakeLockSha256"       :null
-     "toplevelStorePath"     :null
-     "bootAssetSha256"       :null
-     "vendoredBrickDigests"  digests
-     "linkedBrickDigests"    linked-digests
-     "transitiveDigests"     transitive-digests
-     "recoverySpec"          {"filesystem" (get disko-meta "filesystem") "recovery" rec}
-     "unlockSteps"           (map |(subst-recovery-str $ subs) (get rec "unlockSteps"))
-     "mounts"                (map (fn [m]
-                                    {"device"  (subst-recovery-str (get m "device") subs)
-                                     "fsType"  (get m "fsType")
-                                     "target"  (get m "target")
-                                     "options" (map |(subst-recovery-str $ subs) (get m "options"))})
-                                  (get rec "mounts"))
-     "diskoMountCmd"         (get rec "diskoMountCmd")
-     "teardownSteps"         (map |(subst-recovery-str $ subs) (get rec "teardownSteps"))
-     "luksOrZpoolMetadata"   {"encryption" (get rec "encryption") "mapperName" eff-mapper "vgName" eff-vg "thinPoolName" eff-thin "poolName" eff-pool "compress" eff-compress}
-     "guestUnfreeAllowlists" guest-unfree-allowlists})
+  (def brick-opt-roots @{})
+  (each b selected
+    (when-let [r (get-in catalog ["bricks" b "optionRoot"])]
+      (put brick-opt-roots b r)))
+  (def sec-policy (or (get-in catalog ["bootstrapContract" "securityPolicy"]) {}))
 
+  (def prov
+    @{"schemaVersion"         2
+      "stage"                 "emitted"
+      "emitMode"              emit-mode
+      "appliance"             app-name
+      "hostName"              host-name
+      "diskoLayout"           disko-name
+      "bricks"                selected
+      "containedApps"         selected-apps
+      "pinnedInputs"          (get-in catalog ["bootstrapContract" "pinnedInputs"])
+      "flakeLockSha256"       :null
+      "toplevelStorePath"     :null
+      "bootAssetSha256"       :null
+      "recoveryMdSha256"      :null
+      "acceptedDowngrades"    @{}
+      "securityPolicy"        sec-policy
+      "brickOptionRoots"      brick-opt-roots
+      "vendoredBrickDigests"  digests
+      "linkedBrickDigests"    linked-digests
+      "transitiveDigests"     transitive-digests
+      "recoverySpec"          {"filesystem" (get disko-meta "filesystem") "recovery" rec}
+      "unlockSteps"           (map |(subst-recovery-str $ subs) (get rec "unlockSteps"))
+      "mounts"                (map (fn [m]
+                                     {"device"  (subst-recovery-str (get m "device") subs)
+                                      "fsType"  (get m "fsType")
+                                      "target"  (get m "target")
+                                      "options" (map |(subst-recovery-str $ subs) (get m "options"))})
+                                   (get rec "mounts"))
+      "diskoMountCmd"         (get rec "diskoMountCmd")
+      "teardownSteps"         (map |(subst-recovery-str $ subs) (get rec "teardownSteps"))
+      "luksOrZpoolMetadata"   {"encryption" (get rec "encryption") "mapperName" eff-mapper "vgName" eff-vg "thinPoolName" eff-thin "poolName" eff-pool "compress" eff-compress}
+      "guestUnfreeAllowlists" guest-unfree-allowlists})
+
+  # Enforce declarative securityPolicy baseline on emitted files before writing PROVENANCE.json
+  (def parsed-emitted @{})
+  (each [rel _] (pairs digests)
+    (put parsed-emitted rel (analyze-file (slurp (common/path-join out-dir rel)) rel)))
+  (def eff-acks (enforce-security-policy out-dir prov parsed-emitted catalog raw-acks))
+  (put prov "acceptedDowngrades" eff-acks)
+
+  (def rec-md (render-recovery-md prov disko-name disko-meta subs))
+  (put prov "recoveryMdSha256" (sha256-str rec-md))
+  (spit (common/path-join out-dir "RECOVERY.md") rec-md)
   (spit (common/path-join out-dir "PROVENANCE.json") (string (json/encode prov) "\n"))
-  (spit (common/path-join out-dir "RECOVERY.md") (render-recovery-md prov disko-name disko-meta subs))
   prov)
 
 (defn- catalog-body-sha
@@ -854,14 +1018,34 @@
   parsed)
 
 (defn- cmd-verify
-  [dir catalog strict-sealed?]
+  [dir catalog strict-sealed? &opt vopts]
   (def prov-path (common/path-join dir "PROVENANCE.json"))
   (when (not (common/file-exists? prov-path))
     (error (string "missing PROVENANCE.json in " dir)))
-  (def prov (json/decode (slurp prov-path)))
-  (def parsed (verify-core dir prov catalog true))
+  (def opts (or vopts {}))
+  (def req-sig (truthy? (get opts :require-signature)))
+  (def allowed-signers (get opts :allowed-signers))
+  (def principal (get opts :principal))
 
-  # Strict sealed check (verifies exact localSha256 of every file + flake.lock digest & pinned inputs)
+  # Verify detached OpenSSH signature BEFORE parsing or trusting PROVENANCE.json.
+  (when (or req-sig allowed-signers)
+    (verify-provenance-signature dir allowed-signers principal))
+
+  (def prov (json/decode (slurp prov-path)))
+  (when (and req-sig (not= (get prov "stage") "sealed"))
+    (error (string "--require-signature requires PROVENANCE.json stage='sealed' (got '" (get prov "stage") "')")))
+  (def parsed (verify-core dir prov catalog true))
+  (enforce-security-policy dir prov parsed catalog @{})
+
+  # Verify RECOVERY.md against recoveryMdSha256 whenever recorded (pre-seal AND sealed)
+  (when-let [rec-sha (get prov "recoveryMdSha256")]
+    (when (and (string? rec-sha) (not= rec-sha ""))
+      (when (nil? (peg/match hex64-peg rec-sha))
+        (error "PROVENANCE.json recoveryMdSha256 must be 64 lowercase hex characters"))
+      (when (not= (sha256-str (slurp (common/path-join dir "RECOVERY.md"))) rec-sha)
+        (error "RECOVERY.md sha256 does not match PROVENANCE.json recoveryMdSha256 (recovery guide altered)"))))
+
+  # Strict sealed check (verifies exact localSha256 of every file + RECOVERY.md + flake.lock digest & pinned inputs)
   (when strict-sealed?
     (when (not= (get prov "stage") "sealed")
       (error (string "PROVENANCE.json stage is '" (get prov "stage") "' (expected 'sealed')")))
@@ -869,12 +1053,17 @@
       (def info (get parsed rel))
       (when (not= (get info :sha256) (get entry "localSha256"))
         (error (string rel ": localSha256 mismatch under --strict-sealed (file edited after seal)"))))
-    (each k ["flakeLockSha256" "toplevelStorePath" "bootAssetSha256"]
+    (each k ["flakeLockSha256" "toplevelStorePath" "bootAssetSha256" "recoveryMdSha256"]
       (def v (get prov k))
       (when (or (nil? v) (= v :null) (= v ""))
         (error (string "sealed provenance missing " k))))
     (when (nil? (peg/match hex64-peg (get prov "bootAssetSha256")))
       (error "sealed bootAssetSha256 must be 64 lowercase hex characters"))
+    (when (nil? (peg/match hex64-peg (get prov "recoveryMdSha256")))
+      (error "sealed recoveryMdSha256 must be 64 lowercase hex characters"))
+    (def rec-raw (slurp (common/path-join dir "RECOVERY.md")))
+    (when (not= (sha256-str rec-raw) (get prov "recoveryMdSha256"))
+      (error "RECOVERY.md sha256 does not match sealed recoveryMdSha256 (recovery guide altered after seal)"))
     (def lock-p (common/path-join dir "flake.lock"))
     (when (not (common/file-exists? lock-p))
       (error "missing flake.lock for --strict-sealed verification"))
@@ -885,7 +1074,10 @@
   true)
 
 (defn- cmd-seal
-  [dir catalog toplevel boot-sha &opt allow-lock-refresh?]
+  [dir catalog toplevel boot-sha &opt allow-lock-refresh? sopts]
+  (def opts (or sopts {}))
+  (def sign-key (get opts :sign-key))
+  (def extra-acks (parse-ack-downgrades (get opts :acks)))
   (def prov-path (common/path-join dir "PROVENANCE.json"))
   (def lock-path (common/path-join dir "flake.lock"))
   (when (not (common/file-exists? prov-path)) (error "missing PROVENANCE.json"))
@@ -895,8 +1087,10 @@
   (when (or (nil? boot-sha) (nil? (peg/match hex64-peg boot-sha)))
     (error "seal requires --boot-sha256 <64-lowercase-hex-chars>"))
   (def prov (json/decode (slurp prov-path)))
-  # Run full core tamper/key/host/transitive checks BEFORE sealing
+  # Run full core tamper/key/host/transitive checks AND securityPolicy enforcement BEFORE sealing
   (def parsed (verify-core dir prov catalog false))
+  (def eff-acks (enforce-security-policy dir prov parsed catalog extra-acks))
+  (put prov "acceptedDowngrades" eff-acks)
 
   # Verify flake.lock against pinnedInputs (or explicitly refresh pinnedInputs when --allow-lock-refresh)
   (def lock-raw (slurp lock-path))
@@ -950,10 +1144,14 @@
   (put prov "flakeLockSha256" (sha256-str lock-raw))
   (put prov "toplevelStorePath" toplevel)
   (put prov "bootAssetSha256" boot-sha)
+  (def rec-md (render-recovery-md prov dn dm subs))
+  (put prov "recoveryMdSha256" (sha256-str rec-md))
+  (spit (common/path-join dir "RECOVERY.md") rec-md)
   (spit prov-path (string (json/encode prov) "\n"))
-  (spit (common/path-join dir "RECOVERY.md") (render-recovery-md prov dn dm subs))
-  # Post-seal self-check under --strict-sealed guarantees consistency
+  # Post-seal self-check under --strict-sealed guarantees consistency BEFORE signing
   (cmd-verify dir catalog true)
+  (when sign-key
+    (sign-provenance-file dir sign-key))
   prov)
 
 (defn- expect-err
@@ -1121,8 +1319,86 @@
     (def sealed-pam (slurp p-pam2))
     (spit p-pam2 (get (patch-content sealed-pam "pam-hardening.nix" [["umask" "0027"]]) :content))
     (expect-err "post-seal-header-tamper" |(cmd-verify d1 cat true))
-    (spit p-pam2 sealed-pam))
-  (print (string "[PASS] kikko-brick.janet --self-test (" checked " cataloged files byte-verified + vendored/flake-linked/app-hypervisor/fail-closed-lock/offline-seal checks passed).")))
+    (spit p-pam2 sealed-pam)
+
+    # 7. RECOVERY.md tamper detection via recoveryMdSha256
+    (def rec-p (common/path-join d1 "RECOVERY.md"))
+    (def sealed-rec (slurp rec-p))
+    (spit rec-p (string sealed-rec "\n# poisoned recovery step\n"))
+    (expect-err "recovery-md-tamper" |(cmd-verify d1 nil true))
+    (spit rec-p sealed-rec)
+    (cmd-verify d1 nil true)
+
+    # 8. Declarative securityPolicy enforcement & explicit --ack-downgrade tracking
+    (expect-err "silent-polkit-downgrade-emit"
+      |(cmd-emit repo-root cat {:out (common/path-join tmp-base "bad-sec-1") :appliance "server-airlock"
+                                :sets @["polkit-ban:enable=false"]}))
+    (expect-err "silent-ssh-password-downgrade-emit"
+      |(cmd-emit repo-root cat {:out (common/path-join tmp-base "bad-sec-2") :appliance "server-airlock"
+                                :sets @["ssh-sftp-airlock:passwordAuth=true"]}))
+    (expect-err "silent-linked-downgrade-emit"
+      |(cmd-emit repo-root cat {:out (common/path-join tmp-base "bad-sec-3") :appliance "app-hypervisor"
+                                :sets @["vm-gui-wayland:isolateFido2Uid=false"]}))
+    (def d-ack (common/path-join tmp-base "ack-downgrade"))
+    (def p-ack (cmd-emit repo-root cat {:out d-ack :appliance "server-airlock"
+                                        :sets @["ssh-sftp-airlock:passwordAuth=true"]
+                                        :acks @["ssh-sftp-airlock:passwordAuth=true"]}))
+    (when (not= (get-in p-ack ["acceptedDowngrades" "ssh-sftp-airlock:passwordAuth"]) "true")
+      (error "acceptedDowngrades did not record explicit --ack-downgrade"))
+    (when (not (string/find "ssh-sftp-airlock:passwordAuth=true" (slurp (common/path-join d-ack "RECOVERY.md"))))
+      (error "RECOVERY.md did not surface accepted security policy downgrade"))
+    (cmd-verify d-ack cat false)
+    # Post-emit silent downgrade (without --ack-downgrade) must fail BOTH verify and seal
+    (def p-ssh (common/path-join d1 "bricks/ssh-sftp-airlock.nix"))
+    (def orig-ssh (slurp p-ssh))
+    (spit p-ssh (get (patch-content orig-ssh "ssh-sftp-airlock.nix" [["passwordAuth" "true"]]) :content))
+    (expect-err "post-emit-silent-downgrade-verify" |(cmd-verify d1 cat false))
+    (expect-err "post-emit-silent-downgrade-seal"   |(cmd-seal d1 cat good-top good-sha))
+    (spit p-ssh orig-ssh)
+    (cmd-verify d1 cat true)
+
+    # 9. Detached OpenSSH signature (ssh-keygen -Y sign/verify, namespace kikko-provenance-v1)
+    (when-let [ssh-keygen (common/which "ssh-keygen")]
+      (def oob-dir (common/path-join tmp-base "oob-trust"))
+      (mkdir-p oob-dir)
+      (def priv-key (common/path-join oob-dir "id_ed25519"))
+      (def kr (common/run-proc [ssh-keygen "-q" "-t" "ed25519" "-N" "" "-f" priv-key]))
+      (when (not= (get kr :exit-code) 0)
+        (error (string "ssh-keygen ephemeral test key failed: " (get kr :stderr))))
+      (def pub-line (string/trim (slurp (string priv-key ".pub"))))
+      (def allowed-oob (common/path-join oob-dir "allowed_signers"))
+      (spit allowed-oob (string "kikko-test " pub-line "\n"))
+
+      # Reject in-tree signing key
+      (def in-tree-key (common/path-join d1 "in-tree-key"))
+      (spit in-tree-key (slurp priv-key))
+      (expect-err "in-tree-sign-key" |(cmd-seal d1 nil good-top good-sha false {:sign-key in-tree-key}))
+      (os/rm in-tree-key)
+
+      # Seal + sign with out-of-band key -> verify passes
+      (cmd-seal d1 nil good-top good-sha false {:sign-key priv-key})
+      (cmd-verify d1 nil true {:allowed-signers allowed-oob :principal "kikko-test" :require-signature true})
+
+      # Reject in-tree allowed_signers (trust anchor must be out-of-band)
+      (def in-tree-signers (common/path-join d1 "allowed_signers"))
+      (spit in-tree-signers (slurp allowed-oob))
+      (expect-err "in-tree-allowed-signers"
+        |(cmd-verify d1 nil true {:allowed-signers in-tree-signers :principal "kikko-test" :require-signature true}))
+      (os/rm in-tree-signers)
+
+      # Reject wrong principal, tampered PROVENANCE.json, tampered RECOVERY.md, and unsealed tree
+      (expect-err "wrong-sig-principal"
+        |(cmd-verify d1 nil true {:allowed-signers allowed-oob :principal "other-id" :require-signature true}))
+      (def prov-p (common/path-join d1 "PROVENANCE.json"))
+      (def sealed-prov-raw (slurp prov-p))
+      (spit prov-p (string sealed-prov-raw " "))
+      (expect-err "tampered-signed-provenance"
+        |(cmd-verify d1 nil true {:allowed-signers allowed-oob :principal "kikko-test" :require-signature true}))
+      (spit prov-p sealed-prov-raw)
+      (expect-err "unsealed-require-signature"
+        |(cmd-verify d2 nil false {:allowed-signers allowed-oob :principal "kikko-test" :require-signature true}))
+      (cmd-verify d1 nil true {:allowed-signers allowed-oob :principal "kikko-test" :require-signature true})))
+  (print (string "[PASS] kikko-brick.janet --self-test (" checked " cataloged files byte-verified + vendored/flake-linked/securityPolicy/recoveryMdSha256/ssh-sig/offline-seal checks passed).")))
 
 (defn main
   [& argv]
@@ -1178,46 +1454,54 @@
 
     "emit"
     (do
-      (def opts @{:bricks @[] :apps @[] :sets @[]})
+      (def opts @{:bricks @[] :apps @[] :sets @[] :acks @[]})
       (var cat-p nil)
       (var i 0)
       (while (< i (length rest))
         (case (get rest i)
-          "--out"       (do (++ i) (put opts :out (get rest i)))
-          "--appliance" (do (++ i) (put opts :appliance (get rest i)))
-          "--disko"     (do (++ i) (put opts :disko (get rest i)))
-          "--brick"     (do (++ i) (array/push (get opts :bricks) (get rest i)))
-          "--app"       (do (++ i) (array/push (get opts :apps) (get rest i)))
-          "--mode"      (do (++ i) (put opts :mode (get rest i)))
-          "--system"    (do (++ i) (put opts :system (get rest i)))
-          "--kikko-url" (do (++ i) (put opts :kikko-url (get rest i)))
-          "--host"      (do (++ i) (put opts :host (get rest i)))
-          "--user"      (do (++ i) (put opts :user (get rest i)))
-          "--disk"      (do (++ i) (put opts :disk (get rest i)))
-          "--set"       (do (++ i) (array/push (get opts :sets) (get rest i)))
-          "--catalog"   (do (++ i) (set cat-p (get rest i)))
+          "--out"           (do (++ i) (put opts :out (get rest i)))
+          "--appliance"     (do (++ i) (put opts :appliance (get rest i)))
+          "--disko"         (do (++ i) (put opts :disko (get rest i)))
+          "--brick"         (do (++ i) (array/push (get opts :bricks) (get rest i)))
+          "--app"           (do (++ i) (array/push (get opts :apps) (get rest i)))
+          "--mode"          (do (++ i) (put opts :mode (get rest i)))
+          "--system"        (do (++ i) (put opts :system (get rest i)))
+          "--kikko-url"     (do (++ i) (put opts :kikko-url (get rest i)))
+          "--host"          (do (++ i) (put opts :host (get rest i)))
+          "--user"          (do (++ i) (put opts :user (get rest i)))
+          "--disk"          (do (++ i) (put opts :disk (get rest i)))
+          "--set"           (do (++ i) (array/push (get opts :sets) (get rest i)))
+          "--ack-downgrade" (do (++ i) (array/push (get opts :acks) (get rest i)))
+          "--catalog"       (do (++ i) (set cat-p (get rest i)))
           (error (string "unknown emit flag: " (get rest i))))
         (++ i))
       (def prov (cmd-emit repo-root (load-catalog repo-root cat-p) opts))
       (print (json/encode {"ok" true "out" (get opts :out) "emitMode" (get prov "emitMode")
                            "stage" (get prov "stage") "bricks" (get prov "bricks")
-                           "containedApps" (get prov "containedApps")})))
+                           "containedApps" (get prov "containedApps")
+                           "recoveryMdSha256" (get prov "recoveryMdSha256")
+                           "acceptedDowngrades" (get prov "acceptedDowngrades")})))
 
     "verify"
     (do
       (def dir (or (first rest) (error "verify requires <dir>")))
       (var cat-p nil)
       (var strict false)
+      (def vopts @{})
       (var i 1)
       (while (< i (length rest))
         (case (get rest i)
-          "--catalog"       (do (++ i) (set cat-p (get rest i)))
-          "--strict-sealed" (set strict true)
+          "--catalog"           (do (++ i) (set cat-p (get rest i)))
+          "--strict-sealed"     (set strict true)
+          "--allowed-signers"   (do (++ i) (put vopts :allowed-signers (get rest i)))
+          "--principal"         (do (++ i) (put vopts :principal (get rest i)))
+          "--require-signature" (put vopts :require-signature true)
           (error (string "unknown verify flag: " (get rest i))))
         (++ i))
       (def cat (if cat-p (load-catalog repo-root cat-p) (try (load-catalog repo-root nil) ([_] nil))))
-      (cmd-verify dir cat strict)
-      (print (json/encode {"ok" true "dir" dir "strictSealed" strict})))
+      (cmd-verify dir cat strict vopts)
+      (print (json/encode {"ok" true "dir" dir "strictSealed" strict
+                           "signatureVerified" (truthy? (or (get vopts :require-signature) (get vopts :allowed-signers)))})))
 
     "seal"
     (do
@@ -1226,17 +1510,23 @@
       (var boot-sha nil)
       (var cat-p nil)
       (var allow-lock-refresh false)
+      (def sopts @{:acks @[]})
       (var i 1)
       (while (< i (length rest))
         (case (get rest i)
           "--toplevel"           (do (++ i) (set toplevel (get rest i)))
           "--boot-sha256"        (do (++ i) (set boot-sha (get rest i)))
           "--allow-lock-refresh" (set allow-lock-refresh true)
+          "--sign-key"           (do (++ i) (put sopts :sign-key (get rest i)))
+          "--ack-downgrade"      (do (++ i) (array/push (get sopts :acks) (get rest i)))
           "--catalog"            (do (++ i) (set cat-p (get rest i)))
           (error (string "unknown seal flag: " (get rest i))))
         (++ i))
       (def cat (if cat-p (load-catalog repo-root cat-p) (try (load-catalog repo-root nil) ([_] nil))))
-      (def prov (cmd-seal dir cat toplevel boot-sha allow-lock-refresh))
-      (print (json/encode {"ok" true "stage" (get prov "stage") "flakeLockSha256" (get prov "flakeLockSha256")})))
+      (def prov (cmd-seal dir cat toplevel boot-sha allow-lock-refresh sopts))
+      (print (json/encode {"ok" true "stage" (get prov "stage")
+                           "flakeLockSha256" (get prov "flakeLockSha256")
+                           "recoveryMdSha256" (get prov "recoveryMdSha256")
+                           "signed" (truthy? (get sopts :sign-key))})))
 
     (error (string "unknown subcommand: " cmd))))

@@ -6818,6 +6818,17 @@ let
             && (catalog.bootstrapContract.pinnedInputs.disko.narHash or "") != ""
             && builtins.elem "flake.lock" (catalog.bootstrapContract.emittedFiles or [])
             && builtins.elem "PROVENANCE.json" (catalog.bootstrapContract.emittedFiles or [])
+            && (catalog.bootstrapContract.bodySha256Scope or "") == "upstream-logic-drift-detection-only"
+            && (catalog.bootstrapContract.integrityPolicy or "") == "detached-ssh-sig-on-sealed-provenance"
+            && (catalog.bootstrapContract.signatureNamespace or "") == "kikko-provenance-v1"
+            && builtins.elem "recoveryMdSha256" (catalog.bootstrapContract.requiredRecoveryFields or [])
+            && builtins.elem "acceptedDowngrades" (catalog.bootstrapContract.requiredRecoveryFields or [])
+            && (catalog.bootstrapContract.securityPolicy.polkit-ban.enable or false) == true
+            && (catalog.bootstrapContract.securityPolicy.ssh-sftp-airlock.passwordAuth or true) == false
+            && (catalog.bootstrapContract.securityPolicy.kernel-hardened.enableIntelMei or true) == false
+            && (catalog.bootstrapContract.securityPolicy.vm-isolated-host.vsockBackend or "") == "vhost-user"
+            && (catalog.bootstrapContract.securityPolicy.vm-gui-wayland.isolateWaypipeUid or false) == true
+            && (catalog.bootstrapContract.securityPolicy.vm-gui-wayland.isolateFido2Uid or false) == true
             && builtins.all (bn:
               let b = catalog.bricks.${bn}; in
               builtins.stringLength (b.sha256 or "") == 64

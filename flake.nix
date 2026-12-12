@@ -943,6 +943,7 @@
             devPkgs.bashInteractive  # `bash -n` syntax checks & `Justfile` recipes
             devPkgs.coreutils        # `id`, `sha256sum`, etc. (`scripts/lib/common.janet`)
             devPkgs.git              # Worktree SHA-256 digest & `just install-git-hook`
+            devPkgs.openssh          # `ssh-keygen -Y sign/verify` detached provenance signatures
             devPkgs.gnugrep
             devPkgs.gnused
             devPkgs.gawk

@@ -626,12 +626,55 @@ in
     defaultEmitMode             = "vendored";
     diskoInvocationPolicy       = "locked-flake-input-only";
     unfreePolicy                = "guest-scoped-allowlist-only";
+    bodySha256Scope             = "upstream-logic-drift-detection-only";
+    integrityPolicy             = "detached-ssh-sig-on-sealed-provenance";
+    signatureNamespace          = "kikko-provenance-v1";
     configHeader = {
       startMarker                = "# --- config.h ---";
       endMarker                  = "# --- /config.h ---";
       bindingStyle               = "single-line-nix-literal";
       maxBlocksPerFile           = 1;
       canonicalRedactionSentinel = configSentinel;
+    };
+    # Declarative hardened baseline enforced on vendored & flake-linked trees by
+    # `kikko-brick.janet emit/verify/seal`. Weakening any knob below fails closed unless
+    # explicitly acknowledged via `--ack-downgrade <brick>:<key>=<val>` (recorded in
+    # `PROVENANCE.json.acceptedDowngrades` and rendered prominently in `RECOVERY.md`).
+    securityPolicy = {
+      polkit-ban = {
+        enable = true;
+      };
+      mounts-softpanorama = {
+        enable               = true;
+        allowInputGroupUsers = [];
+        allowProcGroupUsers  = [];
+      };
+      pam-hardening = {
+        enable          = true;
+        denyRootConsole = true;
+        wheelOnlySu     = true;
+        faillockEnable  = true;
+      };
+      net-dnscrypt-nftables = {
+        enable         = true;
+        blockDirectDns = true;
+      };
+      ssh-sftp-airlock = {
+        passwordAuth = false;
+      };
+      kernel-hardened = {
+        enableHardenedPatchset = true;
+        enableIntelMei         = false;
+      };
+      vm-isolated-host = {
+        vsockBackend     = "vhost-user";
+        blockVmLanEgress = true;
+      };
+      vm-gui-wayland = {
+        isolateWaypipeUid    = true;
+        isolateFido2Uid      = true;
+        defaultClipboardMode = "explicit";
+      };
     };
     substituterPolicy = {
       requireSignedPaths       = true;
@@ -653,6 +696,8 @@ in
       "flakeLockSha256"
       "toplevelStorePath"
       "bootAssetSha256"
+      "recoveryMdSha256"
+      "acceptedDowngrades"
       "vendoredBrickDigests"
       "unlockSteps"
       "mounts"
@@ -662,9 +707,9 @@ in
       "guestUnfreeAllowlists"
     ];
     commands = {
-      emit    = "Dry-run: spelunk brickCatalog, prompt user, and emit plain self-owned NixOS files + PROVENANCE.json + RECOVERY.md without touching disks.";
-      install = "Full LiveUSB bootstrap: emit config, lock flake.lock, run locked .#disko destroy/format/mount, generate hardware-configuration.nix, copy to /mnt/etc/nixos, run nixos-install, exit.";
-      recover = "LiveUSB rescue: unlock LUKS2/LVM/ZFS and remount target under /mnt using offline unlockSteps/mounts or locked .#disko --mode mount, verify bodySha256/boot hashes, then nixos-enter.";
+      emit    = "Dry-run: spelunk brickCatalog, enforce securityPolicy baseline, and emit plain self-owned NixOS files + PROVENANCE.json + RECOVERY.md without touching disks.";
+      install = "Full LiveUSB bootstrap: emit config, lock flake.lock, run locked .#disko destroy/format/mount, generate hardware-configuration.nix, copy to /mnt/etc/nixos, run nixos-install, seal + sign PROVENANCE.json.sig, exit.";
+      recover = "LiveUSB rescue: verify detached PROVENANCE.json.sig against out-of-band allowed_signers (namespace kikko-provenance-v1), verify localSha256/flakeLockSha256/recoveryMdSha256/bootAssetSha256, unlock LUKS2/LVM/ZFS, remount under /mnt, then nixos-enter.";
     };
   };
 
