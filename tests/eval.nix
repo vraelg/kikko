@@ -6797,6 +6797,15 @@ let
             && hasSubstr "rescue-no-vfio" brickSrcs."vm-gpu-passthrough"
             && hasSubstr "kikko-vfio-audit" brickSrcs."vm-gpu-passthrough"
             && !(hasSubstr "\"virtio-balloon-pci\"" brickSrcs."vm-gpu-passthrough")
+            && hasSubstr "kikko-sys-gui-handoff" brickSrcs."vm-sys-gui"
+            && hasSubstr "kikko-sys-gui-watchdog" brickSrcs."vm-sys-gui"
+            && hasSubstr "kikko-sys-gui-console-restore" brickSrcs."vm-sys-gui"
+            && hasSubstr "SYS_GUI_READY" brickSrcs."vm-sys-gui"
+            && hasSubstr "--ch-target" brickSrcs."vm-sys-gui"
+            && hasSubstr "./desktop-hyprland-seatd.nix" brickSrcs."vm-sys-gui"
+            && hasSubstr "host-tty-rescue" brickSrcs."vm-sys-gui"
+            && !(hasSubstr "\"virtio-balloon-pci\"" brickSrcs."vm-sys-gui")
+            && builtins.pathExists ../docs/sys-gui.md
             && hasSubstr "kikko-persist-audit" brickSrcs."ephemeral-root"
             && hasSubstr "bsdtar --format mtree" brickSrcs."ephemeral-root"
             && hasSubstr "users.mutableUsers == false" brickSrcs."ephemeral-root"
@@ -6870,6 +6879,8 @@ let
             && (catalog.bootstrapContract.securityPolicy.vm-gpu-passthrough.allowLookingGlass or true) == false
             && (catalog.bootstrapContract.securityPolicy.vm-gpu-passthrough.allowUnsafeReset or true) == false
             && (catalog.bootstrapContract.securityPolicy.vm-gpu-passthrough.enableRescueBootEntry or false) == true
+            && (catalog.bootstrapContract.securityPolicy.vm-sys-gui.enableRescueBootEntry or false) == true
+            && (catalog.bootstrapContract.securityPolicy.vm-sys-gui.allowUnsafeReset or true) == false
             && builtins.all (ca: (catalog.isolation.containedApps.${ca}.sharedDirReadOnly or false) == true) containedAppNames
             && (catalog.bootstrapContract.securityPolicy.vm-gui-wayland.isolateWaypipeUid or false) == true
             && (catalog.bootstrapContract.securityPolicy.vm-gui-wayland.isolateFido2Uid or false) == true
@@ -6909,7 +6920,7 @@ let
             && builtins.elem "SHA256SUMS" (catalog.bootstrapContract.emittedFiles or [])
             && builtins.elem "baseline.tar" (catalog.bootstrapContract.emittedFiles or [])
             && builtins.length foundationBrickNames == 9
-            && builtins.length isolationBrickNames == 5
+            && builtins.length isolationBrickNames == 6
             && builtins.all (b: !(builtins.elem b isolationBrickNames)) foundationBrickNames
             && builtins.all (b: catalog.foundation.bricks.${b}.realm == "foundation") foundationBrickNames
             && builtins.all (b: catalog.isolation.bricks.${b}.realm == "isolation") isolationBrickNames
@@ -6944,13 +6955,14 @@ let
             && catalog.isolation.containedApps.firefox.fido2 == true
             && catalog.isolation.containedApps.libreoffice.offline == true
             && catalog.isolation.containedApps.dev-sandbox.urlBroker == true
-            && builtins.length appNames == 6
+            && builtins.length appNames == 7
             && builtins.elem "bare" appNames
             && builtins.elem "server-airlock" appNames
             && builtins.elem "laptop-minimal" appNames
             && builtins.elem "hypervisor-minimal" appNames
             && builtins.elem "app-hypervisor" appNames
             && builtins.elem "studio-workstation" appNames
+            && builtins.elem "headless-sys-gui" appNames
             && builtins.all (an:
               let a = catalog.appliances.${an}; in
               (catalog.foundation.diskoModules ? ${a.defaultDisko})
@@ -6980,7 +6992,8 @@ let
             && builtins.elem "vm-patch-airlock" brickNames
             && builtins.elem "vm-app-guests" brickNames
             && builtins.elem "vm-gpu-passthrough" brickNames
-            && builtins.length brickNames == 14
+            && builtins.elem "vm-sys-gui" brickNames
+            && builtins.length brickNames == 15
             && allBricksPureAndSmall
             && criticalBrickRegressionsGuarded;
 

@@ -220,14 +220,23 @@
           (string "shellcheck " rel ":\n" (string/trim (get sc-res :stdout)))))))
 
   # Extract & syntax-check inline Nix `writeShellScriptBin` / `writeShellScript` blocks
-  # (and systemd `script = ''...''` + `shellcheck -s bash -S warning` on all `bricks/*.nix`).
+  # (and systemd `script = ''...''` + `shellcheck -s bash -S warning` on EVERY `bricks/*.nix`).
   (var inline-sh-count 0)
   (var brick-sc-count 0)
-  (each nix-rel ["modules/cli/desktop.nix" "modules/cli/admin.nix" "modules/cli/vm-runtime.nix"
-                 "modules/cli/vm-tools.nix" "modules/host/vms.nix" "modules/host/desktop.nix"
-                 "modules/microvm/default.nix" "modules/guest/brokers.nix"
-                 "bricks/kernel-hardened.nix" "bricks/desktop-hyprland-seatd.nix"
-                 "bricks/vm-isolated-host.nix" "bricks/vm-gui-wayland.nix" "bricks/vm-app-guests.nix"]
+  (def all-brick-nix
+    (common/walk-files repo-root
+      (fn [rel _abs]
+        (and (string/has-prefix? "bricks/" rel)
+             (string/has-suffix? ".nix" rel)
+             (not (string/has-prefix? "bricks/disko/" rel))
+             (not= rel "bricks/default.nix")
+             (not= rel "bricks/appliances.nix")))))
+  (def inline-shell-targets
+    (array/concat @["modules/cli/desktop.nix" "modules/cli/admin.nix" "modules/cli/vm-runtime.nix"
+                    "modules/cli/vm-tools.nix" "modules/host/vms.nix" "modules/host/desktop.nix"
+                    "modules/microvm/default.nix" "modules/guest/brokers.nix"]
+                  all-brick-nix))
+  (each nix-rel inline-shell-targets
     (def abs (common/path-join repo-root nix-rel))
     (def is-brick? (string/has-prefix? "bricks/" nix-rel))
     (when (common/file-exists? abs)

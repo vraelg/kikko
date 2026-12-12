@@ -227,7 +227,8 @@ let
     let bdfList = lib.escapeShellArgs vm.pciBdfs; in
     pkgs.writeShellScript "kikko-vfio-reset-${name}" ''
       set -euo pipefail
-      for bdf in ${bdfList}; do
+      BDFS=(${bdfList})
+      for bdf in "''${BDFS[@]}"; do
         dev="/sys/bus/pci/devices/$bdf"
         if [ -L "$dev/iommu_group" ]; then
           grp_num="$(${pkgs.coreutils}/bin/basename "$(${pkgs.coreutils}/bin/readlink -f "$dev/iommu_group")")"

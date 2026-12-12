@@ -9,7 +9,7 @@
      exact LiveUSB recovery specs (`disko --mode mount` + offline `cryptsetup`/
      `lvm`/`zpool` + `mount` sequences) and 9 Host hardening/storage/network/desktop/kernel
      bricks (zero user applications, zero compilers, zero unfree software).
-  2. **`isolation`**: VM containment machinery (5 VM/Wayland/Airlock/App-VM/GPU-VFIO
+  2. **`isolation`**: VM containment machinery (6 VM/Wayland/Airlock/App-VM/GPU-VFIO/sys-gui
      bricks + 7 static-PIE `musl` Rust boundary daemons backed by a single pinned
      `libc` crate) and an open catalog of
      VM-isolated ancillary applications (`containedApps`) quarantined strictly
@@ -314,6 +314,20 @@ let
       implies              = [];
       conflicts            = [];
       description          = "Architecture A Dual-GPU Studio & AI-GPU VFIO Passthrough VMs (BDF-only driver_override, IOMMU/reset preflight, exclusive gpuLeaseGroup Conflicts, 3-volume virtio-blk airlock + kikko-vm-deliver, direct DP/HDMI default banning kvmfr.ko, and specialisation.rescue-no-vfio).";
+    };
+    vm-sys-gui = withProvenance {
+      realm                = "isolation";
+      file                 = "bricks/vm-sys-gui.nix";
+      optionRoot           = "kikko.bricks.vmSysGui";
+      layer                = "vm";
+      standaloneCopy       = false;
+      transitiveFileList   = [ "bricks/desktop-hyprland-seatd.nix" "rust/bins/kikko-vsock-gate/Cargo.toml" "rust/bins/kikko-vsock-gate/src/main.rs" "rust/bins/kikko-wayland-relay/Cargo.toml" "rust/bins/kikko-wayland-relay/src/main.rs" ] ++ sharedRustCrateFiles;
+      requiresBuildOrCache = true;
+      userOption           = null;
+      userKnob             = null;
+      implies              = [];
+      conflicts            = [ "desktop-hyprland-seatd" ];
+      description          = "Architecture B Headless Dom0 + Ephemeral Offline sys-gui GPU-Passthrough Compositor VM (two-stage simpledrm->vfio-pci handoff, 45s SYS_GUI_READY watchdog + TTY1 auto-restore, zero-parser 16MiB dom0 star-bridge, reusing desktop-hyprland-seatd inside sys-gui, and specialisation.host-tty-rescue).";
     };
   };
 
@@ -737,6 +751,11 @@ in
         allowLookingGlass     = false;
         allowUnsafeReset      = false;
       };
+      vm-sys-gui = {
+        enable                = true;
+        enableRescueBootEntry = true;
+        allowUnsafeReset      = false;
+      };
     };
     substituterPolicy = {
       requireSignedPaths       = true;
@@ -810,6 +829,11 @@ in
       whenAll = [ "vm-gpu-passthrough" "kernel-hardened" ];
       set     = { "kikko.bricks.kernelHardened.enableVfio" = true; };
       reason  = "VFIO PCIe GPU passthrough requires VFIO, VFIO_PCI, and IOMMUFD enabled in the hardened Host kernel (VFIO_NOIOMMU remains disabled).";
+    }
+    {
+      whenAll = [ "vm-sys-gui" "kernel-hardened" ];
+      set     = { "kikko.bricks.kernelHardened.enableVfio" = true; };
+      reason  = "Architecture B sys-gui GPU passthrough requires VFIO, VFIO_PCI, and IOMMUFD enabled in the hardened Dom0 kernel (VFIO_NOIOMMU remains disabled).";
     }
     {
       whenBrick  = "kernel-hardened";
@@ -925,6 +949,25 @@ in
         "vm-gpu-passthrough"
       ];
       optionalBricks       = [ "ephemeral-root" "ssh-sftp-airlock" "kernel-hardened" "vm-gui-wayland" "vm-patch-airlock" "vm-app-guests" ];
+      defaultContainedApps = [];
+      whenBrickEnabled = {};
+    };
+
+    headless-sys-gui = mkAppliance {
+      description  = "Architecture B Qubes-class Headless Dom0 + Ephemeral Offline sys-gui GPU-Passthrough Compositor VM (zero DRM/Mesa/Wayland/Hyprland on Dom0, two-stage simpledrm->vfio-pci handoff, 45s watchdog, zero-parser star-bridge, specialisation.host-tty-rescue).";
+      defaultDisko = "btrfs-luks2";
+      foundationBricks = [
+        "polkit-ban"
+        "mounts-softpanorama"
+        "pam-hardening"
+        "net-dnscrypt-nftables"
+        "wifi-iwd-impala"
+      ];
+      isolationBricks = [
+        "vm-isolated-host"
+        "vm-sys-gui"
+      ];
+      optionalBricks       = [ "ephemeral-root" "ssh-sftp-airlock" "kernel-hardened" "vm-gpu-passthrough" "vm-patch-airlock" ];
       defaultContainedApps = [];
       whenBrickEnabled = {};
     };

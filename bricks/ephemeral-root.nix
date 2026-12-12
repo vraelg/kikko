@@ -247,7 +247,8 @@ in
       };
       script = ''
         set -euo pipefail
-        for d in ${lib.escapeShellArgs (map (p: "/sysroot${p}") prepDirs)}; do
+        DIRS=(${lib.escapeShellArgs (map (p: "/sysroot${p}") prepDirs)})
+        for d in "''${DIRS[@]}"; do
           mkdir -p "$d"
         done
         chmod 0700 "/sysroot${cfg.persistMount}/static/passwords" "/sysroot${cfg.persistMount}/static/ssh"

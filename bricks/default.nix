@@ -29,4 +29,5 @@
   vm-patch-airlock       = ./vm-patch-airlock.nix;
   vm-app-guests          = ./vm-app-guests.nix;
   vm-gpu-passthrough     = ./vm-gpu-passthrough.nix;
+  vm-sys-gui             = ./vm-sys-gui.nix;
 }

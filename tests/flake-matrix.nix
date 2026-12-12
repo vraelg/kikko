@@ -1000,16 +1000,16 @@ in
     in
     if (c.schemaVersion or 0) != 2 then
       throw "flake.lib.brickCatalog schemaVersion mismatch (expected 2)!"
-    else if builtins.length (builtins.attrNames (c.foundation.bricks or {})) != 9 || builtins.length (builtins.attrNames (c.isolation.bricks or {})) != 5 then
-      throw "flake.lib.brickCatalog expected 9 foundation + 5 isolation bricks!"
+    else if builtins.length (builtins.attrNames (c.foundation.bricks or {})) != 9 || builtins.length (builtins.attrNames (c.isolation.bricks or {})) != 6 then
+      throw "flake.lib.brickCatalog expected 9 foundation + 6 isolation bricks!"
     else if builtins.length (builtins.attrNames (c.isolation.containedApps or {})) != 4 then
       throw "flake.lib.brickCatalog expected 4 open containedApps!"
     else if !containedPackagesOk then
       throw "flake.lib.brickCatalog containedApps referenced missing or disallowed nixpkgs package attribute!"
     else if (c.bootstrapContract.installedBootstrapperOnHost or true) != false then
       throw "flake.lib.brickCatalog must preserve installedBootstrapperOnHost = false!"
-    else if builtins.length (builtins.attrNames (c.appliances or {})) != 6 then
-      throw "flake.lib.brickCatalog expected 6 transparent appliances!"
+    else if builtins.length (builtins.attrNames (c.appliances or {})) != 7 then
+      throw "flake.lib.brickCatalog expected 7 transparent appliances!"
     else if builtins.stringLength raw < 2000 then
       throw "flake.lib.brickCatalog JSON unexpectedly empty!"
     else
@@ -1514,6 +1514,80 @@ in
       throw "vm-gpu-passthrough negative safety assertions failed (kvmfr/pcie_acs_override/vfio-pci.ids/unleased BDF conflict)!"
     else
       c.system.build.toplevel.drvPath;
+
+  headlessSysGuiArchitectureB =
+    let
+      lib = flake.inputs.nixpkgs.lib;
+      nm  = flake.nixosModules;
+      sys = flake.inputs.nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          flake.inputs.disko.nixosModules.disko
+          flake.diskoModules.btrfs-luks2
+          ../templates/bare/configuration.nix
+          nm.polkit-ban
+          nm.mounts-softpanorama
+          nm.pam-hardening
+          nm.net-dnscrypt-nftables
+          nm.wifi-iwd-impala
+          nm.kernel-hardened
+          nm.vm-isolated-host
+          nm.vm-sys-gui
+          {
+            kikko.bricks.mountsSoftpanorama.banProcGroupUsers   = [ "admin" ];
+            kikko.bricks.wifiIwdImpala.users                    = [ "admin" ];
+            kikko.bricks.vmIsolatedHost.bridgeUsers             = [ "admin" ];
+            kikko.bricks.kernelHardened.allowUnprivilegedUserns = true;
+            kikko.bricks.kernelHardened.enableVfio              = true;
+            kikko.bricks.vmSysGui = {
+              gpuBdfs           = [ "0000:01:00.0" "0000:01:00.1" ];
+              usbControllerBdfs = [ "0000:06:00.3" ];
+              appVms.firefox    = {
+                uid         = 10201;
+                cid         = 201;
+                waylandPort = 5201;
+                borderColor = "rgba(d79921ee) rgba(7c5c19aa)";
+              };
+            };
+          }
+        ];
+      };
+      c       = sys.config;
+      gCfg    = c.kikko.bricks.vmSysGui.builtSysGui.guestConfig;
+      gImg    = c.kikko.bricks.vmSysGui.builtSysGui.guestStoreImg;
+      rescue  = c.specialisation.host-tty-rescue.configuration;
+      svcs    = c.systemd.services;
+      negDom0Gui = builtins.any (a: !a.assertion) (flake.inputs.nixpkgs.lib.nixosSystem {
+        system  = "x86_64-linux";
+        modules = [
+          flake.inputs.disko.nixosModules.disko
+          flake.diskoModules.ext4-luks2
+          ../templates/bare/configuration.nix
+          nm.desktop-hyprland-seatd
+          nm.vm-sys-gui
+        ];
+      }).config.assertions;
+    in
+    if (builtins.filter (a: !a.assertion) c.assertions) != [] then
+      throw "headlessSysGuiArchitectureB failed assertions!"
+    else if (c.programs.hyprland.enable or false) != false || (c.services.xserver.enable or false) != false then
+      throw "headlessSysGuiArchitectureB leaked Hyprland or X11 onto Dom0!"
+    else if !(lib.hasInfix "blacklist amdgpu" (c.boot.extraModprobeConfig or "")) then
+      throw "headlessSysGuiArchitectureB did not blacklist native DRM drivers on Dom0!"
+    else if (gCfg.programs.hyprland.enable or false) != true || (gCfg.services.seatd.enable or false) != true || (gCfg.security.polkit.enable or true) != false || (gCfg.nix.enable or true) != false then
+      throw "sys-gui Guest did not run Polkit-free Hyprland + seatd without nix-daemon!"
+    else if (gCfg.fileSystems."/".fsType or "") != "tmpfs" || (gCfg.networking.useDHCP or true) != false || !(gCfg.systemd.services ? kikko-sysgui-ready) || !(gCfg.systemd.user.services ? kikko-sysgui-app-firefox) then
+      throw "sys-gui Guest is not ephemeral RAM-only, offline, or missing readiness/App bridge services!"
+    else if !(svcs ? kikko-sys-gui-handoff) || !(svcs ? kikko-sys-gui) || !(svcs ? kikko-sys-gui-watchdog) || !(svcs ? kikko-sys-gui-console-restore) || !(svcs ? kikko-sysgui-bridge-firefox) then
+      throw "headlessSysGuiArchitectureB missing handoff/VM/watchdog/restore/star-bridge units on Dom0!"
+    else if (svcs.kikko-sysgui-bridge-firefox.serviceConfig.MemoryMax or "") != "16M" || (svcs.kikko-sysgui-bridge-firefox.serviceConfig.PrivateNetwork or false) != true || !(lib.hasInfix "--ch-target" (svcs.kikko-sysgui-bridge-firefox.serviceConfig.ExecStart or "")) then
+      throw "kikko-sysgui-bridge-firefox is not a 16M PrivateNetwork zero-parser --ch-target star-bridge!"
+    else if (rescue.kikko.bricks.vmSysGui.enable or true) != false || (rescue.kikko.bricks.kernelHardened.tier or "") != "stock-6.18" || (rescue.kikko.bricks.kernelHardened.enableVfio or true) != false || (lib.hasInfix "blacklist amdgpu" (rescue.boot.extraModprobeConfig or "")) || (builtins.elem "vfio_pci" (rescue.boot.kernelModules or [])) then
+      throw "specialisation.host-tty-rescue leaked vmSysGui, GPU blacklists, or vfio_pci!"
+    else if !negDom0Gui then
+      throw "vm-sys-gui failed to reject desktop-hyprland-seatd enabled on Dom0!"
+    else
+      builtins.seq gImg.drvPath c.system.build.toplevel.drvPath;
 
   defaultWorkstationGuard =
     let
