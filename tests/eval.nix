@@ -6792,7 +6792,11 @@ let
             && hasSubstr "GROUP=\"kikko-uhid\"" brickSrcs."vm-app-guests"
             && hasSubstr "allowUnfreePredicate" brickSrcs."vm-app-guests"
             && hasSubstr "StartLimitIntervalSec" brickSrcs."vm-app-guests"
-            && hasSubstr "wayland-clip-proxy" brickSrcs."vm-app-guests"
+            && hasSubstr "--local-clipboard" brickSrcs."vm-app-guests"
+            && !(hasSubstr "wayland-clip-proxy" brickSrcs."vm-app-guests")
+            && !(builtins.pathExists ../rust/bins/kikko-guest-ipc/src/wl_clip.rs)
+            && builtins.pathExists ../pkgs/waypipe-local-clip.nix
+            && builtins.pathExists ../pkgs/patches/waypipe-local-clipboard.patch
             && hasSubstr "LAUNCH_LEN" brickSrcs."vm-app-guests";
           allDiskoBricksPureAndSmall = builtins.all (n:
             let s = diskoSrcs.${n}; in

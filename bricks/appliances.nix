@@ -282,13 +282,13 @@ let
       optionRoot           = "kikko.bricks.vmAppGuests";
       layer                = "vm";
       standaloneCopy       = false;
-      transitiveFileList   = [ "bricks/vm-isolated-host.nix" "bricks/vm-gui-wayland.nix" ] ++ appGuestRustFiles;
+      transitiveFileList   = [ "bricks/vm-isolated-host.nix" "bricks/vm-gui-wayland.nix" "pkgs/waypipe-local-clip.nix" "pkgs/patches/waypipe-local-clipboard.patch" ] ++ appGuestRustFiles;
       requiresBuildOrCache = true;
       userOption           = "kikko.bricks.vmAppGuests.users";
       userKnob             = "users";
       implies              = [ "vm-isolated-host" "vm-gui-wayland" ];
       conflicts            = [];
-      description          = "Declarative NixOS GUI App VMs (Antigravity, Firefox, LibreOffice, Dev Sandbox) with immutable SquashFS + volatile tmpfs /nix/.rw-store, decoupled waypipe + Guest-local wayland-clip-proxy, per-VM vhost-user vsock, and per-Guest allowUnfreePackages allowlists.";
+      description          = "Declarative NixOS GUI App VMs (Antigravity, Firefox, LibreOffice, Dev Sandbox) with immutable SquashFS + volatile tmpfs /nix/.rw-store, decoupled Guest waypipe --local-clipboard (Host waypipe stays stock), per-VM vhost-user vsock, and per-Guest allowUnfreePackages allowlists.";
     };
   };
 
@@ -487,7 +487,6 @@ let
   appGuestRustFiles = hostGuiRustFiles ++ [
     "rust/bins/kikko-guest-ipc/Cargo.toml"
     "rust/bins/kikko-guest-ipc/src/main.rs"
-    "rust/bins/kikko-guest-ipc/src/wl_clip.rs"
     "rust/bins/kikko-fido2-guest/Cargo.toml"
     "rust/bins/kikko-fido2-guest/src/main.rs"
   ];
@@ -505,7 +504,7 @@ let
     kikko-fido2-guest   = mkRustTool "kikko-fido2-guest"   [ "rust/bins/kikko-fido2-guest/Cargo.toml"   "rust/bins/kikko-fido2-guest/src/main.rs" ]   "Guest uhid virtual FIDO2/CTAPHID client over AF_VSOCK";
     kikko-wayland-relay = mkRustTool "kikko-wayland-relay" [ "rust/bins/kikko-wayland-relay/Cargo.toml" "rust/bins/kikko-wayland-relay/src/main.rs" ] "Host Wayland strict --allowlist / --no-fullscreen / wp_security_context_v1 / --no-clipboard / --no-gpu / --peer-uid / 28-FD cap / xdg_toplevel anti-spoofing relay";
     kikko-vsock-gate    = mkRustTool "kikko-vsock-gate"    [ "rust/bins/kikko-vsock-gate/Cargo.toml"    "rust/bins/kikko-vsock-gate/src/main.rs" ]    "Host SO_PEERCRED --listen-unix / --ch-connect / --upstream-uid symlink-safe gate, bounded client & linear --scrub-clip / --validate-url filters";
-    kikko-guest-ipc     = mkRustTool "kikko-guest-ipc"     [ "rust/bins/kikko-guest-ipc/Cargo.toml"     "rust/bins/kikko-guest-ipc/src/main.rs" "rust/bins/kikko-guest-ipc/src/wl_clip.rs" ] "Guest IPC helper (URL opener, PUSH_LEN/LAUNCH_LEN clipboard/launch daemon, audio proxy, and Guest-local wayland-clip-proxy)";
+    kikko-guest-ipc     = mkRustTool "kikko-guest-ipc"     [ "rust/bins/kikko-guest-ipc/Cargo.toml"     "rust/bins/kikko-guest-ipc/src/main.rs" ] "Guest IPC helper (URL opener, PUSH_LEN/LAUNCH_LEN clipboard/launch daemon, and audio proxy)";
     kikko-serial-hub    = mkRustTool "kikko-serial-hub"    [ "rust/bins/kikko-serial-hub/Cargo.toml"    "rust/bins/kikko-serial-hub/src/main.rs" ]    "Multi-client Unix-socket serial console hub for VM ttyS0";
     kikko-mcast-join    = mkRustTool "kikko-mcast-join"    [ "rust/bins/kikko-mcast-join/Cargo.toml"    "rust/bins/kikko-mcast-join/src/main.rs" ]    "Minimal multicast group join helper for isolated LAN discovery";
   };
@@ -515,7 +514,7 @@ let
       realm               = "isolation";
       category            = "ide";
       trustBadge          = "UNFREE (Guest-only allowlist)";
-      clipboardNote       = "Host clipboard stripped (--no-clipboard); Guest-local wayland-clip-proxy enables intra-VM Ctrl+C/Ctrl+V and explicit Host<->Guest kikko-gui-clip push/pull.";
+      clipboardNote       = "Host clipboard stripped (--no-clipboard); Guest waypipe --local-clipboard enables intra-VM Ctrl+C/Ctrl+V and explicit Host<->Guest kikko-gui-clip push/pull.";
       borderColor         = "rgba(cc241dee) rgba(6b1b17aa)";
       uid                 = 10200;
       cid                 = 200;
@@ -541,7 +540,7 @@ let
       realm               = "isolation";
       category            = "browser";
       trustBadge          = "FREE";
-      clipboardNote       = "Host clipboard stripped (--no-clipboard); Guest-local wayland-clip-proxy enables intra-VM Ctrl+C/Ctrl+V and explicit Host<->Guest kikko-gui-clip push/pull.";
+      clipboardNote       = "Host clipboard stripped (--no-clipboard); Guest waypipe --local-clipboard enables intra-VM Ctrl+C/Ctrl+V and explicit Host<->Guest kikko-gui-clip push/pull.";
       borderColor         = "rgba(d79921ee) rgba(7c5c19aa)";
       uid                 = 10201;
       cid                 = 201;
@@ -567,7 +566,7 @@ let
       realm               = "isolation";
       category            = "office";
       trustBadge          = "FREE • OFFLINE";
-      clipboardNote       = "Host clipboard stripped (--no-clipboard); Guest-local wayland-clip-proxy enables intra-VM copy/paste and explicit kikko-gui-clip transfer.";
+      clipboardNote       = "Host clipboard stripped (--no-clipboard); Guest waypipe --local-clipboard enables intra-VM copy/paste and explicit kikko-gui-clip transfer.";
       borderColor         = "rgba(458588ee) rgba(274d50aa)";
       uid                 = 10202;
       cid                 = 202;
@@ -593,7 +592,7 @@ let
       realm               = "isolation";
       category            = "dev";
       trustBadge          = "FREE";
-      clipboardNote       = "Host clipboard stripped (--no-clipboard); Guest-local wayland-clip-proxy enables intra-VM copy/paste and explicit kikko-gui-clip transfer.";
+      clipboardNote       = "Host clipboard stripped (--no-clipboard); Guest waypipe --local-clipboard enables intra-VM copy/paste and explicit kikko-gui-clip transfer.";
       borderColor         = "rgba(689d6aee) rgba(427b58aa)";
       uid                 = 10203;
       cid                 = 203;

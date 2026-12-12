@@ -1,0 +1,1582 @@
+--- a/src/local_clip.rs
++++ b/src/local_clip.rs
+@@ -0,0 +1,1073 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/*! Guest-local Wayland clipboard hub & interceptor (`--local-clipboard`).
++ *
++ * Serves `wl_data_device_manager` (v3), `zwlr_data_control_manager_v1` (v2),
++ * and `ext_data_control_manager_v1` (v1) locally between clients connected to
++ * a `waypipe server` instance without forwarding any clipboard metadata or
++ * payload bytes across the Waypipe link to the upstream compositor.
++ */
++use crate::tag;
++use crate::util::set_cloexec;
++use crate::wayland::*;
++use crate::wayland_gen::*;
++
++use log::{debug, error};
++use nix::errno::Errno;
++use nix::poll::{PollFd, PollFlags};
++use nix::sys::socket;
++use std::collections::{BTreeMap, VecDeque};
++use std::io::{IoSlice, IoSliceMut};
++use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
++
++pub const GLOBAL_WL_DATA_DEVICE_MANAGER: u32 = 0x7FFF_0001;
++pub const GLOBAL_ZWLR_DATA_CONTROL_MANAGER: u32 = 0x7FFF_0002;
++pub const GLOBAL_EXT_DATA_CONTROL_MANAGER: u32 = 0x7FFF_0003;
++
++const MAX_MIMES: usize = 64;
++const MAX_MIME_LEN: usize = 128;
++const MAX_HUB_FRAME: usize = 10_240;
++const MAX_OUT_QUEUE: usize = 256;
++const OFFER_ID_START: u32 = 0xFF00_0000;
++const OFFER_ID_END: u32 = 0xFFFE_FFFF;
++
++/* Internal SOCK_SEQPACKET framing between `waypipe server` parent hub and
++ * per-connection `server-conn` workers. */
++const IPC_SET_SELECTION: u8 = 0x01;
++const IPC_RECEIVE: u8 = 0x02;
++const IPC_OFFER: u8 = 0x81;
++const IPC_CANCELLED: u8 = 0x82;
++const IPC_SEND: u8 = 0x83;
++
++const SLOT_CLIPBOARD: usize = 0;
++const SLOT_PRIMARY: usize = 1;
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++enum ClipProto {
++    Wl,
++    Zwlr,
++    Ext,
++}
++
++fn encode_mime_list(op: u8, slot: usize, mimes: &[Vec<u8>]) -> Vec<u8> {
++    let count = mimes.len().min(MAX_MIMES);
++    let mut out = Vec::with_capacity(4 + count * 24);
++    out.push(op);
++    out.push(slot as u8);
++    out.extend_from_slice(&(count as u16).to_le_bytes());
++    for m in mimes.iter().take(count) {
++        let len = m.len().min(MAX_MIME_LEN);
++        if out.len() + 2 + len > MAX_HUB_FRAME {
++            break;
++        }
++        out.extend_from_slice(&(len as u16).to_le_bytes());
++        out.extend_from_slice(&m[..len]);
++    }
++    out
++}
++
++fn decode_mime_list(buf: &[u8]) -> Option<(usize, Vec<Vec<u8>>)> {
++    if buf.len() < 4 {
++        return None;
++    }
++    let slot = buf[1] as usize;
++    if slot > SLOT_PRIMARY {
++        return None;
++    }
++    let count = u16::from_le_bytes([buf[2], buf[3]]) as usize;
++    if count > MAX_MIMES {
++        return None;
++    }
++    let mut pos = 4;
++    let mut mimes = Vec::with_capacity(count);
++    for _ in 0..count {
++        if pos + 2 > buf.len() {
++            return None;
++        }
++        let len = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
++        pos += 2;
++        if len == 0 || len > MAX_MIME_LEN || pos + len > buf.len() {
++            return None;
++        }
++        mimes.push(buf[pos..pos + len].to_vec());
++        pos += len;
++    }
++    Some((slot, mimes))
++}
++
++fn encode_transfer(op: u8, slot: usize, mime: &[u8]) -> Vec<u8> {
++    let len = mime.len().min(MAX_MIME_LEN);
++    let mut out = Vec::with_capacity(4 + len);
++    out.push(op);
++    out.push(slot as u8);
++    out.extend_from_slice(&(len as u16).to_le_bytes());
++    out.extend_from_slice(&mime[..len]);
++    out
++}
++
++fn decode_transfer(buf: &[u8]) -> Option<(usize, Vec<u8>)> {
++    if buf.len() < 4 {
++        return None;
++    }
++    let slot = buf[1] as usize;
++    if slot > SLOT_PRIMARY {
++        return None;
++    }
++    let len = u16::from_le_bytes([buf[2], buf[3]]) as usize;
++    if len == 0 || len > MAX_MIME_LEN || 4 + len != buf.len() {
++        return None;
++    }
++    Some((slot, buf[4..4 + len].to_vec()))
++}
++
++fn seqpacket_send(fd: &OwnedFd, payload: &[u8], pass_fd: Option<RawFd>) {
++    let iovs = [IoSlice::new(payload)];
++    let raw = [pass_fd.unwrap_or(-1)];
++    let cmsgs = [socket::ControlMessage::ScmRights(&raw)];
++    let res = socket::sendmsg::<()>(
++        fd.as_raw_fd(),
++        &iovs,
++        if pass_fd.is_some() { &cmsgs } else { &[] },
++        socket::MsgFlags::MSG_DONTWAIT | socket::MsgFlags::MSG_NOSIGNAL,
++        None,
++    );
++    if let Err(e) = res {
++        if e != Errno::EAGAIN && e != Errno::EPIPE && e != Errno::ECONNRESET {
++            debug!("local-clip seqpacket send failed: {:?}", e);
++        }
++    }
++}
++
++fn seqpacket_recv(fd: &OwnedFd, buf: &mut [u8]) -> Result<Option<(usize, Option<OwnedFd>)>, bool> {
++    let mut iovs = [IoSliceMut::new(buf)];
++    let mut cmsg_space = nix::cmsg_space!([RawFd; 4]);
++    match socket::recvmsg::<socket::UnixAddr>(
++        fd.as_raw_fd(),
++        &mut iovs,
++        Some(&mut cmsg_space),
++        socket::MsgFlags::MSG_DONTWAIT | socket::MsgFlags::MSG_CMSG_CLOEXEC,
++    ) {
++        Ok(resp) => {
++            let mut got_fd: Option<OwnedFd> = None;
++            if let Ok(cmsgs) = resp.cmsgs() {
++                for cm in cmsgs {
++                    if let socket::ControlMessageOwned::ScmRights(fds) = cm {
++                        for f in fds {
++                            if f < 0 {
++                                continue;
++                            }
++                            // SAFETY: freshly received kernel fd owned exclusively here.
++                            let owned = unsafe { OwnedFd::from_raw_fd(f) };
++                            if got_fd.is_none() {
++                                got_fd = Some(owned);
++                            }
++                        }
++                    }
++                }
++            }
++            if resp.bytes == 0 {
++                Err(true)
++            } else {
++                Ok(Some((resp.bytes, got_fd)))
++            }
++        }
++        Err(Errno::EAGAIN) | Err(Errno::EINTR) => Ok(None),
++        Err(_) => Err(true),
++    }
++}
++
++/* =========================================================================
++ * Parent-side clipboard hub (lives inside `run_server_inner`)
++ * ========================================================================= */
++
++struct HubPeer {
++    id: u64,
++    fd: OwnedFd,
++}
++
++struct HubSlot {
++    owner: u64,
++    mimes: Vec<Vec<u8>>,
++}
++
++pub struct LocalClipHub {
++    peers: Vec<HubPeer>,
++    next_id: u64,
++    slots: [Option<HubSlot>; 2],
++}
++
++impl LocalClipHub {
++    pub fn new() -> Self {
++        Self {
++            peers: Vec::new(),
++            next_id: 1,
++            slots: [None, None],
++        }
++    }
++
++    /** Create an anonymous SOCK_SEQPACKET socketpair for a newly accepted Wayland
++     * connection worker, seed it with any existing selection, and return the
++     * inheritable child fd (`FD_CLOEXEC` cleared). */
++    pub fn add_peer(&mut self) -> Result<OwnedFd, String> {
++        let (parent_fd, child_fd) = socket::socketpair(
++            socket::AddressFamily::Unix,
++            socket::SockType::SeqPacket,
++            None,
++            socket::SockFlag::SOCK_NONBLOCK | socket::SockFlag::SOCK_CLOEXEC,
++        )
++        .map_err(|x| tag!("Failed to create local-clip socketpair: {}", x))?;
++        set_cloexec(&child_fd, false)?;
++
++        for slot in [SLOT_CLIPBOARD, SLOT_PRIMARY] {
++            if let Some(ref st) = self.slots[slot] {
++                let frame = encode_mime_list(IPC_OFFER, slot, &st.mimes);
++                seqpacket_send(&parent_fd, &frame, None);
++            }
++        }
++
++        let id = self.next_id;
++        self.next_id = self.next_id.wrapping_add(1).max(1);
++        self.peers.push(HubPeer { id, fd: parent_fd });
++        Ok(child_fd)
++    }
++
++    pub fn append_poll_fds<'a>(&'a self, out: &mut Vec<PollFd<'a>>) {
++        for p in &self.peers {
++            out.push(PollFd::new(p.fd.as_fd(), PollFlags::POLLIN));
++        }
++    }
++
++    pub fn handle_poll_revents(&mut self, revents: &[PollFlags]) {
++        let mut dead_ids: Vec<u64> = Vec::new();
++        let mut buf = [0u8; MAX_HUB_FRAME];
++
++        let peer_count = self.peers.len().min(revents.len());
++        for idx in 0..peer_count {
++            let ev = revents[idx];
++            if ev.contains(PollFlags::POLLIN) {
++                let peer_id = self.peers[idx].id;
++                loop {
++                    let recv = seqpacket_recv(&self.peers[idx].fd, &mut buf);
++                    match recv {
++                        Ok(Some((n, opt_fd))) => {
++                            self.dispatch_peer_msg(peer_id, &buf[..n], opt_fd);
++                        }
++                        Ok(None) => break,
++                        Err(_) => {
++                            dead_ids.push(peer_id);
++                            break;
++                        }
++                    }
++                }
++            } else if ev.contains(PollFlags::POLLHUP) || ev.contains(PollFlags::POLLERR) {
++                dead_ids.push(self.peers[idx].id);
++            }
++        }
++
++        if !dead_ids.is_empty() {
++            self.peers.retain(|p| !dead_ids.contains(&p.id));
++            for slot in [SLOT_CLIPBOARD, SLOT_PRIMARY] {
++                let owner_dead = self.slots[slot]
++                    .as_ref()
++                    .is_some_and(|st| dead_ids.contains(&st.owner));
++                if owner_dead {
++                    self.slots[slot] = None;
++                    let frame = encode_mime_list(IPC_OFFER, slot, &[]);
++                    for p in &self.peers {
++                        seqpacket_send(&p.fd, &frame, None);
++                    }
++                }
++            }
++        }
++    }
++
++    fn dispatch_peer_msg(&mut self, peer_id: u64, msg: &[u8], opt_fd: Option<OwnedFd>) {
++        if msg.is_empty() {
++            return;
++        }
++        match msg[0] {
++            IPC_SET_SELECTION => {
++                let Some((slot, mimes)) = decode_mime_list(msg) else {
++                    return;
++                };
++                if mimes.is_empty() {
++                    if self.slots[slot].as_ref().is_some_and(|s| s.owner == peer_id) {
++                        self.slots[slot] = None;
++                        let frame = encode_mime_list(IPC_OFFER, slot, &[]);
++                        for p in &self.peers {
++                            seqpacket_send(&p.fd, &frame, None);
++                        }
++                    }
++                    return;
++                }
++                if let Some(ref prev) = self.slots[slot] {
++                    if prev.owner != peer_id {
++                        let cancel = [IPC_CANCELLED, slot as u8];
++                        if let Some(prev_peer) = self.peers.iter().find(|p| p.id == prev.owner) {
++                            seqpacket_send(&prev_peer.fd, &cancel, None);
++                        }
++                    }
++                }
++                let frame = encode_mime_list(IPC_OFFER, slot, &mimes);
++                self.slots[slot] = Some(HubSlot {
++                    owner: peer_id,
++                    mimes,
++                });
++                for p in &self.peers {
++                    seqpacket_send(&p.fd, &frame, None);
++                }
++            }
++            IPC_RECEIVE => {
++                let Some(pipe_fd) = opt_fd else {
++                    return;
++                };
++                let Some((slot, mime)) = decode_transfer(msg) else {
++                    return;
++                };
++                if let Some(ref st) = self.slots[slot] {
++                    if let Some(owner_peer) = self.peers.iter().find(|p| p.id == st.owner) {
++                        let frame = encode_transfer(IPC_SEND, slot, &mime);
++                        seqpacket_send(&owner_peer.fd, &frame, Some(pipe_fd.as_raw_fd()));
++                    }
++                }
++                /* Dropping `pipe_fd` closes our copy; if no owner existed, receiver sees EOF. */
++            }
++            _ => {}
++        }
++    }
++}
++
++/* =========================================================================
++ * Worker-side Wayland clipboard interceptor (lives inside `Globals`)
++ * ========================================================================= */
++
++struct DummyIdState {
++    upstream_deleted: bool,
++    client_destroyed: bool,
++}
++
++struct DeviceState {
++    proto: ClipProto,
++    last_sent_gen: [u64; 2],
++}
++
++struct SourceState {
++    proto: ClipProto,
++    mimes: Vec<Vec<u8>>,
++    attached_slot: Option<usize>,
++}
++
++struct OfferState {
++    proto: ClipProto,
++    slot: usize,
++    gen: u64,
++}
++
++struct LocalOutMsg {
++    bytes: Vec<u8>,
++    offset: usize,
++    fds: Vec<OwnedFd>,
++}
++
++pub struct LocalClipWorker {
++    hub_fd: Option<OwnedFd>,
++    dummy_ids: BTreeMap<ObjId, DummyIdState>,
++    managers: BTreeMap<ObjId, ClipProto>,
++    devices: BTreeMap<ObjId, DeviceState>,
++    sources: BTreeMap<ObjId, SourceState>,
++    offers: BTreeMap<ObjId, OfferState>,
++    owned_source: [Option<ObjId>; 2],
++    cur_mimes: [Vec<Vec<u8>>; 2],
++    cur_gen: [u64; 2],
++    next_offer_id: u32,
++    free_offer_ids: VecDeque<ObjId>,
++    out_queue: VecDeque<LocalOutMsg>,
++}
++
++impl LocalClipWorker {
++    pub fn new(hub_fd: Option<OwnedFd>) -> Self {
++        let mut w = Self {
++            hub_fd,
++            dummy_ids: BTreeMap::new(),
++            managers: BTreeMap::new(),
++            devices: BTreeMap::new(),
++            sources: BTreeMap::new(),
++            offers: BTreeMap::new(),
++            owned_source: [None, None],
++            cur_mimes: [Vec::new(), Vec::new()],
++            cur_gen: [0, 0],
++            next_offer_id: OFFER_ID_START,
++            free_offer_ids: VecDeque::new(),
++            out_queue: VecDeque::new(),
++        };
++        w.handle_hub_readable();
++        w
++    }
++
++    pub fn hub_fd(&self) -> Option<BorrowedFd<'_>> {
++        self.hub_fd.as_ref().map(|f| f.as_fd())
++    }
++
++    pub fn has_pending_output(&self) -> bool {
++        !self.out_queue.is_empty()
++    }
++
++    pub fn is_dummy_id(&self, id: ObjId) -> bool {
++        self.dummy_ids.contains_key(&id)
++    }
++
++    pub fn owns_object(&self, id: ObjId) -> bool {
++        self.managers.contains_key(&id)
++            || self.devices.contains_key(&id)
++            || self.sources.contains_key(&id)
++            || self.offers.contains_key(&id)
++    }
++
++    pub fn should_strip_upstream_global(intf: &[u8]) -> bool {
++        intf == WL_DATA_DEVICE_MANAGER
++            || intf == ZWLR_DATA_CONTROL_MANAGER_V1
++            || intf == EXT_DATA_CONTROL_MANAGER_V1
++            || intf == b"zwp_primary_selection_device_manager_v1"
++    }
++
++    pub fn is_local_global(id: u32, name: &[u8]) -> bool {
++        (id == GLOBAL_WL_DATA_DEVICE_MANAGER && name == WL_DATA_DEVICE_MANAGER)
++            || (id == GLOBAL_ZWLR_DATA_CONTROL_MANAGER && name == ZWLR_DATA_CONTROL_MANAGER_V1)
++            || (id == GLOBAL_EXT_DATA_CONTROL_MANAGER && name == EXT_DATA_CONTROL_MANAGER_V1)
++    }
++
++    /** Emit our 3 synthetic local clipboard globals on a newly created `wl_registry`. */
++    pub fn on_get_registry(&mut self, registry_id: ObjId) {
++        let globals: [(u32, &[u8], u32); 3] = [
++            (GLOBAL_WL_DATA_DEVICE_MANAGER, WL_DATA_DEVICE_MANAGER, 3),
++            (
++                GLOBAL_ZWLR_DATA_CONTROL_MANAGER,
++                ZWLR_DATA_CONTROL_MANAGER_V1,
++                2,
++            ),
++            (
++                GLOBAL_EXT_DATA_CONTROL_MANAGER,
++                EXT_DATA_CONTROL_MANAGER_V1,
++                1,
++            ),
++        ];
++        let mut total = 0;
++        for &(_, name, _) in &globals {
++            total += length_evt_wl_registry_global(name.len());
++        }
++        let mut buf = vec![0u8; total];
++        let mut cur = &mut buf[..];
++        for &(gname, intf, ver) in &globals {
++            write_evt_wl_registry_global(&mut cur, registry_id, gname, intf, ver);
++        }
++        self.push_client_msg(buf, Vec::new());
++    }
++
++    /** Bind one of our synthetic clipboard managers and emit a 12-byte `wl_display.sync`
++     * placeholder upstream so server-side object ID allocation never drifts. */
++    pub fn bind_manager(&mut self, id: u32, oid: ObjId, dst: &mut &mut [u8]) {
++        let proto = match id {
++            GLOBAL_WL_DATA_DEVICE_MANAGER => ClipProto::Wl,
++            GLOBAL_ZWLR_DATA_CONTROL_MANAGER => ClipProto::Zwlr,
++            _ => ClipProto::Ext,
++        };
++        self.managers.insert(oid, proto);
++        self.register_dummy_id(oid, dst);
++    }
++
++    /** Reconcile upstream `wl_display.delete_id` for our dummy `wl_display.sync` placeholders.
++     * Returns true if `id` belonged to `local_clip` and must NOT be copied verbatim. */
++    pub fn on_upstream_delete_id(&mut self, id: ObjId) -> bool {
++        let Some(st) = self.dummy_ids.get_mut(&id) else {
++            return false;
++        };
++        st.upstream_deleted = true;
++        if st.client_destroyed {
++            self.dummy_ids.remove(&id);
++            self.emit_delete_id(id);
++        }
++        true
++    }
++
++    /** On `wl_keyboard.enter`, ensure `wl_data_device` clients receive the current
++     * clipboard selection if they have not already received the latest generation. */
++    pub fn on_keyboard_enter(&mut self) {
++        let gen = self.cur_gen[SLOT_CLIPBOARD];
++        if gen == 0 {
++            return;
++        }
++        let targets: Vec<ObjId> = self
++            .devices
++            .iter()
++            .filter(|(_, d)| d.proto == ClipProto::Wl && d.last_sent_gen[SLOT_CLIPBOARD] != gen)
++            .map(|(id, _)| *id)
++            .collect();
++        for dev_id in targets {
++            self.send_selection_to_device(dev_id, SLOT_CLIPBOARD);
++        }
++    }
++
++    /** Drain incoming IPC frames from parent `LocalClipHub`. */
++    pub fn handle_hub_readable(&mut self) {
++        let mut buf = [0u8; MAX_HUB_FRAME];
++        let mut disconnected = false;
++        loop {
++            let recv = {
++                let Some(ref fd) = self.hub_fd else {
++                    return;
++                };
++                seqpacket_recv(fd, &mut buf)
++            };
++            match recv {
++                Ok(Some((n, opt_fd))) => {
++                    self.dispatch_hub_msg(&buf[..n], opt_fd);
++                }
++                Ok(None) => break,
++                Err(_) => {
++                    disconnected = true;
++                    break;
++                }
++            }
++        }
++        if disconnected {
++            self.hub_fd = None;
++        }
++    }
++
++    /** Flush queued synthetic Wayland events (and `SCM_RIGHTS` pipe fds) to `progfd`.
++     * Returns true on socket EOF/reset. */
++    pub fn flush_to_client(&mut self, progfd: &OwnedFd) -> Result<bool, String> {
++        while let Some(front) = self.out_queue.front_mut() {
++            let slice = &front.bytes[front.offset..];
++            let iovs = [IoSlice::new(slice)];
++            let mut raw_fds = [0i32; 4];
++            let nfds = front.fds.len().min(4);
++            for (i, fd) in front.fds.iter().take(nfds).enumerate() {
++                raw_fds[i] = fd.as_raw_fd();
++            }
++            let cmsgs = [socket::ControlMessage::ScmRights(&raw_fds[..nfds])];
++            match socket::sendmsg::<()>(
++                progfd.as_raw_fd(),
++                &iovs,
++                if nfds > 0 { &cmsgs } else { &[] },
++                socket::MsgFlags::MSG_DONTWAIT | socket::MsgFlags::MSG_NOSIGNAL,
++                None,
++            ) {
++                Ok(0) => return Ok(true),
++                Ok(s) => {
++                    front.offset += s;
++                    if nfds > 0 {
++                        front.fds.drain(0..nfds);
++                    }
++                    if front.offset >= front.bytes.len() {
++                        self.out_queue.pop_front();
++                    } else {
++                        break;
++                    }
++                }
++                Err(Errno::EAGAIN) | Err(Errno::EINTR) => break,
++                Err(Errno::EPIPE) | Err(Errno::ECONNRESET) => return Ok(true),
++                Err(e) => return Err(tag!("local-clip write to Wayland client failed: {:?}", e)),
++            }
++        }
++        Ok(false)
++    }
++
++    /** Handle a Wayland request directed to one of our synthetic clipboard objects.
++     * Returns `Ok(true)` if handled, `Ok(false)` if caller needs more dst space (12 bytes). */
++    pub fn handle_client_request(
++        &mut self,
++        object_id: ObjId,
++        opcode: usize,
++        msg: &[u8],
++        dst: &mut &mut [u8],
++        remaining_bytes: usize,
++        in_fds: &mut VecDeque<OwnedFd>,
++    ) -> Result<bool, String> {
++        if let Some(&proto) = self.managers.get(&object_id) {
++            return self.handle_manager_req(proto, object_id, opcode, msg, dst, remaining_bytes);
++        }
++        if let Some(proto) = self.devices.get(&object_id).map(|d| d.proto) {
++            self.handle_device_req(proto, object_id, opcode, msg)?;
++            return Ok(true);
++        }
++        if let Some(proto) = self.sources.get(&object_id).map(|s| s.proto) {
++            self.handle_source_req(proto, object_id, opcode, msg)?;
++            return Ok(true);
++        }
++        if let Some(proto) = self.offers.get(&object_id).map(|o| o.proto) {
++            self.handle_offer_req(proto, object_id, opcode, msg, in_fds)?;
++            return Ok(true);
++        }
++        Ok(true)
++    }
++
++    fn handle_manager_req(
++        &mut self,
++        proto: ClipProto,
++        mgr_id: ObjId,
++        opcode: usize,
++        msg: &[u8],
++        dst: &mut &mut [u8],
++        remaining_bytes: usize,
++    ) -> Result<bool, String> {
++        match opcode {
++            0 => {
++                /* create_data_source(new_id) — opcode 0 in all 3 protocols */
++                if remaining_bytes < length_req_wl_display_sync() {
++                    return Ok(false);
++                }
++                let src_id = match proto {
++                    ClipProto::Wl => parse_req_wl_data_device_manager_create_data_source(msg),
++                    ClipProto::Zwlr => {
++                        parse_req_zwlr_data_control_manager_v1_create_data_source(msg)
++                    }
++                    ClipProto::Ext => parse_req_ext_data_control_manager_v1_create_data_source(msg),
++                }
++                .map_err(|e| tag!("local-clip parse create_data_source: {}", e))?;
++                self.sources.insert(
++                    src_id,
++                    SourceState {
++                        proto,
++                        mimes: Vec::new(),
++                        attached_slot: None,
++                    },
++                );
++                self.register_dummy_id(src_id, dst);
++                Ok(true)
++            }
++            1 => {
++                /* get_data_device(new_id, seat) — opcode 1 in all 3 protocols */
++                if remaining_bytes < length_req_wl_display_sync() {
++                    return Ok(false);
++                }
++                let (dev_id, _seat) = match proto {
++                    ClipProto::Wl => parse_req_wl_data_device_manager_get_data_device(msg),
++                    ClipProto::Zwlr => parse_req_zwlr_data_control_manager_v1_get_data_device(msg),
++                    ClipProto::Ext => parse_req_ext_data_control_manager_v1_get_data_device(msg),
++                }
++                .map_err(|e| tag!("local-clip parse get_data_device: {}", e))?;
++                self.devices.insert(
++                    dev_id,
++                    DeviceState {
++                        proto,
++                        last_sent_gen: [0, 0],
++                    },
++                );
++                self.register_dummy_id(dev_id, dst);
++                /* Immediately announce current clipboard selection to the new device. */
++                if self.cur_gen[SLOT_CLIPBOARD] > 0 {
++                    self.send_selection_to_device(dev_id, SLOT_CLIPBOARD);
++                } else if proto != ClipProto::Wl {
++                    self.send_selection_to_device(dev_id, SLOT_CLIPBOARD);
++                }
++                if proto != ClipProto::Wl {
++                    self.send_selection_to_device(dev_id, SLOT_PRIMARY);
++                }
++                Ok(true)
++            }
++            2 if proto != ClipProto::Wl => {
++                /* destroy() for zwlr/ext data_control_manager */
++                self.managers.remove(&mgr_id);
++                self.mark_client_destroyed(mgr_id);
++                Ok(true)
++            }
++            _ => Ok(true),
++        }
++    }
++
++    fn handle_device_req(
++        &mut self,
++        proto: ClipProto,
++        dev_id: ObjId,
++        opcode: usize,
++        msg: &[u8],
++    ) -> Result<(), String> {
++        match (proto, opcode) {
++            (ClipProto::Wl, 0) => {
++                /* wl_data_device.start_drag(source, origin, icon, serial): cancel DnD cleanly */
++                let mut tail = msg.get(8..).ok_or_else(|| tag!("short start_drag"))?;
++                let src_id = parse_obj(&mut tail).map_err(|e| tag!("{}", e))?;
++                if src_id != ObjId(0) && self.sources.contains_key(&src_id) {
++                    self.emit_source_cancelled(ClipProto::Wl, src_id);
++                }
++            }
++            (ClipProto::Wl, 1) => {
++                let (src_id, _serial) = parse_req_wl_data_device_set_selection(msg)
++                    .map_err(|e| tag!("local-clip parse set_selection: {}", e))?;
++                self.set_selection(SLOT_CLIPBOARD, src_id);
++            }
++            (ClipProto::Wl, 2) => {
++                /* wl_data_device.release */
++                self.devices.remove(&dev_id);
++                self.mark_client_destroyed(dev_id);
++            }
++            (ClipProto::Zwlr, 0) | (ClipProto::Ext, 0) => {
++                let src_id = if proto == ClipProto::Zwlr {
++                    parse_req_zwlr_data_control_device_v1_set_selection(msg)
++                } else {
++                    parse_req_ext_data_control_device_v1_set_selection(msg)
++                }
++                .map_err(|e| tag!("local-clip parse data_control set_selection: {}", e))?;
++                self.set_selection(SLOT_CLIPBOARD, src_id);
++            }
++            (ClipProto::Zwlr, 1) | (ClipProto::Ext, 1) => {
++                /* destroy() */
++                self.devices.remove(&dev_id);
++                self.mark_client_destroyed(dev_id);
++            }
++            (ClipProto::Zwlr, 2) | (ClipProto::Ext, 2) => {
++                /* set_primary_selection(source) */
++                let mut tail = msg
++                    .get(8..)
++                    .ok_or_else(|| tag!("short set_primary_selection"))?;
++                let src_id = parse_obj(&mut tail).map_err(|e| tag!("{}", e))?;
++                self.set_selection(SLOT_PRIMARY, src_id);
++            }
++            _ => {}
++        }
++        Ok(())
++    }
++
++    fn handle_source_req(
++        &mut self,
++        proto: ClipProto,
++        src_id: ObjId,
++        opcode: usize,
++        msg: &[u8],
++    ) -> Result<(), String> {
++        match opcode {
++            0 => {
++                /* offer(mime_type) — opcode 0 in all 3 protocols */
++                let mime = match proto {
++                    ClipProto::Wl => parse_req_wl_data_source_offer(msg),
++                    ClipProto::Zwlr => parse_req_zwlr_data_control_source_v1_offer(msg),
++                    ClipProto::Ext => parse_req_ext_data_control_source_v1_offer(msg),
++                }
++                .map_err(|e| tag!("local-clip parse source offer: {}", e))?;
++                if !mime.is_empty() && mime.len() <= MAX_MIME_LEN {
++                    if let Some(src) = self.sources.get_mut(&src_id) {
++                        if src.mimes.len() < MAX_MIMES
++                            && !src.mimes.iter().any(|m| m.as_slice() == mime)
++                        {
++                            src.mimes.push(mime.to_vec());
++                        }
++                    }
++                }
++            }
++            1 => {
++                /* destroy() — opcode 1 in all 3 protocols */
++                if let Some(src) = self.sources.remove(&src_id) {
++                    if let Some(slot) = src.attached_slot {
++                        if self.owned_source[slot] == Some(src_id) {
++                            self.owned_source[slot] = None;
++                            self.publish_selection(slot, Vec::new());
++                        }
++                    }
++                }
++                self.mark_client_destroyed(src_id);
++            }
++            _ => {
++                /* wl_data_source.set_actions etc. -> no-op */
++            }
++        }
++        Ok(())
++    }
++
++    fn handle_offer_req(
++        &mut self,
++        proto: ClipProto,
++        offer_id: ObjId,
++        opcode: usize,
++        msg: &[u8],
++        in_fds: &mut VecDeque<OwnedFd>,
++    ) -> Result<(), String> {
++        let is_receive = match proto {
++            ClipProto::Wl => opcode == 1,
++            ClipProto::Zwlr | ClipProto::Ext => opcode == 0,
++        };
++        let is_destroy = match proto {
++            ClipProto::Wl => opcode == 2,
++            ClipProto::Zwlr | ClipProto::Ext => opcode == 1,
++        };
++        if is_receive {
++            let pipe_fd = in_fds
++                .pop_front()
++                .ok_or_else(|| tag!("local-clip missing fd in receive request"))?;
++            let mime = match proto {
++                ClipProto::Wl => parse_req_wl_data_offer_receive(msg),
++                ClipProto::Zwlr => parse_req_zwlr_data_control_offer_v1_receive(msg),
++                ClipProto::Ext => parse_req_ext_data_control_offer_v1_receive(msg),
++            }
++            .map_err(|e| tag!("local-clip parse offer receive: {}", e))?;
++            if let Some(offer) = self.offers.get(&offer_id) {
++                let slot = offer.slot;
++                if offer.gen == self.cur_gen[slot] && !mime.is_empty() && mime.len() <= MAX_MIME_LEN
++                {
++                    if let Some(own_src) = self.owned_source[slot] {
++                        /* Same-connection paste: emit source.send directly without hub hop. */
++                        if let Some(s) = self.sources.get(&own_src) {
++                            self.emit_source_send(s.proto, own_src, mime, pipe_fd);
++                            return Ok(());
++                        }
++                    } else if let Some(ref hfd) = self.hub_fd {
++                        let frame = encode_transfer(IPC_RECEIVE, slot, mime);
++                        seqpacket_send(hfd, &frame, Some(pipe_fd.as_raw_fd()));
++                        return Ok(());
++                    }
++                }
++            }
++            /* Stale offer or no owner: dropping `pipe_fd` gives receiver immediate EOF. */
++        } else if is_destroy {
++            /* Server-allocated offer IDs (>= 0xFF000000) never emit wl_display.delete_id. */
++            if self.offers.remove(&offer_id).is_some() {
++                self.free_offer_ids.push_back(offer_id);
++            }
++        }
++        Ok(())
++    }
++
++    fn set_selection(&mut self, slot: usize, src_id: ObjId) {
++        if let Some(prev_src) = self.owned_source[slot].take() {
++            if prev_src != src_id {
++                if let Some(ps) = self.sources.get_mut(&prev_src) {
++                    ps.attached_slot = None;
++                    let pproto = ps.proto;
++                    self.emit_source_cancelled(pproto, prev_src);
++                }
++            }
++        }
++        if src_id == ObjId(0) {
++            self.publish_selection(slot, Vec::new());
++            return;
++        }
++        let mimes = if let Some(src) = self.sources.get_mut(&src_id) {
++            src.attached_slot = Some(slot);
++            if src.mimes.is_empty() {
++                vec![b"text/plain;charset=utf-8".to_vec()]
++            } else {
++                src.mimes.clone()
++            }
++        } else {
++            return;
++        };
++        self.owned_source[slot] = Some(src_id);
++        self.publish_selection(slot, mimes);
++    }
++
++    fn publish_selection(&mut self, slot: usize, mimes: Vec<Vec<u8>>) {
++        if let Some(ref hfd) = self.hub_fd {
++            let frame = encode_mime_list(IPC_SET_SELECTION, slot, &mimes);
++            seqpacket_send(hfd, &frame, None);
++        } else {
++            /* Oneshot / single-connection self-loopback. */
++            self.apply_offer_update(slot, mimes);
++        }
++    }
++
++    fn dispatch_hub_msg(&mut self, msg: &[u8], opt_fd: Option<OwnedFd>) {
++        if msg.is_empty() {
++            return;
++        }
++        match msg[0] {
++            IPC_OFFER => {
++                if let Some((slot, mimes)) = decode_mime_list(msg) {
++                    self.apply_offer_update(slot, mimes);
++                }
++            }
++            IPC_CANCELLED => {
++                if msg.len() >= 2 {
++                    let slot = msg[1] as usize;
++                    if slot <= SLOT_PRIMARY {
++                        if let Some(src_id) = self.owned_source[slot].take() {
++                            if let Some(src) = self.sources.get_mut(&src_id) {
++                                src.attached_slot = None;
++                                let proto = src.proto;
++                                self.emit_source_cancelled(proto, src_id);
++                            }
++                        }
++                    }
++                }
++            }
++            IPC_SEND => {
++                let Some(pipe_fd) = opt_fd else {
++                    return;
++                };
++                if let Some((slot, mime)) = decode_transfer(msg) {
++                    if let Some(src_id) = self.owned_source[slot] {
++                        if let Some(proto) = self.sources.get(&src_id).map(|s| s.proto) {
++                            self.emit_source_send(proto, src_id, &mime, pipe_fd);
++                        }
++                    }
++                }
++            }
++            _ => {}
++        }
++    }
++
++    fn apply_offer_update(&mut self, slot: usize, mimes: Vec<Vec<u8>>) {
++        self.cur_gen[slot] = self.cur_gen[slot].wrapping_add(1).max(1);
++        self.cur_mimes[slot] = mimes;
++        let targets: Vec<ObjId> = self
++            .devices
++            .iter()
++            .filter(|(_, d)| slot == SLOT_CLIPBOARD || d.proto != ClipProto::Wl)
++            .map(|(id, _)| *id)
++            .collect();
++        for dev_id in targets {
++            self.send_selection_to_device(dev_id, slot);
++        }
++    }
++
++    fn alloc_offer_id(&mut self) -> ObjId {
++        if let Some(reused) = self.free_offer_ids.pop_front() {
++            return reused;
++        }
++        let id = ObjId(self.next_offer_id);
++        if self.next_offer_id < OFFER_ID_END {
++            self.next_offer_id += 1;
++        }
++        id
++    }
++
++    fn send_selection_to_device(&mut self, dev_id: ObjId, slot: usize) {
++        let Some(proto) = self.devices.get(&dev_id).map(|d| d.proto) else {
++            return;
++        };
++        if slot == SLOT_PRIMARY && proto == ClipProto::Wl {
++            return;
++        }
++        let gen = self.cur_gen[slot];
++        if let Some(d) = self.devices.get_mut(&dev_id) {
++            d.last_sent_gen[slot] = gen;
++        }
++
++        if self.cur_mimes[slot].is_empty() {
++            let mut buf = [0u8; 12];
++            let mut cur = &mut buf[..];
++            write_selection_event(&mut cur, proto, dev_id, slot, ObjId(0));
++            self.push_client_msg(buf.to_vec(), Vec::new());
++            return;
++        }
++
++        let offer_id = self.alloc_offer_id();
++        self.offers.insert(offer_id, OfferState { proto, slot, gen });
++
++        let mimes = &self.cur_mimes[slot];
++        let mut total = 12 + 12;
++        for m in mimes {
++            total += length_evt_wl_data_offer_offer(m.len());
++        }
++        let mut buf = vec![0u8; total];
++        let mut cur = &mut buf[..];
++        match proto {
++            ClipProto::Wl => write_evt_wl_data_device_data_offer(&mut cur, dev_id, offer_id),
++            ClipProto::Zwlr => {
++                write_evt_zwlr_data_control_device_v1_data_offer(&mut cur, dev_id, offer_id)
++            }
++            ClipProto::Ext => {
++                write_evt_ext_data_control_device_v1_data_offer(&mut cur, dev_id, offer_id)
++            }
++        }
++        for m in mimes {
++            match proto {
++                ClipProto::Wl => write_evt_wl_data_offer_offer(&mut cur, offer_id, m),
++                ClipProto::Zwlr => {
++                    write_evt_zwlr_data_control_offer_v1_offer(&mut cur, offer_id, m)
++                }
++                ClipProto::Ext => write_evt_ext_data_control_offer_v1_offer(&mut cur, offer_id, m),
++            }
++        }
++        write_selection_event(&mut cur, proto, dev_id, slot, offer_id);
++        self.push_client_msg(buf, Vec::new());
++    }
++
++    fn emit_source_cancelled(&mut self, proto: ClipProto, src_id: ObjId) {
++        let opcode = match proto {
++            ClipProto::Wl => 2,
++            ClipProto::Zwlr | ClipProto::Ext => 1,
++        };
++        let mut buf = [0u8; 8];
++        let mut cur = &mut buf[..];
++        write_header(&mut cur, src_id, 8, opcode, 0);
++        self.push_client_msg(buf.to_vec(), Vec::new());
++    }
++
++    fn emit_source_send(&mut self, proto: ClipProto, src_id: ObjId, mime: &[u8], fd: OwnedFd) {
++        let len = length_evt_wl_data_source_send(mime.len());
++        let mut buf = vec![0u8; len];
++        let mut cur = &mut buf[..];
++        match proto {
++            ClipProto::Wl => write_evt_wl_data_source_send(&mut cur, src_id, false, mime),
++            ClipProto::Zwlr => {
++                write_evt_zwlr_data_control_source_v1_send(&mut cur, src_id, false, mime)
++            }
++            ClipProto::Ext => {
++                write_evt_ext_data_control_source_v1_send(&mut cur, src_id, false, mime)
++            }
++        }
++        self.push_client_msg(buf, vec![fd]);
++    }
++
++    fn register_dummy_id(&mut self, new_id: ObjId, dst: &mut &mut [u8]) {
++        self.dummy_ids.insert(
++            new_id,
++            DummyIdState {
++                upstream_deleted: false,
++                client_destroyed: false,
++            },
++        );
++        write_req_wl_display_sync(dst, ObjId(1), new_id);
++    }
++
++    fn mark_client_destroyed(&mut self, id: ObjId) {
++        if let Some(st) = self.dummy_ids.get_mut(&id) {
++            st.client_destroyed = true;
++            if st.upstream_deleted {
++                self.dummy_ids.remove(&id);
++                self.emit_delete_id(id);
++            }
++        }
++    }
++
++    fn emit_delete_id(&mut self, id: ObjId) {
++        let mut buf = [0u8; 12];
++        let mut cur = &mut buf[..];
++        write_evt_wl_display_delete_id(&mut cur, ObjId(1), id.0);
++        self.push_client_msg(buf.to_vec(), Vec::new());
++    }
++
++    fn push_client_msg(&mut self, bytes: Vec<u8>, fds: Vec<OwnedFd>) {
++        if self.out_queue.len() >= MAX_OUT_QUEUE {
++            error!("local-clip client output queue full, dropping event");
++            return;
++        }
++        self.out_queue.push_back(LocalOutMsg {
++            bytes,
++            offset: 0,
++            fds,
++        });
++    }
++}
++
++fn write_selection_event(
++    dst: &mut &mut [u8],
++    proto: ClipProto,
++    dev_id: ObjId,
++    slot: usize,
++    offer_id: ObjId,
++) {
++    match (proto, slot) {
++        (ClipProto::Wl, _) => write_evt_wl_data_device_selection(dst, dev_id, offer_id),
++        (ClipProto::Zwlr, SLOT_CLIPBOARD) => {
++            write_evt_zwlr_data_control_device_v1_selection(dst, dev_id, offer_id)
++        }
++        (ClipProto::Ext, SLOT_CLIPBOARD) => {
++            write_evt_ext_data_control_device_v1_selection(dst, dev_id, offer_id)
++        }
++        (ClipProto::Zwlr, SLOT_PRIMARY) | (ClipProto::Ext, SLOT_PRIMARY) => {
++            write_header(dst, dev_id, 12, 3, 0);
++            write_obj(dst, offer_id);
++        }
++        _ => {}
++    }
++}
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -26,6 +26,7 @@
+ mod dmabuf;
+ mod gbm;
+ mod kernel;
++mod local_clip;
+ mod mainloop;
+ mod mirror;
+ mod platform;
+@@ -312,6 +313,9 @@
+     if options.no_gpu {
+         args.push(OsStr::new("-n"));
+     }
++    if !client && options.local_clipboard {
++        args.push(OsStr::new("--local-clipboard"));
++    }
+     args.push(OsStr::new("--threads"));
+     args.push(thread_str);
+     args.push(OsStr::new("-c"));
+@@ -361,6 +365,7 @@
+     wayland_fd: OwnedFd,
+     opts: &Options,
+     wire_version_override: Option<u32>,
++    clip_fd: Option<OwnedFd>,
+ ) -> Result<(), String> {
+     /* Note: the last 12 bytes of the header will stay at zero. They would
+      * only need be set to a unique (random) value if reconnection support were
+@@ -417,6 +422,7 @@
+         false,
+         sigmask,
+         sigint_received,
++        clip_fd,
+     )
+ }
+ 
+@@ -777,6 +783,7 @@
+         true,
+         sigmask,
+         sigint_received,
++        None,
+     )
+ }
+ 
+@@ -795,6 +802,7 @@
+     conn_args: &[&OsStr],
+     connection_fd: OwnedFd,
+     wayland_display: Option<&OsStr>,
++    clip_fd: Option<OwnedFd>,
+ ) -> Result<Child, String> {
+     /* Launch connection handler using explicit path to self.  An alternative
+      * would be to directly use /proc/self/exe, but some tools would end up
+@@ -812,6 +820,11 @@
+     if let Some(disp) = wayland_display {
+         process.env("WAYLAND_DISPLAY", disp);
+     }
++    if let Some(ref cfd) = clip_fd {
++        process.env("WAYPIPE_CLIP_FD", format!("{}", cfd.as_raw_fd()));
++    } else {
++        process.env_remove("WAYPIPE_CLIP_FD");
++    }
+ 
+     let child = process.spawn().map_err(|x| {
+         tag!(
+@@ -822,6 +835,7 @@
+     })?;
+ 
+     drop(connection_fd);
++    drop(clip_fd);
+ 
+     Ok(child)
+ }
+@@ -857,7 +871,7 @@
+ 
+     let link_fd = socket_connect(socket_path, cwd, false, unlink_at_end)?;
+ 
+-    handle_server_conn(link_fd, sock1, options, None)?;
++    handle_server_conn(link_fd, sock1, options, None, None)?;
+ 
+     debug!("Waiting for only child {} to reveal status", cmd_child.id());
+     let _ = cmd_child.wait();
+@@ -1229,6 +1243,7 @@
+     mut opt_xsock: Option<XSocketInfo>,
+     opt_xchild: &mut Option<std::process::Child>,
+     connections: &mut BTreeMap<u32, std::process::Child>,
++    local_clipboard: bool,
+ ) -> Result<std::process::Child, String> {
+     let mut command = std::process::Command::new(command_with_args[0]);
+     command
+@@ -1284,6 +1299,11 @@
+     let self_path = env::current_exe()
+         .map_err(|x| tag!("Failed to lookup path to own executable: {}", x))?
+         .into_os_string();
++    let mut clip_hub = if local_clipboard {
++        Some(local_clip::LocalClipHub::new())
++    } else {
++        None
++    };
+ 
+     'outer: loop {
+         loop {
+@@ -1340,36 +1360,28 @@
+         }
+ 
+         /* Wait for SIGCHLD or action */
+-        let (mut pfds_with_xsock, mut pfds_base) = if let Some(ref xsock) = opt_xsock {
+-            (
+-                Some([
+-                    PollFd::new(display_socket.as_fd(), PollFlags::POLLIN),
+-                    PollFd::new(xsock.unix_socket.as_fd(), PollFlags::POLLIN),
+-                    #[cfg(target_os = "linux")]
+-                    PollFd::new(xsock.abstract_socket.as_fd(), PollFlags::POLLIN),
+-                ]),
+-                None,
+-            )
+-        } else {
+-            (
+-                None,
+-                Some([PollFd::new(display_socket.as_fd(), PollFlags::POLLIN)]),
+-            )
+-        };
+-
+-        let pfds: &mut [PollFd] = if let Some(ref mut v) = pfds_with_xsock {
+-            v
+-        } else {
+-            pfds_base.as_mut().unwrap()
+-        };
++        let mut pfds: Vec<PollFd> = Vec::new();
++        pfds.push(PollFd::new(display_socket.as_fd(), PollFlags::POLLIN));
++        if let Some(ref xsock) = opt_xsock {
++            pfds.push(PollFd::new(xsock.unix_socket.as_fd(), PollFlags::POLLIN));
++            #[cfg(target_os = "linux")]
++            pfds.push(PollFd::new(
++                xsock.abstract_socket.as_fd(),
++                PollFlags::POLLIN,
++            ));
++        }
++        let nbase_pfds = pfds.len();
++        if let Some(ref hub) = clip_hub {
++            hub.append_poll_fds(&mut pfds);
++        }
+ 
+-        let res = nix::poll::ppoll(pfds, None, Some(pollmask));
++        let res = nix::poll::ppoll(&mut pfds, None, Some(pollmask));
+         if let Err(errno) = res {
+             assert!(errno == Errno::EINTR || errno == Errno::EAGAIN);
+             continue;
+         }
+ 
+-        if pfds
++        if pfds[..nbase_pfds]
+             .iter()
+             .any(|p| p.revents().unwrap().contains(PollFlags::POLLERR))
+         {
+@@ -1385,6 +1397,14 @@
+             has_x_conn |=
+                 opt_xsock.is_some() && pfds[2].revents().unwrap().contains(PollFlags::POLLIN);
+         }
++        let clip_revents: Vec<PollFlags> = pfds[nbase_pfds..]
++            .iter()
++            .map(|p| p.revents().unwrap())
++            .collect();
++        drop(pfds);
++        if let Some(ref mut hub) = clip_hub {
++            hub.handle_poll_revents(&clip_revents);
++        }
+ 
+         if has_x_conn {
+             let xsock = opt_xsock.take().unwrap();
+@@ -1417,7 +1437,13 @@
+                     };
+                     set_blocking(&wrapped_fd)?;
+ 
+-                    let child = spawn_connection_handler(&self_path, conn_args, wrapped_fd, None)?;
++                    let clip_fd = if let Some(ref mut hub) = clip_hub {
++                        Some(hub.add_peer()?)
++                    } else {
++                        None
++                    };
++                    let child =
++                        spawn_connection_handler(&self_path, conn_args, wrapped_fd, None, clip_fd)?;
+                     let cid = child.id();
+                     if connections.insert(cid, child).is_some() {
+                         return Err(tag!("Pid reuse: {}", cid));
+@@ -1476,6 +1502,7 @@
+         opt_x,
+         &mut xwls_child,
+         &mut connections,
++        options.local_clipboard,
+     );
+     /* Unlink the X socket if one was created */
+     drop(opt_cleanup);
+@@ -1725,6 +1752,7 @@
+                     conn_args,
+                     wrapped_fd,
+                     Some(wayland_display),
++                    None,
+                 )?;
+                 let cid = child.id();
+                 if connections.insert(cid, child).is_some() {
+@@ -2049,6 +2077,12 @@
+                 .action(ArgAction::SetTrue),
+         )
+         .arg(
++            Arg::new("local-clipboard")
++                .long("local-clipboard")
++                .help("server: Serve Wayland clipboard locally between connected applications instead of forwarding upstream")
++                .action(ArgAction::SetTrue),
++        )
++        .arg(
+             Arg::new("oneshot")
+                 .short('o')
+                 .long("oneshot")
+@@ -2278,6 +2312,7 @@
+ 
+     let mut oneshot = *matches.get_one::<bool>("oneshot").unwrap();
+     let no_gpu = matches.get_one::<bool>("no-gpu").unwrap();
++    let local_clipboard = *matches.get_one::<bool>("local-clipboard").unwrap();
+     let sshbin = matches.get_one::<PathBuf>("ssh-bin").unwrap();
+     let remotebin = matches.get_one::<PathBuf>("remote-bin").unwrap();
+     let socket_arg = matches.get_one::<OsString>("socket");
+@@ -2373,6 +2408,7 @@
+     let opts = Options {
+         debug: *debug,
+         no_gpu: *no_gpu || cfg!(not(feature = "dmabuf")),
++        local_clipboard,
+         compression,
+         video,
+         threads: *threads,
+@@ -2651,6 +2687,23 @@
+ 
+             set_cloexec(&wayland_fd, true)?;
+ 
++            let clip_fd = if let Some(env_clip) = std::env::var_os("WAYPIPE_CLIP_FD") {
++                let raw = env_clip
++                    .into_string()
++                    .ok()
++                    .and_then(|x| x.parse::<i32>().ok())
++                    .ok_or_else(|| tag!("Failed to parse WAYPIPE_CLIP_FD"))?;
++                let fd = unsafe {
++                    // SAFETY: inherited socketpair fd passed exclusively from parent `waypipe server`.
++                    OwnedFd::from_raw_fd(RawFd::from(raw))
++                };
++                set_cloexec(&fd, true)?;
++                set_nonblock(&fd)?;
++                Some(fd)
++            } else {
++                None
++            };
++
+             let link_fd = if let Some(s) = wayland_socket {
+                 /* For test use: provide the upstream Waypipe connection through WAYLAND_SOCKET.
+                  * (To reduce the risk of unexpected connections, the downstream Wayland connection
+@@ -2665,7 +2718,7 @@
+                 )?
+             };
+ 
+-            handle_server_conn(link_fd, wayland_fd, &opts, test_wire_version)
++            handle_server_conn(link_fd, wayland_fd, &opts, test_wire_version, clip_fd)
+         }
+         Some(("client-conn", _)) => {
+             debug!("Starting client connection process");
+--- a/src/mainloop.rs
++++ b/src/mainloop.rs
+@@ -6,6 +6,7 @@
+ #[cfg(feature = "gbmfallback")]
+ use crate::gbm::*;
+ use crate::kernel::*;
++use crate::local_clip::LocalClipWorker;
+ use crate::mirror::*;
+ use crate::read::*;
+ #[cfg(any(not(feature = "video"), not(feature = "gbmfallback")))]
+@@ -143,6 +144,8 @@
+     has_first_message: bool,
+     /** Has a Close message arrived (implying a clean and deliberate connection shutdown). */
+     has_received_close: bool,
++    /** Guest-local Wayland clipboard state when `--local-clipboard` is active on server side. */
++    pub local_clip: Option<LocalClipWorker>,
+ }
+ 
+ /** Data received from a Wayland connection */
+@@ -4661,12 +4664,17 @@
+     while from_chan.state != DirectionState::Off || from_way.state != DirectionState::Off {
+         let has_chan_output =
+             has_from_way_output(&from_way.output) && from_way.state != DirectionState::Off;
+-        let has_way_output =
+-            has_from_chan_output(&from_chan.output) && from_chan.state != DirectionState::Off;
++        let has_local_way_output = glob
++            .local_clip
++            .as_ref()
++            .is_some_and(|lc| lc.has_pending_output());
++        let has_way_output = (has_from_chan_output(&from_chan.output) || has_local_way_output)
++            && from_chan.state != DirectionState::Off;
+ 
+         let read_chan_input = !is_from_chan_processable(from_chan)
+             && from_chan.state == DirectionState::On
+-            && !has_from_chan_output(&from_chan.output);
++            && !has_from_chan_output(&from_chan.output)
++            && !has_local_way_output;
+         let read_way_input = !is_from_way_processable(&from_way.input, glob)
+             && from_way.state == DirectionState::On
+             && !has_from_way_output(&from_way.output)
+@@ -4722,6 +4730,12 @@
+         } else {
+             None
+         };
++        let clip_id: Option<usize> = if let Some(cfd) = glob.local_clip.as_ref().and_then(|lc| lc.hub_fd()) {
++            pfds.push(PollFd::new(cfd, PollFlags::POLLIN));
++            Some(pfds.len() - 1)
++        } else {
++            None
++        };
+ 
+         let (vulk_id, borrowed_fd): (Option<usize>, Option<BorrowedFd>) =
+             if let DmabufDevice::Vulkan((_, ref vulk)) = glob.dmabuf_device {
+@@ -4983,7 +4997,13 @@
+             }
+             if evts.contains(PollFlags::POLLOUT) {
+                 // Write to program
+-                prog_write_eof |= write_to_socket(progfd, &mut from_chan.output)?;
++                if has_from_chan_output(&from_chan.output) {
++                    prog_write_eof |= write_to_socket(progfd, &mut from_chan.output)?;
++                } else if let Some(ref mut lc) = glob.local_clip {
++                    if lc.has_pending_output() {
++                        prog_write_eof |= lc.flush_to_client(progfd)?;
++                    }
++                }
+                 if prog_write_eof {
+                     debug!("EOF writing to program");
+                 }
+@@ -5031,6 +5051,18 @@
+             }
+         }
+ 
++        if let Some(id) = clip_id {
++            let evts = pfd_returns[id];
++            if evts.contains(PollFlags::POLLIN)
++                || evts.contains(PollFlags::POLLHUP)
++                || evts.contains(PollFlags::POLLERR)
++            {
++                if let Some(ref mut lc) = glob.local_clip {
++                    lc.handle_hub_readable();
++                }
++            }
++        }
++
+         /* Process EOFs */
+         if prog_read_eof || prog_write_eof {
+             /* In either case, no more data can be sent to the program,
+@@ -5367,6 +5399,10 @@
+             && (from_chan.state == DirectionState::On || from_chan.state == DirectionState::Drain)
+             && from_chan.waiting_for.is_none()
+             && !has_from_chan_output(&from_chan.output)
++            && !glob
++                .local_clip
++                .as_ref()
++                .is_some_and(|lc| lc.has_pending_output())
+         {
+             process_channel(from_chan, glob, tasksys)?;
+         }
+@@ -5403,6 +5439,10 @@
+         if from_chan.state == DirectionState::Drain // TODO: what if there is still something readable?
+             && !is_from_chan_processable(from_chan)
+             && !has_from_chan_output(&from_chan.output)
++            && !glob
++                .local_clip
++                .as_ref()
++                .is_some_and(|lc| lc.has_pending_output())
+         {
+             from_chan.state = DirectionState::Off;
+         }
+@@ -5607,6 +5647,8 @@
+     pub title_prefix: String,
+     /* If true, filter out protocols and messages using dmabufs */
+     pub no_gpu: bool,
++    /* If true, serve Wayland clipboard locally inside `waypipe server` */
++    pub local_clipboard: bool,
+     /* The drm render node to use (if the Wayland compositor does not specify a specific node) */
+     pub drm_node: Option<PathBuf>,
+     /** If nonzero, path to a folder in which all received video streams will be stored */
+@@ -5629,6 +5671,7 @@
+     on_display_side: bool,
+     pollmask: signal::SigSet,
+     sigint_received: &AtomicBool,
++    clip_fd: Option<OwnedFd>,
+ ) -> Result<(), String> {
+     debug!("Entered main loop");
+ 
+@@ -5703,6 +5746,11 @@
+         wire_version: init_wire_version,
+         has_first_message: false,
+         has_received_close: false,
++        local_clip: if !on_display_side && opts.local_clipboard {
++            Some(LocalClipWorker::new(clip_fd))
++        } else {
++            None
++        },
+     };
+     let (wake_r, wake_w) = unistd::pipe2(fcntl::OFlag::O_CLOEXEC | fcntl::OFlag::O_NONBLOCK)
+         .map_err(|x| tag!("Failed to create pipe: {}", x))?;
+--- a/src/tracking.rs
++++ b/src/tracking.rs
+@@ -6,6 +6,7 @@
+ #[cfg(feature = "gbmfallback")]
+ use crate::gbm::*;
+ use crate::kernel::*;
++use crate::local_clip::LocalClipWorker;
+ use crate::mainloop::*;
+ use crate::platform::*;
+ #[cfg(any(not(feature = "video"), not(feature = "gbmfallback")))]
+@@ -1493,6 +1494,48 @@
+     };
+ 
+     let is_req = glob.on_display_side == from_channel;
++
++    if !glob.on_display_side {
++        if let Some(ref mut lc) = glob.local_clip {
++            if !is_req {
++                if object_id == ObjId(1) && opcode == 1 {
++                    let del_id = parse_evt_wl_display_delete_id(msg)?;
++                    if lc.on_upstream_delete_id(ObjId(del_id)) {
++                        return Ok(ProcMsg::Done);
++                    }
++                } else if lc.is_dummy_id(object_id) && opcode == 0 {
++                    /* Swallow wl_callback.done for synthetic wl_display.sync placeholders. */
++                    return Ok(ProcMsg::Done);
++                } else if opcode == 1
++                    && glob
++                        .objects
++                        .get(&object_id)
++                        .is_some_and(|o| matches!(o.obj_type, WaylandInterface::WlKeyboard))
++                {
++                    lc.on_keyboard_enter();
++                }
++            } else if lc.owns_object(object_id) {
++                let remaining_bytes = dst.len();
++                let handled = match transl {
++                    TranslationInfo::FromWayland((in_fds, _)) => lc.handle_client_request(
++                        object_id,
++                        opcode,
++                        msg,
++                        dst,
++                        remaining_bytes,
++                        in_fds,
++                    )?,
++                    TranslationInfo::FromChannel(_) => true,
++                };
++                return if handled {
++                    Ok(ProcMsg::Done)
++                } else {
++                    Ok(ProcMsg::NeedsSpace((length_req_wl_display_sync(), 0)))
++                };
++            }
++        }
++    }
++
+     let Some(ref mut obj) = glob.objects.get_mut(&object_id) else {
+         debug!(
+             "Processing {} on unknown object {}; opcode {} length {}",
+@@ -1573,6 +1616,11 @@
+                 },
+             )?;
+             copy_msg(msg, dst);
++            if !glob.on_display_side {
++                if let Some(ref mut lc) = glob.local_clip {
++                    lc.on_get_registry(registry_id);
++                }
++            }
+             Ok(ProcMsg::Done)
+         }
+         (WaylandInterface::WlCallback, OPCODE_WL_CALLBACK_DONE) => {
+@@ -4070,6 +4118,16 @@
+                 debug!("Dropping interface: {}", EscapeWlName(intf));
+                 return Ok(ProcMsg::Done);
+             }
++            if !glob.on_display_side
++                && glob.local_clip.is_some()
++                && LocalClipWorker::should_strip_upstream_global(intf)
++            {
++                debug!(
++                    "Dropping upstream clipboard interface: {}",
++                    EscapeWlName(intf)
++                );
++                return Ok(ProcMsg::Done);
++            }
+ 
+             if intf == ZWP_LINUX_DMABUF_V1 {
+                 /* waypipe-server side: Filter out dmabuf support if the target device (or _any_ device)
+@@ -4206,7 +4264,16 @@
+         }
+         (WaylandInterface::WlRegistry, OPCODE_WL_REGISTRY_BIND) => {
+             // filter out events
+-            let (_id, name, version, oid) = parse_req_wl_registry_bind(msg)?;
++            let (id, name, version, oid) = parse_req_wl_registry_bind(msg)?;
++            if !glob.on_display_side {
++                if let Some(ref mut lc) = glob.local_clip {
++                    if LocalClipWorker::is_local_global(id, name) {
++                        check_space!(length_req_wl_display_sync(), 0, remaining_space);
++                        lc.bind_manager(id, oid, dst);
++                        return Ok(ProcMsg::Done);
++                    }
++                }
++            }
+             if name == ZWP_LINUX_DMABUF_V1 {
+                 let light_setup = version >= 4 && glob.on_display_side;
+                 if matches!(glob.dmabuf_device, DmabufDevice::Unknown) {

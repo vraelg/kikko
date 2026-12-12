@@ -1,11 +1,11 @@
 # bricks/vm-app-guests.nix
 /**
   Standalone Kikko utility brick: declarative NixOS GUI App VMs over isolated
-  per-VM `vhost-user` vsock (`waypipe --no-gpu` + `kikko-wayland-relay` +
-  `kikko-vsock-gate` + Guest-local `wayland-clip-proxy` under `clipboardMode =
-  "explicit"` + optional PipeWire audio and `kikko-fido2-broker`), with explicit
-  per-Guest `allowUnfreePackages` allowlists so proprietary apps stay isolated
-  in KVM Guests while the Host remains 100% free software.
+  per-VM `vhost-user` vsock (`waypipe --no-gpu --local-clipboard` +
+  `kikko-wayland-relay` + `kikko-vsock-gate` + optional PipeWire audio and
+  `kikko-fido2-broker`), with explicit per-Guest `allowUnfreePackages`
+  allowlists so proprietary apps stay isolated in KVM Guests while the Host
+  remains 100% free software.
 
   Composes directly on top of `./vm-isolated-host.nix` and `./vm-gui-wayland.nix`,
   building each Guest from standard `nixpkgs` (`guestPkgs.nixos` + immutable
@@ -53,7 +53,7 @@ let
     defaultMemoryMiB        = 4096;         # Default App VM RAM in MiB
     defaultVcpus            = 2;            # Default App VM vCPU count
     defaultDiskSizeGiB      = 16;           # Default sparse persistent ext4 root disk size in GiB
-    defaultClipboardMode    = "explicit";   # "explicit" (Host --no-clipboard + Guest-local clip proxy) | "shared"
+    defaultClipboardMode    = "explicit";   # "explicit" (Host --no-clipboard + Guest waypipe --local-clipboard) | "shared"
     guestStateVersion       = "26.05";      # NixOS stateVersion inside synthesized App VM Guests
   };
   # --- /config.h ---
@@ -68,7 +68,8 @@ let
   guestTty        = if hostPlat.isAarch64 then "ttyAMA0" else "ttyS0";
 
   # Narrow 4-key fixpoint avoids shallow-copying the full ~25k-entry nixpkgs attrset.
-  hasLocalIpc = builtins.pathExists ../pkgs/ipc-helpers.nix;
+  hasLocalIpc     = builtins.pathExists ../pkgs/ipc-helpers.nix;
+  hasLocalWaypipe = builtins.pathExists ../pkgs/waypipe-local-clip.nix;
   localIpc =
     if hasLocalIpc then
       let base = { inherit (pkgs) stdenvNoCC pkgsStatic buildPackages runCommand; }; in
@@ -94,7 +95,7 @@ let
       allowUnsafeWritableShare = mkOpt lib.types.bool false "Explicit opt-in for non-`/home` writable dropbox strictly under `/var/lib/kikko-shares/<name>`.";
       offline                  = mkOpt lib.types.bool false "Disable Guest NIC (`IPAddressDeny=any` + `~@mount`).";
       patchAirlock             = mkOpt lib.types.bool true "Expose read-only Guest patch & `git-upload-pack` export listener on `patchPort` (`9500 + cid`).";
-      clipboardMode            = mkOpt (lib.types.enum [ "explicit" "shared" ]) defaults.defaultClipboardMode "`explicit` isolates Host clipboard while enabling Guest-local `wayland-clip-proxy`.";
+      clipboardMode            = mkOpt (lib.types.enum [ "explicit" "shared" ]) defaults.defaultClipboardMode "`explicit` isolates Host clipboard while enabling Guest `waypipe --local-clipboard`.";
       borderColor              = mkOpt (lib.types.nullOr lib.types.str) null "Optional Hyprland 0.55+ `border_color` rule for this App VM.";
       audio                    = mkOpt lib.types.bool false "Forward user-session PipeWire-Pulse audio.";
       fido2                    = mkOpt lib.types.bool false "Forward mediated CTAPHID/FIDO2 security keys (`uhid`).";
@@ -170,7 +171,7 @@ let
           freeGuestPkgs;
       hasShare   = app.sharedDir != null;
       isExplicit = app.clipboardMode == "explicit";
-      wpDisplay  = if isExplicit then "wayland-upstream" else "wayland-0";
+      wpPkg      = if isExplicit then cfg.packages.waypipeGuest else gPkgs.waypipe;
       guestIpcShims = gPkgs.runCommand "kikko-guest-ipc-shims" {} ''
         mkdir -p "$out/bin"
         ln -s "${guestIpcBin}" "$out/bin/kikko-open"
@@ -350,7 +351,7 @@ let
             bins = {
               wlCopy  = "${gPkgs.wl-clipboard}/bin/wl-copy";
               wlPaste = "${gPkgs.wl-clipboard}/bin/wl-paste";
-              waypipe = "${gPkgs.waypipe}/bin/waypipe";
+              waypipe = "${if isExplicit then cfg.packages.waypipeGuest else gPkgs.waypipe}/bin/waypipe";
               sleep   = "${gPkgs.coreutils}/bin/sleep";
               sh      = "${gPkgs.bash}/bin/bash";
             };
@@ -360,8 +361,11 @@ let
         systemd.services = {
           # Persistent decoupled waypipe server: closing the main GUI window never tears down
           # `waypipe` or breaks `kikko-gui-clip` / subsequent `LAUNCH` re-opens.
+          # Under `clipboardMode = "explicit"`, Host `kikko-wayland-relay --no-clipboard`
+          # strips Host clipboard completely while Guest `waypipe --local-clipboard` serves
+          # intra-VM `wl_data_device_manager` + `ext/zwlr_data_control_manager_v1` directly.
           kikko-guest-waypipe = {
-            description = "Kikko Guest Persistent waypipe Server (${wpDisplay})";
+            description = "Kikko Guest Persistent waypipe Server (wayland-0)";
             wantedBy    = [ "multi-user.target" ];
             after       = [ "local-fs.target" ];
             unitConfig.StartLimitIntervalSec = 0;
@@ -376,53 +380,20 @@ let
               Restart                  = "always";
               RestartSec               = 1;
               Environment              = [ "XDG_RUNTIME_DIR=/run/kikko-wayland" ];
-              ExecStartPre             = "-${gPkgs.coreutils}/bin/rm -f /run/kikko-wayland/${wpDisplay}";
-              ExecStart                = lib.escapeShellArgs [
-                "${gPkgs.waypipe}/bin/waypipe"
-                "--no-gpu"
-                "--vsock"
-                "-s" "2:${toString app.waylandPort}"
-                "--display" wpDisplay
-                "server" "--"
-                "${gPkgs.coreutils}/bin/sleep" "infinity"
-              ];
-              ExecStopPost             = "-${gPkgs.coreutils}/bin/rm -f /run/kikko-wayland/${wpDisplay}";
+              ExecStartPre             = "-${gPkgs.coreutils}/bin/rm -f /run/kikko-wayland/wayland-0";
+              ExecStart                = lib.escapeShellArgs (
+                [ "${if isExplicit then cfg.packages.waypipeGuest else gPkgs.waypipe}/bin/waypipe" "--no-gpu" ]
+                ++ lib.optional isExplicit "--local-clipboard"
+                ++ [ "--vsock" "-s" "2:${toString app.waylandPort}" "--display" "wayland-0" "server" "--" "${gPkgs.coreutils}/bin/sleep" "infinity" ]
+              );
+              ExecStopPost             = "-${gPkgs.coreutils}/bin/rm -f /run/kikko-wayland/wayland-0";
             };
-          };
-
-          # Under `clipboardMode = "explicit"`, Host `kikko-wayland-relay --no-clipboard`
-          # strips Host clipboard completely; this Guest-local virtualizer provides intra-VM
-          # `wl_data_device_manager` + `ext/zwlr_data_control_manager_v1` so Ctrl+C/Ctrl+V
-          # and `kikko-gui-clip push/pull` work cleanly with zero Host clipboard exposure.
-          kikko-guest-wayland-clip = lib.mkIf isExplicit {
-            description = "Kikko Guest-Local Wayland Clipboard Proxy (wayland-0 -> wayland-upstream)";
-            wantedBy    = [ "multi-user.target" ];
-            requires    = [ "kikko-guest-waypipe.service" ];
-            after       = [ "kikko-guest-waypipe.service" ];
-            unitConfig.StartLimitIntervalSec = 0;
-            serviceConfig = {
-              Type                     = "simple";
-              User                     = app.guestUser;
-              Group                    = "users";
-              RuntimeDirectory         = "kikko-wayland";
-              RuntimeDirectoryMode     = "0700";
-              RuntimeDirectoryPreserve = "yes";
-              NoNewPrivileges          = true;
-              Restart                  = "always";
-              RestartSec               = 1;
-            };
-            script = ''
-              set -euo pipefail
-              ${waitGuestSock "/run/kikko-wayland/wayland-upstream"}
-              exec ${guestIpcBin} --mode=wayland-clip-proxy /run/kikko-wayland/wayland-0 /run/kikko-wayland/wayland-upstream
-            '';
           };
 
           kikko-guest-clip = {
             description = "Kikko Guest Control, App Launch & Clipboard AF_VSOCK Daemon";
             wantedBy    = [ "multi-user.target" ];
-            after       = [ "kikko-guest-waypipe.service" ]
-              ++ lib.optional isExplicit "kikko-guest-wayland-clip.service";
+            after       = [ "kikko-guest-waypipe.service" ];
             unitConfig.StartLimitIntervalSec = 0;
             serviceConfig = {
               Type                     = "simple";
@@ -443,7 +414,6 @@ let
             description = "Launch ${name} GUI over decoupled Guest waypipe";
             wantedBy    = [ "multi-user.target" ];
             after       = [ "kikko-guest-waypipe.service" "kikko-guest-clip.service" ]
-              ++ lib.optional isExplicit "kikko-guest-wayland-clip.service"
               ++ lib.optional (!app.offline) "network.target"
               ++ lib.optional app.audio "kikko-guest-audio.service"
               ++ lib.optional app.fido2 "kikko-guest-fido2.service";
@@ -545,7 +515,7 @@ let
 
         environment.systemPackages = [
           gPkgs.adwaita-icon-theme
-          gPkgs.waypipe
+          wpPkg
           gPkgs.wl-clipboard
           guestIpcShims
         ] ++ lib.optional app.fido2 fido2GuestPkg ++ (app.packages gPkgs);
@@ -779,8 +749,9 @@ in
     disableIpv6             = mkOpt lib.types.bool defaults.disableIpv6 "Disable IPv6 inside Guest App VMs.";
     allowUnprivilegedLaunch = mkOpt lib.types.bool defaults.allowUnprivilegedLaunch "Grant `users` least-privilege passwordless `systemctl start/stop/restart` strictly for declared `kikko-vm-app-*.service` units.";
     packages = {
-      guestIpc   = mkOpt lib.types.package (pkgs.kikko-guest-ipc or localIpc.kikko-guest-ipc) "Static-PIE `kikko-guest-ipc` package installed inside App VM Guests.";
-      fido2Guest = mkOpt lib.types.package (pkgs.kikko-fido2-guest or localIpc.kikko-fido2-guest) "Static-PIE `kikko-fido2-guest` package installed inside FIDO2-enabled App VM Guests.";
+      guestIpc     = mkOpt lib.types.package (pkgs.kikko-guest-ipc or localIpc.kikko-guest-ipc) "Static-PIE `kikko-guest-ipc` package installed inside App VM Guests.";
+      fido2Guest   = mkOpt lib.types.package (pkgs.kikko-fido2-guest or localIpc.kikko-fido2-guest) "Static-PIE `kikko-fido2-guest` package installed inside FIDO2-enabled App VM Guests.";
+      waypipeGuest = mkOpt lib.types.package (pkgs.kikko-waypipe-guest or (if hasLocalWaypipe then import ../pkgs/waypipe-local-clip.nix { inherit pkgs; } else pkgs.waypipe)) "Guest `waypipe` package patched with `--local-clipboard` for intra-VM clipboard isolation.";
     };
     apps = mkOpt (lib.types.attrsOf appSubmodule) {} "Declarative GUI App VMs to synthesize and isolate on this Host.";
     builtApps = lib.mkOption {

@@ -1042,6 +1042,7 @@
             kikko-hydrate       = kikkoHydratePkgX86;
             kikko-cargo-vendor  = pkgs.kikko-cargo-vendor;
             kikko-ipc-helpers   = pkgs.kikko-ipc-helpers;
+            kikko-waypipe-guest = import ./pkgs/waypipe-local-clip.nix { pkgs = nixpkgs.legacyPackages.x86_64-linux; };
             install-iso         = mkInstallIso {
               bakeMode =
                 if (kikkoVars.bootstrap.bakeIsoWorkstationStore or false) then "full"
@@ -1067,6 +1068,7 @@
           kikko-hydrate       = devToolingBySystem.aarch64-linux.kikkoHydratePkg;
           kikko-cargo-vendor  = ipcPkgsAarch64.kikko-cargo-vendor;
           kikko-ipc-helpers   = ipcPkgsAarch64.kikko-ipc-helpers;
+          kikko-waypipe-guest = import ./pkgs/waypipe-local-clip.nix { pkgs = nixpkgs.legacyPackages.aarch64-linux; };
         } // standaloneRustPkgsAarch64;
       };
 

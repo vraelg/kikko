@@ -23,7 +23,6 @@ dependencies = [
  "kikko-json",
  "kikko-secbuf",
  "kikko-sys",
- "kikko-wl-proto",
 ]
 
 [[package]]

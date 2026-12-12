@@ -1162,8 +1162,8 @@ in
       throw "app-hypervisor vm-isolated-host did not default to headless pkgs.qemu_test!"
     else if !(builtins.elem "kikko-vm-10100" (hvSys.config.users.users.admin.extraGroups or [])) then
       throw "hypervisor-minimal missing bridgeUsers group kikko-vm-10100 on admin!"
-    else if !(agBuilt.guestConfig.systemd.services ? kikko-guest-waypipe) || !(agBuilt.guestConfig.systemd.services ? kikko-guest-wayland-clip) then
-      throw "app-hypervisor explicit-clipboard Antigravity Guest missing decoupled kikko-guest-waypipe / kikko-guest-wayland-clip!"
+    else if !(agBuilt.guestConfig.systemd.services ? kikko-guest-waypipe) || (agBuilt.guestConfig.systemd.services ? kikko-guest-wayland-clip) || !(lib.hasInfix "--local-clipboard" (agBuilt.guestConfig.systemd.services.kikko-guest-waypipe.serviceConfig.ExecStart or "")) then
+      throw "app-hypervisor explicit-clipboard Antigravity Guest must use decoupled kikko-guest-waypipe --local-clipboard (zero kikko-guest-wayland-clip)!"
     else if (agBuilt.guestConfig.fileSystems."/nix/.rw-store".fsType or "") != "tmpfs" then
       throw "app-hypervisor persistent Antigravity Guest /nix/.rw-store must remain volatile tmpfs!"
     else if builtins.elem "/dev/vhost-vsock rw" (ahCfg.systemd.services.kikko-vm-app-antigravity.serviceConfig.DeviceAllow or []) || builtins.elem "/dev/vhost-vsock rw" (ahCfg.systemd.services.kikko-vm-app-firefox.serviceConfig.DeviceAllow or []) then

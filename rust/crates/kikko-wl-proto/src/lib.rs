@@ -1,5 +1,5 @@
 //! XML-generated Wayland protocol constants, allowlists, and shared wire codecs
-//! for Host `kikko-wayland-relay` and Guest `kikko-guest-ipc` (`wl_clip.rs`).
+//! for Host `kikko-wayland-relay`.
 
 pub mod generated;
 pub use generated::*;

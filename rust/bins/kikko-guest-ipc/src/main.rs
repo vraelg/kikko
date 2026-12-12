@@ -1,11 +1,9 @@
 //! Kikko Guest-Side Static-PIE AF_VSOCK IPC & Broker Suite (`kikko-guest-ipc`):
-//!   `kikko-open`, `xdg-open`, `kikko-clip`, `kikko-guest-clip-daemon`, `wayland-clip-proxy`.
+//!   `kikko-open`, `xdg-open`, `kikko-clip`, `kikko-guest-clip-daemon`.
 //!
 //! Pure static-PIE `musl` Rust (zero embedded scripting VM, zero Bash, zero `socat`),
 //! reading root-owned `/etc/kikko/guest-broker.json` via `kikko-json` and streaming
 //! clipboard secrets exclusively through guard-paged, `MADV_WIPEONFORK`-scrubbed `SecBuf`.
-
-mod wl_clip;
 
 use std::ffi::{CString, c_int, c_void};
 use std::fs::{self, File};
@@ -766,8 +764,8 @@ fn wayland_sock_connectable() -> bool {
 
 fn ensure_guest_waypipe_server(cfg: &GuestConfig) -> bool {
     if cfg.waypipe_managed_by_systemd {
-        // Waypipe and (in explicit mode) wayland-clip-proxy are supervised by dedicated
-        // systemd units; never unlink WL_SOCK or spawn a competing waypipe process.
+        // Waypipe (with `--local-clipboard` in explicit mode) is supervised by a dedicated
+        // systemd unit; never unlink WL_SOCK or spawn a competing waypipe process.
         let dl = Instant::now() + Duration::from_millis(15000);
         while Instant::now() < dl {
             if wayland_sock_connectable() {
@@ -1243,7 +1241,6 @@ fn run_self_test() -> Result<(), String> {
         return Err("store_secbuf_to_clip(require_wayland=true) must fail closed without wl-copy".into());
     }
 
-    wl_clip::run_self_test().map_err(|e| format!("wl_clip: {}", e))?;
     kikko_secbuf::self_test()?;
     println!("kikko-guest-ipc self-test ok");
     Ok(())
@@ -1315,14 +1312,6 @@ fn main() {
         "clip-daemon" => handle_clip_daemon(&cfg),
         "audio-proxy" => handle_audio_proxy(&cfg),
         "dev-preview" => handle_dev_preview(&cfg),
-        "wayland-clip-proxy" => {
-            if clean.len() != 2 {
-                eprintln!("Usage: kikko-guest-ipc --mode=wayland-clip-proxy <listen-sock> <upstream-sock>");
-                2
-            } else {
-                wl_clip::run_wayland_clip_proxy(&clean[0], &clean[1])
-            }
-        }
         _ => {
             eprintln!("kikko-guest-ipc: unknown mode '{}'", mode);
             2
