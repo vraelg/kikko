@@ -25,5 +25,6 @@
   desktop-hyprland-seatd = ./desktop-hyprland-seatd.nix;
   vm-isolated-host       = ./vm-isolated-host.nix;
   vm-gui-wayland         = ./vm-gui-wayland.nix;
+  vm-patch-airlock       = ./vm-patch-airlock.nix;
   vm-app-guests          = ./vm-app-guests.nix;
 }

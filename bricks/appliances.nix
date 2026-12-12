@@ -260,7 +260,21 @@ let
       userKnob             = "users";
       implies              = [];
       conflicts            = [];
-      description          = "Host per-VM UDS/vsock Wayland bridge (isolated kikko-wp-* waypipe --no-gpu UID + kikko-wayland-relay --allowlist --no-fullscreen --secctx --no-gpu --peer-uid + SO_PEERCRED kikko-vsock-gate + linear Rust --scrub-clip/--validate-url + optional audio/FIDO2).";
+      description          = "Host per-VM UDS/vsock Wayland bridge (isolated kikko-wp-* waypipe --no-gpu UID + kikko-wayland-relay --allowlist --no-fullscreen --secctx --no-gpu --peer-uid + SO_PEERCRED kikko-vsock-gate + linear Rust --scrub-clip/--validate-url + optional audio/FIDO2 with per-VM allowedRpIds/SAK).";
+    };
+    vm-patch-airlock = withProvenance {
+      realm                = "isolation";
+      file                 = "bricks/vm-patch-airlock.nix";
+      optionRoot           = "kikko.bricks.vmPatchAirlock";
+      layer                = "vm";
+      standaloneCopy       = false;
+      transitiveFileList   = [ "pkgs/ipc-helpers.nix" "rust/Cargo.toml" "rust/Cargo.lock" "rust/bins/kikko-vsock-gate/Cargo.toml" "rust/bins/kikko-vsock-gate/src/main.rs" ] ++ sharedRustCrateFiles;
+      requiresBuildOrCache = true;
+      userOption           = null;
+      userKnob             = null;
+      implies              = [ "vm-gui-wayland" ];
+      conflicts            = [];
+      description          = "Pure-data Guest->Host code airlock (kikko-vm-export-patch through static-PIE Rust --validate-patch + env-isolated XDG delta/diffr viewer, and bare-only kikko-vm-git-fetch) eliminating writable Host sharedDir mounts.";
     };
     vm-app-guests = withProvenance {
       realm                = "isolation";
@@ -517,11 +531,11 @@ let
       vcpus               = 4;
       diskSizeGiB         = 32;
       sharedDirDefault    = "/home/<user>/Projects";
-      sharedDirReadOnly   = false;
+      sharedDirReadOnly   = true;
       command             = "antigravity --enable-wayland-ime";
       packages            = [ "antigravity" ];
       desktopName         = "Antigravity (App VM)";
-      description         = "Isolated Google Antigravity agentic IDE over per-VM vhost-user vsock + isolated waypipe UID (per-Guest allowUnfreePackages allowlist; Host remains 100% free).";
+      description         = "Isolated Google Antigravity agentic IDE over per-VM vhost-user vsock + isolated waypipe UID (read-only Host reference share; export changes strictly via vm-patch-airlock; per-Guest allowUnfreePackages allowlist while Host remains 100% free).";
     };
     firefox = {
       realm               = "isolation";
@@ -543,7 +557,7 @@ let
       vcpus               = 2;
       diskSizeGiB         = 16;
       sharedDirDefault    = null;
-      sharedDirReadOnly   = false;
+      sharedDirReadOnly   = true;
       command             = "firefox";
       packages            = [ "firefox" ];
       desktopName         = "Firefox (App VM)";
@@ -569,11 +583,11 @@ let
       vcpus               = 2;
       diskSizeGiB         = 8;
       sharedDirDefault    = "/home/<user>/Documents";
-      sharedDirReadOnly   = false;
+      sharedDirReadOnly   = true;
       command             = "libreoffice";
       packages            = [ "libreoffice-fresh" ];
       desktopName         = "LibreOffice (Offline App VM)";
-      description         = "Air-gapped offline LibreOffice suite (zero NIC, IPAddressDeny=any, pre-namespace-verified virtiofs Documents share).";
+      description         = "Air-gapped offline LibreOffice suite (zero NIC, IPAddressDeny=any, read-only virtiofs Documents reference share).";
     };
     dev-sandbox = {
       realm               = "isolation";
@@ -595,11 +609,11 @@ let
       vcpus               = 4;
       diskSizeGiB         = 24;
       sharedDirDefault    = "/home/<user>/workspaces/dev";
-      sharedDirReadOnly   = false;
+      sharedDirReadOnly   = true;
       command             = "foot";
       packages            = [ "foot" "git" "neovim" "ripgrep" "fd" "tmux" ];
       desktopName         = "Dev Sandbox (App VM)";
-      description         = "Isolated terminal/editor development Guest forwarding Wayland foot over per-VM vhost-user vsock with Deny-first SSRF URL gate.";
+      description         = "Isolated terminal/editor development Guest forwarding Wayland foot over per-VM vhost-user vsock (read-only reference share; export changes via vm-patch-airlock).";
     };
   };
 
@@ -657,8 +671,12 @@ in
         faillockEnable  = true;
       };
       net-dnscrypt-nftables = {
-        enable         = true;
-        blockDirectDns = true;
+        enable            = true;
+        blockDirectDns    = true;
+        allowedTcpPorts   = [];
+        extraInputRules   = "";
+        extraForwardRules = "";
+        extraOutputRules  = "";
       };
       ssh-sftp-airlock = {
         enable       = true;
@@ -680,6 +698,10 @@ in
         isolateFido2Uid          = true;
         defaultClipboardMode     = "explicit";
         defaultFido2ConfirmTouch = true;
+      };
+      vm-patch-airlock = {
+        enable        = true;
+        allowExecMode = false;
       };
     };
     substituterPolicy = {
@@ -838,6 +860,7 @@ in
       isolationBricks = [
         "vm-isolated-host"
         "vm-gui-wayland"
+        "vm-patch-airlock"
         "vm-app-guests"
       ];
       optionalBricks       = [ "ssh-sftp-airlock" "kernel-hardened" ];

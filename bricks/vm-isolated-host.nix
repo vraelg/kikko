@@ -63,8 +63,9 @@ let
       memoryMiB     = lib.mkOption { type = lib.types.int; default = defaults.defaultMemoryMiB; description = "Guest RAM in MiB."; };
       vcpus         = lib.mkOption { type = lib.types.int; default = defaults.defaultVcpus; description = "Guest vCPU count."; };
       diskImage         = lib.mkOption { type = lib.types.str; default = "${cfg.stateDir}/${name}/disk.qcow2"; description = "Path to the VM's root disk image."; };
-      sharedDir         = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; description = "Optional Host directory exported over namespace-sandboxed `virtiofsd`."; };
-      sharedDirReadOnly = lib.mkOption { type = lib.types.bool; default = false; description = "Mount `sharedDir` read-only (`BindReadOnlyPaths` + `virtiofsd --readonly`) to block Guest workspace poisoning."; };
+      sharedDir                = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; description = "Optional Host directory exported over namespace-sandboxed `virtiofsd` (read-only by default; writable `/home/*` is structurally forbidden)."; };
+      sharedDirReadOnly        = lib.mkOption { type = lib.types.bool; default = true; description = "Mount `sharedDir` read-only (`BindReadOnlyPaths` + `virtiofsd --readonly`) to make Guest workspace poisoning impossible."; };
+      allowUnsafeWritableShare = lib.mkOption { type = lib.types.bool; default = false; description = "Explicitly opt into a non-`/home` writable dropbox under `/var/lib/kikko-shares/<name>` when `sharedDirReadOnly = false`."; };
       guestUid          = lib.mkOption { type = lib.types.int; default = defaults.defaultGuestUid; description = "Guest UID mapped via `virtiofsd --translate-uid`."; };
       guestGid          = lib.mkOption { type = lib.types.int; default = defaults.defaultGuestGid; description = "Guest GID mapped via `virtiofsd --translate-gid`."; };
       offline           = lib.mkOption { type = lib.types.bool; default = defaults.defaultOffline; description = "Disable VM networking; QEMU is caged with `IPAddressDeny=any`, `AF_UNIX`/`AF_VSOCK`, and `~@mount`."; };
@@ -87,18 +88,26 @@ let
   anyKernelVsock = cfg.vsockBackend == "kernel" && vmCids != [];
 
   blockedSharedRoots = [ "etc" "root" "var" "run" "nix" "boot" "dev" "proc" "sys" "usr" "tmp" ];
+  isWritableSafeSharedDir = p:
+    let segs = builtins.filter (s: s != "") (lib.splitString "/" p); in
+    lib.hasPrefix "/var/lib/kikko-shares/" p
+    && !(lib.hasInfix "~" p)
+    && !(builtins.elem ".." segs)
+    && builtins.length segs >= 4
+    && !(builtins.any (s: lib.hasPrefix "." s) segs);
   isSafeSharedDir = p:
     let
       segs  = builtins.filter (s: s != "") (lib.splitString "/" p);
       first = builtins.head segs;
     in
-    lib.hasPrefix "/" p
-    && !(lib.hasInfix "~" p)
-    && !(builtins.elem ".." segs)
-    && segs != []
-    && !(builtins.elem first blockedSharedRoots)
-    && !(builtins.any (s: lib.hasPrefix "." s) segs)
-    && (first != "home" || builtins.length segs >= 3);
+    isWritableSafeSharedDir p
+    || (lib.hasPrefix "/" p
+      && !(lib.hasInfix "~" p)
+      && !(builtins.elem ".." segs)
+      && segs != []
+      && !(builtins.elem first blockedSharedRoots)
+      && !(builtins.any (s: lib.hasPrefix "." s) segs)
+      && (first != "home" || builtins.length segs >= 3));
   sharedDirs = builtins.filter (d: d != null) (map (vm: vm.sharedDir) vmValues);
 
   # Pre-namespace Host preflight run BEFORE virtiofsd mounts `BindPaths=`: walks every
@@ -253,6 +262,14 @@ in
       {
         assertion = builtins.all isSafeSharedDir sharedDirs;
         message   = "kikko.bricks.vmIsolatedHost.vms: sharedDir must be an absolute, non-root, non-system, non-dotfile workspace directory (never /, ~, .., /etc, /home/<user>, or /home/<user>/.*).";
+      }
+      {
+        assertion = builtins.all (vm:
+          vm.sharedDir == null
+          || vm.sharedDirReadOnly
+          || (vm.allowUnsafeWritableShare && isWritableSafeSharedDir vm.sharedDir)
+        ) vmValues;
+        message   = "kikko.bricks.vmIsolatedHost.vms: writable sharedDir on /home/* is structurally forbidden (prevents Guest->Host .git/hooks, .envrc, and flake.nix repo poisoning). Keep sharedDirReadOnly = true and export code via vm-patch-airlock, or opt into allowUnsafeWritableShare = true strictly under /var/lib/kikko-shares/<name>.";
       }
     ];
 

@@ -86,6 +86,8 @@ let
         enable       = mkSub lib.types.bool false "Run authenticated `kikko-fido2-broker` for hardware keys.";
         port         = mkSub lib.types.int defaults.defaultFido2Port "Host port for FIDO2 brokering.";
         confirmTouch = mkSub lib.types.bool defaults.defaultFido2ConfirmTouch "Prompt via `fuzzel` before FIDO2 ceremonies.";
+        allowedRpIds = mkSub (lib.types.listOf lib.types.str) [] "Optional Host-sealed RP-ID allowlist enforced in `kikko-fido2-broker`.";
+        sakFile      = mkSub (lib.types.nullOr lib.types.str) null "Optional Host SAK timestamp file required before FIDO2 ceremonies.";
       };
       urlBroker = {
         enable      = mkSub lib.types.bool false "Accept `http(s)://` URL requests with SSRF-guarded approval.";
@@ -116,6 +118,10 @@ let
     ++ (map (v: v.audio.port) (builtins.filter (v: v.audio.enable) vmList))
     ++ (map (v: v.fido2.port) (builtins.filter (v: v.fido2.enable) vmList))
     ++ (map (v: v.urlBroker.port) (builtins.filter (v: v.urlBroker.enable) vmList));
+  fido2PolicyEnv = vm:
+    lib.optionalAttrs (vm.vsockUds != null) { KIKKO_ALLOW_UNIX_PEER = "1"; KIKKO_EXPECTED_UID = toString vm.peerUid; }
+    // lib.optionalAttrs (vm.fido2.allowedRpIds != []) { KIKKO_FIDO2_ALLOWED_RPIDS = lib.concatStringsSep "," vm.fido2.allowedRpIds; }
+    // lib.optionalAttrs (vm.fido2.sakFile != null) { KIKKO_FIDO2_SAK_FILE = vm.fido2.sakFile; };
   useDoas    = config.security.doas.enable;
   useSudoRs  = (!useDoas) && (config.security.sudo-rs.enable or false);
   useSudo    = (!useDoas) && (!useSudoRs) && config.security.sudo.enable;
@@ -840,29 +846,26 @@ in
           lib.nameValuePair "kikko-fido2-${name}" {
             description = "Privilege-separated CTAPHID/FIDO2 Broker (${name}, UID ${toString cfg.fido2Uid})";
             environment = {
-              KIKKO_VM_LABEL           = name;
-              KIKKO_EXPECTED_CID       = toString vm.cid;
-              KIKKO_FIDO2_CONFIRM      = if vm.fido2.confirmTouch then "1" else "0";
-              KIKKO_FIDO2_LOCK_PATH    = "${fido2LockDir}/hid.lock";
+              KIKKO_VM_LABEL = name;
+              KIKKO_EXPECTED_CID = toString vm.cid;
+              KIKKO_FIDO2_CONFIRM = if vm.fido2.confirmTouch then "1" else "0";
+              KIKKO_FIDO2_LOCK_PATH = "${fido2LockDir}/hid.lock";
               KIKKO_FIDO2_COOLDOWN_DIR = fido2LockDir;
-              KIKKO_FIDO2_PROMPT_SOCK  = fido2PromptSock;
+              KIKKO_FIDO2_PROMPT_SOCK = fido2PromptSock;
               KIKKO_FIDO2_PROMPT_USERS = lib.concatStringsSep "," uniqUsers;
-            } // lib.optionalAttrs (vm.vsockUds != null) {
-              KIKKO_ALLOW_UNIX_PEER = "1";
-              KIKKO_EXPECTED_UID    = toString vm.peerUid;
-            };
+            } // fido2PolicyEnv vm;
             serviceConfig = sysSandbox // {
-              User                    = fido2User;
-              Group                   = fido2User;
-              SupplementaryGroups     = [ "fido" ] ++ lib.optional (vm.peerGroup != null) vm.peerGroup;
-              ExecStart               = "${lib.escapeShellArgs (mkGateListenArgs vm vm.fido2.port 2 500)} --exec ${fido2Bin}";
-              Restart                 = "on-failure";
-              RestartSec              = 2;
-              DeviceAllow             = [ "char-hidraw rw" ];
+              User = fido2User;
+              Group = fido2User;
+              SupplementaryGroups = [ "fido" ] ++ lib.optional (vm.peerGroup != null) vm.peerGroup;
+              ExecStart = "${lib.escapeShellArgs (mkGateListenArgs vm vm.fido2.port 2 500)} --exec ${fido2Bin}";
+              Restart = "on-failure";
+              RestartSec = 2;
+              DeviceAllow = [ "char-hidraw rw" ];
               RestrictAddressFamilies = if vm.vsockUds != null then [ "AF_UNIX" ] else [ "AF_UNIX" "AF_VSOCK" ];
-              ReadWritePaths          = [ fido2LockDir ] ++ lib.optional (vm.vsockUds != null) (builtins.dirOf vm.vsockUds);
-              MemoryMax               = "64M";
-              TasksMax                = 32;
+              ReadWritePaths = [ fido2LockDir ] ++ lib.optional (vm.vsockUds != null) (builtins.dirOf vm.vsockUds);
+              MemoryMax = "64M";
+              TasksMax = 32;
             };
           }
         ) fido2Vms
@@ -951,14 +954,11 @@ in
           partOf      = [ "graphical-session.target" ];
           environment = {
             KIKKO_VM_LABEL      = name;
-            KIKKO_EXPECTED_CID  = toString vm.cid;
+            KIKKO_EXPECTED_CID = toString vm.cid;
             KIKKO_FIDO2_CONFIRM = if vm.fido2.confirmTouch then "1" else "0";
-            KIKKO_FUZZEL_BIN    = "${pkgs.fuzzel}/bin/fuzzel";
-            KIKKO_NOTIFY_BIN    = "${pkgs.libnotify}/bin/notify-send";
-          } // lib.optionalAttrs (vm.vsockUds != null) {
-            KIKKO_ALLOW_UNIX_PEER = "1";
-            KIKKO_EXPECTED_UID    = toString vm.peerUid;
-          };
+            KIKKO_FUZZEL_BIN = "${pkgs.fuzzel}/bin/fuzzel";
+            KIKKO_NOTIFY_BIN = "${pkgs.libnotify}/bin/notify-send";
+          } // fido2PolicyEnv vm;
           serviceConfig = userHardening // {
             Type       = "simple";
             LimitCORE  = 0;

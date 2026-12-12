@@ -89,22 +89,27 @@ let
       vcpus               = mkOpt lib.types.int defaults.defaultVcpus "Guest vCPUs.";
       diskSizeGiB         = mkOpt lib.types.int defaults.defaultDiskSizeGiB "Sparse ext4 root size in GiB.";
       ephemeral           = mkOpt lib.types.bool false "RAM `tmpfs` DispVM rootfs (`false` persists `/home` on ext4 while keeping `/nix/.rw-store` volatile).";
-      sharedDir           = mkOpt (lib.types.nullOr lib.types.str) null "Host dir exported to `/home/<guestUser>/workspace`.";
-      sharedDirReadOnly   = mkOpt lib.types.bool false "Mount `sharedDir` read-only (`BindReadOnlyPaths` + `--readonly`).";
-      offline             = mkOpt lib.types.bool false "Disable Guest NIC (`IPAddressDeny=any` + `~@mount`).";
-      clipboardMode       = mkOpt (lib.types.enum [ "explicit" "shared" ]) defaults.defaultClipboardMode "`explicit` isolates Host clipboard while enabling Guest-local `wayland-clip-proxy`.";
-      borderColor         = mkOpt (lib.types.nullOr lib.types.str) null "Optional Hyprland 0.55+ `border_color` rule for this App VM.";
-      audio               = mkOpt lib.types.bool false "Forward user-session PipeWire-Pulse audio.";
-      fido2               = mkOpt lib.types.bool false "Forward mediated CTAPHID/FIDO2 security keys (`uhid`).";
-      urlBroker           = mkOpt lib.types.bool false "Forward `xdg-open` URLs to Host approval gate.";
-      urlOpenCommand      = mkOpt lib.types.str "" "Optional Host command passed approved URL as `$1`.";
-      autoStart           = mkOpt lib.types.bool true "Autostart `command` over `waypipe` on boot.";
-      guestUser           = mkOpt lib.types.str defaults.defaultGuestUser "Unprivileged Guest POSIX username.";
-      waylandPort         = mkOpt lib.types.int (5000 + config.cid) "Host port for `waypipe`.";
-      audioPort           = mkOpt lib.types.int (6000 + config.cid) "Host port for audio.";
-      fido2Port           = mkOpt lib.types.int (7000 + config.cid) "Host port for FIDO2.";
-      clipPort            = mkOpt lib.types.int (8000 + config.cid) "Guest port for clip/launch daemon.";
-      urlPort             = mkOpt lib.types.int (9000 + config.cid) "Host port for URL gate.";
+      sharedDir                = mkOpt (lib.types.nullOr lib.types.str) null "Optional read-only Host dir exported to `/home/<guestUser>/workspace` (writable `/home/*` is structurally forbidden).";
+      sharedDirReadOnly        = mkOpt lib.types.bool true "Mount `sharedDir` read-only (`BindReadOnlyPaths` + `--readonly`) to make Guest workspace poisoning impossible.";
+      allowUnsafeWritableShare = mkOpt lib.types.bool false "Explicit opt-in for non-`/home` writable dropbox strictly under `/var/lib/kikko-shares/<name>`.";
+      offline                  = mkOpt lib.types.bool false "Disable Guest NIC (`IPAddressDeny=any` + `~@mount`).";
+      patchAirlock             = mkOpt lib.types.bool true "Expose read-only Guest patch & `git-upload-pack` export listener on `patchPort` (`9500 + cid`).";
+      clipboardMode            = mkOpt (lib.types.enum [ "explicit" "shared" ]) defaults.defaultClipboardMode "`explicit` isolates Host clipboard while enabling Guest-local `wayland-clip-proxy`.";
+      borderColor              = mkOpt (lib.types.nullOr lib.types.str) null "Optional Hyprland 0.55+ `border_color` rule for this App VM.";
+      audio                    = mkOpt lib.types.bool false "Forward user-session PipeWire-Pulse audio.";
+      fido2                    = mkOpt lib.types.bool false "Forward mediated CTAPHID/FIDO2 security keys (`uhid`).";
+      fido2AllowedRpIds        = mkOpt (lib.types.listOf lib.types.str) [] "Optional Host-sealed per-VM FIDO2 RP-ID allowlist enforced in dom0 `kikko-fido2-broker`.";
+      fido2SakFile             = mkOpt (lib.types.nullOr lib.types.str) null "Optional Host SAK timestamp file required before FIDO2 ceremonies.";
+      urlBroker                = mkOpt lib.types.bool false "Forward `xdg-open` URLs to Host approval gate.";
+      urlOpenCommand           = mkOpt lib.types.str "" "Optional Host command passed approved URL as `$1`.";
+      autoStart                = mkOpt lib.types.bool true "Autostart `command` over `waypipe` on boot.";
+      guestUser                = mkOpt lib.types.str defaults.defaultGuestUser "Unprivileged Guest POSIX username.";
+      waylandPort              = mkOpt lib.types.int (5000 + config.cid) "Host port for `waypipe`.";
+      audioPort                = mkOpt lib.types.int (6000 + config.cid) "Host port for audio.";
+      fido2Port                = mkOpt lib.types.int (7000 + config.cid) "Host port for FIDO2.";
+      clipPort                 = mkOpt lib.types.int (8000 + config.cid) "Guest port for clip/launch daemon.";
+      urlPort                  = mkOpt lib.types.int (9000 + config.cid) "Host port for URL gate.";
+      patchPort                = mkOpt lib.types.int (9500 + config.cid) "Guest port for pure-data patch/git-upload-pack airlock.";
       extraGuestModules   = mkOpt (lib.types.listOf lib.types.deferredModule) [] "Extra Guest NixOS modules.";
     };
   });
@@ -497,6 +502,45 @@ let
               RestartSec      = 1;
             };
           };
+
+          kikko-guest-patch-export = lib.mkIf app.patchAirlock (
+            let
+              handler = gPkgs.writeShellScript "kikko-guest-patch-handler" ''
+                set -euo pipefail
+                IFS= read -r LINE || exit 1
+                read -r CMD REPO BASE _EXTRA <<< "$LINE"
+                case "$REPO" in ""|.|..|*/*|*[!A-Za-z0-9._-]*) exit 1 ;; esac
+                DIR="/home/${app.guestUser}/repos/$REPO"
+                [ -d "$DIR" ] && [ ! -L "$DIR" ] || exit 1
+                case "$CMD" in
+                  PATCH)
+                    BASE="''${BASE:-HEAD~1}"
+                    case "$BASE" in ""|-*|*[!A-Za-z0-9._/~^-]*) exit 1 ;; esac
+                    exec ${gPkgs.git}/bin/git -C "$DIR" diff --no-ext-diff --no-textconv --no-renames --no-binary "$BASE..HEAD"
+                    ;;
+                  UPLOAD_PACK)
+                    exec ${gPkgs.git}/bin/git-upload-pack --strict "$DIR"
+                    ;;
+                  *) exit 1 ;;
+                esac
+              '';
+            in {
+              description = "Kikko Guest Read-Only Patch & Git Upload-Pack Airlock";
+              wantedBy    = [ "multi-user.target" ];
+              after       = [ "local-fs.target" ];
+              unitConfig.StartLimitIntervalSec = 0;
+              serviceConfig = {
+                Type            = "simple";
+                User            = app.guestUser;
+                Group           = "users";
+                NoNewPrivileges = true;
+                ProtectSystem   = "strict";
+                ExecStart       = "${vsockGateBin} --listen ${toString app.patchPort} 2 --max-children 4 --rate-limit-ms 250 --exec ${handler}";
+                Restart         = "always";
+                RestartSec      = 2;
+              };
+            }
+          );
         };
 
         environment.systemPackages = [
@@ -790,11 +834,12 @@ in
           cid               = app.cid;
           memoryMiB         = app.memoryMiB;
           vcpus             = app.vcpus;
-          sharedDir         = app.sharedDir;
-          sharedDirReadOnly = app.sharedDirReadOnly;
-          offline           = app.offline;
-          enablePasst       = !app.offline;
-          execStart         = mkVmRunner name app;
+          sharedDir                = app.sharedDir;
+          sharedDirReadOnly        = app.sharedDirReadOnly;
+          allowUnsafeWritableShare = app.allowUnsafeWritableShare;
+          offline                  = app.offline;
+          enablePasst              = !app.offline;
+          execStart                = mkVmRunner name app;
         }
       ) cfg.apps;
     };
@@ -812,7 +857,7 @@ in
         titlePrefix   = "[${name}] ";
         borderColor   = app.borderColor;
         audio         = { enable = app.audio; port = app.audioPort; };
-        fido2         = { enable = app.fido2; port = app.fido2Port; };
+        fido2         = { enable = app.fido2; port = app.fido2Port; allowedRpIds = app.fido2AllowedRpIds; sakFile = app.fido2SakFile; };
         urlBroker     = { enable = app.urlBroker; port = app.urlPort; openCommand = app.urlOpenCommand; };
       }) cfg.apps;
     };

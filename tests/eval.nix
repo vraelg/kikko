@@ -6723,6 +6723,16 @@ let
             && hasSubstr "vhost-user-vsock-pci" brickSrcs."vm-isolated-host"
             && hasSubstr "--readonly" brickSrcs."vm-isolated-host"
             && hasSubstr "kikko-check-shared-dir" brickSrcs."vm-isolated-host"
+            && hasSubstr "isWritableSafeSharedDir" brickSrcs."vm-isolated-host"
+            && hasSubstr "allowUnsafeWritableShare" brickSrcs."vm-isolated-host"
+            && hasSubstr "sharedDirReadOnly        = lib.mkOption { type = lib.types.bool; default = true;" brickSrcs."vm-isolated-host"
+            && hasSubstr "--validate-patch" brickSrcs."vm-patch-airlock"
+            && hasSubstr "kikko-vm-export-patch" brickSrcs."vm-patch-airlock"
+            && hasSubstr "kikko-vm-git-fetch" brickSrcs."vm-patch-airlock"
+            && hasSubstr "delta --no-gitconfig --paging=never" brickSrcs."vm-patch-airlock"
+            && hasSubstr "KIKKO_FIDO2_ALLOWED_RPIDS" brickSrcs."vm-gui-wayland"
+            && hasSubstr "KIKKO_FIDO2_SAK_FILE" brickSrcs."vm-gui-wayland"
+            && hasSubstr "kikko-guest-patch-export" brickSrcs."vm-app-guests"
             && hasSubstr "--rlimit-nofile=16384" brickSrcs."vm-isolated-host"
             && hasSubstr "--translate-uid=squash-host:" brickSrcs."vm-isolated-host"
             && hasSubstr "[ \"$$\" -ne 1 ]" brickSrcs."vm-isolated-host"
@@ -6836,6 +6846,10 @@ let
             && (catalog.bootstrapContract.securityPolicy.ssh-sftp-airlock.passwordAuth or true) == false
             && (catalog.bootstrapContract.securityPolicy.kernel-hardened.enableIntelMei or true) == false
             && (catalog.bootstrapContract.securityPolicy.vm-isolated-host.vsockBackend or "") == "vhost-user"
+            && (catalog.bootstrapContract.securityPolicy.net-dnscrypt-nftables.extraInputRules or "x") == ""
+            && (catalog.bootstrapContract.securityPolicy.net-dnscrypt-nftables.allowedTcpPorts or [ 1 ]) == []
+            && (catalog.bootstrapContract.securityPolicy.vm-patch-airlock.allowExecMode or true) == false
+            && builtins.all (ca: (catalog.isolation.containedApps.${ca}.sharedDirReadOnly or false) == true) containedAppNames
             && (catalog.bootstrapContract.securityPolicy.vm-gui-wayland.isolateWaypipeUid or false) == true
             && (catalog.bootstrapContract.securityPolicy.vm-gui-wayland.isolateFido2Uid or false) == true
             && builtins.all (bn:
@@ -6872,7 +6886,7 @@ let
             && configHeaderNormalizedBricks
             && builtins.elem "RECOVERY.md" (catalog.bootstrapContract.emittedFiles or [])
             && builtins.length foundationBrickNames == 8
-            && builtins.length isolationBrickNames == 3
+            && builtins.length isolationBrickNames == 4
             && builtins.all (b: !(builtins.elem b isolationBrickNames)) foundationBrickNames
             && builtins.all (b: catalog.foundation.bricks.${b}.realm == "foundation") foundationBrickNames
             && builtins.all (b: catalog.isolation.bricks.${b}.realm == "isolation") isolationBrickNames
@@ -6938,8 +6952,9 @@ let
             && builtins.elem "desktop-hyprland-seatd" brickNames
             && builtins.elem "vm-isolated-host" brickNames
             && builtins.elem "vm-gui-wayland" brickNames
+            && builtins.elem "vm-patch-airlock" brickNames
             && builtins.elem "vm-app-guests" brickNames
-            && builtins.length brickNames == 11
+            && builtins.length brickNames == 12
             && allBricksPureAndSmall
             && criticalBrickRegressionsGuarded;
 
