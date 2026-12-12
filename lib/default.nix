@@ -46,12 +46,13 @@ let
     engine :: AttrSet
     ```
   */
-  engine    = import ./engine.nix { inherit lib pkgs; };
-  schema    = import ./schema.nix { inherit lib; };
-  storage   = engine.storageLib;
-  kernels   = import ./kernels.nix { inherit lib; };
-  mixins    = import ./mixins.nix { inherit lib engine; };
-  templates = import ./templates.nix { inherit engine; };
+  engine       = import ./engine.nix { inherit lib pkgs; };
+  schema       = import ./schema.nix { inherit lib; };
+  storage      = engine.storageLib;
+  diskoBuilder = import ./disko-builder.nix { inherit lib; };
+  kernels      = import ./kernels.nix { inherit lib; };
+  mixins       = import ./mixins.nix { inherit lib engine; };
+  templates    = import ./templates.nix { inherit engine; };
 
   /**
     Core `vmLib` subset passed into `../guests` prior to guest catalog discovery to prevent module import cycles.
@@ -107,6 +108,28 @@ let
       ```
     */
     storage = storage;
+
+    /**
+      Zero-`kikkoVars` bespoke Disko layout and LiveUSB recovery compiler (`./disko-builder.nix`).
+
+      # Type
+
+      ```nix
+      diskoBuilder :: AttrSet
+      ```
+    */
+    diskoBuilder = diskoBuilder;
+
+    /**
+      One-call bespoke Disko device-tree, standalone `./disko.nix`, and recovery-spec compiler.
+
+      # Type
+
+      ```nix
+      mkDiskoLayout :: AttrSet -> AttrSet
+      ```
+    */
+    mkDiskoLayout = diskoBuilder.mkDiskoLayout;
 
     /**
       Pure-Nix kernel hardening tier catalog, Kconfig option pitch registry,

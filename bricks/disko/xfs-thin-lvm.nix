@@ -32,6 +32,10 @@ let
     mapperName    = "crypted-root"; # dm-crypt mapper name for LUKS2 PV
     vgName        = "vg0";          # LVM2 volume group name
     thinPoolName  = "thinpool";     # LVM2 thin-pool name inside `vgName`
+    rootSize      = "40G";          # Virtual size of thin XFS `/` logical volume
+    homeSize      = "80G";          # Virtual size of thin XFS `/home` logical volume
+    nixSize       = "80G";          # Virtual size of thin XFS `/nix` logical volume
+    varLogSize    = "10G";          # Virtual size of thin XFS `/var/log` logical volume
     sectorSize    = 4096;           # LUKS2 physical sector size in bytes
     allowDiscards = true;           # Pass TRIM/discard through LUKS2
   };
@@ -75,10 +79,10 @@ let
       lvs = {
         # Reserve 10% free VG extents so dmeventd has room to auto-extend thinpool data + _tmeta.
         ${c.thinPoolName} = { size = "90%FREE"; lvm_type = "thin-pool"; };
-        root    = { size = "40G"; lvm_type = "thinlv"; pool = c.thinPoolName; content = { type = "filesystem"; format = "xfs"; mountpoint = "/";        mountOptions = [ "noatime" ]; }; };
-        home    = { size = "80G"; lvm_type = "thinlv"; pool = c.thinPoolName; content = { type = "filesystem"; format = "xfs"; mountpoint = "/home";    mountOptions = [ "noatime" "nodev" "nosuid" ]; }; };
-        nix     = { size = "80G"; lvm_type = "thinlv"; pool = c.thinPoolName; content = { type = "filesystem"; format = "xfs"; mountpoint = "/nix";     mountOptions = [ "noatime" "nodev" "nosuid" ]; }; };
-        var_log = { size = "10G"; lvm_type = "thinlv"; pool = c.thinPoolName; content = { type = "filesystem"; format = "xfs"; mountpoint = "/var/log"; mountOptions = [ "noatime" "nodev" "nosuid" "noexec" ]; }; };
+        root    = { size = c.rootSize;   lvm_type = "thinlv"; pool = c.thinPoolName; content = { type = "filesystem"; format = "xfs"; mountpoint = "/";        mountOptions = [ "noatime" ]; }; };
+        home    = { size = c.homeSize;   lvm_type = "thinlv"; pool = c.thinPoolName; content = { type = "filesystem"; format = "xfs"; mountpoint = "/home";    mountOptions = [ "noatime" "nodev" "nosuid" ]; }; };
+        nix     = { size = c.nixSize;    lvm_type = "thinlv"; pool = c.thinPoolName; content = { type = "filesystem"; format = "xfs"; mountpoint = "/nix";     mountOptions = [ "noatime" "nodev" "nosuid" ]; }; };
+        var_log = { size = c.varLogSize; lvm_type = "thinlv"; pool = c.thinPoolName; content = { type = "filesystem"; format = "xfs"; mountpoint = "/var/log"; mountOptions = [ "noatime" "nodev" "nosuid" "noexec" ]; }; };
       };
     };
   };
@@ -93,6 +97,10 @@ else
       mapperName    = mkOpt lib.types.str  "mapperName"    "dm-crypt mapper name for the LUKS2 physical volume.";
       vgName        = mkOpt lib.types.str  "vgName"        "LVM2 volume group name.";
       thinPoolName  = mkOpt lib.types.str  "thinPoolName"  "LVM2 thin-pool name inside `vgName`.";
+      rootSize      = mkOpt lib.types.str  "rootSize"      "Virtual size of thin XFS `/` logical volume.";
+      homeSize      = mkOpt lib.types.str  "homeSize"      "Virtual size of thin XFS `/home` logical volume.";
+      nixSize       = mkOpt lib.types.str  "nixSize"       "Virtual size of thin XFS `/nix` logical volume.";
+      varLogSize    = mkOpt lib.types.str  "varLogSize"    "Virtual size of thin XFS `/var/log` logical volume.";
       sectorSize    = mkOpt lib.types.int  "sectorSize"    "LUKS2 physical sector size in bytes.";
       allowDiscards = mkOpt lib.types.bool "allowDiscards" "Pass TRIM/discard through LUKS2 (`allowDiscards`).";
     };

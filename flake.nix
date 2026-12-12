@@ -1007,6 +1007,7 @@
       ];
       standaloneRustPkgsX86     = lib.genAttrs standaloneRustBinNames (n: pkgs.${n});
       standaloneRustPkgsAarch64 = lib.genAttrs standaloneRustBinNames (n: ipcPkgsAarch64.${n});
+      brickCatalogVal           = import ./bricks/appliances.nix;
     in
     {
       /**
@@ -1014,9 +1015,21 @@
       */
       lib.vms                   = vmLib;
       lib.storage               = vmLib.storage;
+      lib.diskoBuilder          = vmLib.diskoBuilder;
+      lib.mkDiskoLayout         = vmLib.mkDiskoLayout;
       lib.kernels               = vmLib.kernels;
       lib.tuiContract           = vmLib.tuiContract;
-      lib.brickCatalog          = import ./bricks/appliances.nix;
+      lib.brickCatalog          = brickCatalogVal;
+      lib.planContract          = {
+        schemaVersion        = 1;
+        architecture         = "option-b-plan-inspect-execute";
+        bootstrapStages      = [ "plan" "inspect" "execute" ];
+        storage              = vmLib.storage.tuiSchema;
+        goldenHostTopologies = vmLib.tuiContract.goldenHostTopologies;
+        brickCatalog         = brickCatalogVal;
+        host                 = vmLib.tuiContract.host;
+        system               = vmLib.tuiContract.system;
+      };
       lib.hostPresets           = vmLib.hostPresets;
       lib.goldenHostTopologies  = vmLib.goldenHostTopologies;
       lib.kernelRecommendation  = vmLib.kernels.recommendForConfig kikkoVars;

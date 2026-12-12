@@ -25,6 +25,14 @@
      + `--validate-patch` positive clean diff acceptance and negative hostile diff
      rejection (symlink `120000`, `.git/hooks/`, `.github/workflows/`, `.envrc`,
      ANSI OSC escape, and UTF-8 BiDi override).
+  7. `etc-overlay-audit`: live kernel-enforced immutable `ro` EROFS `/etc` with
+     writable `/var/lib/kikko-nixos` bind-mounted onto `/etc/nixos`, Chimera-style
+     `A`/`M`/`D` `kikko-audit --system`, chained signed Epoch Checkpoints,
+     fail-closed missing `--allowed-signers`, and C1 arithmetic-injection immunity.
+  8. `ephemeral-root` + `ssh-sftp-airlock` + `hashedPasswordFile`: sequential second
+     booted VM proving RAM `tmpfs` `/`, `/persist` backing store, persisted
+     `machine-id`, non-locked declarative password hash, `sshd_config_sftp` host-key
+     parity, and fail-closed `kikko-persist-audit`.
 
   # Type
 
@@ -55,7 +63,14 @@ pkgs.testers.runNixOSTest {
     imports = [
       bricks.polkit-ban
       bricks.mounts-softpanorama
+      bricks.etc-overlay-audit
     ];
+
+    # Enable immutable EROFS /etc overlay (`mutable = false`) live inside the booted KVM VM.
+    kikko.bricks.etcOverlayAudit = {
+      mutable        = false;
+      enableZramSwap = false;
+    };
 
     # Conservative VM footprint so concurrent host workloads remain responsive.
     virtualisation = {
@@ -63,11 +78,17 @@ pkgs.testers.runNixOSTest {
       cores      = 2;
       graphics   = false;
       # NixOS's qemu-vm.nix overrides `fileSystems` via `mkVMOverride`; mirror
-      # mounts-softpanorama's hardened `/tmp` mount into the VM so it runs live.
+      # mounts-softpanorama's hardened `/tmp` mount and etc-overlay-audit's `/etc/nixos`
+      # bind-mount into the VM so both run live on top of immutable EROFS `/etc`.
       fileSystems."/tmp" = {
         device  = "tmpfs";
         fsType  = "tmpfs";
         options = [ "mode=1777" "strictatime" "nosuid" "nodev" "size=25%" "noexec" ];
+      };
+      fileSystems."/etc/nixos" = {
+        device  = "/var/lib/kikko-nixos";
+        fsType  = "none";
+        options = [ "bind" "nodev" "nosuid" "noexec" ];
       };
     };
 
@@ -97,7 +118,87 @@ pkgs.testers.runNixOSTest {
     ];
   };
 
+  # Sequential 2nd VM (booted ONLY after `machine.shutdown()` so peak RAM stays <= 768 MiB)
+  # proving live `ephemeral-root` + `ssh-sftp-airlock` + `hashedPasswordFile` boot semantics.
+  nodes.ephemeral = { pkgs, lib, ... }: {
+    imports = [
+      bricks.polkit-ban
+      bricks.ssh-sftp-airlock
+      bricks.ephemeral-root
+    ];
+
+    kikko.bricks.ephemeralRoot = {
+      layout           = "custom";
+      persistMachineId = true;
+    };
+    kikko.bricks.sshSftpAirlock = {
+      enableSftpDropbox = true;
+      allowedUsers      = [ "admin" ];
+    };
+
+    # Seed declarative hashedPasswordFile before Stage-2 user activation inside initrd.
+    boot.initrd.systemd.services.kikko-test-seed-pw = {
+      description = "Seed Declarative Password Hash for Live Ephemeral-Root Test";
+      wantedBy    = [ "initrd-fs.target" ];
+      after       = [ "kikko-persist-prep.service" ];
+      before      = [ "initrd-fs.target" ];
+      unitConfig.DefaultDependencies = false;
+      serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
+      script = ''
+        printf '%s\n' '$6$rounds=5000$kikkotest$abcdefghijklmnopqrstuvwxyz0123456789' > /sysroot/persist/static/passwords/admin
+        chmod 0400 /sysroot/persist/static/passwords/admin
+      '';
+    };
+
+    users.users.admin = {
+      isNormalUser       = true;
+      extraGroups        = [ "wheel" ];
+      hashedPasswordFile = "/persist/static/passwords/admin";
+    };
+
+    virtualisation = {
+      memorySize = 512;
+      cores      = 1;
+      graphics   = false;
+      fileSystems = {
+        "/" = lib.mkForce {
+          device  = "none";
+          fsType  = "tmpfs";
+          options = [ "defaults" "size=512M" "mode=755" ];
+        };
+        "/persist" = {
+          device        = "/dev/vda";
+          fsType        = "ext4";
+          neededForBoot = true;
+        };
+        "/etc/nixos" = {
+          device  = "/persist/static/nixos";
+          fsType  = "none";
+          options = [ "bind" "nodev" "nosuid" "noexec" ];
+          depends = [ "/persist" ];
+        };
+        "/var/lib/nixos" = {
+          device        = "/persist/state/var/lib/nixos";
+          fsType        = "none";
+          options       = [ "bind" "nodev" "nosuid" "noexec" ];
+          depends       = [ "/persist" ];
+          neededForBoot = true;
+        };
+        "/etc/machine-id" = {
+          device        = "/persist/static/machine-id";
+          fsType        = "none";
+          options       = [ "bind" ];
+          depends       = [ "/persist" ];
+          neededForBoot = true;
+        };
+      };
+    };
+
+    environment.systemPackages = [ pkgs.openssh pkgs.util-linux pkgs.coreutils ];
+  };
+
   testScript = ''
+    machine.start()
     machine.wait_for_unit("multi-user.target")
 
     with subtest("1. Polkit ban & mounts-softpanorama live kernel mounts"):
@@ -312,5 +413,142 @@ pkgs.testers.runNixOSTest {
         ]:
             rc, _ = machine.execute(f"printf '{payload}' | kikko-vsock-gate --validate-patch >/dev/null 2>&1")
             assert rc != 0, f"--validate-patch failed to reject hostile payload: {label}"
+
+    with subtest("7. Live etc-overlay-audit (immutable EROFS /etc + bind-mounted /etc/nixos) + Chimera A/M/D & C1/H1 guards"):
+        etc_fs = machine.succeed("findmnt -n -o FSTYPE /etc").strip()
+        etc_opts = machine.succeed("findmnt -n -o OPTIONS /etc").strip()
+        assert etc_fs == "overlay", f"Expected /etc overlayfs, got: {etc_fs}"
+        assert "ro" in etc_opts.split(","), f"Expected read-only EROFS /etc, got options: {etc_opts}"
+        rc_etc, out_etc = machine.execute("touch /etc/evil-implant 2>&1")
+        assert rc_etc != 0 and "Read-only file system" in out_etc, f"Expected EROFS on /etc write, got rc={rc_etc} out={out_etc!r}"
+
+        # C2 live check: /etc/nixos is bind-mounted writable from /var/lib/kikko-nixos over EROFS /etc!
+        machine.succeed("findmnt /etc/nixos >/dev/null")
+        machine.succeed("printf '{ description = \"clean\"; }\n' > /etc/nixos/flake.nix")
+        machine.succeed("printf '{}\n' > /etc/nixos/disko.nix")
+        machine.succeed("test -f /var/lib/kikko-nixos/flake.nix")
+
+        # Seed boot dir + out-of-band signing key
+        machine.succeed("mkdir -p /run/test-boot/EFI /run/cp-keys")
+        machine.succeed("printf 'LIMINE_EFI\n' > /run/test-boot/EFI/BOOTX64.EFI")
+        machine.succeed("ssh-keygen -q -t ed25519 -N \"\" -f /run/cp-keys/op")
+        machine.succeed("printf 'kikko-operator %s\n' \"$(cat /run/cp-keys/op.pub)\" > /run/cp-keys/allowed")
+
+        # In-tree circular checkpoint path MUST be rejected
+        rc_circ, _ = machine.execute("kikko-audit --checkpoint --boot-dir /run/test-boot --out /etc/nixos/cp 2>&1")
+        assert rc_circ != 0, "kikko-audit failed to reject in-tree circular checkpoint path"
+
+        # Epoch 1 signed out-of-band checkpoint on real /etc/nixos -> clean --system audit
+        machine.succeed(
+            "kikko-audit --checkpoint --boot-dir /run/test-boot "
+            "--out /var/lib/kikko-cp --sign-key /run/cp-keys/op"
+        )
+        ep1 = machine.succeed("cat /var/lib/kikko-cp/EPOCH.json")
+        assert '"epoch": 1' in ep1 and '"prevEpochHash": "genesis"' in ep1, f"Unexpected EPOCH 1: {ep1}"
+        machine.succeed(
+            "kikko-audit --system --boot-dir /run/test-boot "
+            "--checkpoint-dir /var/lib/kikko-cp --allowed-signers /run/cp-keys/allowed"
+        )
+
+        # H1: --system MUST fail closed if CHECKPOINT.sha256.sig exists and --allowed-signers is omitted
+        rc_nosig_sys, _ = machine.execute(
+            "kikko-audit --system --boot-dir /run/test-boot --checkpoint-dir /var/lib/kikko-cp 2>&1"
+        )
+        assert rc_nosig_sys != 0, "H1 regression: kikko-audit --system skipped signature check without --allowed-signers!"
+
+        # Plant hidden dotfiles (.backdoor, .implant), modify flake.nix, delete disko.nix, add linger trap -> exact A/M/D!
+        machine.succeed("printf 'pwn\n' > /etc/nixos/.backdoor")
+        machine.succeed("printf 'evil\n' > /run/test-boot/EFI/.implant")
+        machine.succeed("printf '{ description = \"mutated\"; }\n' > /etc/nixos/flake.nix")
+        machine.succeed("rm /etc/nixos/disko.nix")
+        machine.succeed("mkdir -p /var/lib/systemd/linger && touch /var/lib/systemd/linger/pwn")
+        rc_amd, out_amd = machine.execute(
+            "kikko-audit --system --boot-dir /run/test-boot "
+            "--checkpoint-dir /var/lib/kikko-cp --allowed-signers /run/cp-keys/allowed"
+        )
+        assert rc_amd != 0, "kikko-audit --system failed to detect A/M/D drift!"
+        for expected_line in [
+            "A /etc/nixos/.backdoor",
+            "A /run/test-boot/EFI/.implant",
+            "M /etc/nixos/flake.nix",
+            "D /etc/nixos/disko.nix",
+            "A /var/lib/systemd/linger/pwn",
+        ]:
+            assert expected_line in out_amd, f"Missing expected Chimera-style finding {expected_line!r} in:\n{out_amd}"
+
+        # Clean up linger trap, create chained Epoch 2 checkpoint (verifying prior signed Epoch 1 via --allowed-signers)
+        machine.succeed("rm -f /var/lib/systemd/linger/pwn")
+        import json as _json
+        ep1_root = _json.loads(ep1)["epochRootSha256"]
+        machine.succeed(
+            "kikko-audit --checkpoint --boot-dir /run/test-boot "
+            "--out /var/lib/kikko-cp --sign-key /run/cp-keys/op --allowed-signers /run/cp-keys/allowed"
+        )
+        ep2 = _json.loads(machine.succeed("cat /var/lib/kikko-cp/EPOCH.json"))
+        assert ep2["epoch"] == 2 and ep2["prevEpochHash"] == ep1_root, f"Epoch 2 chain broken: {ep2}"
+        machine.succeed(
+            "kikko-audit --system --boot-dir /run/test-boot "
+            "--checkpoint-dir /var/lib/kikko-cp --allowed-signers /run/cp-keys/allowed"
+        )
+
+        # C1 immunity: forged unsigned checkpoint with Bash arithmetic payload in EPOCH.json MUST fail closed without executing
+        machine.succeed(
+            "mkdir -p /run/c1-cp && "
+            "printf '{\"epoch\": a[$(touch /tmp/pwn)], \"epochRootSha256\": \"genesis\"}\n' > /run/c1-cp/EPOCH.json && "
+            "printf 'stub\n' > /run/c1-cp/NIXOS.mtree && "
+            "(cd /run/c1-cp && sha256sum EPOCH.json NIXOS.mtree > CHECKPOINT.sha256)"
+        )
+        rc_c1, _ = machine.execute("kikko-audit --checkpoint --boot-dir /run/test-boot --out /run/c1-cp 2>&1")
+        assert rc_c1 != 0, "C1 regression: kikko-audit accepted non-numeric epoch payload!"
+        machine.fail("test -e /tmp/pwn")
+
+        # 1-byte signature tamper rejection on CHECKPOINT.sha256
+        machine.succeed("printf '#tamper\n' >> /var/lib/kikko-cp/CHECKPOINT.sha256")
+        rc_sig, _ = machine.execute(
+            "kikko-audit --system --boot-dir /run/test-boot "
+            "--checkpoint-dir /var/lib/kikko-cp --allowed-signers /run/cp-keys/allowed 2>&1"
+        )
+        assert rc_sig != 0, "kikko-audit failed to reject tampered CHECKPOINT.sha256 signature!"
+
+    # Shut down machine before starting sequential ephemeral node so peak RAM stays <= 768 MiB.
+    machine.shutdown()
+
+    with subtest("8. Live ephemeral-root + ssh-sftp-airlock + hashedPasswordFile boot verification"):
+        ephemeral.start()
+        ephemeral.wait_for_unit("multi-user.target")
+        assert ephemeral.succeed("findmnt -n -o FSTYPE /").strip() == "tmpfs"
+        assert ephemeral.succeed("findmnt -n -o FSTYPE /persist").strip() == "ext4"
+        mid = ephemeral.succeed("cat /etc/machine-id").strip()
+        pmid = ephemeral.succeed("cat /persist/static/machine-id").strip()
+        assert len(mid) == 32 and mid == pmid, f"machine-id not persisted cleanly: {mid!r} vs {pmid!r}"
+        ephemeral.succeed("journalctl -b 0 -n 5 >/dev/null")
+
+        # Verify declarative hashedPasswordFile populated non-locked hash for admin (zero Boot #1 lockout)
+        adm_shadow = ephemeral.succeed("grep '^admin:' /etc/shadow").strip()
+        assert "$6$rounds=5000$kikkotest$" in adm_shadow, f"admin password hash missing from /etc/shadow: {adm_shadow}"
+
+        # Verify ephemeral-root won services.openssh.hostKeys over ssh-sftp-airlock & sshd_config_sftp matches
+        ephemeral.succeed("systemctl start sshd.service")
+        ephemeral.succeed("test -s /persist/static/ssh/ssh_host_ed25519_key")
+        sftp_cfg = ephemeral.succeed(
+            "cat $(systemctl cat sshd-sftp.service | grep -oE '/nix/store/[^[:space:]]+sshd_config_sftp' | head -n 1)"
+        )
+        assert "HostKey /persist/static/ssh/ssh_host_ed25519_key" in sftp_cfg, f"sshd_config_sftp missed persisted key:\n{sftp_cfg}"
+
+        # Verify kikko-persist-audit fails closed if SHA256SUMS.sig exists without allowed_signers, and passes with it
+        ephemeral.succeed("mkdir -p /run/eph-keys && ssh-keygen -q -t ed25519 -N \"\" -f /run/eph-keys/op")
+        ephemeral.succeed("printf 'kikko-operator %s\n' \"$(cat /run/eph-keys/op.pub)\" > /run/eph-keys/allowed")
+        ephemeral.succeed("printf '{}\n' > /persist/static/nixos/flake.nix")
+        ephemeral.succeed(
+            "cd /persist/static && LC_ALL=C bsdtar --format mtree "
+            "--options '!all,type,uid,gid,mode,link,sha256digest' --exclude './nixos' -cf - . "
+            "| LC_ALL=C sort > /persist/static/nixos/PERSIST-STATIC.mtree"
+        )
+        ephemeral.succeed("cd /persist/static/nixos && sha256sum flake.nix PERSIST-STATIC.mtree > SHA256SUMS")
+        ephemeral.succeed("ssh-keygen -Y sign -f /run/eph-keys/op -n kikko-seal-v1 < /persist/static/nixos/SHA256SUMS > /persist/static/nixos/SHA256SUMS.sig")
+        rc_nosig, _ = ephemeral.execute("kikko-persist-audit 2>&1")
+        assert rc_nosig != 0, "kikko-persist-audit silently skipped SHA256SUMS.sig verification!"
+        ephemeral.succeed("kikko-persist-audit /run/eph-keys/allowed kikko-operator")
+        ephemeral.shutdown()
   '';
 }

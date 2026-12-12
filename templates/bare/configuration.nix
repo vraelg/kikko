@@ -18,6 +18,7 @@ let
   timeZone              = "UTC";
   locale                = "en_US.UTF-8";
   user                  = "admin";
+  hashedPasswordFile    = "";    # Optional path (e.g. "/persist/static/passwords/admin") when users.mutableUsers = false
   stateVersion          = "26.05";
   includeHardwareConfig = false; # Flip to true after running nixos-generate-config --no-filesystems
   # --- /config.h ---
@@ -46,9 +47,12 @@ in
   users.users.${user} = {
     isNormalUser = true;
     extraGroups  = [ "wheel" ];
-    # NOTE: `nixos-install` sets ONLY `root`'s password. Set `initialHashedPassword`
-    # via `mkpasswd -m yescrypt`, or run `sudo nixos-enter --root /mnt -c 'passwd admin'`
+    # NOTE: `nixos-install` sets ONLY `root`'s password. Set `hashedPasswordFile`
+    # above (required when `users.mutableUsers = false`, e.g. `etc-overlay-audit`
+    # or `ephemeral-root`), or run `sudo nixos-enter --root /mnt -c 'passwd admin'`
     # before rebooting (required when `pam-hardening` disables root console login).
+  } // lib.optionalAttrs (hashedPasswordFile != "") {
+    inherit hashedPasswordFile;
   };
 
   environment.systemPackages = with pkgs; [

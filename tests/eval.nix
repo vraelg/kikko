@@ -6863,17 +6863,26 @@ let
             && (catalog.bootstrapContract.pinnedInputs.disko.narHash or "") != ""
             && builtins.elem "flake.lock" (catalog.bootstrapContract.emittedFiles or [])
             && builtins.elem "PROVENANCE.json" (catalog.bootstrapContract.emittedFiles or [])
+            && (catalog.bootstrapContract.architecture or "") == "option-b-plan-inspect-execute"
+            && (catalog.bootstrapContract.referencePlanner or "") == "scripts/kikko-plan.janet"
             && (catalog.bootstrapContract.bodySha256Scope or "") == "upstream-logic-drift-detection-only"
-            && (catalog.bootstrapContract.integrityPolicy or "") == "detached-ssh-sig-on-sealed-provenance"
+            && (catalog.bootstrapContract.integrityPolicy or "") == "out-of-band-mtree-checkpoint-and-detached-ssh-sig"
             && (catalog.bootstrapContract.signatureNamespace or "") == "kikko-provenance-v1"
             && builtins.elem "recoveryMdSha256" (catalog.bootstrapContract.requiredRecoveryFields or [])
             && builtins.elem "acceptedDowngrades" (catalog.bootstrapContract.requiredRecoveryFields or [])
+            && builtins.all (bn: catalog.bootstrapContract.securityPolicy ? ${bn}) brickNames
             && (catalog.bootstrapContract.securityPolicy.polkit-ban.enable or false) == true
             && (catalog.bootstrapContract.securityPolicy.ssh-sftp-airlock.passwordAuth or true) == false
+            && (catalog.bootstrapContract.securityPolicy.ssh-sftp-airlock.autoStart or true) == false
+            && (catalog.bootstrapContract.securityPolicy.kernel-hardened.tier or "") == "strict"
             && (catalog.bootstrapContract.securityPolicy.kernel-hardened.enableIntelMei or true) == false
+            && (catalog.bootstrapContract.securityPolicy.etc-overlay-audit.mutable or true) == false
+            && (catalog.bootstrapContract.securityPolicy.boot-secure-limine.secureBoot or false) == true
+            && (catalog.bootstrapContract.securityPolicy.boot-secure-limine.enableEditor or true) == false
             && (catalog.bootstrapContract.securityPolicy.vm-isolated-host.vsockBackend or "") == "vhost-user"
             && (catalog.bootstrapContract.securityPolicy.net-dnscrypt-nftables.extraInputRules or "x") == ""
             && (catalog.bootstrapContract.securityPolicy.net-dnscrypt-nftables.allowedTcpPorts or [ 1 ]) == []
+            && (catalog.bootstrapContract.securityPolicy.net-dnscrypt-nftables.allowedUdpPorts or [ 1 ]) == []
             && (catalog.bootstrapContract.securityPolicy.vm-patch-airlock.allowExecMode or true) == false
             && (catalog.bootstrapContract.securityPolicy.vm-gpu-passthrough.defaultOffline or false) == true
             && (catalog.bootstrapContract.securityPolicy.vm-gpu-passthrough.allowLookingGlass or true) == false
@@ -6919,7 +6928,7 @@ let
             && builtins.elem "RECOVERY.md" (catalog.bootstrapContract.emittedFiles or [])
             && builtins.elem "SHA256SUMS" (catalog.bootstrapContract.emittedFiles or [])
             && builtins.elem "baseline.tar" (catalog.bootstrapContract.emittedFiles or [])
-            && builtins.length foundationBrickNames == 9
+            && builtins.length foundationBrickNames == 11
             && builtins.length isolationBrickNames == 6
             && builtins.all (b: !(builtins.elem b isolationBrickNames)) foundationBrickNames
             && builtins.all (b: catalog.foundation.bricks.${b}.realm == "foundation") foundationBrickNames
@@ -6974,12 +6983,16 @@ let
             ) appNames
             && builtins.elem "antigravity" catalog.appliances.app-hypervisor.defaultContainedApps
             && builtins.elem "firefox" catalog.appliances.app-hypervisor.defaultContainedApps
-            && hasSubstr "lib.brickCatalog          = import ./bricks/appliances.nix;" flakeSrc;
+            && hasSubstr "lib.brickCatalog          = brickCatalogVal;" flakeSrc
+            && hasSubstr "lib.mkDiskoLayout         = vmLib.mkDiskoLayout;" flakeSrc
+            && hasSubstr "lib.planContract          =" flakeSrc;
         in
         {
           allElevenBricksExportedAndZeroKikkoVars =
             builtins.elem "polkit-ban" brickNames
             && builtins.elem "mounts-softpanorama" brickNames
+            && builtins.elem "etc-overlay-audit" brickNames
+            && builtins.elem "boot-secure-limine" brickNames
             && builtins.elem "pam-hardening" brickNames
             && builtins.elem "wifi-iwd-impala" brickNames
             && builtins.elem "net-dnscrypt-nftables" brickNames
@@ -6993,7 +7006,7 @@ let
             && builtins.elem "vm-app-guests" brickNames
             && builtins.elem "vm-gpu-passthrough" brickNames
             && builtins.elem "vm-sys-gui" brickNames
-            && builtins.length brickNames == 15
+            && builtins.length brickNames == 17
             && allBricksPureAndSmall
             && criticalBrickRegressionsGuarded;
 
@@ -7016,6 +7029,112 @@ let
         allElevenBricksExportedAndZeroKikkoVars    = true;
         diskoModulesAndStandaloneRustToolsExported = true;
         pureDataAppliancesAndBrickCatalogValid     = true;
+      };
+    };
+
+    optionBDiskoBuilderAndIntegrityBricks = {
+      expr =
+        let
+          hasSubstr = sub: s: builtins.length (lib.splitString sub s) > 1;
+          builder   = vmLib.diskoBuilder;
+          kcfgLib   = import ../modules/kernel/kconfig.nix { inherit lib; };
+          bch = builder.mkDiskoLayout {
+            storage = {
+              targetDisk = "/dev/nvme0n1";
+              filesystem = "bcachefs";
+              encryption.mode = "luks";
+              boot = { loader = "limine"; layout = "split"; encryption = "none"; };
+            };
+          };
+          xfsThin = builder.mkDiskoLayout {
+            storage = {
+              targetDisk = "/dev/vda";
+              filesystem = "xfs";
+              lvm = { enable = true; thinPool = true; volumes = { root.size = "50G"; home.size = "300G"; }; };
+              encryption.mode = "luks";
+              boot = { loader = "limine"; layout = "split"; encryption = "none"; };
+            };
+          };
+          detEval = builtins.tryEval (builder.mkDiskoLayout {
+            storage = {
+              targetDisk = "/dev/nvme0n1";
+              bootDisk   = "/dev/sda";
+              detachedHeader = true;
+              filesystem = "ext4";
+              encryption.mode = "luks";
+              boot = { loader = "grub"; layout = "split"; encryption = "none"; };
+            };
+          }).devices;
+          luks1Eval = builtins.tryEval (builder.mkDiskoLayout {
+            storage = {
+              targetDisk = "/dev/vda";
+              filesystem = "ext4";
+              encryption = { mode = "luks"; luksVersion = "luks1"; };
+              boot = { loader = "limine"; layout = "split"; encryption = "none"; };
+            };
+          }).devices;
+          zfsNat = builder.mkDiskoLayout {
+            storage = {
+              targetDisk = "/dev/vda";
+              filesystem = "zfs";
+              encryption.mode = "native";
+              zfs.hostId = "a1b2c3d4";
+              boot = { loader = "limine"; layout = "split"; encryption = "none"; };
+            };
+          };
+          bchNat = builder.mkDiskoLayout {
+            storage = {
+              targetDisk = "/dev/vda";
+              filesystem = "bcachefs";
+              encryption.mode = "native";
+              boot = { loader = "limine"; layout = "split"; encryption = "none"; };
+            };
+          };
+          linLvm = builder.mkDiskoLayout {
+            storage = {
+              targetDisk = "/dev/vda";
+              filesystem = "ext4";
+              lvm = { enable = true; thinPool = false; };
+              encryption.mode = "luks";
+              boot = { loader = "limine"; layout = "split"; encryption = "none"; };
+            };
+          };
+          defHostKcfg = kcfgLib.mkHostHardenedKconfig {};
+          ovlHostKcfg = kcfgLib.mkHostHardenedKconfig { enableEtcOverlay = true; };
+        in
+        {
+          bcachefsLuks2LimineOk =
+            bch.devices.disk.main.content.partitions.root.content.content.format == "bcachefs"
+            && bch.devices.disk.main.content.partitions.esp.content.mountpoint == "/boot"
+            && hasSubstr "# --- config.h ---" bch.standaloneDiskoNix
+            && hasSubstr "bcachefs" bch.recovery.repairHint;
+          xfsThinCustomSizesOk =
+            xfsThin.devices.lvm_vg.vg0.lvs.root.size == "50G"
+            && xfsThin.devices.lvm_vg.vg0.lvs.home.size == "300G"
+            && xfsThin.nixosConfig.services.lvm.boot.thin.enable == true
+            && hasSubstr "thin_pool_autoextend_threshold = 80" xfsThin.nixosConfig.environment.etc."lvm/lvm.conf".text
+            && hasSubstr "/dev/vg0/root" xfsThin.recovery.repairHint;
+          criticC4H2DiskoGuardsOk =
+            !detEval.success
+            && !luks1Eval.success
+            && zfsNat.nixosConfig.boot.zfs.devNodes == "/dev/disk/by-partlabel"
+            && !(builtins.any (m: builtins.elem "zfsutil" (m.options or [])) zfsNat.recovery.mounts)
+            && hasSubstr "bcachefs unlock" (bchNat.devices.disk.main.content.partitions.root.content.preMountHook or "")
+            && linLvm.devices.lvm_vg.vg0.lvs.home.priority == 1500
+            && !(linLvm.devices.lvm_vg.vg0.lvs.root ? priority)
+            && !(linLvm.nixosConfig ? environment);
+          etcOverlayKconfigOptIn =
+            !(defHostKcfg ? EROFS_FS)
+            && !(defHostKcfg ? BLK_DEV_LOOP)
+            && (ovlHostKcfg ? EROFS_FS)
+            && (ovlHostKcfg ? OVERLAY_FS)
+            && (ovlHostKcfg ? BLK_DEV_LOOP);
+        };
+      expected = {
+        bcachefsLuks2LimineOk  = true;
+        xfsThinCustomSizesOk   = true;
+        criticC4H2DiskoGuardsOk = true;
+        etcOverlayKconfigOptIn = true;
       };
     };
   };

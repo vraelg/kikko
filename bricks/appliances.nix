@@ -7,7 +7,7 @@
   Accentuates the architectural boundary between:
   1. **`foundation`**: bare-metal Host OS plumbing — Disko storage layouts with
      exact LiveUSB recovery specs (`disko --mode mount` + offline `cryptsetup`/
-     `lvm`/`zpool` + `mount` sequences) and 9 Host hardening/storage/network/desktop/kernel
+     `lvm`/`zpool` + `mount` sequences) and 11 Host hardening/storage/network/desktop/kernel
      bricks (zero user applications, zero compilers, zero unfree software).
   2. **`isolation`**: VM containment machinery (6 VM/Wayland/Airlock/App-VM/GPU-VFIO/sys-gui
      bricks + 7 static-PIE `musl` Rust boundary daemons backed by a single pinned
@@ -232,6 +232,30 @@ let
       conflicts            = [];
       description          = "Polkit-free seatd + Hyprland (TTY default via kikko-hyprland with auto-sourced VM borders, plus opt-in Polkit-free/X11-free tuigreet/ly/agreety display managers) + PipeWire (rtkit off) + fnott.";
     };
+    etc-overlay-audit = withProvenance {
+      realm                = "foundation";
+      file                 = "bricks/etc-overlay-audit.nix";
+      optionRoot           = "kikko.bricks.etcOverlayAudit";
+      layer                = "integrity";
+      standaloneCopy       = true;
+      requiresBuildOrCache = false;
+      userOption           = null;
+      implies              = [];
+      conflicts            = [ "ephemeral-root" ];
+      description          = "NixOS 26.05 native EROFS+composefs /etc overlay (immutable ro default with userborn + /var/lib/kikko-nixos bind mount, or mutable /.rw-etc/upper), zstd zram swap, and stock-CLI Chimera-style A/M/D kikko-audit with out-of-band Declarative Rebuild Epoch Checkpoints.";
+    };
+    boot-secure-limine = withProvenance {
+      realm                = "foundation";
+      file                 = "bricks/boot-secure-limine.nix";
+      optionRoot           = "kikko.bricks.bootSecureLimine";
+      layer                = "boot";
+      standaloneCopy       = true;
+      requiresBuildOrCache = false;
+      userOption           = null;
+      implies              = [];
+      conflicts            = [];
+      description          = "Hardened Limine EFI bootloader replacing unsigned GRUB2 with validateChecksums + panicOnChecksumMismatch + enrollConfig + enableEditor=false + sbctl Secure Boot + tpm2-tools/tpm2-totp enrollment helper.";
+    };
     ephemeral-root = withProvenance {
       realm                = "foundation";
       file                 = "bricks/ephemeral-root.nix";
@@ -241,8 +265,8 @@ let
       requiresBuildOrCache = false;
       userOption           = null;
       implies              = [];
-      conflicts            = [];
-      description          = "Filesystem-agnostic ephemeral blank root (bounded tmpfs `/` across btrfs/ext4/xfs/zfs) with strict `/persist/static` vs `/persist/state` separation, `mutableUsers = false` lockout guard, and stock-CLI `kikko-persist-audit`.";
+      conflicts            = [ "etc-overlay-audit" ];
+      description          = "Opt-in advanced filesystem-agnostic ephemeral blank root (bounded tmpfs `/` across btrfs/ext4/xfs/zfs) with strict `/persist/static` vs `/persist/state` separation, `mutableUsers = false` lockout guard, and fail-closed stock-CLI `kikko-persist-audit`.";
     };
   };
 
@@ -672,15 +696,17 @@ in
   schemaVersion = 2;
 
   bootstrapContract = {
+    architecture                = "option-b-plan-inspect-execute";
     zeroCostAbstraction         = true;
     installedBootstrapperOnHost = false;
+    referencePlanner            = "scripts/kikko-plan.janet";
     referenceCli                = "scripts/kikko-brick.janet";
     emitModes                   = [ "vendored" "flake-linked" ];
     defaultEmitMode             = "vendored";
     diskoInvocationPolicy       = "locked-flake-input-only";
     unfreePolicy                = "guest-scoped-allowlist-only";
     bodySha256Scope             = "upstream-logic-drift-detection-only";
-    integrityPolicy             = "detached-ssh-sig-on-sealed-provenance";
+    integrityPolicy             = "out-of-band-mtree-checkpoint-and-detached-ssh-sig";
     signatureNamespace          = "kikko-provenance-v1";
     configHeader = {
       startMarker                = "# --- config.h ---";
@@ -689,10 +715,9 @@ in
       maxBlocksPerFile           = 1;
       canonicalRedactionSentinel = configSentinel;
     };
-    # Declarative hardened baseline enforced on vendored & flake-linked trees by
-    # `kikko-brick.janet emit/verify/seal`. Weakening any knob below fails closed unless
-    # explicitly acknowledged via `--ack-downgrade <brick>:<key>=<val>` (recorded in
-    # `PROVENANCE.json.acceptedDowngrades` and rendered prominently in `RECOVERY.md`).
+    # Complete 17-brick hardened baseline enforced on vendored & flake-linked trees by
+    # `kikko-brick.janet emit/verify/seal`. Weakening any knob below (or omitting a required
+    # appliance brick) fails closed unless acknowledged via `--ack-downgrade`.
     securityPolicy = {
       polkit-ban = {
         enable = true;
@@ -707,23 +732,55 @@ in
         denyRootConsole = true;
         wheelOnlySu     = true;
         faillockEnable  = true;
+        faillockDeny    = 5;
+        umask           = "0027";
+        u2fAuthFile     = "/etc/u2f_keys";
+      };
+      wifi-iwd-impala = {
+        enable       = true;
+        randomizeMac = true;
       };
       net-dnscrypt-nftables = {
         enable            = true;
+        disableIpv6       = true;
         blockDirectDns    = true;
         allowedTcpPorts   = [];
+        allowedUdpPorts   = [];
         extraInputRules   = "";
         extraForwardRules = "";
         extraOutputRules  = "";
       };
       ssh-sftp-airlock = {
-        enable       = true;
-        passwordAuth = false;
+        enable             = true;
+        autoStart          = false;
+        passwordAuth       = false;
+        enableSftpDropbox  = false;
+        sftpAuthorizedKeys = [];
       };
       kernel-hardened = {
         enable                 = true;
+        tier                   = "strict";
         enableHardenedPatchset = true;
         enableIntelMei         = false;
+      };
+      desktop-hyprland-seatd = {
+        enable         = true;
+        enableXwayland = false;
+        enableRtkit    = false;
+      };
+      etc-overlay-audit = {
+        enable  = true;
+        mutable = false;
+      };
+      boot-secure-limine = {
+        enable                  = true;
+        secureBoot              = true;
+        panicOnChecksumMismatch = true;
+        enableEditor            = false;
+      };
+      ephemeral-root = {
+        enable           = true;
+        persistMachineId = true;
       };
       vm-isolated-host = {
         enable           = true;
@@ -741,8 +798,11 @@ in
         enable        = true;
         allowExecMode = false;
       };
-      ephemeral-root = {
-        enable = true;
+      vm-app-guests = {
+        enable               = true;
+        vsockBackend         = "vhost-user";
+        disableIpv6          = true;
+        defaultClipboardMode = "explicit";
       };
       vm-gpu-passthrough = {
         enable                = true;
@@ -842,6 +902,13 @@ in
         enableLvmOption  = "kikko.bricks.kernelHardened.enableLvm";
       };
       reason = "Keep the whittled kernel's built-in root filesystem and LVM2/dm-thin drivers aligned with the selected Disko layout.";
+    }
+    {
+      whenBrick  = "ephemeral-root";
+      alignDisko = {
+        filesystemOption = "kikko.bricks.ephemeralRoot.layout";
+      };
+      reason = "Keep ephemeral-root backing mount layout synchronized with the chosen Disko layout (btrfs/ext4/xfs/zfs).";
     }
   ];
 

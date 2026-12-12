@@ -71,19 +71,12 @@ let
   targetLockdown = if isBalanced then "integrity" else "confidentiality";
 
   kconfigInput = {
-    filesystem = cfg.filesystem;
+    inherit (cfg) filesystem enableWifi enableWebcam enableIntelMei disableBluetooth disableThunderbolt;
     lvm = { enable = cfg.enableLvm; thinPool = cfg.enableLvm; };
-    enableWifi = cfg.enableWifi;
-    enableWebcam = cfg.enableWebcam;
-    enableIntelMei = cfg.enableIntelMei;
-    disableBluetooth = cfg.disableBluetooth;
-    disableThunderbolt = cfg.disableThunderbolt;
     hasOutOfTreeKmods = deferLockdown;
-  } // lib.optionalAttrs isAarch64 {
-    inherit isAarch64;
-  } // lib.optionalAttrs cfg.enableVfio {
-    hasVfioPassthrough = true;
-  };
+  } // lib.optionalAttrs isAarch64 { inherit isAarch64; }
+    // lib.optionalAttrs cfg.enableVfio { hasVfioPassthrough = true; }
+    // lib.optionalAttrs (config.system.etc.overlay.enable or false) { enableEtcOverlay = true; };
 
   emptySigKeyPatch = {
     name  = "kikko-empty-module-sig-key";

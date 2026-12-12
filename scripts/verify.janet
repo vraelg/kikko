@@ -183,6 +183,7 @@
                 "scripts/check-gomplate.janet"
                 "scripts/gen-wl-proto.janet"
                 "scripts/kikko-brick.janet"
+                "scripts/kikko-plan.janet"
                 ".agents/hooks/pre-tool-gate.janet"]
     (when (common/file-exists? (common/path-join repo-root st-rel))
       (def bres (common/run-proc ["janet" st-rel "--self-test"] :cwd repo-root))

@@ -72,8 +72,7 @@ let
     AddressFamily ${if effDisableIpv6 then "inet" else "any"}
     ${lib.concatMapStringsSep "\n" (a: "ListenAddress ${a}") listenAddrs}
 
-    HostKey /etc/ssh/ssh_host_ed25519_key
-    HostKey /etc/ssh/ssh_host_rsa_key
+    ${lib.concatMapStringsSep "\n" (k: "HostKey ${k.path}") config.services.openssh.hostKeys}
 
     KexAlgorithms ${lib.concatStringsSep "," kexAlgorithms}
     Ciphers ${lib.concatStringsSep "," ciphers}
@@ -141,7 +140,7 @@ in
       openFirewall    = false;
       ports           = [ cfg.port ];
       listenAddresses = map (addr: { inherit addr; inherit (cfg) port; }) opensshAddrs;
-      hostKeys = [
+      hostKeys = lib.mkDefault [
         { path = "/etc/ssh/ssh_host_ed25519_key"; type = "ed25519"; }
         { path = "/etc/ssh/ssh_host_rsa_key"; type = "rsa"; bits = 4096; }
       ];

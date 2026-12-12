@@ -1,0 +1,780 @@
+# lib/disko-builder.nix
+# =============================================================================
+# Zero-`kikkoVars` Bespoke Disko Storage & LiveUSB Recovery Compiler
+# =============================================================================
+/**
+  Pure-Nix, zero-`kikkoVars` Disko device-tree, NixOS companion module, dual-mode
+  standalone `./disko.nix`, and offline LiveUSB recovery-spec compiler driven by
+  `lib/storage.nix` (`compileStoragePlan`).
+
+  Bridges Kikko's 5-axis storage planner (`filesystem`, `lvm`, `encryption`,
+  `boot`, `unlock`, `bootDisk`, `detachedHeader`) so both the unprivileged TUI
+  planner (`scripts/kikko-plan.janet` / future KikkoScript `kk`) and standalone
+  brick users can materialize bespoke layouts (`bcachefs-luks2`, custom-sized
+  `xfs-thin-lvm-luks2`, `zfs-native`, `ext4-luks2`, Limine Secure Boot, detached
+  LUKS headers, dual-disk `/boot`) with matching offline recovery guides.
+
+  # Type
+
+  ```nix
+  { lib :: AttrSet } -> AttrSet
+  ```
+
+  # Inputs
+
+  `lib`
+  : Nixpkgs standard library (`pkgs.lib`).
+
+  # Examples
+
+  ```nix
+  builder = import ./lib/disko-builder.nix { inherit lib; };
+  layout  = builder.mkDiskoLayout {
+    storage = {
+      targetDisk = "/dev/nvme0n1";
+      filesystem = "bcachefs";
+      encryption.mode = "luks";
+      boot = { loader = "limine"; layout = "split"; encryption = "none"; };
+    };
+  };
+  ```
+*/
+{ lib }:
+
+let
+  storageLib = import ./storage.nix { inherit lib; };
+
+  nixKeywords = [ "if" "then" "else" "let" "in" "rec" "with" "inherit" "assert" "or" ];
+
+  isSafeIdent = k:
+    builtins.match "[A-Za-z_][A-Za-z0-9_-]*" k != null
+    && !(builtins.elem k nixKeywords);
+
+  escapeNixStr = s: builtins.replaceStrings [ "\${" ] [ "\\\${" ] (builtins.toJSON s);
+
+  renderKey = k: if isSafeIdent k then k else escapeNixStr k;
+
+  spaces = n: lib.concatStrings (builtins.genList (_: " ") n);
+
+  renderNix = indent: val:
+    let
+      pad  = spaces indent;
+      pad1 = spaces (indent + 2);
+    in
+    if builtins.isString val then
+      escapeNixStr val
+    else if builtins.isBool val then
+      (if val then "true" else "false")
+    else if builtins.isInt val then
+      toString val
+    else if val == null then
+      "null"
+    else if builtins.isList val then
+      if val == [] then
+        "[ ]"
+      else if builtins.all (x: builtins.isString x || builtins.isInt x || builtins.isBool x) val
+              && builtins.length val <= 6 then
+        "[ ${lib.concatMapStringsSep " " (renderNix 0) val} ]"
+      else
+        "[\n${lib.concatMapStringsSep "\n" (x: "${pad1}${renderNix (indent + 2) x}") val}\n${pad}]"
+    else if builtins.isAttrs val then
+      let
+        keys = builtins.sort (a: b: a < b) (builtins.attrNames val);
+      in
+      if keys == [] then
+        "{ }"
+      else
+        "{\n${lib.concatMapStringsSep "\n" (k: "${pad1}${renderKey k} = ${renderNix (indent + 2) val.${k}};") keys}\n${pad}}"
+    else
+      throw "lib/disko-builder.nix: unsupported Nix value for serialization";
+
+  /**
+    Normalize and strictly validate a raw `storage` spec (or pre-compiled
+    `storagePlan`) via `lib/storage.nix`, failing closed on any `storagePlan.errors`
+    or topologies requiring unsupported Disko staging hooks (`detachedHeader`,
+    `luks1`).
+
+    # Type
+
+    ```nix
+    normalizePlan :: AttrSet -> AttrSet
+    ```
+
+    # Inputs
+
+    `args`
+    : Either `{ storagePlan :: AttrSet }` or `{ storage ? AttrSet, ... }` passed to `compileStoragePlan`.
+  */
+  normalizePlan = args:
+    let
+      rawStorage = args.storage or {};
+      zfsArgHid  = args.zfsHostId or "";
+      mergedStorage =
+        if (rawStorage.filesystem or "") == "zfs"
+           && (rawStorage.zfs.hostId or "") == ""
+           && zfsArgHid != ""
+        then
+          rawStorage // { zfs = (rawStorage.zfs or {}) // { hostId = zfsArgHid; }; }
+        else
+          rawStorage;
+      plan =
+        if builtins.isAttrs (args.storagePlan or null) then
+          args.storagePlan
+        else
+          storageLib.compileStoragePlan {
+            storage          = mergedStorage;
+            sftpChrootDir    = args.sftpChrootDir or "/var/lib/sftp";
+            vmBaseStateDir   = args.vmBaseStateDir or "/var/lib/kikko-vms";
+            devWorkspacesDir = args.devWorkspacesDir or "/home/admin/workspaces";
+          };
+      errs = plan.errors or [];
+    in
+    if errs != [] then
+      throw "lib/disko-builder.nix: invalid storage plan: ${lib.concatStringsSep "; " errs}"
+    else if plan.detachedHeader or false then
+      throw "lib/disko-builder.nix: detachedHeader = true requires Disko preCreateHook/initrd header staging not yet supported in standalone builder; use standard LUKS2 or modules/storage/disko.nix"
+    else if (plan.encryption.hasLuks && plan.encryption.luksVersion == "luks1") || (plan.boot.hasGrubLuks && plan.luksBootType == "luks1") then
+      throw "lib/disko-builder.nix: LUKS1 requires custom Disko --persistent workarounds; use LUKS2 (with Limine or grub-luks2 / unencrypted split /boot) instead"
+    else
+      plan;
+
+  mkLuksFormatArgs = plan:
+    let
+      lr = plan.luksRoot;
+      isLuks2 = plan.encryption.luksVersion == "luks2";
+    in
+    [
+      "--type" plan.encryption.luksVersion
+      "--cipher" lr.cipher
+      "--key-size" (toString lr.keySize)
+      "--hash" lr.hash
+      "--iter-time" (toString lr.iterTimeMs)
+    ]
+    ++ lib.optionals isLuks2 [
+      "--sector-size" (toString plan.luksRootSectorSize)
+      "--pbkdf" lr.pbkdf
+    ]
+    ++ lib.optionals (isLuks2 && (lr.pbkdf == "argon2id" || lr.pbkdf == "argon2i")) [
+      "--pbkdf-memory" (toString lr.pbkdfMemoryKiB)
+      "--pbkdf-parallel" (toString lr.pbkdfParallel)
+    ]
+    ++ lib.optionals (!plan.detachedHeader && lr.payloadOffset > 0) [
+      "--offset" (toString lr.payloadOffset)
+    ];
+
+  mkLuksBootFormatArgs = plan:
+    let
+      lb = plan.luksBoot;
+      isLuks2 = plan.luksBootType == "luks2";
+    in
+    [
+      "--type" plan.luksBootType
+      "--cipher" lb.cipher
+      "--key-size" (toString lb.keySize)
+      "--hash" lb.hash
+      "--iter-time" (toString lb.iterTimeMs)
+    ]
+    ++ lib.optionals isLuks2 [
+      "--pbkdf" "pbkdf2"
+    ]
+    ++ lib.optionals (lb.payloadOffset > 0) [
+      "--offset" (toString lb.payloadOffset)
+    ];
+
+  mkRootFsContent = plan:
+    let
+      fs = plan.filesystem;
+      rootDevForBch =
+        if plan.encryption.hasLuks then "/dev/mapper/${plan.luksRoot.mapperName}"
+        else "/dev/disk/by-partlabel/disk-main-root";
+    in
+    if fs == "btrfs" then {
+      type      = "btrfs";
+      extraArgs = [ "-f" "-L" "kikko-root" "--csum" "xxhash" "--sectorsize" "4096" ];
+      subvolumes = {
+        "/@"          = { mountpoint = "/";           mountOptions = [ "compress=zstd:3" "noatime" ]; };
+        "/@home"      = { mountpoint = "/home";       mountOptions = [ "compress=zstd:3" "noatime" "nodev" "nosuid" ]; };
+        "/@nix"       = { mountpoint = "/nix";        mountOptions = [ "compress=zstd:3" "noatime" "nodev" "nosuid" ]; };
+        "/@var_log"   = { mountpoint = "/var/log";    mountOptions = [ "compress=zstd:3" "noatime" "nodev" "nosuid" "noexec" ]; };
+        "/@snapshots" = { mountpoint = "/.snapshots"; mountOptions = [ "compress=zstd:3" "noatime" "nodev" "nosuid" "noexec" ]; };
+      };
+    } else if fs == "bcachefs" then
+      {
+        type         = "filesystem";
+        format       = "bcachefs";
+        mountpoint   = "/";
+        mountOptions = [ "noatime" ];
+        extraArgs    =
+          [
+            "--compression=lz4"
+            "--metadata_checksum=xxhash"
+            "--data_checksum=xxhash"
+            "--block_size=4k"
+            "--label=kikko-root"
+          ]
+          ++ lib.optional plan.encryption.hasNativeEncryption "--encrypted";
+      }
+      // lib.optionalAttrs plan.encryption.hasNativeEncryption {
+        preMountHook = ''
+          if bcachefs unlock -c "${rootDevForBch}" >/dev/null 2>&1; then
+            bcachefs unlock -k session "${rootDevForBch}"
+          fi
+        '';
+      }
+    else if fs == "zfs" then {
+      type = "zfs";
+      pool = plan.zfs.poolName;
+    } else if plan.lvm.enable then {
+      type = "lvm_pv";
+      vg   = plan.lvm.vgName;
+    } else {
+      type         = "filesystem";
+      format       = fs;
+      mountpoint   = "/";
+      mountOptions = [ "noatime" ];
+    };
+
+  mkLvmVg = plan:
+    let
+      fs       = plan.filesystem;
+      vg       = plan.lvm.vgName;
+      poolName = plan.lvm.thinPoolName;
+      isThin   = plan.lvm.thinPool;
+      lvEntries = builtins.listToAttrs (map (vol: {
+        name  = vol.name;
+        value =
+          {
+            size    = vol.size;
+            content = {
+              type         = "filesystem";
+              format       = fs;
+              mountpoint   = vol.mountPoint;
+              mountOptions = [ "noatime" ] ++ vol.mountFlags;
+            };
+          }
+          // lib.optionalAttrs isThin {
+            lvm_type = "thinlv";
+            pool     = poolName;
+          }
+          // lib.optionalAttrs (!isThin && lib.hasSuffix "%FREE" vol.size) {
+            # Ensure Disko creates fixed-size LVs before `%FREE` LVs (alphabetical order would starve `root`/`nix`/`var`).
+            priority = 1500;
+          };
+      }) plan.lvm.resolvedVolumes);
+    in
+    lib.optionalAttrs plan.lvm.enable {
+      lvm_vg.${vg} = {
+        type = "lvm_vg";
+        lvs =
+          lib.optionalAttrs isThin {
+            ${poolName} = {
+              size     = "90%FREE";
+              lvm_type = "thin-pool";
+            };
+          }
+          // lvEntries;
+      };
+    };
+
+  mkZpool = plan:
+    let
+      pool   = plan.zfs.poolName;
+      native = plan.encryption.hasNativeEncryption;
+    in
+    lib.optionalAttrs (plan.filesystem == "zfs") {
+      zpool.${pool} = {
+        type    = "zpool";
+        options = {
+          ashift   = toString plan.zfs.ashift;
+          autotrim = "on";
+        };
+        rootFsOptions =
+          {
+            acltype        = "posixacl";
+            canmount       = "off";
+            compression    = "zstd";
+            dnodesize      = "auto";
+            mountpoint     = "none";
+            normalization  = "formD";
+            relatime       = "on";
+            xattr          = "sa";
+          }
+          // lib.optionalAttrs native {
+            encryption  = "aes-256-gcm";
+            keyformat   = "passphrase";
+            keylocation = "prompt";
+          };
+        datasets = {
+          root      = { type = "zfs_fs"; mountpoint = "/";        options = { mountpoint = "legacy"; canmount = "noauto"; }; };
+          home      = { type = "zfs_fs"; mountpoint = "/home";    options = { mountpoint = "legacy"; canmount = "noauto"; devices = "off"; setuid = "off"; }; };
+          nix       = { type = "zfs_fs"; mountpoint = "/nix";     options = { mountpoint = "legacy"; canmount = "noauto"; atime = "off"; devices = "off"; setuid = "off"; }; };
+          "var/log" = { type = "zfs_fs"; mountpoint = "/var/log"; options = { mountpoint = "legacy"; canmount = "noauto"; devices = "off"; exec = "off"; setuid = "off"; }; };
+        };
+      };
+    };
+
+  /**
+    Build a standard, zero-`kikkoVars` Disko `disko.devices` attribute set from
+    any valid `storagePlan` (all 5 filesystems, LUKS2/native/luks+native,
+    linear or thin LVM with custom LV sizes, GRUB or Limine, split or unified
+    `/boot`, dual-disk `bootDisk`, and detached LUKS headers).
+
+    # Type
+
+    ```nix
+    mkDiskoDevices :: AttrSet -> AttrSet
+    ```
+
+    # Inputs
+
+    `args`
+    : `{ storagePlan :: AttrSet }` or `{ storage ? AttrSet, allowDiscards ? Bool }`.
+  */
+  mkDiskoDevices = args:
+    let
+      plan          = normalizePlan args;
+      allowDiscards = args.allowDiscards or (plan.allowDiscards or false);
+      espMount      = if plan.boot.isLimine then "/boot" else plan.boot.efiMountPoint;
+      espPart = {
+        size    = plan.boot.effectiveEspSize;
+        type    = "EF00";
+        content = {
+          type         = "filesystem";
+          format       = "vfat";
+          mountpoint   = espMount;
+          mountOptions = [ "fmask=0077" "dmask=0077" "nodev" "nosuid" "noexec" "flush" ];
+        };
+      };
+      splitBootPart =
+        let
+          bootFs = {
+            type         = "filesystem";
+            format       = "ext4";
+            mountpoint   = "/boot";
+            mountOptions = [ "nodev" "nosuid" "noexec" ];
+          };
+        in
+        if plan.boot.hasGrubLuks then {
+          size    = plan.bootPartitionSize;
+          content = {
+            type            = "luks";
+            name            = plan.luksBoot.mapperName;
+            extraFormatArgs = mkLuksBootFormatArgs plan;
+            settings.allowDiscards = allowDiscards;
+            content         = bootFs;
+          };
+        } else {
+          size    = plan.bootPartitionSize;
+          content = bootFs;
+        };
+      needsSplitBootPart = (!plan.boot.isLimine) && (!plan.boot.isUnified);
+      rootInner          = mkRootFsContent plan;
+      rootWrapped =
+        if plan.encryption.hasLuks then {
+          type            = "luks";
+          name            = plan.luksRoot.mapperName;
+          extraFormatArgs = mkLuksFormatArgs plan;
+          settings =
+            { inherit allowDiscards; }
+            // lib.optionalAttrs plan.detachedHeader {
+              header = "/boot/luks-root.hdr";
+            };
+          content = rootInner;
+        } else
+          rootInner;
+      bootPartitions =
+        { esp = espPart; }
+        // lib.optionalAttrs needsSplitBootPart { boot = splitBootPart; };
+      disks =
+        if plan.usesSeparateBootDisk then
+          {
+            boot = {
+              type    = "disk";
+              device  = plan.bootDisk;
+              content = {
+                type       = "gpt";
+                partitions = bootPartitions;
+              };
+            };
+            main =
+              if plan.detachedHeader then {
+                type    = "disk";
+                device  = plan.targetDisk;
+                content = rootWrapped;
+              } else {
+                type    = "disk";
+                device  = plan.targetDisk;
+                content = {
+                  type       = "gpt";
+                  partitions = {
+                    root = {
+                      size    = plan.rootPartitionSize;
+                      content = rootWrapped;
+                    };
+                  };
+                };
+              };
+          }
+        else
+          {
+            main = {
+              type    = "disk";
+              device  = plan.targetDisk;
+              content = {
+                type       = "gpt";
+                partitions =
+                  bootPartitions
+                  // {
+                    root = {
+                      size    = plan.rootPartitionSize;
+                      content = rootWrapped;
+                    };
+                  };
+              };
+            };
+          };
+    in
+    { disk = disks; } // (mkLvmVg plan) // (mkZpool plan);
+
+  /**
+    Build the companion NixOS module options required alongside `disko.devices`
+    for a bespoke layout (LVM `dmeventd`, Btrfs `autoScrub`, bcachefs support,
+    ZFS `hostId`/`devNodes`/`forceImportRoot`, or optional `zramSwap`).
+
+    # Type
+
+    ```nix
+    mkNixosStorageConfig :: AttrSet -> AttrSet
+    ```
+
+    # Inputs
+
+    `args`
+    : `{ storagePlan :: AttrSet }` or `{ storage ? AttrSet, zfsHostId ? String, zramSwap ? Bool }`.
+  */
+  mkNixosStorageConfig = args:
+    let
+      plan      = normalizePlan args;
+      zfsHostId = args.zfsHostId or (if plan.zfs.hostId != null then plan.zfs.hostId else "a1b2c3d4");
+      zramSwap  = args.zramSwap or false;
+    in
+    lib.optionalAttrs (plan.filesystem == "btrfs") {
+      services.btrfs.autoScrub = {
+        enable      = true;
+        interval    = "monthly";
+        fileSystems = [ "/" ];
+      };
+    }
+    // lib.optionalAttrs (plan.filesystem == "bcachefs") {
+      boot.supportedFilesystems = [ "bcachefs" ];
+    }
+    // lib.optionalAttrs plan.lvm.enable (
+      {
+        services.lvm = {
+          enable           = true;
+          boot.thin.enable = plan.lvm.thinPool;
+          dmeventd.enable  = plan.lvm.thinPool;
+        };
+      }
+      // lib.optionalAttrs plan.lvm.thinPool {
+        environment.etc."lvm/lvm.conf".text = ''
+          activation/thin_pool_autoextend_threshold = 80
+          activation/thin_pool_autoextend_percent = 20
+        '';
+      }
+    )
+    // lib.optionalAttrs (plan.filesystem == "zfs") {
+      networking.hostId             = zfsHostId;
+      boot.supportedFilesystems     = [ "zfs" ];
+      boot.zfs.devNodes             = if plan.encryption.hasLuks then "/dev/mapper" else "/dev/disk/by-partlabel";
+      boot.zfs.forceImportRoot      = false;
+      services.zfs.autoScrub.enable = true;
+    }
+    // lib.optionalAttrs zramSwap {
+      zramSwap = {
+        enable        = lib.mkDefault true;
+        algorithm     = lib.mkDefault "zstd";
+        memoryPercent = lib.mkDefault 25;
+      };
+    };
+
+  /**
+    Generate exact, structured offline LiveUSB recovery steps (`preflightSteps`,
+    `unlockSteps`, `preMountSteps`, `mounts`, `verifyMountCmd`, `enterCmd`,
+    `diskoMountCmd`, `teardownSteps`, `liveUsbPackages`, `bootEscapeHatch`,
+    `repairHint`) for any bespoke `storagePlan`.
+
+    # Type
+
+    ```nix
+    mkRecoverySpec :: AttrSet -> AttrSet
+    ```
+
+    # Inputs
+
+    `args`
+    : `{ storagePlan :: AttrSet }` or `{ storage ? AttrSet }`.
+  */
+  mkRecoverySpec = args:
+    let
+      plan       = normalizePlan args;
+      fs         = plan.filesystem;
+      rootMapper = plan.luksRoot.mapperName;
+      bootMapper = plan.luksBoot.mapperName;
+      vg         = plan.lvm.vgName;
+      pool       = plan.zfs.poolName;
+      espDev     = if plan.usesSeparateBootDisk then "/dev/disk/by-partlabel/disk-boot-esp" else "/dev/disk/by-partlabel/disk-main-esp";
+      bootPart   = if plan.usesSeparateBootDisk then "/dev/disk/by-partlabel/disk-boot-boot" else "/dev/disk/by-partlabel/disk-main-boot";
+      rootPart   = if plan.detachedHeader then plan.targetDisk else "/dev/disk/by-partlabel/disk-main-root";
+      rootDev    = if plan.encryption.hasLuks then "/dev/mapper/${rootMapper}" else rootPart;
+      espMount   = if plan.boot.isLimine then "/mnt/boot" else "/mnt${plan.boot.efiMountPoint}";
+      needsSplitBoot = (!plan.boot.isLimine) && (!plan.boot.isUnified);
+      unlockBoot =
+        lib.optionals (needsSplitBoot && plan.boot.hasGrubLuks) [
+          "sudo cryptsetup open --allow-discards ${bootPart} ${bootMapper}"
+        ];
+      unlockRoot =
+        lib.optionals plan.encryption.hasLuks (
+          if plan.detachedHeader then [
+            "sudo mkdir -p /tmp/kikko-hdr && sudo mount -o ro ${espDev} /tmp/kikko-hdr"
+            "sudo cryptsetup open --allow-discards --header /tmp/kikko-hdr/luks-root.hdr ${rootPart} ${rootMapper}"
+          ] else [
+            "sudo cryptsetup open --allow-discards ${rootPart} ${rootMapper}"
+          ]
+        )
+        ++ lib.optionals plan.lvm.enable [
+          "sudo vgchange -ay ${vg}"
+        ]
+        ++ lib.optionals (fs == "zfs") [
+          "sudo zpool import -f -R /mnt -N ${pool}"
+        ]
+        ++ lib.optionals (fs == "zfs" && plan.encryption.hasNativeEncryption) [
+          "sudo zfs load-key ${pool}"
+        ]
+        ++ lib.optionals (fs == "bcachefs" && plan.encryption.hasNativeEncryption) [
+          "sudo bcachefs unlock -k session ${rootDev}"
+        ];
+      bootMounts =
+        lib.optionals needsSplitBoot [
+          {
+            device  = if plan.boot.hasGrubLuks then "/dev/mapper/${bootMapper}" else bootPart;
+            target  = "/mnt/boot";
+            fsType  = "ext4";
+            options = [ "nodev" "nosuid" "noexec" ];
+          }
+        ]
+        ++ [
+          {
+            device  = espDev;
+            target  = espMount;
+            fsType  = "vfat";
+            options = [ "fmask=0077" "dmask=0077" "nodev" "nosuid" "noexec" "flush" ];
+          }
+        ];
+      fsMounts =
+        if fs == "btrfs" then [
+          { device = rootDev; target = "/mnt";            fsType = "btrfs"; options = [ "subvol=@" "compress=zstd:3" "noatime" ]; }
+          { device = rootDev; target = "/mnt/home";       fsType = "btrfs"; options = [ "subvol=@home" "compress=zstd:3" "noatime" "nodev" "nosuid" ]; }
+          { device = rootDev; target = "/mnt/nix";        fsType = "btrfs"; options = [ "subvol=@nix" "compress=zstd:3" "noatime" "nodev" "nosuid" ]; }
+          { device = rootDev; target = "/mnt/var/log";    fsType = "btrfs"; options = [ "subvol=@var_log" "compress=zstd:3" "noatime" "nodev" "nosuid" "noexec" ]; }
+          { device = rootDev; target = "/mnt/.snapshots"; fsType = "btrfs"; options = [ "subvol=@snapshots" "compress=zstd:3" "noatime" "nodev" "nosuid" "noexec" ]; }
+        ] else if fs == "zfs" then [
+          # Datasets use `mountpoint=legacy`, which OpenZFS mounts directly without `-o zfsutil`.
+          { device = "${pool}/root";    target = "/mnt";         fsType = "zfs"; options = []; }
+          { device = "${pool}/home";    target = "/mnt/home";    fsType = "zfs"; options = [ "nodev" "nosuid" ]; }
+          { device = "${pool}/nix";     target = "/mnt/nix";     fsType = "zfs"; options = [ "nodev" "nosuid" ]; }
+          { device = "${pool}/var/log"; target = "/mnt/var/log"; fsType = "zfs"; options = [ "nodev" "nosuid" "noexec" ]; }
+        ] else if plan.lvm.enable then
+          map (vol: {
+            device  = "/dev/${vg}/${vol.name}";
+            target  = if vol.mountPoint == "/" then "/mnt" else "/mnt${vol.mountPoint}";
+            fsType  = fs;
+            options = [ "noatime" ] ++ vol.mountFlags;
+          }) plan.lvm.resolvedVolumes
+        else [
+          { device = rootDev; target = "/mnt"; fsType = fs; options = [ "noatime" ]; }
+        ];
+      allMounts = fsMounts ++ bootMounts;
+      preMountDirs = builtins.filter (t: t != "/mnt") (map (m: m.target) allMounts);
+      teardownSteps =
+        [ "sync" "sudo umount -R /mnt" ]
+        ++ lib.optional (fs == "zfs") "sudo zpool export ${pool}"
+        ++ lib.optional plan.lvm.enable "sudo vgchange -an ${vg}"
+        ++ lib.optional plan.encryption.hasLuks "sudo cryptsetup close ${rootMapper}"
+        ++ lib.optional (needsSplitBoot && plan.boot.hasGrubLuks) "sudo cryptsetup close ${bootMapper}"
+        ++ lib.optional plan.detachedHeader "sudo umount /tmp/kikko-hdr || true";
+      liveUsbPackages =
+        lib.optional plan.encryption.hasLuks "cryptsetup"
+        ++ lib.optional (fs == "btrfs") "btrfs-progs"
+        ++ lib.optional (fs == "bcachefs") "bcachefs-tools"
+        ++ lib.optional (fs == "xfs") "xfsprogs"
+        ++ lib.optional (fs == "ext4") "e2fsprogs"
+        ++ lib.optionals plan.lvm.enable ([ "lvm2" ] ++ lib.optional plan.lvm.thinPool "thin-provisioning-tools")
+        ++ lib.optional (fs == "zfs") "zfs";
+      repairDev = if plan.lvm.enable then "/dev/${vg}/root" else rootDev;
+      repairHint =
+        if fs == "xfs" then "xfs_repair ${repairDev}"
+        else if fs == "bcachefs" then "bcachefs fsck ${repairDev}"
+        else if fs == "btrfs" then "btrfs check --readonly ${repairDev}"
+        else if fs == "zfs" then "zpool status -v ${pool}"
+        else "e2fsck -f ${repairDev}";
+    in
+    {
+      encryption     = "${plan.encryption.mode}${lib.optionalString plan.encryption.hasLuks " (${plan.encryption.luksVersion})"}${lib.optionalString plan.detachedHeader " + detached-header"}";
+      preflightSteps = [
+        "test -d /sys/firmware/efi/efivars && echo UEFI || echo LEGACY-BIOS"
+        "lsblk -f && ls -la /dev/disk/by-partlabel/"
+      ];
+      unlockSteps    = unlockBoot ++ unlockRoot;
+      preMountSteps  = lib.optional (preMountDirs != []) "sudo mkdir -p ${lib.concatStringsSep " " preMountDirs}";
+      mounts         = allMounts;
+      verifyMountCmd = "findmnt -R /mnt";
+      enterCmd       = "sudo nixos-enter --root /mnt";
+      diskoMountCmd  = "sudo nix --experimental-features \"nix-command flakes\" run .#disko -- --mode mount ./disko.nix";
+      inherit teardownSteps liveUsbPackages repairHint;
+      bootEscapeHatch =
+        if fs == "zfs" then
+          "If ZFS refuses import due to a mismatched hostid, append `zfs_force=1` to the kernel cmdline once."
+        else if plan.boot.isLimine then
+          "Limine Secure Boot halts on checksum mismatch (`panicOnChecksumMismatch = true`); boot a signed fallback generation or rescue LiveUSB to re-enroll keys via `sbctl`."
+        else
+          "If a UEFI NVRAM reset wipes the boot entry, re-install with `boot.loader.grub.efiInstallAsRemovable = true` inside `nixos-enter`.";
+    };
+
+  /**
+    Render a standalone, human-readable dual-mode `./disko.nix` file (with a
+    normalized `# --- config.h ---` header) for any bespoke `storagePlan`.
+    Works identically with `nix run .#disko -- --mode destroy,format,mount ./disko.nix`
+    and when imported as a NixOS module alongside `disko.nixosModules.disko`.
+
+    # Type
+
+    ```nix
+    mkStandaloneDiskoNix :: AttrSet -> String
+    ```
+
+    # Inputs
+
+    `args`
+    : `{ storagePlan :: AttrSet }` or `{ storage ? AttrSet, allowDiscards ? Bool, zfsHostId ? String, zramSwap ? Bool }`.
+  */
+  mkStandaloneDiskoNix = args:
+    let
+      plan          = normalizePlan args;
+      zfsHostId     = args.zfsHostId or (if plan.zfs.hostId != null then plan.zfs.hostId else "a1b2c3d4");
+      zramSwap      = args.zramSwap or false;
+      devices       = mkDiskoDevices (args // { storagePlan = plan; });
+      extraNixos    = removeAttrs (mkNixosStorageConfig (args // { storagePlan = plan; inherit zfsHostId; zramSwap = false; })) [ "zramSwap" ];
+      diskoSummary  = "${plan.filesystem} / enc=${plan.encryption.mode}${lib.optionalString plan.lvm.enable (if plan.lvm.thinPool then " / thin-lvm" else " / lvm")} / boot=${plan.boot.loader}-${plan.boot.layout}";
+    in
+    ''
+      # disko.nix — Generated by Kikko bespoke storage compiler (${diskoSummary})
+      # Dual-mode: works both with `nix run .#disko -- --mode destroy,format,mount ./disko.nix`
+      # and as a NixOS module (`imports = [ disko.nixosModules.disko ./disko.nix ];`).
+      args@{ config ? null, lib, ... }:
+      let
+        # --- config.h ---
+        defaults = {
+          disk     = ${escapeNixStr plan.targetDisk}; # Target block device WIPED by Disko (verify with `lsblk`)
+          bootDisk = ${escapeNixStr (if plan.usesSeparateBootDisk then plan.bootDisk else "")}; # Optional separate boot disk
+          espSize  = ${escapeNixStr plan.boot.effectiveEspSize}; # EFI System Partition size
+        };
+        # --- /config.h ---
+
+        baseDevices = ${renderNix 2 devices};
+
+        patchEsp = d: sz:
+          if (d ? content) && (d.content ? partitions) && (d.content.partitions ? esp) then
+            d // {
+              content = d.content // {
+                partitions = d.content.partitions // {
+                  esp = d.content.partitions.esp // { size = sz; };
+                };
+              };
+            }
+          else
+            d;
+
+        mkDevices = c:
+          baseDevices // {
+            disk =
+              baseDevices.disk
+              // {
+                main = patchEsp (baseDevices.disk.main // { device = c.disk; }) c.espSize;
+              }
+              // lib.optionalAttrs (baseDevices.disk ? boot && c.bootDisk != "") {
+                boot = patchEsp (baseDevices.disk.boot // { device = c.bootDisk; }) c.espSize;
+              };
+          };
+
+        mkOpt = type: name: description: lib.mkOption { inherit type description; default = defaults.''${name}; };
+      in
+      if !(args ? options) then
+        { disko.devices = mkDevices defaults; }
+      else
+        {
+          options.kikko.disko = {
+            disk     = mkOpt lib.types.str "disk"     "Target block device WIPED by Disko (verify with `lsblk`).";
+            bootDisk = mkOpt lib.types.str "bootDisk" "Optional separate boot disk when dual-disk layout is enabled.";
+            espSize  = mkOpt lib.types.str "espSize"  "EFI System Partition size.";
+          };
+
+          config = lib.mkMerge [
+            { disko.devices = mkDevices config.kikko.disko; }
+            ${renderNix 6 extraNixos}${lib.optionalString zramSwap "\n            { zramSwap = { enable = lib.mkDefault true; algorithm = lib.mkDefault \"zstd\"; memoryPercent = lib.mkDefault 25; }; }"}
+          ];
+        }
+    '';
+
+  /**
+    One-call bespoke storage layout compiler exported as `flake.lib.mkDiskoLayout`.
+    Accepts any `storage` specification valid under `lib/storage.nix` and returns
+    `{ storagePlan, devices, nixosConfig, standaloneDiskoNix, recovery }`.
+
+    # Type
+
+    ```nix
+    mkDiskoLayout :: AttrSet -> AttrSet
+    ```
+
+    # Inputs
+
+    `args`
+    : `{ storage ? AttrSet, allowDiscards ? Bool, zfsHostId ? String, zramSwap ? Bool }`.
+
+    # Examples
+
+    ```nix
+    kikko.lib.mkDiskoLayout {
+      storage = {
+        targetDisk = "/dev/nvme0n1";
+        filesystem = "xfs";
+        lvm = { enable = true; thinPool = true; };
+        encryption.mode = "luks";
+        boot = { loader = "limine"; layout = "split"; encryption = "none"; };
+      };
+    }
+    ```
+  */
+  mkDiskoLayout = args:
+    let
+      plan = normalizePlan args;
+      norm = args // { storagePlan = plan; };
+    in
+    {
+      storagePlan        = plan;
+      devices            = mkDiskoDevices norm;
+      nixosConfig        = mkNixosStorageConfig norm;
+      standaloneDiskoNix = mkStandaloneDiskoNix norm;
+      recovery           = mkRecoverySpec norm;
+    };
+in
+{
+  inherit
+    normalizePlan
+    mkDiskoDevices
+    mkNixosStorageConfig
+    mkRecoverySpec
+    mkStandaloneDiskoNix
+    mkDiskoLayout;
+}

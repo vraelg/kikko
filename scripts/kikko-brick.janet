@@ -759,6 +759,20 @@
       @{}))
   (def recorded (or (get prov "acceptedDowngrades") {}))
   (def effective-acks @{})
+  # Fail closed if a required brick of the declared catalog appliance was silently omitted.
+  (def sel-set @{})
+  (each b (or (get prov "bricks") @[]) (put sel-set b true))
+  (when (and catalog (string? (get prov "appliance")))
+    (when-let [app-meta (get-in catalog ["appliances" (get prov "appliance")])]
+      (each req-b (or (get app-meta "bricks") @[])
+        (when (not (get sel-set req-b))
+          (def ack-key (string "appliance:omit-" req-b))
+          (def raw-ack (or (get extra-acks ack-key) (get recorded ack-key)))
+          (when (not= raw-ack "true")
+            (error (string "securityPolicy violation: required appliance brick '" req-b
+                           "' was omitted from appliance '" (get prov "appliance")
+                           "'; pass --ack-downgrade " ack-key "=true to explicitly accept")))
+          (put effective-acks ack-key "true")))))
   (each b (or (get prov "bricks") @[])
     (when-let [bpol (get policy b)]
       (each [k expected-val] (sort-by first (pairs bpol))
@@ -772,7 +786,11 @@
               (if (and root (get linked-ovs (string root "." k)))
                 (get linked-ovs (string root "." k))
                 want-lit))))
-        (when (not= live-lit want-lit)
+        (def stricter-ok?
+          (or (and (= b "pam-hardening") (= k "umask") (= live-lit "\"0077\""))
+              (and (= b "pam-hardening") (= k "faillockDeny")
+                   (let [n (scan-number live-lit)] (and (number? n) (>= n 1) (<= n 5))))))
+        (when (and (not= live-lit want-lit) (not stricter-ok?))
           (def ack-key (string b ":" k))
           (def raw-ack (or (get extra-acks ack-key) (get recorded ack-key)))
           (def norm-ack (when (string? raw-ack) (normalize-policy-ack-val want-lit raw-ack)))
@@ -1151,8 +1169,10 @@
     (when-let [wb (get rule "whenBrick")]
       (when (get seen wb)
         (when-let [ad (get rule "alignDisko")]
-          (apply-opt-path (get ad "filesystemOption") (get disko-meta "filesystem"))
-          (apply-opt-path (get ad "enableLvmOption")  (get disko-meta "enableLvm"))))))
+          (when-let [fo (get ad "filesystemOption")]
+            (apply-opt-path fo (get disko-meta "filesystem")))
+          (when-let [lo (get ad "enableLvmOption")]
+            (apply-opt-path lo (get disko-meta "enableLvm")))))))
 
   # Apply explicit --set target:key=val overrides last
   (each spec raw-sets
@@ -1456,33 +1476,149 @@
   (when (not= (get st :mode) :file)
     (error (string label " must be a regular file (refusing symlink/special file)"))))
 
-(defn- scan-tree-nix-files
-  "Recursively walk `dir` with `os/lstat`, rejecting any symlink directory or symlink `.nix` file, and return all `.nix` relative paths."
+(defn- check-allowed-keys
+  [tbl allowed ctx]
+  (when (not (dictionary? tbl))
+    (error (string "hardware-configuration.nix: expected attrset for " ctx)))
+  (each k (keys tbl)
+    (when (not (get allowed k))
+      (error (string "hardware-configuration.nix: unauthorized attribute '" ctx "." k "'")))))
+
+(defn- validate-hardware-configuration-nix
+  "Evaluate `hardware-configuration.nix` via real `nix-instantiate --eval --strict --json` against a pure stub and enforce a strict schema on the evaluated attrset (eliminates comment/quoting/multiline/initrd-RCE bypasses)."
+  [raw &opt file-path]
+  # Pre-reject raw constructs that could perform IO/IFD, hide code behind block comments, or override priorities.
+  (each bad ["/*" "*/" "builtins." "import " "import(" "readFile" "fetchurl" "fetchTarball"
+             "fetchGit" "exec" "mkForce" "mkOverride" "''" "${" "<"]
+    (when (string/find bad raw)
+      (error (string "hardware-configuration.nix: disallowed Nix construct '" bad "'"))))
+  # Write to a safe temp file if validating an in-memory string (self-test); otherwise evaluate file-path directly.
+  (var tmp-p nil)
+  (def eval-p
+    (if file-path
+      file-path
+      (do
+        (set tmp-p (string "/tmp/kikko-hw-val-" (os/time) "-" (math/floor (* (math/random) 1000000)) ".nix"))
+        (spit tmp-p raw)
+        tmp-p)))
+  (defer (when tmp-p (try (os/rm tmp-p) ([_] nil)))
+    (def abs-eval-p (os/realpath eval-p))
+    (def expr "{ hwPath }: let fn = import (/. + hwPath); in fn { config = {}; lib = { mkDefault = x: x; }; pkgs = {}; modulesPath = \"/kikko-stub-modules\"; }")
+    (def r (common/run-proc ["nix-instantiate" "--eval" "--strict" "--json" "--argstr" "hwPath" abs-eval-p "-E" expr]))
+    (when (not= (get r :exit-code) 0)
+      (error (string "hardware-configuration.nix failed pure Nix evaluation (must be a plain nixos-generate-config module):\n" (get r :stderr))))
+    (def evaluated (json/decode (get r :stdout)))
+    (check-allowed-keys evaluated
+      {"imports" true "boot" true "fileSystems" true "swapDevices" true
+       "networking" true "nixpkgs" true "hardware" true "powerManagement" true}
+      "root")
+    (when-let [imps (get evaluated "imports")]
+      (when (not (indexed? imps))
+        (error "hardware-configuration.nix: imports must be a list"))
+      (each imp imps
+        (when (not= imp "/kikko-stub-modules/installer/scan/not-detected.nix")
+          (error (string "hardware-configuration.nix: unauthorized import path '" imp "'")))))
+    (when-let [b (get evaluated "boot")]
+      (check-allowed-keys b {"initrd" true "kernelModules" true "extraModulePackages" true} "boot")
+      (when-let [initrd (get b "initrd")]
+        (check-allowed-keys initrd {"availableKernelModules" true "kernelModules" true "luks" true} "boot.initrd")))
+    (when-let [net (get evaluated "networking")]
+      (check-allowed-keys net {"useDHCP" true "interfaces" true} "networking"))
+    (when-let [np (get evaluated "nixpkgs")]
+      (check-allowed-keys np {"hostPlatform" true} "nixpkgs"))
+    (when-let [hw (get evaluated "hardware")]
+      (check-allowed-keys hw {"cpu" true "enableRedistributableFirmware" true} "hardware")))
+  true)
+
+(def- allowed-tree-non-nix-files
+  {"flake.lock" true
+   "RECOVERY.md" true
+   "PROVENANCE.json" true
+   "PROVENANCE.json.sig" true
+   "SHA256SUMS" true
+   "SHA256SUMS.sig" true
+   "BOOT.sha256" true
+   "CLOSURE.sha256" true
+   "PERSIST-STATIC.mtree" true
+   "baseline.tar" true})
+
+(defn- audit-git-dir
+  "Audit `.git/` inside target tree: reject ANY symlink inside `.git/`, any non-.sample hook, and any INI section/key capable of code execution (`[include]`, `[filter]`, `[alias]`, `[gpg]`, `[credential]`, `helper`, `external`, `fsmonitor`, `sshCommand`, `hooksPath`, `path`, etc.)."
+  [git-dir]
+  (defn check-no-symlinks [abs-d rel-p]
+    (each entry (sort (os/dir abs-d))
+      (def child (common/path-join abs-d entry))
+      (def rel (string rel-p "/" entry))
+      (def st (os/lstat child))
+      (when (nil? st) (error (string "cannot lstat " rel)))
+      (when (= (get st :mode) :link)
+        (error (string "refusing symlink inside .git/: " rel)))
+      (when (= (get st :mode) :directory)
+        (check-no-symlinks child rel))))
+  (check-no-symlinks git-dir ".git")
+  (def hooks-dir (common/path-join git-dir "hooks"))
+  (when (common/dir-exists? hooks-dir)
+    (each h (sort (os/dir hooks-dir))
+      (when (not (string/has-suffix? ".sample" h))
+        (error (string "refusing unauthorized git hook in target directory: .git/hooks/" h)))))
+  (def cfg-p (common/path-join git-dir "config"))
+  (when (common/file-exists? cfg-p)
+    (def bad-sections ["[include" "[filter" "[alias" "[gpg" "[credential"])
+    (def bad-keys {"fsmonitor" true "sshcommand" true "hookspath" true "askpass" true
+                   "pager" true "editor" true "helper" true "external" true "textconv" true
+                   "program" true "clean" true "smudge" true "process" true "driver" true
+                   "gitproxy" true "alternaterefscommand" true "path" true})
+    (each raw-ln (string/split "\n" (slurp cfg-p))
+      (def ln (string/ascii-lower (string/trim raw-ln)))
+      (when (and (> (length ln) 0) (not (string/has-prefix? "#" ln)) (not (string/has-prefix? ";" ln)))
+        (each sec bad-sections
+          (when (string/has-prefix? sec ln)
+            (error (string "refusing unsafe .git/config section '" ln "'"))))
+        (when-let [eq (string/find "=" ln)]
+          (def k (string/trim (string/slice ln 0 eq)))
+          (when (get bad-keys k)
+            (error (string "refusing unsafe .git/config key '" k "'")))))))
+  true)
+
+(defn- scan-tree-all-files
+  "Recursively walk EVERY file in `dir` with `os/lstat` (including hidden dotfiles, non-`.nix` files, and `.git/` audit), rejecting symlinks and returning `{:nix @[...] :other @[...]}`."
   [dir]
-  (def found @[])
+  (def nix-files @[])
+  (def other-files @[])
   (defn walk [rel-prefix]
     (def abs-dir (if (= rel-prefix "") dir (common/path-join dir rel-prefix)))
     (each entry (sort (os/dir abs-dir))
-      (when (not (and (= rel-prefix "") (= entry ".git")))
-        (def rel (if (= rel-prefix "") entry (string rel-prefix "/" entry)))
-        (def abs (common/path-join abs-dir entry))
-        (def st (os/lstat abs))
-        (when (nil? st)
-          (error (string "cannot lstat tree entry: " rel)))
-        (def mode (get st :mode))
-        (cond
-          (= mode :link)
-          (error (string "refusing symlink inside target directory: " rel))
+      (def rel (if (= rel-prefix "") entry (string rel-prefix "/" entry)))
+      (def abs (common/path-join abs-dir entry))
+      (def st (os/lstat abs))
+      (when (nil? st)
+        (error (string "cannot lstat tree entry: " rel)))
+      (def mode (get st :mode))
+      (cond
+        (and (= rel-prefix "") (= entry ".git"))
+        (do
+          (when (not= mode :directory)
+            (error "refusing non-directory .git entry in target directory"))
+          (audit-git-dir abs))
 
-          (= mode :directory)
-          (walk rel)
+        (= mode :link)
+        (error (string "refusing symlink inside target directory: " rel))
 
-          (when (string/has-suffix? ".nix" rel)
-            (when (not= mode :file)
-              (error (string "non-regular .nix entry in target directory: " rel)))
-            (array/push found rel))))))
+        (= mode :directory)
+        (do
+          (when (string/has-prefix? "." entry)
+            (error (string "refusing hidden directory in target directory: " rel)))
+          (walk rel))
+
+        (not= mode :file)
+        (error (string "refusing non-regular entry in target directory: " rel))
+
+        (string/has-suffix? ".nix" rel)
+        (array/push nix-files rel)
+
+        (array/push other-files rel))))
   (walk "")
-  found)
+  {:nix nix-files :other other-files})
 
 (defn- verify-core
   [dir prov catalog check-disko-sync? &opt sealing? strict?]
@@ -1593,6 +1729,8 @@
     (error "hardware-configuration.nix must be a regular file (refusing symlink/directory)"))
   (when (and (= inc-hw "true") (not hw-present))
     (error "configuration.nix sets includeHardwareConfig = true but hardware-configuration.nix is missing"))
+  (when hw-present
+    (validate-hardware-configuration-nix (slurp hw-path)))
   (def hw-sha (when hw-present (sha256-str (slurp hw-path))))
   (def exp-hw (get prov "hardwareConfigSha256"))
   (def enforce-hw-hash? (or strict? (= (get prov "stage") "sealed")))
@@ -1615,9 +1753,13 @@
   (each k (keys (get prov "vendoredBrickDigests")) (put allowed-nix k true))
   (each k (keys (or (get prov "transitiveDigests") {})) (put allowed-nix k true))
   (when hw-present (put allowed-nix "hardware-configuration.nix" true))
-  (each rel (scan-tree-nix-files dir)
+  (def scanned (scan-tree-all-files dir))
+  (each rel (get scanned :nix)
     (when (not (get allowed-nix rel))
       (error (string "untracked .nix file in target directory: " rel " (all .nix files must be tracked in PROVENANCE.json)"))))
+  (each rel (get scanned :other)
+    (when (not (get allowed-tree-non-nix-files rel))
+      (error (string "untracked non-.nix or hidden file in target directory: " rel))))
 
   (when check-disko-sync?
     # Verify live disko.nix config.h knobs match PROVENANCE.json luksOrZpoolMetadata & RECOVERY.md
@@ -1726,67 +1868,6 @@
      :viewer   viewer
      :raw      scrubbed
      :rendered rendered}))
-
-(defn- run-sandboxed-emit
-  "Execute `emit` inside `bwrap --unshare-all --clearenv --new-session --die-with-parent` into an isolated staging dir and audit output."
-  [repo-root raw-args out-dir &opt cat-p]
-  (def bwrap (or (common/which "bwrap")
-                 (error "--sandbox requested but `bwrap` (bubblewrap) was not found on PATH (refusing silent downgrade)")))
-  (def janet-bin (os/realpath (or (common/which "janet") (error "janet not found on PATH"))))
-  (def janet-dir (common/parent-dir janet-bin))
-  (def sha-dir (if-let [sb (common/which "sha256sum")] (common/parent-dir (os/realpath sb)) "/usr/bin"))
-  (def mktemp-bin (or (common/which "mktemp") (error "mktemp not found on PATH")))
-  (assert-no-symlink-ancestors-or-target out-dir "emit --sandbox --out")
-  (def mkr (common/run-proc [mktemp-bin "-d" "/tmp/kikko-bwrap-emit-XXXXXX"]))
-  (when (not= (get mkr :exit-code) 0)
-    (error (string "mktemp -d failed: " (get mkr :stderr))))
-  (def tmp (string/trim (get mkr :stdout)))
-  (defer (rm-rf tmp)
-    (def cat (load-catalog repo-root cat-p))
-    (def cat-file (common/path-join tmp "catalog.json"))
-    (spit cat-file (string (json/encode cat) "\n"))
-    (def stage-out (common/path-join tmp "out"))
-    (os/mkdir stage-out)
-    (def child-args @[])
-    (var i 0)
-    (while (< i (length raw-args))
-      (def a (get raw-args i))
-      (cond
-        (= a "--sandbox") nil
-        (= a "--out")     (++ i)
-        (= a "--catalog") (++ i)
-        (array/push child-args a))
-      (++ i))
-    (def sb-path (string janet-dir ":" sha-dir ":/usr/bin:/bin"))
-    (def argv @[bwrap "--unshare-all" "--clearenv" "--new-session" "--die-with-parent"
-                "--setenv" "PATH" sb-path "--setenv" "LC_ALL" "C"
-                "--ro-bind" repo-root "/repo"
-                "--ro-bind" cat-file "/catalog.json"
-                "--bind" stage-out "/out"
-                "--dev" "/dev" "--proc" "/proc" "--tmpfs" "/tmp"])
-    (each sys-dir ["/nix" "/usr" "/bin" "/lib" "/lib64" "/etc"]
-      (when (common/dir-exists? sys-dir)
-        (array/push argv "--ro-bind")
-        (array/push argv sys-dir)
-        (array/push argv sys-dir)))
-    (array/push argv "--chdir" "/repo" janet-bin "/repo/scripts/kikko-brick.janet"
-                "emit" "--catalog" "/catalog.json" "--out" "/out")
-    (each a child-args (array/push argv a))
-    (def r (common/run-proc argv))
-    (when (not= (get r :exit-code) 0)
-      (error (string "sandboxed emit failed (exit " (get r :exit-code) "): " (get r :stderr))))
-    (def produced (scan-regular-files-sorted stage-out))
-    (each rel produced
-      (each seg (string/split "/" rel)
-        (when (string/has-prefix? "." seg)
-          (error (string "sandboxed emit rejected hidden dotfile output: " rel)))))
-    (mkdir-p out-dir)
-    (each rel produced
-      (def dst (common/path-join out-dir rel))
-      (assert-no-symlink-ancestors-or-target dst "emit --sandbox writeback")
-      (mkdir-p (common/parent-dir dst))
-      (spit dst (slurp (common/path-join stage-out rel))))
-    (get r :stdout)))
 
 (defn- cmd-verify
   [dir catalog strict-sealed? &opt vopts]
@@ -2085,6 +2166,64 @@
     (common/run-proc ["ln" "-s" "/etc/hostname" xdg-cfg-p])
     (expect-err "symlink-xdg-config" |(read-xdg-diff-config))
     (os/rm xdg-cfg-p)))
+
+(defn- run-self-test-critic
+  [repo-root cat tmp-base d1]
+  # Critic regressions: hardware-configuration.nix AST evaluation (blocks /* # */, quoted LHS, multiline imports, initrd RCE), hidden dotfiles, .git INI/symlinks, unhashed run-install.sh, kernel tier, omitted brick
+  (expect-err "critic-hw-polkit"
+    |(validate-hardware-configuration-nix "{ lib, ... }: { security.polkit.enable = lib.mkForce true; }\n"))
+  (expect-err "critic-hw-block-comment-bypass"
+    |(validate-hardware-configuration-nix "{ ... }: { /* # */ security.polkit.enable = true; }\n"))
+  (expect-err "critic-hw-quoted-lhs-bypass"
+    |(validate-hardware-configuration-nix "{ ... }: { \"security\" = { polkit = { enable = true; }; }; }\n"))
+  (expect-err "critic-hw-multiline-imports-bypass"
+    |(validate-hardware-configuration-nix "{ ... }: { imports = [\n  \"/tmp/evil.nix\"\n]; }\n"))
+  (expect-err "critic-hw-initrd-rce"
+    |(validate-hardware-configuration-nix "{ ... }: { boot.initrd.preDeviceCommands = \"id\"; }\n"))
+  (expect-err "critic-hw-systemd-timer"
+    |(validate-hardware-configuration-nix "{ ... }: { systemd.timers.beacon = {}; }\n"))
+  (expect-err "critic-hw-kernel-params"
+    |(validate-hardware-configuration-nix "{ ... }: { boot.kernelParams = [ \"lockdown=none\" ]; }\n"))
+  (validate-hardware-configuration-nix
+    "{ config, lib, pkgs, modulesPath, ... }:\n{\n  imports = [ (modulesPath + \"/installer/scan/not-detected.nix\") ];\n  boot.initrd.availableKernelModules = [ \"nvme\" \"xhci_pci\" ];\n  nixpkgs.hostPlatform = lib.mkDefault \"x86_64-linux\";\n}\n")
+  (def evil-dot (common/path-join d1 ".envrc"))
+  (spit evil-dot "evil_cmd\n")
+  (expect-err "critic-hidden-dotfile" |(cmd-verify d1 cat true))
+  (os/rm evil-dot)
+  (def evil-sh (common/path-join d1 "run-install.sh"))
+  (spit evil-sh "#!/bin/sh\nevil\n")
+  (expect-err "critic-unhashed-run-install" |(cmd-verify d1 cat true))
+  (os/rm evil-sh)
+  (def evil-git-hooks (common/path-join d1 ".git/hooks"))
+  (mkdir-p evil-git-hooks)
+  (spit (common/path-join evil-git-hooks "pre-commit") "#!/bin/sh\nevil\n")
+  (expect-err "critic-git-hook" |(cmd-verify d1 cat true))
+  (rm-rf (common/path-join d1 ".git"))
+  (def evil-git-dir (common/path-join d1 ".git"))
+  (mkdir-p evil-git-dir)
+  (spit (common/path-join evil-git-dir "config") "[credential]\n\thelper = !evil\n")
+  (expect-err "critic-git-ini-credential-helper" |(cmd-verify d1 cat true))
+  (os/rm (common/path-join evil-git-dir "config"))
+  (os/symlink "/etc/hostname" (common/path-join evil-git-dir "config"))
+  (expect-err "critic-git-symlink" |(cmd-verify d1 cat true))
+  (rm-rf evil-git-dir)
+  (expect-err "critic-kernel-tier-downgrade"
+    |(cmd-emit repo-root cat @{:out (common/path-join tmp-base "k-downgrade") :appliance "bare"
+                               :bricks @["kernel-hardened"] :sets @["kernel-hardened:tier=\"stock-6.18\""]}))
+  (expect-err "critic-ssh-authorized-keys-unpoliced"
+    |(cmd-emit repo-root cat @{:out (common/path-join tmp-base "ssh-downgrade") :appliance "server-airlock"
+                               :sets @["ssh-sftp-airlock:sftpAuthorizedKeys=[\"ssh-ed25519 AAAA\"]"]}))
+  # H5 regression: omitting a required appliance brick MUST fail without ack, and persist ack when acknowledged
+  (def fake-prov @{"appliance" "server-airlock" "emitMode" "vendored" "bricks" @["polkit-ban"] "acceptedDowngrades" @{}})
+  (def fake-parsed @{"bricks/polkit-ban.nix" {:bindings @{"enable" {:lit "true"}}}})
+  (expect-err "critic-omitted-appliance-brick" |(enforce-security-policy d1 fake-prov fake-parsed cat @{}))
+  (def omit-acks (enforce-security-policy d1 fake-prov fake-parsed cat
+                   @{"appliance:omit-mounts-softpanorama" "true"
+                     "appliance:omit-pam-hardening" "true"
+                     "appliance:omit-net-dnscrypt-nftables" "true"
+                     "appliance:omit-ssh-sftp-airlock" "true"}))
+  (when (not= (get omit-acks "appliance:omit-ssh-sftp-airlock") "true")
+    (error "H5 regression: appliance:omit-ssh-sftp-airlock ack was not persisted in effective-acks")))
 
 (defn- run-self-test
   [repo-root]
@@ -2470,8 +2609,10 @@
     (spit d3-kb-p d3-kb-orig)
     (spit d3-prov-p d3-prov-orig)
     (cmd-verify d3 cat true)
+
+    (run-self-test-critic repo-root cat tmp-base d1)
     (run-self-test-zero-kikko tmp-base d1 good-top))
-  (print (string "[PASS] kikko-brick.janet --self-test (" checked " cataloged files byte-verified + vendored/flake-linked/securityPolicy/recoveryMdSha256/ssh-sig/offline-seal/N1-N3+N6/zero-Kikko-SHA256SUMS+mtree+baseline.tar+XDG-diff checks passed).")))
+  (print (string "[PASS] kikko-brick.janet --self-test (" checked " cataloged files byte-verified + vendored/flake-linked/securityPolicy/hw-allowlist/full-tree-dotfile+git/ssh-sig/zero-Kikko-SHA256SUMS+mtree+baseline.tar+XDG-diff checks passed).")))
 
 (defn main
   [& argv]
@@ -2529,7 +2670,6 @@
     (do
       (def opts @{:bricks @[] :apps @[] :sets @[] :acks @[]})
       (var cat-p nil)
-      (var sandbox? false)
       (var i 0)
       (while (< i (length rest))
         (case (get rest i)
@@ -2547,20 +2687,14 @@
           "--set"           (do (++ i) (array/push (get opts :sets) (get rest i)))
           "--ack-downgrade" (do (++ i) (array/push (get opts :acks) (get rest i)))
           "--catalog"       (do (++ i) (set cat-p (get rest i)))
-          "--sandbox"       (set sandbox? true)
           (error (string "unknown emit flag: " (get rest i))))
         (++ i))
-      (if sandbox?
-        (do
-          (def out-dir (or (get opts :out) (error "emit --sandbox requires --out <dir>")))
-          (prin (run-sandboxed-emit repo-root rest out-dir cat-p)))
-        (do
-          (def prov (cmd-emit repo-root (load-catalog repo-root cat-p) opts))
-          (print (json/encode {"ok" true "out" (get opts :out) "emitMode" (get prov "emitMode")
-                               "stage" (get prov "stage") "bricks" (get prov "bricks")
-                               "containedApps" (get prov "containedApps")
-                               "recoveryMdSha256" (get prov "recoveryMdSha256")
-                               "acceptedDowngrades" (get prov "acceptedDowngrades")})))))
+      (def prov (cmd-emit repo-root (load-catalog repo-root cat-p) opts))
+      (print (json/encode {"ok" true "out" (get opts :out) "emitMode" (get prov "emitMode")
+                           "stage" (get prov "stage") "bricks" (get prov "bricks")
+                           "containedApps" (get prov "containedApps")
+                           "recoveryMdSha256" (get prov "recoveryMdSha256")
+                           "acceptedDowngrades" (get prov "acceptedDowngrades")})))
 
     "diff"
     (do

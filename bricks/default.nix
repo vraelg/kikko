@@ -17,6 +17,8 @@
 {
   polkit-ban             = ./polkit-ban.nix;
   mounts-softpanorama    = ./mounts-softpanorama.nix;
+  etc-overlay-audit      = ./etc-overlay-audit.nix;
+  boot-secure-limine     = ./boot-secure-limine.nix;
   ephemeral-root         = ./ephemeral-root.nix;
   pam-hardening          = ./pam-hardening.nix;
   wifi-iwd-impala        = ./wifi-iwd-impala.nix;

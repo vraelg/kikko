@@ -92,6 +92,8 @@ rec {
   flatten = x:
     if builtins.isList x then builtins.concatMap flatten x else [ x ];
 
+  foldl' = builtins.foldl';
+
   genAttrs = names: f:
     builtins.listToAttrs (map (name: { inherit name; value = f name; }) names);
 

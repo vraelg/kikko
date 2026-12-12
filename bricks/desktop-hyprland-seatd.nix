@@ -33,9 +33,10 @@ let
     users          = [];     # Desktop users granted seat/video/audio/render groups (never input)
     displayManager = "none"; # "none" (TTY + kikko-hyprland) | "tuigreet" (Rust TUI) | "ly" (Zig TUI) | "agreety" (minimal text)
     enableXwayland = false;  # Keep bare-metal Host pure Wayland unless rootless XWayland is needed
-    enablePipewire = true;   # Enable PipeWire + WirePlumber user audio plumbing
-    enableRtkit    = false;  # Enable RealtimeKit (requires Polkit; false keeps desktop Polkit-free)
-    fontPackages   = [ "ibm-plex" "jetbrains-mono" "noto-fonts-color-emoji" ]; # Nixpkgs font attrs shared with Guests
+    enablePipewire   = true;   # Enable PipeWire + WirePlumber user audio plumbing
+    enableRtkit      = false;  # Enable RealtimeKit (requires Polkit; false keeps desktop Polkit-free)
+    enableScreenLock = true;   # Install hypridle/hyprlock and configure hyprlock PAM (disable for passwordless sys-gui Guests)
+    fontPackages     = [ "ibm-plex" "jetbrains-mono" "noto-fonts-color-emoji" ]; # Nixpkgs font attrs shared with Guests
   };
   # --- /config.h ---
 
@@ -154,7 +155,8 @@ in
     displayManager = mkOpt (lib.types.enum [ "none" "tuigreet" "ly" "agreety" ]) "displayManager" "Optional Polkit-free, X11-free login manager (`none` = pure TTY + `kikko-hyprland`; `tuigreet` = Rust TUI over `greetd`; `ly` = Zig TUI display manager; `agreety` = minimal plain-text `greetd` greeter).";
     enableXwayland = mkOpt lib.types.bool                   "enableXwayland" "Enable rootless XWayland bridge inside Hyprland (`false` keeps bare-metal Host pure Wayland).";
     enablePipewire = mkOpt lib.types.bool                   "enablePipewire" "Enable PipeWire + WirePlumber user audio plumbing (Polkit-free when `enableRtkit = false`).";
-    enableRtkit    = mkOpt lib.types.bool                   "enableRtkit"    "Enable RealtimeKit (`security.rtkit.enable`); requires Polkit (`false` keeps desktop Polkit-free).";
+    enableRtkit      = mkOpt lib.types.bool                   "enableRtkit"      "Enable RealtimeKit (`security.rtkit.enable`); requires Polkit (`false` keeps desktop Polkit-free).";
+    enableScreenLock = mkOpt lib.types.bool                   "enableScreenLock" "Install `hypridle`/`hyprlock` and configure `hyprlock` PAM (`false` for locked-password ephemeral `sys-gui` Guests).";
     fonts = lib.mkOption {
       type        = lib.types.listOf lib.types.package;
       default     = map (n: pkgs.${n}) defaults.fontPackages;
@@ -173,7 +175,7 @@ in
     security.rtkit.enable    = lib.mkDefault cfg.enableRtkit;
 
     # Required so `hyprlock` can authenticate and unlock the session.
-    security.pam.services.hyprlock = {};
+    security.pam.services.hyprlock = lib.mkIf cfg.enableScreenLock {};
 
     # Optional minimalist Polkit-free, X11-free TUI/TTY display managers (default "none" = pure TTY).
     services.greetd = lib.mkIf (cfg.displayManager == "tuigreet" || cfg.displayManager == "agreety") {
@@ -281,8 +283,6 @@ in
       foot
       fuzzel
       grim
-      hypridle
-      hyprlock
       imv
       libnotify
       pamixer
@@ -290,6 +290,7 @@ in
       swaybg
       waybar
       wl-clipboard
-    ]) ++ [ kikkoHyprlandCli ] ++ cfg.extraPackages;
+    ]) ++ lib.optionals cfg.enableScreenLock (with pkgs; [ hypridle hyprlock ])
+       ++ [ kikkoHyprlandCli ] ++ cfg.extraPackages;
   };
 }

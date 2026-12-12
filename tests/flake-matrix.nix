@@ -1000,8 +1000,8 @@ in
     in
     if (c.schemaVersion or 0) != 2 then
       throw "flake.lib.brickCatalog schemaVersion mismatch (expected 2)!"
-    else if builtins.length (builtins.attrNames (c.foundation.bricks or {})) != 9 || builtins.length (builtins.attrNames (c.isolation.bricks or {})) != 6 then
-      throw "flake.lib.brickCatalog expected 9 foundation + 6 isolation bricks!"
+    else if builtins.length (builtins.attrNames (c.foundation.bricks or {})) != 11 || builtins.length (builtins.attrNames (c.isolation.bricks or {})) != 6 then
+      throw "flake.lib.brickCatalog expected 11 foundation + 6 isolation bricks!"
     else if builtins.length (builtins.attrNames (c.isolation.containedApps or {})) != 4 then
       throw "flake.lib.brickCatalog expected 4 open containedApps!"
     else if !containedPackagesOk then
@@ -1386,8 +1386,8 @@ in
           }
         ];
       };
-      ephBtrfs = (mkEphemeralSys "btrfs" flake.diskoModules.btrfs-luks2 { persistMachineId = true; }).config;
-      ephExt4  = (mkEphemeralSys "ext4"  flake.diskoModules.ext4-luks2  {}).config;
+      ephBtrfs = (mkEphemeralSys "btrfs" flake.diskoModules.btrfs-luks2 {}).config;
+      ephExt4  = (mkEphemeralSys "ext4"  flake.diskoModules.ext4-luks2  { persistMachineId = false; }).config;
       ephXfs   = (mkEphemeralSys "xfs"   flake.diskoModules.xfs-thin-lvm {}).config;
       ephZfs   = (mkEphemeralSys "zfs"   flake.diskoModules.zfs-native  {}).config;
       ephOk =
@@ -1648,8 +1648,178 @@ in
       throw "specialisation.host-tty-rescue leaked vmSysGui, GPU blacklists, or vfio_pci!"
     else if !negDom0Gui || !negDom0Wayland || !negLyNoPass then
       throw "vm-sys-gui negative assertions failed (desktop-hyprland-seatd / vm-gui-wayland / ly-without-password)!"
+    else if (gCfg.kikko.bricks.desktopHyprlandSeatd.enableScreenLock or true) != false then
+      throw "vm-sys-gui left hyprlock/hypridle enabled on passwordless '!' sys-gui account!"
     else
       builtins.seq gImg.drvPath c.system.build.toplevel.drvPath;
+
+  # Option B Real-Nixpkgs Matrix: etc-overlay-audit, boot-secure-limine, ephemeral-root+ssh-sftp-airlock,
+  # bespoke mkDiskoLayout (bcachefs-luks2 + custom xfs-thin-lvm-luks2), and planContract JSON export.
+  optionBMatrix =
+    let
+      lib = flake.inputs.nixpkgs.lib;
+      nm  = flake.nixosModules;
+      # 1. Immutable EROFS /etc overlay + Limine Secure Boot + ssh-sftp-airlock (C2: /etc/nixos & /var/lib/kikko-ssh)
+      ovlRoSys = flake.inputs.nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          flake.inputs.disko.nixosModules.disko
+          flake.diskoModules.btrfs-luks2
+          ../templates/bare/configuration.nix
+          nm.polkit-ban
+          nm.ssh-sftp-airlock
+          nm.etc-overlay-audit
+          nm.boot-secure-limine
+          {
+            users.users.admin.hashedPasswordFile = "/var/lib/kikko-passwords/admin";
+          }
+        ];
+      };
+      cRo = ovlRoSys.config;
+
+      # 2. Mutable /etc overlay (`/.rw-etc/upper`)
+      ovlRwSys = flake.inputs.nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          flake.inputs.disko.nixosModules.disko
+          flake.diskoModules.ext4-luks2
+          ../templates/bare/configuration.nix
+          nm.etc-overlay-audit
+          { kikko.bricks.etcOverlayAudit.mutable = true; }
+        ];
+      };
+      cRw = ovlRwSys.config;
+
+      # 3. Negative checks: invalid zramMemoryPercent, invalid tpm2Pcrs, secureBoot without panicOnChecksumMismatch (H3), detachedHeader fail-closed (C4)
+      negZram = builtins.any (a: !a.assertion) (flake.inputs.nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          flake.inputs.disko.nixosModules.disko
+          flake.diskoModules.ext4-luks2
+          ../templates/bare/configuration.nix
+          nm.etc-overlay-audit
+          { kikko.bricks.etcOverlayAudit = { mutable = true; zramMemoryPercent = 99; }; }
+        ];
+      }).config.assertions;
+      negPcrs = builtins.any (a: !a.assertion) (flake.inputs.nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          flake.inputs.disko.nixosModules.disko
+          flake.diskoModules.ext4-luks2
+          ../templates/bare/configuration.nix
+          nm.boot-secure-limine
+          { kikko.bricks.bootSecureLimine.tpm2Pcrs = "bad-pcr"; }
+        ];
+      }).config.assertions;
+      negLimineNoPanic = builtins.any (a: !a.assertion) (flake.inputs.nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          flake.inputs.disko.nixosModules.disko
+          flake.diskoModules.ext4-luks2
+          ../templates/bare/configuration.nix
+          nm.boot-secure-limine
+          { kikko.bricks.bootSecureLimine = { secureBoot = true; panicOnChecksumMismatch = false; }; }
+        ];
+      }).config.assertions;
+      negDetached = !(builtins.tryEval (flake.lib.mkDiskoLayout {
+        storage = {
+          targetDisk = "/dev/nvme0n1";
+          bootDisk = "/dev/sda";
+          detachedHeader = true;
+          filesystem = "ext4";
+          encryption.mode = "luks";
+          boot = { loader = "grub"; layout = "split"; encryption = "none"; };
+        };
+      }).devices).success;
+
+      # 4. ephemeral-root + ssh-sftp-airlock hostKeys priority & sshd_config_sftp parity
+      ephSshSys = flake.inputs.nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          flake.inputs.disko.nixosModules.disko
+          flake.diskoModules.btrfs-luks2
+          ../templates/bare/configuration.nix
+          nm.ssh-sftp-airlock
+          nm.ephemeral-root
+          {
+            kikko.bricks.sshSftpAirlock.enableSftpDropbox = true;
+            users.users.admin.hashedPassword = "$6$rounds=5000$test$test";
+          }
+        ];
+      };
+      cEphSsh = ephSshSys.config;
+
+      # 5. Bespoke mkDiskoLayout (bcachefs-luks2 + custom xfs-thin-lvm-luks2 + zfs-native) evaluating REAL generated standaloneDiskoNix on disko + nixosSystem
+      bchLayout = flake.lib.mkDiskoLayout {
+        storage = {
+          targetDisk = "/dev/nvme0n1";
+          filesystem = "bcachefs";
+          encryption.mode = "luks";
+          boot = { loader = "limine"; layout = "split"; encryption = "none"; };
+        };
+      };
+      xfsLayout = flake.lib.mkDiskoLayout {
+        storage = {
+          targetDisk = "/dev/nvme0n1";
+          filesystem = "xfs";
+          lvm = { enable = true; thinPool = true; volumes = { root.size = "50G"; home.size = "300G"; }; };
+          encryption.mode = "luks";
+          boot = { loader = "limine"; layout = "split"; encryption = "none"; };
+        };
+      };
+      zfsLayout = flake.lib.mkDiskoLayout {
+        storage = {
+          targetDisk = "/dev/nvme0n1";
+          filesystem = "zfs";
+          encryption.mode = "native";
+          zfs.hostId = "a1b2c3d4";
+          boot = { loader = "limine"; layout = "split"; encryption = "none"; };
+        };
+      };
+      mkStandaloneDiskoSys = name: lay: flake.inputs.nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          flake.inputs.disko.nixosModules.disko
+          (builtins.toFile "${name}-disko.nix" lay.standaloneDiskoNix)
+          ../templates/bare/configuration.nix
+          nm.boot-secure-limine
+        ];
+      };
+      cBch = (mkStandaloneDiskoSys "bch" bchLayout).config;
+      cXfs = (mkStandaloneDiskoSys "xfs" xfsLayout).config;
+      cZfs = (mkStandaloneDiskoSys "zfs" zfsLayout).config;
+
+      # 6. Pure-JSON planContract export
+      pcJson = builtins.toJSON flake.lib.planContract;
+    in
+    if (builtins.filter (a: !a.assertion) cRo.assertions) != [] || (builtins.filter (a: !a.assertion) cRw.assertions) != [] then
+      throw "optionBMatrix: etc-overlay-audit or boot-secure-limine failed assertions!"
+    else if cRo.system.etc.overlay.enable != true || cRo.system.etc.overlay.mutable != false || cRo.services.userborn.enable != true || cRo.users.mutableUsers != false then
+      throw "optionBMatrix: etc-overlay-audit ro mode failed to configure EROFS overlay + userborn + immutable users!"
+    else if (cRo.fileSystems."/etc/nixos".device or "") != "/var/lib/kikko-nixos" || !(cRo.environment.etc ? "nixos/.keep") then
+      throw "optionBMatrix: C2 regression — etc-overlay-audit failed to bind-mount /etc/nixos from /var/lib/kikko-nixos!"
+    else if (builtins.head cRo.services.openssh.hostKeys).path != "/var/lib/kikko-ssh/ssh_host_ed25519_key" then
+      throw "optionBMatrix: C2 regression — etc-overlay-audit failed to route OpenSSH hostKeys to /var/lib/kikko-ssh!"
+    else if cRw.system.etc.overlay.enable != true || cRw.system.etc.overlay.mutable != true then
+      throw "optionBMatrix: etc-overlay-audit mutable=true mode misconfigured!"
+    else if cRo.boot.loader.limine.enable != true || cRo.boot.loader.limine.secureBoot.enable != true || cRo.boot.loader.limine.panicOnChecksumMismatch != true || cRo.boot.loader.limine.enableEditor != false || cRo.boot.loader.grub.enable != false then
+      throw "optionBMatrix: boot-secure-limine failed to enforce hardened Limine + disable GRUB!"
+    else if !negZram || !negPcrs || !negLimineNoPanic || !negDetached then
+      throw "optionBMatrix: negative assertions for zramMemoryPercent, tpm2Pcrs, secureBoot+noPanic, or detachedHeader failed!"
+    else if (builtins.head cEphSsh.services.openssh.hostKeys).path != "/persist/static/ssh/ssh_host_ed25519_key" then
+      throw "optionBMatrix: ephemeral-root failed to win services.openssh.hostKeys over ssh-sftp-airlock!"
+    else if !(lib.hasInfix "HostKey /persist/static/ssh/ssh_host_ed25519_key" (builtins.head cEphSsh.systemd.services.sshd-sftp.restartTriggers).text) then
+      throw "optionBMatrix: sshd_config_sftp did not inherit persisted SSH hostKey path!"
+    else if (builtins.filter (a: !a.assertion) cBch.assertions) != [] || (builtins.filter (a: !a.assertion) cXfs.assertions) != [] || (builtins.filter (a: !a.assertion) cZfs.assertions) != [] then
+      throw "optionBMatrix: bespoke standaloneDiskoNix (bcachefs, xfs-thin-lvm, or zfs-native) failed assertions!"
+    else if !(cBch.boot.supportedFilesystems.bcachefs or false) || (cXfs.disko.devices.lvm_vg.vg0.lvs.root.size or "") != "50G" || (cZfs.boot.zfs.devNodes or "") != "/dev/disk/by-partlabel" then
+      throw "optionBMatrix: bespoke standaloneDiskoNix lost bcachefs, 50G XFS LV, or ZFS devNodes!"
+    else if !(lib.hasInfix "option-b-plan-inspect-execute" pcJson) then
+      throw "optionBMatrix: flake.lib.planContract failed pure-JSON serialization!"
+    else
+      builtins.seq cBch.system.build.toplevel.drvPath
+        (builtins.seq cXfs.system.build.toplevel.drvPath
+          (builtins.seq cZfs.system.build.toplevel.drvPath cRo.system.build.toplevel.drvPath));
 
   defaultWorkstationGuard =
     let

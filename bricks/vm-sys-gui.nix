@@ -217,6 +217,9 @@ let
         users.allowNoPasswordLogin = true;
         hardware.enableRedistributableFirmware = lib.mkDefault true;
 
+        # Prevent unlockable screen locks when the ephemeral sys-gui account has password "!".
+        kikko.bricks.desktopHyprlandSeatd.enableScreenLock = cfg.guestHashedPassword != null;
+
         services.greetd.settings.initial_session = lib.mkIf (cfg.guestHashedPassword == null && (cfg.displayManager == "tuigreet" || cfg.displayManager == "agreety")) {
           user = cfg.guestUser;
           command = "/run/current-system/sw/bin/kikko-hyprland";
@@ -501,18 +504,23 @@ let
       if [ -w "$dev/driver/unbind" ]; then
         printf '%s' "$bdf" > "$dev/driver/unbind" 2>/dev/null || true
       fi
-      # Load native DRM driver bypassing our Stage-2 modprobe blacklist so drivers_probe rebinds display.
-      vend="$(cat "$dev/vendor" 2>/dev/null || echo "")"
-      case "$vend" in
-        0x1002) ${pkgs.kmod}/bin/modprobe --ignore-install amdgpu 2>/dev/null || true ;;
-        0x8086) ${pkgs.kmod}/bin/modprobe --ignore-install i915 2>/dev/null || ${pkgs.kmod}/bin/modprobe --ignore-install xe 2>/dev/null || true ;;
-        0x10de) ${pkgs.kmod}/bin/modprobe --ignore-install nouveau 2>/dev/null || true ;;
-      esac
-      printf '%s' "$bdf" > /sys/bus/pci/drivers_probe 2>/dev/null || true
     done
+    # Restore EFI simple-framebuffer + vtconsole FIRST (works even under kernel confidentiality Lockdown).
     if [ -w /sys/bus/platform/drivers/simple-framebuffer/bind ]; then
       printf 'simple-framebuffer.0' > /sys/bus/platform/drivers/simple-framebuffer/bind 2>/dev/null || true
     fi
+    # Best-effort native DRM reload when Lockdown permits; otherwise boot specialisation.host-tty-rescue.
+    for bdf in "''${BDFS[@]}"; do
+      dev="/sys/bus/pci/devices/$bdf"
+      [ -d "$dev" ] || continue
+      vend="$(cat "$dev/vendor" 2>/dev/null || echo "")"
+      case "$vend" in
+        0x1002) ${pkgs.kmod}/bin/modprobe --ignore-install amdgpu 2>/dev/null || echo "sys-gui-restore: amdgpu skipped (Lockdown/rescue)" >&2 ;;
+        0x8086) ${pkgs.kmod}/bin/modprobe --ignore-install i915 2>/dev/null || ${pkgs.kmod}/bin/modprobe --ignore-install xe 2>/dev/null || echo "sys-gui-restore: i915/xe skipped (Lockdown/rescue)" >&2 ;;
+        0x10de) ${pkgs.kmod}/bin/modprobe --ignore-install nouveau 2>/dev/null || echo "sys-gui-restore: nouveau skipped (Lockdown/rescue)" >&2 ;;
+      esac
+      printf '%s' "$bdf" > /sys/bus/pci/drivers_probe 2>/dev/null || true
+    done
     for vt in /sys/class/vtconsole/vtcon*; do
       [ -w "$vt/bind" ] && printf '1\n' > "$vt/bind" || true
     done
@@ -625,39 +633,39 @@ let
 in
 {
   options.kikko.bricks.vmSysGui = {
-    enable = mkOpt lib.types.bool defaults.enable "Enable Architecture B Headless Dom0 + Ephemeral Offline `sys-gui` Compositor VM.";
-    uid = mkOpt lib.types.int defaults.uid "Static locked Host UID/GID for `sys-gui` (`10000..39999`).";
-    cid = mkOpt lib.types.int defaults.cid "Static `AF_VSOCK` CID for `sys-gui` (`3..999`).";
-    memoryMiB = mkOpt lib.types.int defaults.memoryMiB "DMA-pinned RAM for `sys-gui` in MiB (`>= 1024`).";
+    enable = mkOpt lib.types.bool defaults.enable "Enable Headless Dom0 + Ephemeral Offline `sys-gui` VM.";
+    uid = mkOpt lib.types.int defaults.uid "Static locked Host UID/GID (`10000..39999`).";
+    cid = mkOpt lib.types.int defaults.cid "Static `AF_VSOCK` CID (`3..999`).";
+    memoryMiB = mkOpt lib.types.int defaults.memoryMiB "DMA-pinned RAM in MiB (`>= 1024`).";
     vcpus = mkOpt lib.types.int defaults.vcpus "vCPU count for `sys-gui`.";
-    gpuBdfs = mkOpt (lib.types.listOf lib.types.str) defaults.gpuBdfs "Exact PCI BDFs (`0000:BB:DD.F`) for display GPU + HDMI audio passed to `sys-gui`.";
-    usbControllerBdfs = mkOpt (lib.types.listOf lib.types.str) defaults.usbControllerBdfs "Optional dedicated PCIe xHCI BDFs for keyboard/mouse passed to `sys-gui`.";
-    guestUser = mkOpt lib.types.str defaults.guestUser "Unprivileged desktop POSIX user inside ephemeral `sys-gui`.";
-    guestHashedPassword = mkOpt (lib.types.nullOr lib.types.str) defaults.guestHashedPassword "Optional hashed password for `hyprlock`/`tuigreet` inside `sys-gui` (`null` uses `greetd` `initial_session`).";
-    displayManager = mkOpt (lib.types.enum [ "none" "tuigreet" "ly" "agreety" ]) defaults.displayManager "Polkit-free login manager rendered inside `sys-gui`.";
-    watchdogPort = mkOpt lib.types.int defaults.watchdogPort "Dom0 vsock port receiving `SYS_GUI_READY` from `sys-gui`.";
-    watchdogTimeoutSec = mkOpt lib.types.int defaults.watchdogTimeoutSec "Timeout in seconds before watchdog restores Host TTY1.";
-    allowUnsafeReset = mkOpt lib.types.bool defaults.allowUnsafeReset "Allow GPU/xHCI devices lacking FLR/Bus/PM `reset_method` (not recommended).";
-    enableRescueBootEntry = mkOpt lib.types.bool defaults.enableRescueBootEntry "Emit mandatory `specialisation.host-tty-rescue` safe TTY1 boot entry.";
-    userPrefix = mkOpt lib.types.str defaults.userPrefix "Prefix for static locked per-VM POSIX accounts.";
-    stateDir = mkOpt lib.types.str defaults.stateDir "Root-owned parent directory for `sys-gui` OVMF vars.";
-    guestStateVersion = mkOpt lib.types.str defaults.guestStateVersion "NixOS `stateVersion` inside `sys-gui` Guest.";
-    qemuPackage = mkOpt lib.types.package pkgs.qemu_kvm "QEMU package with full PCIe/VFIO/OVMF support.";
-    appVms = mkOpt (lib.types.attrsOf appVmSubmodule) {} "App VMs bridged zero-parser across dom0 star-bridge into `sys-gui`.";
-    extraGuestModules = mkOpt (lib.types.listOf lib.types.deferredModule) [] "Extra NixOS modules imported into `sys-gui` Guest.";
+    gpuBdfs = mkOpt (lib.types.listOf lib.types.str) defaults.gpuBdfs "PCI BDFs (`0000:BB:DD.F`) for display GPU + HDMI audio.";
+    usbControllerBdfs = mkOpt (lib.types.listOf lib.types.str) defaults.usbControllerBdfs "Optional PCIe xHCI BDFs for keyboard/mouse.";
+    guestUser = mkOpt lib.types.str defaults.guestUser "Desktop POSIX user inside `sys-gui`.";
+    guestHashedPassword = mkOpt (lib.types.nullOr lib.types.str) defaults.guestHashedPassword "Optional hashed password (`null` autologins via `greetd`).";
+    displayManager = mkOpt (lib.types.enum [ "none" "tuigreet" "ly" "agreety" ]) defaults.displayManager "Login manager inside `sys-gui`.";
+    watchdogPort = mkOpt lib.types.int defaults.watchdogPort "Dom0 vsock port for `SYS_GUI_READY`.";
+    watchdogTimeoutSec = mkOpt lib.types.int defaults.watchdogTimeoutSec "Seconds before restoring Host TTY1.";
+    allowUnsafeReset = mkOpt lib.types.bool defaults.allowUnsafeReset "Allow devices lacking FLR/Bus/PM reset.";
+    enableRescueBootEntry = mkOpt lib.types.bool defaults.enableRescueBootEntry "Emit `specialisation.host-tty-rescue` boot entry.";
+    userPrefix = mkOpt lib.types.str defaults.userPrefix "Prefix for locked per-VM POSIX accounts.";
+    stateDir = mkOpt lib.types.str defaults.stateDir "Root-owned parent dir for `sys-gui` OVMF vars.";
+    guestStateVersion = mkOpt lib.types.str defaults.guestStateVersion "NixOS `stateVersion` inside `sys-gui`.";
+    qemuPackage = mkOpt lib.types.package pkgs.qemu_kvm "QEMU package with PCIe/VFIO/OVMF support.";
+    appVms = mkOpt (lib.types.attrsOf appVmSubmodule) {} "App VMs bridged zero-parser into `sys-gui`.";
+    extraGuestModules = mkOpt (lib.types.listOf lib.types.deferredModule) [] "Extra NixOS modules for `sys-gui`.";
     packages = {
       vsockGate = mkOpt lib.types.package
-        (pkgs.kikko-vsock-gate or localIpc.kikko-vsock-gate or (throw "vm-sys-gui: set kikko.bricks.vmSysGui.packages.vsockGate"))
-        "Static-PIE `kikko-vsock-gate` package for zero-parser dom0 star-bridge & Guest vsock listener.";
+        (pkgs.kikko-vsock-gate or localIpc.kikko-vsock-gate or (throw "vm-sys-gui: set packages.vsockGate"))
+        "Static-PIE `kikko-vsock-gate` for dom0 star-bridge.";
       waylandRelay = mkOpt lib.types.package
-        (pkgs.kikko-wayland-relay or localIpc.kikko-wayland-relay or (throw "vm-sys-gui: set kikko.bricks.vmSysGui.packages.waylandRelay"))
-        "Static-PIE `kikko-wayland-relay` package enforcing `--allowlist`/`--secctx`/`--no-clipboard` inside `sys-gui`.";
+        (pkgs.kikko-wayland-relay or localIpc.kikko-wayland-relay or (throw "vm-sys-gui: set packages.waylandRelay"))
+        "Static-PIE `kikko-wayland-relay` inside `sys-gui`.";
     };
     builtSysGui = lib.mkOption {
       type = lib.types.attrs;
       readOnly = true;
       internal = true;
-      description = "Evaluated `sys-gui` Guest config, toplevel, and SquashFS store image (for audit/matrix tests).";
+      description = "Evaluated `sys-gui` Guest config & SquashFS image.";
     };
   };
 

@@ -40,7 +40,7 @@ let
     persistDevice    = "";         # Backing device/dataset override (empty = auto-derive from `layout`)
     btrfsSubvol      = "@";        # Btrfs subvolume mounted at `persistMount` when `layout = "btrfs"`
     zfsPool          = "rpool";    # OpenZFS pool name for `requestEncryptionCredentials` when `layout = "zfs"`
-    persistMachineId = false;      # False = fresh ephemeral `/etc/machine-id` per boot; true = persist under `/persist/static`
+    persistMachineId = true;       # True = persist `/etc/machine-id` under `/persist/static` (preserves `journalctl -b -1`)
     extraStateDirs   = [];         # Additional `/var/lib/...` state directories bind-mounted from `/persist/state` (`nodev,nosuid,noexec`)
   };
   # --- /config.h ---
@@ -48,12 +48,16 @@ let
   cfg   = config.kikko.bricks.ephemeralRoot;
   mkOpt = type: default: description: lib.mkOption { inherit type default description; };
 
+  diskoMapper = config.kikko.disko.mapperName or "crypted-root";
+  diskoVg     = config.kikko.disko.vgName or "vg0";
+  diskoPool   = config.kikko.disko.poolName or cfg.zfsPool;
+
   effDevice =
     if cfg.persistDevice != "" then cfg.persistDevice
-    else if cfg.layout == "btrfs" then "/dev/mapper/crypted-root"
-    else if cfg.layout == "ext4" then "/dev/mapper/crypted-root"
-    else if cfg.layout == "xfs" then "/dev/vg0/root"
-    else if cfg.layout == "zfs" then "${cfg.zfsPool}/root"
+    else if cfg.layout == "btrfs" then "/dev/mapper/${diskoMapper}"
+    else if cfg.layout == "ext4" then "/dev/mapper/${diskoMapper}"
+    else if cfg.layout == "xfs" then "/dev/${diskoVg}/root"
+    else if cfg.layout == "zfs" then "${diskoPool}/root"
     else "";
 
   # Never allow security-critical persistence traps (surviving user daemons, predictable PRNG seed, mutable shadow).
@@ -158,6 +162,9 @@ let
     if [ -n "$ALLOWED_SIGNERS" ]; then
       [ -f "$NIXOS_DIR/SHA256SUMS.sig" ] || { echo "FAIL: --allowed-signers supplied but $NIXOS_DIR/SHA256SUMS.sig is missing!" >&2; exit 1; }
       ${pkgs.openssh}/bin/ssh-keygen -Y verify -f "$ALLOWED_SIGNERS" -I "$PRINCIPAL" -n kikko-seal-v1 -s "$NIXOS_DIR/SHA256SUMS.sig" < "$NIXOS_DIR/SHA256SUMS"
+    elif [ -f "$NIXOS_DIR/SHA256SUMS.sig" ]; then
+      echo "FAIL: $NIXOS_DIR/SHA256SUMS.sig exists — supply <allowed_signers> as arg 1 to verify signature!" >&2
+      exit 1
     fi
     (cd "$NIXOS_DIR" && ${pkgs.coreutils}/bin/sha256sum -c --strict --quiet SHA256SUMS)
     echo "    SHA256SUMS OK"
@@ -234,7 +241,7 @@ in
 
     # Ensure Btrfs autoScrub targets `/persist` instead of tmpfs `/` and ZFS prompts in initrd.
     services.btrfs.autoScrub.fileSystems = lib.mkIf (cfg.layout == "btrfs") (lib.mkForce [ cfg.persistMount ]);
-    boot.zfs.requestEncryptionCredentials = lib.mkIf (cfg.layout == "zfs") (lib.mkDefault [ cfg.zfsPool ]);
+    boot.zfs.requestEncryptionCredentials = lib.mkIf (cfg.layout == "zfs") (lib.mkDefault [ diskoPool ]);
 
     # Prepare allowlisted static/state backing directories inside initrd immediately after `/sysroot/persist` mounts.
     boot.initrd.systemd.services.kikko-persist-prep = {
@@ -256,6 +263,13 @@ in
           mkdir -p "$d"
         done
         chmod 0700 "/sysroot${cfg.persistMount}/static/passwords" "/sysroot${cfg.persistMount}/static/ssh"
+        # First-boot migration safeguard when Disko/nixos-install populated /mnt/etc/nixos or /mnt/var/lib/nixos directly.
+        if [ ! -f "/sysroot${cfg.persistMount}/static/nixos/flake.nix" ] && [ -f "/sysroot${cfg.persistMount}/etc/nixos/flake.nix" ]; then
+          cp -a "/sysroot${cfg.persistMount}/etc/nixos/." "/sysroot${cfg.persistMount}/static/nixos/"
+        fi
+        if [ ! -f "/sysroot${cfg.persistMount}/state/var/lib/nixos/uid-map" ] && [ -d "/sysroot${cfg.persistMount}/var/lib/nixos" ]; then
+          cp -an "/sysroot${cfg.persistMount}/var/lib/nixos/." "/sysroot${cfg.persistMount}/state/var/lib/nixos/" || true
+        fi
         ${lib.optionalString cfg.persistMachineId ''
           MID="/sysroot${cfg.persistMount}/static/machine-id"
           if [ ! -s "$MID" ]; then
@@ -295,7 +309,7 @@ in
     // ext4BindMounts
     // stateBindMounts;
 
-    services.openssh.hostKeys = lib.mkIf (config.services.openssh.enable or false) (lib.mkDefault [
+    services.openssh.hostKeys = lib.mkIf (config.services.openssh.enable or false) (lib.mkOverride 90 [
       { path = "${cfg.persistMount}/static/ssh/ssh_host_ed25519_key"; type = "ed25519"; }
     ]);
 

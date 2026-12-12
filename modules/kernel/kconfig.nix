@@ -330,6 +330,7 @@ let
       enableIntelMei     = storagePlan.enableIntelMei or false;
       enableKernelRust   = storagePlan.enableKernelRust or false;
       hasVfioPassthrough = storagePlan.hasVfioPassthrough or false;
+      enableEtcOverlay   = storagePlan.enableEtcOverlay or false;
       sysrqMask          = storagePlan.sysrqMask or 0;
       isAarch64          = storagePlan.isAarch64 or false;
       hasOutOfTreeKmods  = (storagePlan.hasOutOfTreeKmods or false) || fs == "bcachefs" || fs == "zfs";
@@ -540,6 +541,13 @@ let
       TCG_TPM                        = yes;
       TCG_TIS                        = yes;
       TCG_CRB                        = yes;
+    }
+    // lib.optionalAttrs enableEtcOverlay {
+      # Native NixOS `system.etc.overlay.enable = true` (EROFS + composefs read-only/auditable `/etc`).
+      EROFS_FS                       = yes;
+      EROFS_FS_ZIP                   = yes;
+      OVERLAY_FS                     = yes;
+      BLK_DEV_LOOP                   = yes;
     }
     // {
       # Always strip `VFIO_NOIOMMU` — raw DMA without IOMMU violates Kikko's `iommu=force` invariant.
