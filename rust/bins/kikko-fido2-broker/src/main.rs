@@ -20,13 +20,13 @@ use std::process;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use kikko_sys::{
     self as sys, EAGAIN, EINTR, EINVAL, EIO, EWOULDBLOCK, LOCK_EX, LOCK_NB, O_CLOEXEC, O_CREAT,
-    O_NOFOLLOW, O_NONBLOCK, O_RDWR, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, SIGCHLD,
-    SIGINT, SIGKILL, SIGPIPE, SIGTERM, SOCK_CLOEXEC, SOCK_NONBLOCK, STDERR_FILENO, STDIN_FILENO,
-    STDOUT_FILENO, WNOHANG,
+    O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd,
+    RLIMIT_CORE, SIGCHLD, SIGINT, SIGKILL, SIGPIPE, SIGTERM, SOCK_CLOEXEC, SOCK_NONBLOCK,
+    STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, WNOHANG,
 };
 
 const CTAPHID_PACKET_LEN: usize = 64;
@@ -260,11 +260,11 @@ fn find_all_host_fido_hidraws(sys_root_opt: Option<&str>) -> Vec<(String, u8)> {
 // Strict CTAP2 ClientPIN CBOR Validator & CTAPHID Classifier
 // =============================================================================
 
-fn allowed_client_pin_label(subcmd: u64) -> Option<&'static str> {
+fn allowed_client_pin_label(subcmd: u64, allow_ctap20_pin: bool) -> Option<&'static str> {
     match subcmd {
         0x01 => Some("ClientPIN (getRetries)"),
         0x02 => Some("ClientPIN (getKeyAgreement)"),
-        0x05 => Some("ClientPIN (getPinToken)"),
+        0x05 if allow_ctap20_pin => Some("ClientPIN (getPinToken)"),
         0x06 => Some("ClientPIN (getPinUvAuthTokenUsingUvWithPermissions)"),
         0x07 => Some("ClientPIN (getUVRetries)"),
         0x09 => Some("ClientPIN (getPinUvAuthTokenUsingPinWithPermissions)"),
@@ -541,9 +541,13 @@ fn format_ceremony_desc(base: &str, rp_id: Option<&str>) -> String {
 
 /// Validate complete CTAP2 ClientPIN (0x06) CBOR map payload (excluding leading 0x06 byte).
 /// Rejects duplicate keys, trailing bytes, `0x04` (pinUvAuthParam), `0x05` (newPinEnc),
-/// elevated `0x09` (`permissions` outside `0x01|0x02` mc/ga), and disallowed `subCommand` (`0x02`).
+/// elevated `0x09` (`permissions` outside `0x01|0x02` mc/ga), disallowed `subCommand` (`0x02`),
+/// and CTAP 2.0 unscoped `0x05` (`getPinToken`) unless `allow_ctap20_pin` is explicitly enabled.
 /// Returns `(subCommand, optional_sanitized_rpId, optional_perms)` so Fuzzel prompts expose scope.
-fn inspect_client_pin_cbor_detail(cbor: &[u8]) -> Option<(u64, Option<String>, Option<u64>)> {
+fn inspect_client_pin_cbor_detail_with_policy(
+    cbor: &[u8],
+    allow_ctap20_pin: bool,
+) -> Option<(u64, Option<String>, Option<u64>)> {
     if cbor.len() < 3 || cbor.len() > MAX_CLIENT_PIN_CBOR_LEN {
         return None;
     }
@@ -594,17 +598,21 @@ fn inspect_client_pin_cbor_detail(cbor: &[u8]) -> Option<(u64, Option<String>, O
         return None;
     }
     let sc = subcmd?;
-    allowed_client_pin_label(sc)?;
+    allowed_client_pin_label(sc, allow_ctap20_pin)?;
     Some((sc, rp_opt, perms_opt))
 }
 
-fn inspect_client_pin_cbor(cbor: &[u8]) -> Option<u64> {
-    inspect_client_pin_cbor_detail(cbor).map(|(sc, _, _)| sc)
+fn inspect_client_pin_cbor_with_policy(cbor: &[u8], allow_ctap20_pin: bool) -> Option<u64> {
+    inspect_client_pin_cbor_detail_with_policy(cbor, allow_ctap20_pin).map(|(sc, _, _)| sc)
 }
 
-fn format_client_pin_desc(cbor: &[u8]) -> Option<String> {
-    let (sc, rp_opt, perms_opt) = inspect_client_pin_cbor_detail(cbor)?;
-    let lbl = allowed_client_pin_label(sc)?;
+fn inspect_client_pin_cbor(cbor: &[u8]) -> Option<u64> {
+    inspect_client_pin_cbor_with_policy(cbor, false)
+}
+
+fn format_client_pin_desc_with_policy(cbor: &[u8], allow_ctap20_pin: bool) -> Option<String> {
+    let (sc, rp_opt, perms_opt) = inspect_client_pin_cbor_detail_with_policy(cbor, allow_ctap20_pin)?;
+    let lbl = allowed_client_pin_label(sc, allow_ctap20_pin)?;
     let perm_tag = match perms_opt {
         Some(0x01) => " [mc]",
         Some(0x02) => " [ga]",
@@ -613,6 +621,10 @@ fn format_client_pin_desc(cbor: &[u8]) -> Option<String> {
     };
     let base = format!("{}{}", lbl, perm_tag);
     Some(format_ceremony_desc(&base, rp_opt.as_deref()))
+}
+
+fn format_client_pin_desc(cbor: &[u8]) -> Option<String> {
+    format_client_pin_desc_with_policy(cbor, false)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -629,6 +641,7 @@ enum PacketClass {
     Ceremony(String),
     ReassembleCbor(PendingKind, usize),
     DenyCmd,
+    DenyLen,
     DenyCbor,
     DenyInvalidCbor,
 }
@@ -640,7 +653,11 @@ fn is_allowed_ctaphid_cmd(cmd: u8) -> bool {
     )
 }
 
-fn classify_ctaphid_packet_with_policy(pkt: &[u8; CTAPHID_PACKET_LEN], allow_u2f: bool) -> PacketClass {
+fn classify_ctaphid_packet_with_policy(
+    pkt: &[u8; CTAPHID_PACKET_LEN],
+    allow_u2f: bool,
+    allow_ctap20_pin: bool,
+) -> PacketClass {
     let b4 = pkt[4];
     if (b4 & 0x80) == 0 {
         return PacketClass::Cont;
@@ -649,23 +666,38 @@ fn classify_ctaphid_packet_with_policy(pkt: &[u8; CTAPHID_PACKET_LEN], allow_u2f
     if !is_allowed_ctaphid_cmd(cmd) {
         return PacketClass::DenyCmd;
     }
+    let bcnt = u16::from_be_bytes([pkt[5], pkt[6]]) as usize;
+    if cmd == CTAPHID_INIT {
+        // CTAPHID spec §11.2.9.1.3: INIT request payload is strictly the 8-byte nonce.
+        return if bcnt == 8 { PacketClass::Allow } else { PacketClass::DenyLen };
+    }
+    if cmd == CTAPHID_CANCEL {
+        // CTAPHID spec §11.2.9.1.6: CANCEL carries zero payload bytes.
+        return if bcnt == 0 { PacketClass::Allow } else { PacketClass::DenyLen };
+    }
     if cmd == CTAPHID_MSG {
-        return if allow_u2f {
+        if !allow_u2f {
+            return PacketClass::DenyCmd;
+        }
+        return if bcnt > 0 && bcnt <= MAX_CEREMONY_CBOR_LEN {
             PacketClass::Ceremony("U2F / FIDO1 Authenticate-Register".to_string())
         } else {
-            PacketClass::DenyCmd
+            PacketClass::DenyLen
         };
     }
     if cmd == CTAPHID_PING {
         // Bound unprompted PING to a single 57-byte packet to prevent cross-VM HID lock DoS.
-        let bcnt = u16::from_be_bytes([pkt[5], pkt[6]]) as usize;
         return if bcnt <= 57 { PacketClass::Allow } else { PacketClass::DenyCmd };
     }
     if cmd == CTAPHID_WINK {
-        return PacketClass::Ceremony("Wink (Locate Security Key)".to_string());
+        // CTAPHID spec §11.2.9.2.1: WINK carries zero payload bytes.
+        return if bcnt == 0 {
+            PacketClass::Ceremony("Wink (Locate Security Key)".to_string())
+        } else {
+            PacketClass::DenyLen
+        };
     }
     if cmd == CTAPHID_CBOR {
-        let bcnt = u16::from_be_bytes([pkt[5], pkt[6]]) as usize;
         if bcnt < 1 {
             return PacketClass::DenyCbor;
         }
@@ -710,7 +742,7 @@ fn classify_ctaphid_packet_with_policy(pkt: &[u8; CTAPHID_PACKET_LEN], allow_u2f
                     PacketClass::ReassembleCbor(PendingKind::ClientPin, bcnt)
                 } else {
                     let cbor = &pkt[8..7 + bcnt];
-                    match format_client_pin_desc(cbor) {
+                    match format_client_pin_desc_with_policy(cbor, allow_ctap20_pin) {
                         Some(desc) => PacketClass::Ceremony(desc),
                         None => PacketClass::DenyCbor,
                     }
@@ -733,11 +765,11 @@ fn classify_ctaphid_packet_with_policy(pkt: &[u8; CTAPHID_PACKET_LEN], allow_u2f
             _ => PacketClass::DenyCbor,
         };
     }
-    PacketClass::Allow
+    PacketClass::DenyCmd
 }
 
 fn classify_ctaphid_packet(pkt: &[u8; CTAPHID_PACKET_LEN]) -> PacketClass {
-    classify_ctaphid_packet_with_policy(pkt, false)
+    classify_ctaphid_packet_with_policy(pkt, false, false)
 }
 
 fn build_ctaphid_error(cid4: [u8; 4], err_code: u8) -> [u8; CTAPHID_PACKET_LEN] {
@@ -814,7 +846,7 @@ impl CidState {
     fn record_guest_init_nonce(&mut self, pkt: &[u8; CTAPHID_PACKET_LEN]) -> bool {
         let b4 = pkt[4];
         let bcnt = u16::from_be_bytes([pkt[5], pkt[6]]) as usize;
-        if (b4 & 0x80) != 0 && (b4 & 0x7F) == CTAPHID_INIT && bcnt >= 8 {
+        if (b4 & 0x80) != 0 && (b4 & 0x7F) == CTAPHID_INIT && bcnt == 8 {
             let mut nonce = [0u8; 8];
             nonce.copy_from_slice(&pkt[7..15]);
             if !self.pending_nonces.iter().any(|n| n == &nonce) {
@@ -897,11 +929,8 @@ fn verify_peer_unix_uid(expected_uid: Option<&str>, kernel_uid: Option<u32>) -> 
 
 const FIDO2_DENIAL_COOLDOWN_SECS: u64 = 5;
 
-fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn now_monotonic_secs() -> u64 {
+    sys::boottime_ms() / 1000
 }
 
 fn denial_cooldown_path(vm_label: &str) -> Option<String> {
@@ -913,13 +942,48 @@ fn denial_cooldown_path(vm_label: &str) -> Option<String> {
 }
 
 fn denial_cooldown_active(path: &str, now_sec: u64) -> bool {
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Ok(fd) = sys::open_fd(Path::new(path), O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0) else {
+        return false;
+    };
+    let mut buf = [0u8; 32];
+    let n = unsafe { sys::read(fd.as_raw_fd(), buf.as_mut_ptr() as *mut c_void, buf.len()) };
+    if n <= 0 {
+        return false;
+    }
+    let Ok(raw) = std::str::from_utf8(&buf[..n as usize]) else {
         return false;
     };
     let Ok(prev) = raw.trim().parse::<u64>() else {
         return false;
     };
     now_sec >= prev && now_sec.saturating_sub(prev) < FIDO2_DENIAL_COOLDOWN_SECS
+}
+
+/// Bounds continuation (`Cont`) packets forwarded to `/dev/hidraw*` after a multi-packet
+/// approved Init packet (currently only opt-in U2F `CTAPHID_MSG` with `bcnt > 57`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveTxCont {
+    remaining: usize,
+    next_seq: u8,
+}
+
+impl ActiveTxCont {
+    fn from_init_bcnt(bcnt: usize) -> Option<Self> {
+        if bcnt > 57 {
+            Some(Self { remaining: bcnt - 57, next_seq: 0 })
+        } else {
+            None
+        }
+    }
+
+    fn consume(&mut self, seq: u8) -> Option<bool> {
+        if self.remaining == 0 || seq != self.next_seq {
+            return None;
+        }
+        self.remaining = self.remaining.saturating_sub(59);
+        self.next_seq = self.next_seq.wrapping_add(1);
+        Some(self.remaining > 0)
+    }
 }
 
 fn sanitize_label(s: Option<&str>) -> String {
@@ -1815,7 +1879,10 @@ fn handle_prompt_conn(
 }
 
 fn run_prompt_server(sock_path: &str, peer_uid: u32) -> i32 {
-    let _ = sys::harden_process();
+    if !sys::harden_process() {
+        eprintln!("kikko-fido2-broker --prompt-server: harden_process() failed; refusing to run");
+        return 1;
+    }
     PROMPT_STOP.store(false, Ordering::SeqCst);
     let _ = sys::install_signal_handler(SIGINT, prompt_stop_handler, 0);
     let _ = sys::install_signal_handler(SIGTERM, prompt_stop_handler, 0);
@@ -1863,7 +1930,7 @@ fn prompt_ceremony_approval(vm_label: &str, ceremony_desc: &str, cid4: Option<[u
     }
     let cooldown_file = denial_cooldown_path(vm_label);
     if let Some(ref cp) = cooldown_file {
-        if denial_cooldown_active(cp, now_epoch_secs()) {
+        if denial_cooldown_active(cp, now_monotonic_secs()) {
             return false;
         }
     }
@@ -1883,7 +1950,7 @@ fn prompt_ceremony_approval(vm_label: &str, ceremony_desc: &str, cid4: Option<[u
                 O_CREAT | sys::O_WRONLY | sys::O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
                 0o600,
             ) {
-                let ts = format!("{}\n", now_epoch_secs());
+                let ts = format!("{}\n", now_monotonic_secs());
                 let _ = unsafe {
                     sys::write(cfd.as_raw_fd(), ts.as_ptr() as *const c_void, ts.len())
                 };
@@ -1912,7 +1979,10 @@ struct OpenHid {
 }
 
 fn run_broker() -> i32 {
-    let _ = sys::harden_process();
+    if !sys::harden_process() {
+        eprintln!("kikko-fido2-broker: harden_process() failed; refusing to run");
+        return 1;
+    }
     let kernel_cid = sys::getpeername_vsock_cid(STDIN_FILENO);
     let kernel_uid = sys::get_peer_cred(STDIN_FILENO).ok().map(|c| c.uid);
     let expected_cid = std::env::var("KIKKO_EXPECTED_CID").ok();
@@ -1937,12 +2007,14 @@ fn run_broker() -> i32 {
 
     let vm_label = sanitize_label(std::env::var("KIKKO_VM_LABEL").ok().as_deref());
     let allow_u2f = std::env::var("KIKKO_FIDO2_ALLOW_U2F").ok().as_deref() == Some("1");
+    let allow_ctap20_pin = std::env::var("KIKKO_FIDO2_ALLOW_CTAP20_PIN").ok().as_deref() == Some("1");
     let mut cid_state = CidState::new();
     let mut hid: Option<OpenHid> = None;
     let mut hid_lock: Option<OwnedFd> = None;
     let mut tx_deadline: Option<Instant> = None;
     let mut rx_remaining: usize = 0;
     let mut active_tx_cid: Option<[u8; 4]> = None;
+    let mut tx_cont: Option<ActiveTxCont> = None;
     let mut pending_cbor: Option<PendingCbor> = None;
 
     let ensure_hid = |hid: &mut Option<OpenHid>| -> bool {
@@ -1986,6 +2058,7 @@ fn run_broker() -> i32 {
         if let Some(dl) = tx_deadline {
             if Instant::now() >= dl {
                 active_tx_cid = None;
+                tx_cont = None;
                 hid_lock = None;
                 tx_deadline = None;
                 rx_remaining = 0;
@@ -2019,15 +2092,17 @@ fn run_broker() -> i32 {
                 break;
             };
             let cid4: [u8; 4] = [pkt[0], pkt[1], pkt[2], pkt[3]];
-            let kind = classify_ctaphid_packet_with_policy(&pkt, allow_u2f);
+            let kind = classify_ctaphid_packet_with_policy(&pkt, allow_u2f, allow_ctap20_pin);
 
-            if pending_cbor.is_some() && kind != PacketClass::Cont {
+            if kind != PacketClass::Cont {
                 pending_cbor = None;
+                tx_cont = None;
             }
 
             if !cid_state.guest_tx_allowed(active_tx_cid, &pkt) {
                 if kind != PacketClass::Cont {
                     active_tx_cid = None;
+                    tx_cont = None;
                     if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_INVALID_CHANNEL)) {
                         break;
                     }
@@ -2036,18 +2111,28 @@ fn run_broker() -> i32 {
                 match kind {
                     PacketClass::DenyCmd => {
                         active_tx_cid = None;
+                        tx_cont = None;
                         if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_INVALID_CMD)) {
+                            break;
+                        }
+                    }
+                    PacketClass::DenyLen => {
+                        active_tx_cid = None;
+                        tx_cont = None;
+                        if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_INVALID_LEN)) {
                             break;
                         }
                     }
                     PacketClass::DenyCbor => {
                         active_tx_cid = None;
+                        tx_cont = None;
                         if !write_stdout_all(&build_ctaphid_cbor_status(cid4, CTAP2_ERR_OP_DENIED)) {
                             break;
                         }
                     }
                     PacketClass::DenyInvalidCbor => {
                         active_tx_cid = None;
+                        tx_cont = None;
                         if !write_stdout_all(&build_ctaphid_cbor_status(cid4, CTAP2_ERR_INVALID_CBOR)) {
                             break;
                         }
@@ -2057,6 +2142,7 @@ fn run_broker() -> i32 {
                         let mut cbor_buf = Vec::with_capacity(need);
                         cbor_buf.extend_from_slice(&pkt[8..64]);
                         active_tx_cid = Some(cid4);
+                        tx_cont = None;
                         pending_cbor = Some(PendingCbor {
                             kind: pkind,
                             cid4,
@@ -2069,11 +2155,13 @@ fn run_broker() -> i32 {
                     PacketClass::Ceremony(desc) => {
                         if !ensure_lock(&mut hid_lock, &mut tx_deadline, cid4, 35, true) {
                             active_tx_cid = None;
+                            tx_cont = None;
                             if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_OTHER)) {
                                 break;
                             }
                         } else if !prompt_ceremony_approval(&vm_label, &desc, Some(cid4)) {
                             active_tx_cid = None;
+                            tx_cont = None;
                             hid_lock = None;
                             tx_deadline = None;
                             let deny = if (pkt[4] & 0x7F) == CTAPHID_CBOR {
@@ -2085,7 +2173,9 @@ fn run_broker() -> i32 {
                                 break;
                             }
                         } else {
+                            let bcnt = u16::from_be_bytes([pkt[5], pkt[6]]) as usize;
                             active_tx_cid = Some(cid4);
+                            tx_cont = ActiveTxCont::from_init_bcnt(bcnt);
                             tx_deadline = Some(Instant::now() + Duration::from_secs(35));
                             let ok = ensure_hid(&mut hid)
                                 && hid
@@ -2094,6 +2184,7 @@ fn run_broker() -> i32 {
                                     .unwrap_or(false);
                             if !ok {
                                 active_tx_cid = None;
+                                tx_cont = None;
                                 hid = None;
                                 hid_lock = None;
                                 tx_deadline = None;
@@ -2110,16 +2201,19 @@ fn run_broker() -> i32 {
                         let is_init = (pkt[4] & 0x7F) == CTAPHID_INIT;
                         if is_init && !cid_state.record_guest_init_nonce(&pkt) {
                             active_tx_cid = None;
+                            tx_cont = None;
                             if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_INVALID_LEN)) {
                                 break;
                             }
                         } else if !ensure_lock(&mut hid_lock, &mut tx_deadline, cid4, 2, false) {
                             active_tx_cid = None;
+                            tx_cont = None;
                             if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_OTHER)) {
                                 break;
                             }
                         } else {
                             active_tx_cid = if cid4 == CTAPHID_BROADCAST_CID { None } else { Some(cid4) };
+                            tx_cont = None;
                             let ok = ensure_hid(&mut hid)
                                 && hid
                                     .as_ref()
@@ -2127,6 +2221,7 @@ fn run_broker() -> i32 {
                                     .unwrap_or(false);
                             if !ok {
                                 active_tx_cid = None;
+                                tx_cont = None;
                                 hid = None;
                                 hid_lock = None;
                                 tx_deadline = None;
@@ -2144,6 +2239,7 @@ fn run_broker() -> i32 {
                             let seq_got = pkt[4] & 0x7F;
                             if cid4 != pend.cid4 || seq_got != pend.seq {
                                 active_tx_cid = None;
+                                tx_cont = None;
                                 if !write_stdout_all(&build_ctaphid_cbor_status(cid4, CTAP2_ERR_OP_DENIED)) {
                                     break;
                                 }
@@ -2157,7 +2253,7 @@ fn run_broker() -> i32 {
                                     let cbor = &pend.buf[..pend.need];
                                     let (ceremony_desc, deny_status): (Option<String>, u8) = match pend.kind {
                                         PendingKind::ClientPin => (
-                                            format_client_pin_desc(cbor),
+                                            format_client_pin_desc_with_policy(cbor, allow_ctap20_pin),
                                             CTAP2_ERR_OP_DENIED,
                                         ),
                                         PendingKind::MakeCredential => (
@@ -2233,6 +2329,7 @@ fn run_broker() -> i32 {
                                                 }
                                                 if !ok_tx {
                                                     active_tx_cid = None;
+                                                    tx_cont = None;
                                                     hid = None;
                                                     hid_lock = None;
                                                     tx_deadline = None;
@@ -2254,25 +2351,46 @@ fn run_broker() -> i32 {
                                 }
                             }
                         } else if hid_lock.is_some() {
-                            let ok = hid
-                                .as_ref()
-                                .map(|h| write_hid_pkt(h.fd.as_raw_fd(), &pkt, h.report_id))
-                                .unwrap_or(false);
-                            if !ok {
+                            // Only forward CONT frames when an active multi-packet transaction
+                            // explicitly expects them in exact sequential order (`tx_cont`).
+                            let seq_got = pkt[4] & 0x7F;
+                            if let Some(mut tc) = tx_cont.take() {
+                                if let Some(more) = tc.consume(seq_got) {
+                                    tx_cont = if more { Some(tc) } else { None };
+                                    let ok = hid
+                                        .as_ref()
+                                        .map(|h| write_hid_pkt(h.fd.as_raw_fd(), &pkt, h.report_id))
+                                        .unwrap_or(false);
+                                    if !ok {
+                                        active_tx_cid = None;
+                                        tx_cont = None;
+                                        hid = None;
+                                        hid_lock = None;
+                                        tx_deadline = None;
+                                        rx_remaining = 0;
+                                        pending_cbor = None;
+                                        cid_state.reset();
+                                        if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_OTHER)) {
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    active_tx_cid = None;
+                                    tx_cont = None;
+                                    if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_INVALID_SEQ)) {
+                                        break;
+                                    }
+                                }
+                            } else {
                                 active_tx_cid = None;
-                                hid = None;
-                                hid_lock = None;
-                                tx_deadline = None;
-                                rx_remaining = 0;
-                                pending_cbor = None;
-                                cid_state.reset();
-                                if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_OTHER)) {
+                                if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_INVALID_SEQ)) {
                                     break;
                                 }
                             }
                         } else {
                             // Never forward orphan CONT frames without an active cross-VM `hid_lock`
                             active_tx_cid = None;
+                            tx_cont = None;
                             if !write_stdout_all(&build_ctaphid_error(cid4, CTAPHID_ERR_INVALID_SEQ)) {
                                 break;
                             }
@@ -2290,6 +2408,7 @@ fn run_broker() -> i32 {
                     HidRead::Ignore => continue,
                     HidRead::Err => {
                         active_tx_cid = None;
+                        tx_cont = None;
                         hid = None;
                         hid_lock = None;
                         tx_deadline = None;
@@ -2315,6 +2434,7 @@ fn run_broker() -> i32 {
                                     if bcnt <= 57 {
                                         rx_remaining = 0;
                                         active_tx_cid = None;
+                                        tx_cont = None;
                                         hid_lock = None;
                                         tx_deadline = None;
                                     } else {
@@ -2328,6 +2448,7 @@ fn run_broker() -> i32 {
                                 rx_remaining = rx_remaining.saturating_sub(59);
                                 if rx_remaining == 0 {
                                     active_tx_cid = None;
+                                    tx_cont = None;
                                     hid_lock = None;
                                     tx_deadline = None;
                                 }
@@ -2338,6 +2459,7 @@ fn run_broker() -> i32 {
             }
             if ev_hid_err {
                 active_tx_cid = None;
+                tx_cont = None;
                 hid = None;
                 hid_lock = None;
                 tx_deadline = None;
@@ -2368,7 +2490,7 @@ fn pad_pkt64(prefix: &[u8]) -> [u8; CTAPHID_PACKET_LEN] {
     out
 }
 
-fn run_self_test() -> Result<(), String> {
+fn run_self_test(require_sys: bool) -> Result<(), String> {
     let fido_rd = b"\x06\xd0\xf1\x09\x01\xa1\x01";
     let kbd_rd = b"\x05\x01\x09\x06\xa1\x01";
     let fake_long_rd = b"\xfe\x05\x00\x06\xd0\xf1\x09\x01\x05\x01\x09\x06\xa1\x01";
@@ -2495,30 +2617,71 @@ fn run_self_test() -> Result<(), String> {
     if extract_ctap2_rp_id(0x02, ga_up_true).as_deref() != Some("github.com") {
         return Err("GetAssertion (up: true) must pass".into());
     }
-    // Legacy U2F CTAPHID_MSG denied by default, allowed only when opt-in allow_u2f = true
+    // Legacy U2F CTAPHID_MSG denied by default, allowed only when opt-in allow_u2f = true and bounded bcnt
     let u2f_pkt = pad_pkt64(b"\x12\x34\x56\x78\x83\x00\x04\x00\x02\x03\x00");
-    if classify_ctaphid_packet_with_policy(&u2f_pkt, false) != PacketClass::DenyCmd {
+    let u2f_zero_pkt = pad_pkt64(b"\x12\x34\x56\x78\x83\x00\x00");
+    let u2f_over_pkt = pad_pkt64(b"\x12\x34\x56\x78\x83\x20\x00");
+    if classify_ctaphid_packet_with_policy(&u2f_pkt, false, false) != PacketClass::DenyCmd {
         return Err("legacy U2F CTAPHID_MSG must deny by default".into());
     }
-    if !matches!(classify_ctaphid_packet_with_policy(&u2f_pkt, true), PacketClass::Ceremony(_)) {
+    if !matches!(classify_ctaphid_packet_with_policy(&u2f_pkt, true, false), PacketClass::Ceremony(_)) {
         return Err("legacy U2F CTAPHID_MSG must prompt when allow_u2f = true".into());
+    }
+    if classify_ctaphid_packet_with_policy(&u2f_zero_pkt, true, false) != PacketClass::DenyLen
+        || classify_ctaphid_packet_with_policy(&u2f_over_pkt, true, false) != PacketClass::DenyLen
+    {
+        return Err("invalid U2F CTAPHID_MSG bcnt must deny with DenyLen".into());
+    }
+    // Exact bcnt caps for CTAPHID_INIT (==8), CTAPHID_CANCEL (==0), CTAPHID_WINK (==0)
+    let init_bad_hi = pad_pkt64(b"\xff\xff\xff\xff\x86\x00\x09\xaa\xbb\xcc\xdd\x11\x22\x33\x44\x55");
+    let init_bad_lo = pad_pkt64(b"\xff\xff\xff\xff\x86\x00\x07\xaa\xbb\xcc\xdd\x11\x22\x33");
+    let cancel_ok = pad_pkt64(b"\x12\x34\x56\x78\x91\x00\x00");
+    let cancel_bad = pad_pkt64(b"\x12\x34\x56\x78\x91\x00\x01\x00");
+    let wink_bad = pad_pkt64(b"\x12\x34\x56\x78\x88\x00\x01\x00");
+    if classify_ctaphid_packet(&init_bad_hi) != PacketClass::DenyLen
+        || classify_ctaphid_packet(&init_bad_lo) != PacketClass::DenyLen
+        || classify_ctaphid_packet(&cancel_ok) != PacketClass::Allow
+        || classify_ctaphid_packet(&cancel_bad) != PacketClass::DenyLen
+        || classify_ctaphid_packet(&wink_bad) != PacketClass::DenyLen
+    {
+        return Err("exact bcnt checks for INIT/CANCEL/WINK failed".into());
+    }
+    // ActiveTxCont continuation bounding & sequence enforcement
+    if ActiveTxCont::from_init_bcnt(57).is_some() {
+        return Err("single-packet init must not allocate ActiveTxCont".into());
+    }
+    let mut tc = ActiveTxCont::from_init_bcnt(120).ok_or("multi-packet init must allocate ActiveTxCont")?;
+    if tc.consume(1).is_some() {
+        return Err("ActiveTxCont accepted out-of-order seq=1".into());
+    }
+    if tc.consume(0) != Some(true) || tc.consume(1) != Some(false) || tc.consume(2).is_some() {
+        return Err("ActiveTxCont sequence/overflow accounting mismatch".into());
     }
     if classify_ctaphid_packet(&mc_multi_pkt) != PacketClass::ReassembleCbor(PendingKind::MakeCredential, 0x60) {
         return Err("multi-packet MakeCredential must reassemble".into());
     }
-    match classify_ctaphid_packet(&pin_ok_pkt) {
-        PacketClass::Ceremony(s) if s.contains("getPinToken") => {}
-        _ => return Err("ClientPIN getPinToken ceremony mismatch".into()),
+    // CTAP 2.0 unscoped getPinToken (0x05) MUST deny by default, and allow only when opt-in allow_ctap20_pin = true
+    if classify_ctaphid_packet(&pin_ok_pkt) != PacketClass::DenyCbor {
+        return Err("CTAP 2.0 unscoped getPinToken (0x05) must deny by default".into());
     }
-    if inspect_client_pin_cbor(b"\xa3\x01\x01\x02\x05\x02\x03").is_some() { return Err("duplicate key ClientPIN must deny".into()); }
-    if inspect_client_pin_cbor(b"\xa2\x01\x01\x02\x05\x00").is_some() { return Err("trailing byte ClientPIN must deny".into()); }
-    if inspect_client_pin_cbor(b"\xa3\x01\x01\x02\x05\x05\x41\x00").is_some() { return Err("newPinEnc (0x05) must deny".into()); }
-    if inspect_client_pin_cbor(b"\xa3\x01\x01\x02\x05\x04\x41\x00").is_some() { return Err("pinUvAuthParam (0x04) must deny".into()); }
+    match classify_ctaphid_packet_with_policy(&pin_ok_pkt, false, true) {
+        PacketClass::Ceremony(s) if s.contains("getPinToken") => {}
+        _ => return Err("ClientPIN getPinToken opt-in ceremony mismatch".into()),
+    }
+    if inspect_client_pin_cbor(b"\xa2\x01\x01\x02\x05").is_some() {
+        return Err("default inspect_client_pin_cbor must deny CTAP 2.0 0x05".into());
+    }
+    if inspect_client_pin_cbor_with_policy(b"\xa2\x01\x01\x02\x05", true) != Some(5) {
+        return Err("opt-in getPinToken (0x05) must pass when allow_ctap20_pin=true".into());
+    }
+    if inspect_client_pin_cbor(b"\xa3\x01\x01\x02\x09\x02\x03").is_some() { return Err("duplicate key ClientPIN must deny".into()); }
+    if inspect_client_pin_cbor(b"\xa2\x01\x01\x02\x09\x00").is_some() { return Err("trailing byte ClientPIN must deny".into()); }
+    if inspect_client_pin_cbor(b"\xa3\x01\x01\x02\x09\x05\x41\x00").is_some() { return Err("newPinEnc (0x05) must deny".into()); }
+    if inspect_client_pin_cbor(b"\xa3\x01\x01\x02\x09\x04\x41\x00").is_some() { return Err("pinUvAuthParam (0x04) must deny".into()); }
     if inspect_client_pin_cbor(b"\xa3\x01\x01\x02\x09\x09\x04").is_some() { return Err("ClientPIN permissions cm (0x04) must deny".into()); }
     if inspect_client_pin_cbor(b"\xa3\x01\x01\x02\x09\x09\x08").is_some() { return Err("ClientPIN permissions be (0x08) must deny".into()); }
     if inspect_client_pin_cbor(b"\xa3\x01\x01\x02\x09\x09\x00").is_some() { return Err("ClientPIN zero permissions must deny".into()); }
     if inspect_client_pin_cbor(b"\xa3\x01\x01\x02\x09\x09\x03") != Some(9) { return Err("ClientPIN mc|ga permissions (0x03) must pass".into()); }
-    if inspect_client_pin_cbor(b"\xa2\x01\x01\x02\x05") != Some(5) { return Err("clean getPinToken must pass".into()); }
     if classify_ctaphid_packet(&pin_dup_pkt) != PacketClass::DenyCbor { return Err("duplicate-key ClientPIN must deny".into()); }
     if classify_ctaphid_packet(&pin_multi_init) != PacketClass::ReassembleCbor(PendingKind::ClientPin, 0x40) { return Err("multi-packet ClientPIN must reassemble".into()); }
     if classify_ctaphid_packet(&pin_set_pkt) != PacketClass::DenyCbor { return Err("setPIN must deny".into()); }
@@ -2567,13 +2730,19 @@ fn run_self_test() -> Result<(), String> {
         return Err("verify_peer_unix_uid matrix mismatch".into());
     }
     let cd_path = std::env::temp_dir().join(format!("kikko-fido2-cd-test-{}.deny", unsafe { sys::getpid() }));
+    let cd_sym = std::env::temp_dir().join(format!("kikko-fido2-cd-sym-{}.deny", unsafe { sys::getpid() }));
     let cd_s = cd_path.to_string_lossy().to_string();
+    let cd_sym_s = cd_sym.to_string_lossy().to_string();
+    let _ = fs::remove_file(&cd_sym);
     let _ = fs::write(&cd_path, "1000\n");
+    let _ = std::os::unix::fs::symlink(&cd_path, &cd_sym);
     let cd_hit = denial_cooldown_active(&cd_s, 1004);
     let cd_exp = denial_cooldown_active(&cd_s, 1005);
+    let cd_sym_hit = denial_cooldown_active(&cd_sym_s, 1004);
+    let _ = fs::remove_file(&cd_sym);
     let _ = fs::remove_file(&cd_path);
-    if !cd_hit || cd_exp {
-        return Err("denial_cooldown_active timing window mismatch".into());
+    if !cd_hit || cd_exp || cd_sym_hit {
+        return Err("denial_cooldown_active timing window / O_NOFOLLOW mismatch".into());
     }
     if classify_ctaphid_packet(&cont_pkt) != PacketClass::Cont { return Err("continuation mismatch".into()); }
 
@@ -2703,6 +2872,31 @@ fn run_self_test() -> Result<(), String> {
         ));
     }
 
+    if require_sys {
+        if sys::boottime_ms() == 0 {
+            return Err("--require-sys: CLOCK_BOOTTIME returned 0".into());
+        }
+        // Fork a child to verify harden_process() enforces NoNewPrivs=1 and RLIMIT_CORE=0 live.
+        let pid = unsafe { sys::fork() };
+        if pid < 0 {
+            return Err("--require-sys: fork() failed".into());
+        }
+        if pid == 0 {
+            let ok_h = sys::harden_process();
+            let status_txt = fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let has_nnp = status_txt.lines().any(|l| l.trim() == "NoNewPrivs:\t1");
+            let core_zero = sys::get_rlimit(RLIMIT_CORE)
+                .map(|r| r.rlim_cur == 0 && r.rlim_max == 0)
+                .unwrap_or(false);
+            unsafe { sys::_exit(if ok_h && has_nnp && core_zero { 0 } else { 1 }) };
+        }
+        let mut st: c_int = 0;
+        let wr = unsafe { sys::waitpid(pid, &mut st, 0) };
+        if wr != pid || !sys::w_if_exited(st) || sys::w_exit_status(st) != 0 {
+            return Err("--require-sys: live harden_process() child verification failed".into());
+        }
+    }
+
     println!("kikko-fido2-broker self-test ok");
     Ok(())
 }
@@ -2722,7 +2916,12 @@ fn main() {
         process::exit(run_prompt_server(&args[2], peer_uid));
     }
     if args.len() >= 2 && args[1] == "--self-test" {
-        if let Err(e) = run_self_test() {
+        let require_sys = args[2..].iter().any(|a| a == "--require-sys");
+        if args[2..].iter().any(|a| a != "--require-sys") {
+            eprintln!("kikko-fido2-broker: unknown --self-test flag");
+            process::exit(2);
+        }
+        if let Err(e) = run_self_test(require_sys) {
             eprintln!("kikko-fido2-broker self-test FAILED: {}", e);
             process::exit(1);
         }
@@ -2738,13 +2937,13 @@ pub fn fuzz_target_entry(data: &[u8]) {
     let mut pkt = [0u8; CTAPHID_PACKET_LEN];
     let n = data.len().min(CTAPHID_PACKET_LEN);
     pkt[..n].copy_from_slice(&data[..n]);
-    let cls = classify_ctaphid_packet_with_policy(&pkt, false);
-    let _ = classify_ctaphid_packet_with_policy(&pkt, true);
+    let cls = classify_ctaphid_packet_with_policy(&pkt, false, false);
+    let _ = classify_ctaphid_packet_with_policy(&pkt, true, true);
     if (pkt[4] & 0x80) != 0 && ((pkt[4] & 0x7F) == CTAPHID_MSG || (pkt[4] & 0x7F) >= 0x40) {
         assert_eq!(cls, PacketClass::DenyCmd);
     }
     if let Some(sub) = inspect_client_pin_cbor(data) {
-        assert!(matches!(sub, 0x01 | 0x02 | 0x05 | 0x06 | 0x07 | 0x09));
+        assert!(matches!(sub, 0x01 | 0x02 | 0x06 | 0x07 | 0x09));
     }
     let _ = format_client_pin_desc(data);
     let _ = extract_ctap2_rp_id(0x01, data);
@@ -2776,7 +2975,7 @@ mod tests {
 
     #[test]
     fn self_test_passes() {
-        run_self_test().expect("fido2-broker self-test");
+        run_self_test(true).expect("fido2-broker self-test");
     }
 
     #[test]
@@ -2788,8 +2987,8 @@ mod tests {
         for iter in 0..10_000usize {
             // 1. Mutated CTAPHID 64-byte frames
             rng.fill(&mut pkt);
-            let cls_no_u2f = classify_ctaphid_packet_with_policy(&pkt, false);
-            let _ = classify_ctaphid_packet_with_policy(&pkt, true);
+            let cls_no_u2f = classify_ctaphid_packet_with_policy(&pkt, false, false);
+            let _ = classify_ctaphid_packet_with_policy(&pkt, true, true);
             if (pkt[4] & 0x80) != 0 {
                 let cmd = pkt[4] & 0x7F;
                 if cmd == CTAPHID_MSG {
@@ -2806,7 +3005,7 @@ mod tests {
             rng.fill(&mut buf);
             if let Some(sub) = inspect_client_pin_cbor(&buf) {
                 assert!(
-                    matches!(sub, 0x01 | 0x02 | 0x05 | 0x06 | 0x07 | 0x09),
+                    matches!(sub, 0x01 | 0x02 | 0x06 | 0x07 | 0x09),
                     "disallowed ClientPIN subcommand 0x{:02x} bypassed validator",
                     sub
                 );

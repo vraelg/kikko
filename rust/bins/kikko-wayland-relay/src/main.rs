@@ -1910,7 +1910,10 @@ fn main() {
     let listen_path = args[argi].clone();
     let upstream_path = args[argi + 1].clone();
 
-    let _ = sys::harden_process();
+    if !sys::harden_process() {
+        eprintln!("kikko-wayland-relay: harden_process() failed; refusing to run");
+        process::exit(1);
+    }
     sys::ignore_sigpipe();
     let _ = sys::install_signal_handler(SIGINT, on_stop_sig, 0);
     let _ = sys::install_signal_handler(SIGTERM, on_stop_sig, 0);

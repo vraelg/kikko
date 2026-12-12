@@ -1501,7 +1501,10 @@ fn main() {
         }
         return;
     }
-    let _ = sys::harden_process();
+    if !sys::harden_process() {
+        eprintln!("kikko-vsock-gate: harden_process() failed; refusing to run");
+        process::exit(1);
+    }
     if args.len() == 2 && args[1] == "--peer-cid" {
         process::exit(cmd_peer_cid());
     }
@@ -1558,7 +1561,7 @@ fn main() {
             eprintln!("kikko-vsock-gate: denied unauthorized AF_VSOCK peer (expected CID {})", args[1]);
             process::exit(1);
         }
-        let Ok(up) = sys::connect_unix_stream(&args[2], false) else {
+        let Ok(up) = sys::connect_unix_stream_verified(&args[2], false, 2000, None) else {
             process::exit(1);
         };
         pump_bidirectional(STDIN_FILENO, STDOUT_FILENO, up.as_raw_fd());

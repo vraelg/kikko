@@ -628,6 +628,7 @@ pub fn recvmsg_with_fds(fd: RawFd, buf: &mut [u8]) -> Result<RecvMsgResult, c_in
     }
 
     let mut fds = Vec::new();
+    let mut dropped_fds = false;
     let hdr_len = unsafe { libc::CMSG_LEN(0) } as usize;
     unsafe {
         let mut cm = libc::CMSG_FIRSTHDR(&msg);
@@ -643,6 +644,8 @@ pub fn recvmsg_with_fds(fd: RawFd, buf: &mut [u8]) -> Result<RecvMsgResult, c_in
                         let owned = OwnedFd::from_raw_fd(rfd);
                         if fds.len() < MAX_SCM_FDS {
                             fds.push(owned);
+                        } else {
+                            dropped_fds = true;
                         }
                     }
                 }
@@ -651,7 +654,7 @@ pub fn recvmsg_with_fds(fd: RawFd, buf: &mut [u8]) -> Result<RecvMsgResult, c_in
         }
     }
 
-    let ctrunc = (msg.msg_flags & MSG_CTRUNC) != 0;
+    let ctrunc = (msg.msg_flags & MSG_CTRUNC) != 0 || dropped_fds;
     Ok(RecvMsgResult {
         nbytes: n as usize,
         fds,
