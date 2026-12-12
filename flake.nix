@@ -963,14 +963,18 @@
             extraOutputsToInstall = [ "man" ];
           };
 
+          kikkoCargoVendor = (if devSystem == "x86_64-linux" then pkgs else ipcPkgsAarch64).kikko-cargo-vendor;
+
           verifyShell = devPkgs.mkShell {
             name = "kikko-verify-shell";
             packages = verifyProfilePackages ++ shellOnlyPackages;
+            KIKKO_CARGO_VENDOR_DIR = "${kikkoCargoVendor}";
           };
 
           devShell = devPkgs.mkShell ({
             name = "kikko-dev-shell";
             packages = verifyProfilePackages ++ vmTestProfilePackages ++ shellOnlyPackages;
+            KIKKO_CARGO_VENDOR_DIR = "${kikkoCargoVendor}";
             KIKKO_OVMF_DIR = "${ovmfFd}/FV";
           } // (if devSystem == "x86_64-linux" then {
             KIKKO_OVMF_CODE    = "${ovmfFd}/FV/OVMF_CODE.fd";
@@ -1035,6 +1039,7 @@
             kikko-kernel        = kikkoKernelPkgX86;
             kikko-sync-bundle   = kikkoSyncBundlePkgX86;
             kikko-hydrate       = kikkoHydratePkgX86;
+            kikko-cargo-vendor  = pkgs.kikko-cargo-vendor;
             kikko-ipc-helpers   = pkgs.kikko-ipc-helpers;
             install-iso         = mkInstallIso {
               bakeMode =
@@ -1059,6 +1064,7 @@
           kikko-kernel        = devToolingBySystem.aarch64-linux.kikkoKernelPkg;
           kikko-sync-bundle   = devToolingBySystem.aarch64-linux.kikkoSyncBundlePkg;
           kikko-hydrate       = devToolingBySystem.aarch64-linux.kikkoHydratePkg;
+          kikko-cargo-vendor  = ipcPkgsAarch64.kikko-cargo-vendor;
           kikko-ipc-helpers   = ipcPkgsAarch64.kikko-ipc-helpers;
         } // standaloneRustPkgsAarch64;
       };

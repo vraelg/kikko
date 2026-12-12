@@ -19,210 +19,39 @@ use crate::{
 };
 
 // =============================================================================
-// Extended Linux Constants
+// Extended Linux Constants, Structs & Syscalls (Re-exported from `libc`)
 // =============================================================================
 
-#[cfg(target_arch = "aarch64")]
-pub const O_DIRECTORY: c_int = 0x4000;
-#[cfg(target_arch = "x86_64")]
-pub const O_DIRECTORY: c_int = 0x10000;
+pub type IoctlReq = libc::Ioctl;
 
-pub const O_PATH: c_int = 0x200000;
+pub use libc::{
+    AF_NETLINK, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, BLKIOOPT, BLKPBSZGET, BLKSSZGET,
+    CLOCK_BOOTTIME, CLOCK_MONOTONIC, ECHILD, ECHO, EEXIST, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR,
+    ENOTTY, EOPNOTSUPP, EPERM, EPROTO, EXDEV, IN_ATTRIB, IN_CLOEXEC, IN_CREATE, IN_DELETE_SELF,
+    IN_IGNORED, IN_MOVED_TO, IN_MOVE_SELF, IN_NONBLOCK, MSG_TRUNC, MS_BIND, MS_NOATIME, MS_NODEV,
+    MS_NODIRATIME, MS_NOEXEC, MS_NOSUID, MS_RDONLY, MS_RELATIME, MS_REMOUNT, NETLINK_NETFILTER,
+    O_DIRECTORY, O_PATH, SEEK_DATA, SEEK_HOLE, SIGQUIT, SIG_BLOCK, SIG_SETMASK, SOCK_RAW,
+    ST_NOATIME, ST_NODEV, ST_NODIRATIME, ST_NOEXEC, ST_NOSUID, ST_RDONLY,
+    SYS_getdents64 as SYS_GETDENTS64, SYS_statx as SYS_STATX, TCSANOW, TIOCGWINSZ,
+    TIOCSWINSZ, W_OK, X_OK, _SC_NPROCESSORS_ONLN,
+    // Structs
+    inotify_event as InotifyEventHdr, sigset_t as SigSet, sockaddr_nl as SockaddrNl,
+    statfs as StatFs, statvfs as StatVfs, sysinfo as SysInfoRaw, termios as Termios,
+    timespec as TimeSpec, winsize as WinSize,
+    // Functions
+    access, cfmakeraw, clock_gettime, execv, fchown, fchownat, fdatasync, fsync, ftruncate,
+    getegid, geteuid, gmtime_r, inotify_add_watch, inotify_init1, isatty, localtime_r, lseek,
+    mkdirat, mkfifo, mount, openat, pread, pwrite, readlinkat, renameat, sigprocmask, statfs,
+    statvfs, strftime, symlinkat, syscall, sysinfo, tcgetattr, tcsetattr, time, unlinkat,
+};
 
-pub const AT_SYMLINK_NOFOLLOW: c_int = 0x100;
-pub const AT_REMOVEDIR: c_int = 0x200;
-
-pub const W_OK: c_int = 2;
-pub const X_OK: c_int = 1;
-
-pub const EPERM: c_int = 1;
-pub const ENOENT: c_int = 2;
-pub const EIO: c_int = 5;
-pub const ECHILD: c_int = 10;
-pub const EEXIST: c_int = 17;
-pub const EXDEV: c_int = 18;
-pub const ENOTDIR: c_int = 20;
-pub const ENOTTY: c_int = 25;
-pub const ENAMETOOLONG: c_int = 36;
-pub const ELOOP: c_int = 40;
-pub const EPROTO: c_int = 71;
-pub const EOPNOTSUPP: c_int = 95;
-
-pub const SIGQUIT: c_int = 3;
-pub const SIG_BLOCK: c_int = 0;
-pub const SIG_SETMASK: c_int = 2;
-
-pub const _SC_NPROCESSORS_ONLN: c_int = 84;
-pub const CLOCK_MONOTONIC: c_int = 1;
-pub const CLOCK_BOOTTIME: c_int = 7;
-
-pub const AF_NETLINK: c_int = 16;
-pub const SOCK_RAW: c_int = 3;
-pub const NETLINK_NETFILTER: c_int = 12;
-pub const MSG_TRUNC: c_int = 0x20;
-
-pub const SEEK_DATA: c_int = 3;
-pub const SEEK_HOLE: c_int = 4;
-
-pub const MS_RDONLY: c_ulong = 1;
-pub const MS_NOSUID: c_ulong = 2;
-pub const MS_NODEV: c_ulong = 4;
-pub const MS_NOEXEC: c_ulong = 8;
-pub const MS_REMOUNT: c_ulong = 32;
-pub const MS_NOATIME: c_ulong = 1024;
-pub const MS_NODIRATIME: c_ulong = 2048;
-pub const MS_BIND: c_ulong = 4096;
-pub const MS_RELATIME: c_ulong = 1 << 21;
-
-pub const ST_RDONLY: c_ulong = 1;
-pub const ST_NOSUID: c_ulong = 2;
-pub const ST_NODEV: c_ulong = 4;
-pub const ST_NOEXEC: c_ulong = 8;
-pub const ST_NOATIME: c_ulong = 1024;
-pub const ST_NODIRATIME: c_ulong = 2048;
+// Linux kernel UAPI constants absent from some `libc`/musl arch tables (checked in abi-check.c).
+pub const BLKALIGNOFF: IoctlReq = 0x127a as IoctlReq;
+pub const FICLONE: IoctlReq = 0x4004_9409u32 as IoctlReq;
+pub const STATX_BASIC_STATS: u32 = 0x07ff;
 pub const ST_RELATIME: c_ulong = 4096;
 
-#[cfg(target_env = "musl")]
-pub type IoctlReq = c_int;
-#[cfg(not(target_env = "musl"))]
-pub type IoctlReq = c_ulong;
-
-pub const BLKSSZGET: IoctlReq = 0x1268 as IoctlReq;
-pub const BLKPBSZGET: IoctlReq = 0x127b as IoctlReq;
-pub const BLKALIGNOFF: IoctlReq = 0x127a as IoctlReq;
-pub const BLKIOOPT: IoctlReq = 0x1279 as IoctlReq;
-pub const FICLONE: IoctlReq = 0x4004_9409u32 as IoctlReq;
-pub const TIOCGWINSZ: IoctlReq = 0x5413 as IoctlReq;
-pub const TIOCSWINSZ: IoctlReq = 0x5414 as IoctlReq;
-
-pub const IN_ATTRIB: u32 = 0x0000_0004;
-pub const IN_MOVED_TO: u32 = 0x0000_0080;
-pub const IN_CREATE: u32 = 0x0000_0100;
-pub const IN_DELETE_SELF: u32 = 0x0000_0400;
-pub const IN_MOVE_SELF: u32 = 0x0000_0800;
-pub const IN_IGNORED: u32 = 0x0000_8000;
-pub const IN_NONBLOCK: c_int = 0x800;
-pub const IN_CLOEXEC: c_int = 0x80000;
-
-pub const TCSANOW: c_int = 0;
-pub const ECHO: u32 = 0x8;
-
-pub const STATX_BASIC_STATS: u32 = 0x07ff;
-
-#[cfg(target_arch = "x86_64")]
-const SYS_GETDENTS64: c_long = 217;
-#[cfg(target_arch = "aarch64")]
-const SYS_GETDENTS64: c_long = 61;
-
-#[cfg(target_arch = "x86_64")]
-const SYS_STATX: c_long = 332;
-#[cfg(target_arch = "aarch64")]
-const SYS_STATX: c_long = 291;
-
-// =============================================================================
-// C ABI Structs (verified across x86_64/aarch64 and glibc/musl)
-// =============================================================================
-
-#[repr(C)]
-#[derive(Copy, Clone, Debug)]
-pub struct SockaddrNl {
-    pub nl_family: u16,
-    pub nl_pad: u16,
-    pub nl_pid: u32,
-    pub nl_groups: u32,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct StatFs {
-    pub f_type: c_long,
-    pub f_bsize: c_long,
-    pub f_blocks: u64,
-    pub f_bfree: u64,
-    pub f_bavail: u64,
-    pub f_files: u64,
-    pub f_ffree: u64,
-    pub f_fsid: [c_int; 2],
-    pub f_namelen: c_long,
-    pub f_frsize: c_long,
-    pub f_flags: c_long,
-    pub f_spare: [c_long; 4],
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct StatVfs {
-    pub f_bsize: c_ulong,
-    pub f_frsize: c_ulong,
-    pub f_blocks: u64,
-    pub f_bfree: u64,
-    pub f_bavail: u64,
-    pub f_files: u64,
-    pub f_ffree: u64,
-    pub f_favail: u64,
-    pub f_fsid: c_ulong,
-    pub f_flag: c_ulong,
-    pub f_namemax: c_ulong,
-    pub __f_spare: [c_int; 6],
-}
-
-/// Padded `struct sysinfo` safely accommodating both glibc (112 B) and musl (368 B).
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct SysInfoRaw {
-    pub uptime: c_long,
-    pub loads: [c_ulong; 3],
-    pub totalram: c_ulong,
-    pub freeram: c_ulong,
-    pub sharedram: c_ulong,
-    pub bufferram: c_ulong,
-    pub totalswap: c_ulong,
-    pub freeswap: c_ulong,
-    pub procs: u16,
-    pub pad: u16,
-    pub _pad2: u32,
-    pub totalhigh: c_ulong,
-    pub freehigh: c_ulong,
-    pub mem_unit: c_uint,
-    pub _reserved: [u8; 300],
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct TimeSpec {
-    pub tv_sec: i64,
-    pub tv_nsec: i64,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct SigSet {
-    pub bits: [u64; 16],
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Debug)]
-pub struct WinSize {
-    pub ws_row: u16,
-    pub ws_col: u16,
-    pub ws_xpixel: u16,
-    pub ws_ypixel: u16,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct Termios {
-    pub c_iflag: u32,
-    pub c_oflag: u32,
-    pub c_cflag: u32,
-    pub c_lflag: u32,
-    pub c_line: u8,
-    pub c_cc: [u8; 32],
-    pub _pad: [u8; 3],
-    pub c_ispeed: u32,
-    pub c_ospeed: u32,
-}
-
+// Architecture-independent Linux kernel `struct statx` (256 B; absent from musl `libc`).
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct StatxTimestamp {
@@ -231,7 +60,6 @@ pub struct StatxTimestamp {
     pub __reserved: i32,
 }
 
-/// Architecture-independent kernel `struct statx` (256 bytes on all 64-bit Linux).
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct Statx {
@@ -291,75 +119,6 @@ impl Statx {
     pub fn is_socket(&self) -> bool {
         self.file_type_bits() == 0o140000
     }
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct InotifyEventHdr {
-    pub wd: c_int,
-    pub mask: u32,
-    pub cookie: u32,
-    pub len: u32,
-}
-
-// =============================================================================
-// Raw libc FFI
-// =============================================================================
-
-extern "C" {
-    pub fn geteuid() -> u32;
-    pub fn getegid() -> u32;
-    pub fn access(pathname: *const c_char, mode: c_int) -> c_int;
-    pub fn statfs(path: *const c_char, buf: *mut StatFs) -> c_int;
-    pub fn statvfs(path: *const c_char, buf: *mut StatVfs) -> c_int;
-    pub fn mount(
-        source: *const c_char,
-        target: *const c_char,
-        filesystemtype: *const c_char,
-        mountflags: c_ulong,
-        data: *const c_void,
-    ) -> c_int;
-    pub fn sysinfo(info: *mut SysInfoRaw) -> c_int;
-    pub fn clock_gettime(clk_id: c_int, tp: *mut TimeSpec) -> c_int;
-    pub fn sigprocmask(how: c_int, set: *const SigSet, oldset: *mut SigSet) -> c_int;
-    pub fn pread(fd: c_int, buf: *mut c_void, count: usize, offset: i64) -> isize;
-    pub fn pwrite(fd: c_int, buf: *const c_void, count: usize, offset: i64) -> isize;
-    pub fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
-    pub fn ftruncate(fd: c_int, length: i64) -> c_int;
-    pub fn fdatasync(fd: c_int) -> c_int;
-    pub fn fsync(fd: c_int) -> c_int;
-    pub fn openat(dirfd: c_int, pathname: *const c_char, flags: c_int, ...) -> c_int;
-    pub fn mkdirat(dirfd: c_int, pathname: *const c_char, mode: u32) -> c_int;
-    pub fn unlinkat(dirfd: c_int, pathname: *const c_char, flags: c_int) -> c_int;
-    pub fn renameat(
-        olddirfd: c_int,
-        oldpath: *const c_char,
-        newdirfd: c_int,
-        newpath: *const c_char,
-    ) -> c_int;
-    pub fn readlinkat(dirfd: c_int, pathname: *const c_char, buf: *mut c_char, bufsiz: usize) -> isize;
-    pub fn symlinkat(target: *const c_char, newdirfd: c_int, linkpath: *const c_char) -> c_int;
-    pub fn fchown(fd: c_int, owner: u32, group: u32) -> c_int;
-    pub fn fchownat(
-        dirfd: c_int,
-        pathname: *const c_char,
-        owner: u32,
-        group: u32,
-        flags: c_int,
-    ) -> c_int;
-    pub fn mkfifo(pathname: *const c_char, mode: u32) -> c_int;
-    pub fn inotify_init1(flags: c_int) -> c_int;
-    pub fn inotify_add_watch(fd: c_int, pathname: *const c_char, mask: u32) -> c_int;
-    pub fn isatty(fd: c_int) -> c_int;
-    pub fn tcgetattr(fd: c_int, termios_p: *mut Termios) -> c_int;
-    pub fn tcsetattr(fd: c_int, optional_actions: c_int, termios_p: *const Termios) -> c_int;
-    pub fn cfmakeraw(termios_p: *mut Termios);
-    pub fn execv(path: *const c_char, argv: *const *const c_char) -> c_int;
-    pub fn syscall(num: c_long, ...) -> c_long;
-    pub fn time(tloc: *mut i64) -> i64;
-    pub fn localtime_r(timep: *const i64, result: *mut c_void) -> *mut c_void;
-    pub fn gmtime_r(timep: *const i64, result: *mut c_void) -> *mut c_void;
-    pub fn strftime(s: *mut c_char, max: usize, format: *const c_char, tm: *const c_void) -> usize;
 }
 
 // =============================================================================
@@ -451,12 +210,11 @@ pub fn boottime_ms() -> u64 {
 
 pub fn format_timestamp_compact(utc: bool) -> String {
     let now = unsafe { time(ptr::null_mut()) };
-    // 8-byte aligned 128-byte buffer satisfying `struct tm` alignment on 64-bit musl & glibc.
-    let mut tm_buf = [0u64; 16];
+    let mut tm_val: libc::tm = unsafe { zeroed() };
     let p = if utc {
-        unsafe { gmtime_r(&now, tm_buf.as_mut_ptr() as *mut c_void) }
+        unsafe { gmtime_r(&now, &mut tm_val) }
     } else {
-        unsafe { localtime_r(&now, tm_buf.as_mut_ptr() as *mut c_void) }
+        unsafe { localtime_r(&now, &mut tm_val) }
     };
     if p.is_null() {
         return "19700101-000000".to_string();
@@ -987,10 +745,10 @@ pub fn wait_path_inotify(
 /// Mask a set of signals and return the previous signal mask for restoration.
 pub fn block_signals(sigs: &[c_int]) -> Result<SigSet, c_int> {
     let mut set: SigSet = unsafe { zeroed() };
+    unsafe { libc::sigemptyset(&mut set) };
     for &sig in sigs {
-        if sig >= 1 && sig <= 64 {
-            let bit = (sig - 1) as usize;
-            set.bits[bit / 64] |= 1u64 << (bit % 64);
+        unsafe {
+            let _ = libc::sigaddset(&mut set, sig);
         }
     }
     let mut old: SigSet = unsafe { zeroed() };
@@ -1011,7 +769,7 @@ pub fn install_signal_handler_save(
     flags: c_int,
 ) -> Result<sys::SigAction, c_int> {
     let mut sa: sys::SigAction = unsafe { zeroed() };
-    sa.sa_handler = handler as usize;
+    sa.sa_sigaction = handler as usize;
     sa.sa_flags = flags;
     let mut old: sys::SigAction = unsafe { zeroed() };
     if unsafe { sys::sigaction(sig, &sa, &mut old) } == 0 {
@@ -1365,13 +1123,9 @@ mod tests {
     #[test]
     fn extended_abi_sizes() {
         assert_eq!(size_of::<SockaddrNl>(), 12);
-        assert_eq!(size_of::<StatFs>(), 120);
-        assert_eq!(size_of::<StatVfs>(), 112);
-        assert_eq!(size_of::<Termios>(), 60);
         assert_eq!(size_of::<WinSize>(), 8);
         assert_eq!(size_of::<Statx>(), 256);
-        assert_eq!(size_of::<SigSet>(), 128);
-        assert!(size_of::<SysInfoRaw>() >= 368);
+        assert!(size_of::<SysInfoRaw>() >= 112);
     }
 
     #[test]

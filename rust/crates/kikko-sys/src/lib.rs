@@ -1,424 +1,91 @@
-//! Lean zero-dependency Linux/musl syscall and socket FFI substrate for Kikko.
-//!
-//! Designed strictly for 64-bit Linux (`x86_64` and `aarch64`, both `musl` and `gnu`),
-//! avoiding external crates so Kikko builds 100% offline with zero crates.io vendoring.
+//! Lean Linux syscall and socket FFI substrate for Kikko, backed by a single
+//! pinned content-addressed `libc` crate (zero transitive crates) for full
+//! cross-architecture (`x86_64`, `aarch64`, `riscv64`, ...) and `musl`/`glibc` portability.
 
 #![allow(non_camel_case_types)]
 
 pub mod ops;
 pub use ops::*;
 
-use std::ffi::{CStr, CString, c_char, c_int, c_long, c_short, c_uint, c_ulong, c_void};
+use std::ffi::{CStr, CString, c_int, c_ulong, c_void};
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::ptr;
 
-#[cfg(not(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-)))]
-compile_error!("kikko-sys only supports 64-bit Linux (x86_64 or aarch64)");
+#[cfg(not(target_os = "linux"))]
+compile_error!("kikko-sys only supports Linux");
 
 // =============================================================================
-// Constants (verified against Linux 6.18 + musl 1.2.5 / glibc 2.42)
+// Re-exported Standard Linux/POSIX Constants, Structs & Syscalls from `libc`
 // =============================================================================
 
-pub const STDIN_FILENO: RawFd = 0;
-pub const STDOUT_FILENO: RawFd = 1;
-pub const STDERR_FILENO: RawFd = 2;
+pub use libc::{
+    AF_INET, AF_UNIX, AF_VSOCK, EACCES, EADDRINUSE, EAGAIN, EINPROGRESS, EINTR, EINVAL, EIO,
+    ELOOP, ENOBUFS, ENOSYS, ENOTSOCK, EOVERFLOW, EPROTOTYPE, ESRCH, ETIMEDOUT, EWOULDBLOCK,
+    FD_CLOEXEC, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, IFF_LOOPBACK, IFF_MULTICAST,
+    IFF_UP, INADDR_ANY, INADDR_LOOPBACK, IPPROTO_IP, IPPROTO_UDP, IP_ADD_MEMBERSHIP,
+    IP_DROP_MEMBERSHIP, IP_MULTICAST_IF, IP_MULTICAST_LOOP, LOCK_EX, LOCK_NB, LOCK_UN,
+    MADV_DONTFORK, MADV_DONTDUMP, MADV_WIPEONFORK, MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE,
+    MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSG_DONTWAIT, MSG_NOSIGNAL, O_CLOEXEC, O_CREAT, O_EXCL,
+    O_NOCTTY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, POLLERR, POLLHUP,
+    POLLIN, POLLNVAL, POLLOUT, PROT_NONE, PROT_READ, PROT_WRITE, PR_SET_DUMPABLE,
+    PR_SET_NO_NEW_PRIVS, RLIMIT_CORE, RLIMIT_MEMLOCK, SA_NOCLDSTOP, SCM_RIGHTS, SHUT_WR,
+    SIGCHLD, SIGHUP, SIGINT, SIGKILL, SIGPIPE, SIGTERM, SIGWINCH, SIG_DFL, SIG_IGN, SIOCGIFFLAGS,
+    SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_SEQPACKET, SOCK_STREAM, SOL_SOCKET, SO_ERROR,
+    SO_PEERCRED, SO_RCVBUF, SO_REUSEADDR, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO,
+    VMADDR_CID_ANY, VMADDR_CID_HOST, WNOHANG, _SC_PAGESIZE,
+    // C ABI structs (automatically arch- and musl/glibc-correct via `libc`)
+    cmsghdr as CmsgHdr, if_nameindex as IfNameIndex, ifreq as IfReq, in_addr as InAddr,
+    iovec as IoVec, ip_mreq as IpMreq, ip_mreqn as IpMreqn, msghdr as MsgHdr, pollfd as PollFd,
+    rlimit as RLimit, sigaction as SigAction, sockaddr_in as SockaddrIn,
+    sockaddr_storage as SockaddrStorage, sockaddr_un as SockaddrUn, sockaddr_vm as SockaddrVm,
+    ucred as Ucred,
+    // Raw libc functions
+    __errno_location, _exit, chdir, close, dup2, execve, execvp, fchmod, fcntl, flock, fork,
+    getpid, getrlimit, getsockopt, getuid, if_freenameindex, if_nameindex, ioctl, kill, listen,
+    madvise, mlock, mmap, mprotect, munlock, munmap, open, pipe2, poll, prctl, read, recv,
+    recvmsg, send, sendmsg, setenv, setrlimit, setsid, setsockopt, shutdown, sigaction, signal,
+    socket, socketpair, sync, sysconf, umask, unlink, unsetenv, waitpid, write,
+};
 
-pub const O_RDONLY: c_int = 0;
-pub const O_WRONLY: c_int = 1;
-pub const O_RDWR: c_int = 2;
-pub const O_CREAT: c_int = 0x40;
-pub const O_EXCL: c_int = 0x80;
-pub const O_NOCTTY: c_int = 0x100;
-pub const O_TRUNC: c_int = 0x200;
-pub const O_NONBLOCK: c_int = 0x800;
-pub const O_CLOEXEC: c_int = 0x80000;
-
-#[cfg(target_arch = "aarch64")]
-pub const O_NOFOLLOW: c_int = 0x8000;
-#[cfg(target_arch = "x86_64")]
-pub const O_NOFOLLOW: c_int = 0x20000;
-
-pub const AF_UNIX: c_int = 1;
-pub const AF_INET: c_int = 2;
-pub const AF_VSOCK: c_int = 40;
-
-pub const SOCK_STREAM: c_int = 1;
-pub const SOCK_DGRAM: c_int = 2;
-pub const SOCK_SEQPACKET: c_int = 5;
-pub const SOCK_NONBLOCK: c_int = 0x800;
-pub const SOCK_CLOEXEC: c_int = 0x80000;
-
-pub const SOL_SOCKET: c_int = 1;
-pub const SO_REUSEADDR: c_int = 2;
-pub const SO_ERROR: c_int = 4;
-pub const SO_RCVBUF: c_int = 8;
-pub const SO_PEERCRED: c_int = 17;
-pub const SCM_RIGHTS: c_int = 1;
-
-pub const MSG_CTRUNC: c_int = 0x8;
-pub const MSG_DONTWAIT: c_int = 0x40;
-pub const MSG_NOSIGNAL: c_int = 0x4000;
-pub const MSG_CMSG_CLOEXEC: c_int = 0x4000_0000;
-
-pub const SHUT_WR: c_int = 1;
-
-pub const IPPROTO_IP: c_int = 0;
-pub const IPPROTO_UDP: c_int = 17;
-pub const IP_MULTICAST_IF: c_int = 32;
-pub const IP_MULTICAST_LOOP: c_int = 34;
-pub const IP_ADD_MEMBERSHIP: c_int = 35;
-pub const IP_DROP_MEMBERSHIP: c_int = 36;
-pub const INADDR_ANY: u32 = 0;
-pub const INADDR_LOOPBACK: u32 = 0x7f00_0001;
-
-#[cfg(target_env = "musl")]
-pub const SIOCGIFFLAGS: c_int = 0x8913;
-#[cfg(not(target_env = "musl"))]
-pub const SIOCGIFFLAGS: c_ulong = 0x8913;
-pub const IFF_UP: i16 = 0x1;
-pub const IFF_LOOPBACK: i16 = 0x8;
-pub const IFF_MULTICAST: i16 = 0x1000;
-
-pub const VMADDR_CID_ANY: u32 = u32::MAX;
-pub const VMADDR_CID_HOST: u32 = 2;
-
-pub const POLLIN: c_short = 0x001;
-pub const POLLOUT: c_short = 0x004;
-pub const POLLERR: c_short = 0x008;
-pub const POLLHUP: c_short = 0x010;
-pub const POLLNVAL: c_short = 0x020;
-
-pub const PROT_NONE: c_int = 0x0;
-pub const PROT_READ: c_int = 0x1;
-pub const PROT_WRITE: c_int = 0x2;
-pub const MAP_PRIVATE: c_int = 0x02;
-pub const MAP_ANONYMOUS: c_int = 0x20;
-pub const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
-
-pub const MADV_DONTFORK: c_int = 10;
-pub const MADV_DONTDUMP: c_int = 16;
-pub const MADV_WIPEONFORK: c_int = 18;
-
-pub const PR_SET_DUMPABLE: c_int = 4;
-pub const PR_SET_NO_NEW_PRIVS: c_int = 38;
-pub const RLIMIT_CORE: c_int = 4;
-pub const RLIMIT_MEMLOCK: c_int = 8;
-
-pub const F_GETFD: c_int = 1;
-pub const F_SETFD: c_int = 2;
-pub const F_GETFL: c_int = 3;
-pub const F_SETFL: c_int = 4;
-pub const F_DUPFD_CLOEXEC: c_int = 1030;
-pub const FD_CLOEXEC: c_int = 1;
-
-pub const LOCK_EX: c_int = 2;
-pub const LOCK_NB: c_int = 4;
-pub const LOCK_UN: c_int = 8;
-
-pub const SIGHUP: c_int = 1;
-pub const SIGINT: c_int = 2;
-pub const SIGKILL: c_int = 9;
-pub const SIGPIPE: c_int = 13;
-pub const SIGTERM: c_int = 15;
-pub const SIGCHLD: c_int = 17;
-pub const SIGWINCH: c_int = 28;
-
-pub const SIG_DFL: usize = 0;
-pub const SIG_IGN: usize = 1;
-pub const SA_NOCLDSTOP: c_int = 1;
-
-pub const WNOHANG: c_int = 1;
-
-pub const _SC_PAGESIZE: c_int = 30;
-
-pub const ESRCH: c_int = 3;
-pub const EINTR: c_int = 4;
-pub const EIO: c_int = 5;
-pub const EAGAIN: c_int = 11;
-pub const EWOULDBLOCK: c_int = 11;
-pub const EACCES: c_int = 13;
-pub const EINVAL: c_int = 22;
-pub const ENOSYS: c_int = 38;
-pub const ELOOP: c_int = 40;
-pub const EOVERFLOW: c_int = 75;
-pub const ENOTSOCK: c_int = 88;
-pub const EPROTOTYPE: c_int = 91;
-pub const EADDRINUSE: c_int = 98;
-pub const ENOBUFS: c_int = 105;
-pub const ETIMEDOUT: c_int = 110;
-pub const EINPROGRESS: c_int = 115;
-
-// =============================================================================
-// C ABI Structs
-// =============================================================================
-
-#[repr(C)]
-#[derive(Copy, Clone, Debug)]
-pub struct PollFd {
-    pub fd: c_int,
-    pub events: c_short,
-    pub revents: c_short,
+// Thin pointer-cast shims preserving `*const c_void` / `*mut c_void` ergonomics for callers.
+#[inline]
+pub unsafe fn bind(sockfd: c_int, addr: *const c_void, addrlen: u32) -> c_int {
+    unsafe { libc::bind(sockfd, addr as *const libc::sockaddr, addrlen) }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct IoVec {
-    pub iov_base: *mut c_void,
-    pub iov_len: usize,
+#[inline]
+pub unsafe fn accept4(sockfd: c_int, addr: *mut c_void, addrlen: *mut u32, flags: c_int) -> c_int {
+    unsafe { libc::accept4(sockfd, addr as *mut libc::sockaddr, addrlen, flags) }
 }
 
-#[cfg(target_env = "musl")]
-#[repr(C)]
-pub struct MsgHdr {
-    pub msg_name: *mut c_void,
-    pub msg_namelen: u32,
-    pub _pad0: u32,
-    pub msg_iov: *mut IoVec,
-    pub msg_iovlen: c_int,
-    pub _pad1: c_int,
-    pub msg_control: *mut c_void,
-    pub msg_controllen: u32,
-    pub _pad2: u32,
-    pub msg_flags: c_int,
-    pub _pad3: c_int,
+#[inline]
+pub unsafe fn connect(sockfd: c_int, addr: *const c_void, addrlen: u32) -> c_int {
+    unsafe { libc::connect(sockfd, addr as *const libc::sockaddr, addrlen) }
 }
 
-#[cfg(not(target_env = "musl"))]
-#[repr(C)]
-pub struct MsgHdr {
-    pub msg_name: *mut c_void,
-    pub msg_namelen: u32,
-    pub _pad0: u32,
-    pub msg_iov: *mut IoVec,
-    pub msg_iovlen: usize,
-    pub msg_control: *mut c_void,
-    pub msg_controllen: usize,
-    pub msg_flags: c_int,
-    pub _pad1: c_int,
+#[inline]
+pub unsafe fn sendto(
+    sockfd: c_int,
+    buf: *const c_void,
+    len: usize,
+    flags: c_int,
+    dest_addr: *const c_void,
+    addrlen: u32,
+) -> isize {
+    unsafe { libc::sendto(sockfd, buf, len, flags, dest_addr as *const libc::sockaddr, addrlen) }
 }
 
-#[cfg(target_env = "musl")]
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct CmsgHdr {
-    pub cmsg_len: u32,
-    pub _pad1: c_int,
-    pub cmsg_level: c_int,
-    pub cmsg_type: c_int,
+#[inline]
+pub unsafe fn getpeername(sockfd: c_int, addr: *mut c_void, addrlen: *mut u32) -> c_int {
+    unsafe { libc::getpeername(sockfd, addr as *mut libc::sockaddr, addrlen) }
 }
 
-#[cfg(not(target_env = "musl"))]
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct CmsgHdr {
-    pub cmsg_len: usize,
-    pub cmsg_level: c_int,
-    pub cmsg_type: c_int,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct SockaddrUn {
-    pub sun_family: u16,
-    pub sun_path: [u8; 108],
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Debug)]
-pub struct InAddr {
-    pub s_addr: u32,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Debug)]
-pub struct SockaddrIn {
-    pub sin_family: u16,
-    pub sin_port: u16,
-    pub sin_addr: InAddr,
-    pub sin_zero: [u8; 8],
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Debug)]
-pub struct SockaddrVm {
-    pub svm_family: u16,
-    pub svm_reserved1: u16,
-    pub svm_port: u32,
-    pub svm_cid: u32,
-    pub svm_flags: u8,
-    pub svm_zero: [u8; 3],
-}
-
-#[repr(C, align(8))]
-#[derive(Copy, Clone)]
-pub struct SockaddrStorage {
-    pub ss_family: u16,
-    pub _padding: [u8; 118],
-    pub _align: usize,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Debug)]
-pub struct Ucred {
-    pub pid: i32,
-    pub uid: u32,
-    pub gid: u32,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct IpMreq {
-    pub imr_multiaddr: InAddr,
-    pub imr_interface: InAddr,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct IpMreqn {
-    pub imr_multiaddr: InAddr,
-    pub imr_address: InAddr,
-    pub imr_ifindex: c_int,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct IfNameIndex {
-    pub if_index: c_uint,
-    pub if_name: *mut c_char,
-}
-
-#[repr(C, align(8))]
-#[derive(Copy, Clone)]
-pub struct IfReq {
-    pub ifr_name: [u8; 16],
-    pub ifr_flags: i16,
-    pub _pad: [u8; 22],
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct RLimit {
-    pub rlim_cur: u64,
-    pub rlim_max: u64,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct SigAction {
-    pub sa_handler: usize,
-    pub sa_mask: [u64; 16],
-    pub sa_flags: c_int,
-    pub _pad: c_int,
-    pub sa_restorer: usize,
-}
-
-// =============================================================================
-// Raw libc FFI
-// =============================================================================
-
-extern "C" {
-    pub fn open(pathname: *const c_char, flags: c_int, ...) -> c_int;
-    pub fn close(fd: c_int) -> c_int;
-    pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
-    pub fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
-    pub fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
-    pub fn fchmod(fd: c_int, mode: u32) -> c_int;
-    pub fn flock(fd: c_int, operation: c_int) -> c_int;
-    pub fn unlink(pathname: *const c_char) -> c_int;
-    pub fn umask(mask: u32) -> u32;
-    pub fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
-    pub fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
-    pub fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
-
-    pub fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
-    pub fn socketpair(domain: c_int, ty: c_int, protocol: c_int, sv: *mut c_int) -> c_int;
-    pub fn bind(sockfd: c_int, addr: *const c_void, addrlen: u32) -> c_int;
-    pub fn listen(sockfd: c_int, backlog: c_int) -> c_int;
-    pub fn accept4(
-        sockfd: c_int,
-        addr: *mut c_void,
-        addrlen: *mut u32,
-        flags: c_int,
-    ) -> c_int;
-    pub fn connect(sockfd: c_int, addr: *const c_void, addrlen: u32) -> c_int;
-    pub fn shutdown(sockfd: c_int, how: c_int) -> c_int;
-    pub fn send(sockfd: c_int, buf: *const c_void, len: usize, flags: c_int) -> isize;
-    pub fn recv(sockfd: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize;
-    pub fn sendto(
-        sockfd: c_int,
-        buf: *const c_void,
-        len: usize,
-        flags: c_int,
-        dest_addr: *const c_void,
-        addrlen: u32,
-    ) -> isize;
-    pub fn sendmsg(sockfd: c_int, msg: *const MsgHdr, flags: c_int) -> isize;
-    pub fn recvmsg(sockfd: c_int, msg: *mut MsgHdr, flags: c_int) -> isize;
-    pub fn setsockopt(
-        sockfd: c_int,
-        level: c_int,
-        optname: c_int,
-        optval: *const c_void,
-        optlen: u32,
-    ) -> c_int;
-    pub fn getsockopt(
-        sockfd: c_int,
-        level: c_int,
-        optname: c_int,
-        optval: *mut c_void,
-        optlen: *mut u32,
-    ) -> c_int;
-    pub fn getpeername(sockfd: c_int, addr: *mut c_void, addrlen: *mut u32) -> c_int;
-    pub fn getsockname(sockfd: c_int, addr: *mut c_void, addrlen: *mut u32) -> c_int;
-
-    #[cfg(target_env = "musl")]
-    pub fn ioctl(fd: c_int, request: c_int, ...) -> c_int;
-    #[cfg(not(target_env = "musl"))]
-    pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
-    pub fn if_nameindex() -> *mut IfNameIndex;
-    pub fn if_freenameindex(ptr: *mut IfNameIndex);
-
-    pub fn mmap(
-        addr: *mut c_void,
-        length: usize,
-        prot: c_int,
-        flags: c_int,
-        fd: c_int,
-        offset: i64,
-    ) -> *mut c_void;
-    pub fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
-    pub fn madvise(addr: *mut c_void, length: usize, advice: c_int) -> c_int;
-    pub fn mlock(addr: *const c_void, len: usize) -> c_int;
-    pub fn munlock(addr: *const c_void, len: usize) -> c_int;
-    pub fn munmap(addr: *mut c_void, length: usize) -> c_int;
-
-    pub fn sysconf(name: c_int) -> c_long;
-    pub fn prctl(option: c_int, ...) -> c_int;
-    pub fn getrlimit(resource: c_int, rlim: *mut RLimit) -> c_int;
-    pub fn setrlimit(resource: c_int, rlim: *const RLimit) -> c_int;
-    pub fn sync();
-    pub fn signal(signum: c_int, handler: usize) -> usize;
-    pub fn sigaction(signum: c_int, act: *const SigAction, oldact: *mut SigAction) -> c_int;
-
-    pub fn fork() -> i32;
-    pub fn setsid() -> i32;
-    pub fn getpid() -> i32;
-    pub fn getuid() -> u32;
-    pub fn chdir(path: *const c_char) -> c_int;
-    pub fn setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int;
-    pub fn unsetenv(name: *const c_char) -> c_int;
-    pub fn execvp(file: *const c_char, argv: *const *const c_char) -> c_int;
-    pub fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int;
-    pub fn _exit(status: c_int) -> !;
-    pub fn waitpid(pid: i32, status: *mut c_int, options: c_int) -> i32;
-    pub fn kill(pid: i32, sig: c_int) -> c_int;
-    pub fn __errno_location() -> *mut c_int;
+#[inline]
+pub unsafe fn getsockname(sockfd: c_int, addr: *mut c_void, addrlen: *mut u32) -> c_int {
+    unsafe { libc::getsockname(sockfd, addr as *mut libc::sockaddr, addrlen) }
 }
 
 // =============================================================================
@@ -443,23 +110,22 @@ pub unsafe fn restore_errno(saved: c_int) {
 
 #[inline]
 pub fn w_if_exited(status: c_int) -> bool {
-    (status & 0x7f) == 0
+    libc::WIFEXITED(status)
 }
 
 #[inline]
 pub fn w_exit_status(status: c_int) -> c_int {
-    (status >> 8) & 0xff
+    libc::WEXITSTATUS(status)
 }
 
 #[inline]
 pub fn w_if_signaled(status: c_int) -> bool {
-    let sig = status & 0x7f;
-    sig != 0 && sig != 0x7f
+    libc::WIFSIGNALED(status)
 }
 
 #[inline]
 pub fn w_term_sig(status: c_int) -> c_int {
-    status & 0x7f
+    libc::WTERMSIG(status)
 }
 
 pub fn page_size() -> usize {
@@ -467,7 +133,12 @@ pub fn page_size() -> usize {
     if ps > 0 { ps as usize } else { 4096 }
 }
 
-pub fn get_rlimit(resource: c_int) -> Result<RLimit, c_int> {
+#[cfg(target_env = "musl")]
+pub type RlimitResource = c_int;
+#[cfg(not(target_env = "musl"))]
+pub type RlimitResource = libc::__rlimit_resource_t;
+
+pub fn get_rlimit(resource: RlimitResource) -> Result<RLimit, c_int> {
     let mut rl = RLimit { rlim_cur: 0, rlim_max: 0 };
     if unsafe { getrlimit(resource, &mut rl) } == 0 {
         Ok(rl)
@@ -490,7 +161,7 @@ pub fn reset_signal_default(sig: c_int) {
 
 pub fn install_signal_handler(sig: c_int, handler: extern "C" fn(c_int), flags: c_int) -> Result<(), c_int> {
     let mut sa: SigAction = unsafe { zeroed() };
-    sa.sa_handler = handler as usize;
+    sa.sa_sigaction = handler as usize;
     sa.sa_flags = flags;
     if unsafe { sigaction(sig, &sa, ptr::null_mut()) } == 0 {
         Ok(())
@@ -592,8 +263,10 @@ pub fn make_sockaddr_un(path: &str) -> Result<SockaddrUn, c_int> {
         return Err(EINVAL);
     }
     let mut addr: SockaddrUn = unsafe { zeroed() };
-    addr.sun_family = AF_UNIX as u16;
-    addr.sun_path[..bytes.len()].copy_from_slice(bytes);
+    addr.sun_family = AF_UNIX as libc::sa_family_t;
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), addr.sun_path.as_mut_ptr() as *mut u8, bytes.len());
+    }
     Ok(addr)
 }
 
@@ -877,26 +550,11 @@ pub fn vsock_connect(cid: u32, port: u32, timeout_ms: i32) -> Result<OwnedFd, c_
 }
 
 // =============================================================================
-// SCM_RIGHTS Control Message Framing
+// SCM_RIGHTS Control Message Framing (Official `libc::CMSG_*` Macros)
 // =============================================================================
 
 pub const MAX_SCM_FDS: usize = 253;
-
-#[inline]
-pub const fn cmsg_align(len: usize) -> usize {
-    let a = size_of::<usize>();
-    (len + a - 1) & !(a - 1)
-}
-
-#[inline]
-pub const fn cmsg_len(data_len: usize) -> usize {
-    cmsg_align(size_of::<CmsgHdr>()) + data_len
-}
-
-#[inline]
-pub const fn cmsg_space(data_len: usize) -> usize {
-    cmsg_align(size_of::<CmsgHdr>()) + cmsg_align(data_len)
-}
+const CBUF_WORDS: usize = 512; // 4096 B on 64-bit, well above CMSG_SPACE(253 * sizeof(int))
 
 /// Send bytes plus optional `SCM_RIGHTS` file descriptors in a single `sendmsg(2)` call.
 pub fn sendmsg_with_fds(fd: RawFd, data: &[u8], fds: &[RawFd]) -> Result<usize, c_int> {
@@ -907,41 +565,31 @@ pub fn sendmsg_with_fds(fd: RawFd, data: &[u8], fds: &[RawFd]) -> Result<usize, 
         iov_base: if data.is_empty() { ptr::null_mut() } else { data.as_ptr() as *mut c_void },
         iov_len: data.len(),
     };
-    const CBUF_WORDS: usize = (cmsg_space(size_of::<c_int>() * MAX_SCM_FDS) + size_of::<usize>() - 1) / size_of::<usize>();
     let mut cbuf = [0usize; CBUF_WORDS];
+    let cbuf_bytes = CBUF_WORDS * size_of::<usize>();
 
     let mut msg: MsgHdr = unsafe { zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
 
     if !fds.is_empty() {
-        let fd_bytes = size_of::<c_int>() * fds.len();
-        let space = cmsg_space(fd_bytes);
-        let clen = cmsg_len(fd_bytes);
+        let fd_bytes = (size_of::<c_int>() * fds.len()) as u32;
+        let space = unsafe { libc::CMSG_SPACE(fd_bytes) } as usize;
+        let clen = unsafe { libc::CMSG_LEN(fd_bytes) } as usize;
+        if space > cbuf_bytes {
+            return Err(EINVAL);
+        }
         msg.msg_control = cbuf.as_mut_ptr() as *mut c_void;
-        #[cfg(target_env = "musl")]
-        {
-            msg.msg_controllen = space as u32;
-        }
-        #[cfg(not(target_env = "musl"))]
-        {
-            msg.msg_controllen = space;
-        }
+        msg.msg_controllen = space as _;
         unsafe {
-            let cm = cbuf.as_mut_ptr() as *mut CmsgHdr;
+            let cm = libc::CMSG_FIRSTHDR(&msg);
+            if cm.is_null() {
+                return Err(EINVAL);
+            }
             (*cm).cmsg_level = SOL_SOCKET;
             (*cm).cmsg_type = SCM_RIGHTS;
-            #[cfg(target_env = "musl")]
-            {
-                (*cm).cmsg_len = clen as u32;
-                (*cm)._pad1 = 0;
-            }
-            #[cfg(not(target_env = "musl"))]
-            {
-                (*cm).cmsg_len = clen;
-            }
-            let data_ptr = (cbuf.as_mut_ptr() as *mut u8).add(cmsg_align(size_of::<CmsgHdr>()));
-            ptr::copy_nonoverlapping(fds.as_ptr() as *const u8, data_ptr, fd_bytes);
+            (*cm).cmsg_len = clen as _;
+            ptr::copy_nonoverlapping(fds.as_ptr() as *const u8, libc::CMSG_DATA(cm), fd_bytes as usize);
         }
     }
 
@@ -965,7 +613,6 @@ pub fn recvmsg_with_fds(fd: RawFd, buf: &mut [u8]) -> Result<RecvMsgResult, c_in
         iov_base: buf.as_mut_ptr() as *mut c_void,
         iov_len: buf.len(),
     };
-    const CBUF_WORDS: usize = (cmsg_space(size_of::<c_int>() * MAX_SCM_FDS) + size_of::<usize>() - 1) / size_of::<usize>();
     let mut cbuf = [0usize; CBUF_WORDS];
     let cbuf_bytes = CBUF_WORDS * size_of::<usize>();
 
@@ -973,14 +620,7 @@ pub fn recvmsg_with_fds(fd: RawFd, buf: &mut [u8]) -> Result<RecvMsgResult, c_in
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = cbuf.as_mut_ptr() as *mut c_void;
-    #[cfg(target_env = "musl")]
-    {
-        msg.msg_controllen = cbuf_bytes as u32;
-    }
-    #[cfg(not(target_env = "musl"))]
-    {
-        msg.msg_controllen = cbuf_bytes;
-    }
+    msg.msg_controllen = cbuf_bytes as _;
 
     let n = unsafe { recvmsg(fd, &mut msg, MSG_CMSG_CLOEXEC) };
     if n < 0 {
@@ -988,37 +628,27 @@ pub fn recvmsg_with_fds(fd: RawFd, buf: &mut [u8]) -> Result<RecvMsgResult, c_in
     }
 
     let mut fds = Vec::new();
-    let total_ctrl = (msg.msg_controllen as usize).min(cbuf_bytes);
-    let base = cbuf.as_ptr() as *const u8;
-    let hdr_aligned = cmsg_align(size_of::<CmsgHdr>());
-    let mut off = 0usize;
-
-    while off + size_of::<CmsgHdr>() <= total_ctrl {
-        let cm = unsafe { ptr::read_unaligned(base.add(off) as *const CmsgHdr) };
-        let clen = cm.cmsg_len as usize;
-        if clen < hdr_aligned || clen > total_ctrl - off {
-            break;
-        }
-        if cm.cmsg_level == SOL_SOCKET && cm.cmsg_type == SCM_RIGHTS {
-            let payload_len = clen - hdr_aligned;
-            let nfds = payload_len / size_of::<c_int>();
-            let dptr = unsafe { base.add(off + hdr_aligned) };
-            for i in 0..nfds {
-                let rfd = unsafe { ptr::read_unaligned(dptr.add(i * size_of::<c_int>()) as *const c_int) };
-                if rfd >= 0 {
-                    let owned = unsafe { OwnedFd::from_raw_fd(rfd) };
-                    if fds.len() < MAX_SCM_FDS {
-                        fds.push(owned);
+    let hdr_len = unsafe { libc::CMSG_LEN(0) } as usize;
+    unsafe {
+        let mut cm = libc::CMSG_FIRSTHDR(&msg);
+        while !cm.is_null() {
+            let clen = (*cm).cmsg_len as usize;
+            if (*cm).cmsg_level == SOL_SOCKET && (*cm).cmsg_type == SCM_RIGHTS && clen >= hdr_len {
+                let payload_len = clen - hdr_len;
+                let nfds = payload_len / size_of::<c_int>();
+                let dptr = libc::CMSG_DATA(cm);
+                for i in 0..nfds {
+                    let rfd = ptr::read_unaligned(dptr.add(i * size_of::<c_int>()) as *const c_int);
+                    if rfd >= 0 {
+                        let owned = OwnedFd::from_raw_fd(rfd);
+                        if fds.len() < MAX_SCM_FDS {
+                            fds.push(owned);
+                        }
                     }
-                    // else dropped -> closed automatically
                 }
             }
+            cm = libc::CMSG_NXTHDR(&msg, cm);
         }
-        let step = cmsg_align(clen);
-        if step == 0 {
-            break;
-        }
-        off += step;
     }
 
     let ctrunc = (msg.msg_flags & MSG_CTRUNC) != 0;
@@ -1051,17 +681,19 @@ pub fn list_net_interfaces() -> Vec<(u32, String)> {
     out
 }
 
-pub fn get_if_flags(sock_fd: RawFd, name: &str) -> Result<i16, c_int> {
+pub fn get_if_flags(sock_fd: RawFd, name: &str) -> Result<c_int, c_int> {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() >= 16 || bytes.contains(&0) {
         return Err(EINVAL);
     }
     let mut ifr: IfReq = unsafe { zeroed() };
-    ifr.ifr_name[..bytes.len()].copy_from_slice(bytes);
-    if unsafe { ioctl(sock_fd, SIOCGIFFLAGS, &mut ifr as *mut IfReq) } < 0 {
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), ifr.ifr_name.as_mut_ptr() as *mut u8, bytes.len());
+    }
+    if unsafe { ioctl(sock_fd, SIOCGIFFLAGS as libc::Ioctl, &mut ifr as *mut IfReq) } < 0 {
         Err(last_errno())
     } else {
-        Ok(ifr.ifr_flags)
+        Ok(c_int::from(unsafe { ifr.ifr_ifru.ifru_flags as u16 }))
     }
 }
 
@@ -1071,8 +703,8 @@ mod tests {
 
     #[test]
     fn abi_struct_sizes() {
-        assert_eq!(size_of::<MsgHdr>(), 56);
-        assert_eq!(size_of::<CmsgHdr>(), 16);
+        assert!(size_of::<MsgHdr>() >= 28);
+        assert!(size_of::<CmsgHdr>() >= 12);
         assert_eq!(size_of::<SockaddrVm>(), 16);
         assert_eq!(size_of::<SockaddrIn>(), 16);
         assert_eq!(size_of::<SockaddrUn>(), 110);
@@ -1080,8 +712,6 @@ mod tests {
         assert_eq!(size_of::<Ucred>(), 12);
         assert_eq!(size_of::<IpMreq>(), 8);
         assert_eq!(size_of::<IpMreqn>(), 12);
-        assert_eq!(size_of::<IfReq>(), 40);
-        assert_eq!(size_of::<SigAction>(), 152);
     }
 
     #[test]

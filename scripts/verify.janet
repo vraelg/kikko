@@ -307,6 +307,20 @@
           (array/push failures "missing required Rust toolchain (`cargo` + `rustc`) on PATH (or KIKKO_RUST_BIN_DIR); enter `nix develop .#verify` or set KIKKO_ALLOW_MISSING_TOOLS=1")))
       (do
         (def rust-target-dir (mk-exec-cache-dir "rust"))
+        (def cargo-vendor-dir
+          (or (os/getenv "KIKKO_CARGO_VENDOR_DIR")
+              (let [v-res (common/run-proc ["nix" "--extra-experimental-features" "nix-command flakes"
+                                            "build" "--no-link" "--print-out-paths" "--offline"
+                                            ".#kikko-cargo-vendor"]
+                                           :cwd repo-root)]
+                (when (= (get v-res :exit-code) 0)
+                  (let [p (string/trim (get v-res :stdout))]
+                    (when (and (> (length p) 0) (common/dir-exists? p)) p))))))
+        (def cargo-vendor-args
+          (if cargo-vendor-dir
+            @["--config" "source.crates-io.replace-with=\"vendored-sources\""
+              "--config" (string "source.vendored-sources.directory=\"" cargo-vendor-dir "\"")]
+            @[]))
         (def rust-env
           (merge (os/environ)
                  {"RUSTC" rustc-bin
@@ -315,7 +329,7 @@
                   "PATH" (string (common/parent-dir rustc-bin) ":" (or (os/getenv "PATH") ""))}))
         (def rtest
           (common/run-proc
-            [cargo-bin "test" "--offline" "--locked" "--manifest-path" "rust/Cargo.toml" "--workspace"]
+            (array/concat @[cargo-bin "test" "--offline" "--locked"] cargo-vendor-args @["--manifest-path" "rust/Cargo.toml" "--workspace"])
             :cwd repo-root :env rust-env))
         (when (not= (get rtest :exit-code) 0)
           (set sh-ok false)
@@ -327,7 +341,7 @@
         (when (and (not= sysroot "") (common/dir-exists? (string sysroot "/lib/rustlib/" musl-target)))
           (def mchk
             (common/run-proc
-              [cargo-bin "check" "--offline" "--locked" "--manifest-path" "rust/Cargo.toml" "--workspace" "--target" musl-target]
+              (array/concat @[cargo-bin "check" "--offline" "--locked"] cargo-vendor-args @["--manifest-path" "rust/Cargo.toml" "--workspace" "--target" musl-target])
               :cwd repo-root :env rust-env))
           (if (= (get mchk :exit-code) 0)
             (set rust-musl-checked? true)
@@ -338,7 +352,7 @@
                         (string/trim (string (get mchk :stdout) (get mchk :stderr))))))))
         (def rbuild
           (common/run-proc
-            [cargo-bin "build" "--offline" "--locked" "--manifest-path" "rust/Cargo.toml" "--workspace" "--bins"]
+            (array/concat @[cargo-bin "build" "--offline" "--locked"] cargo-vendor-args @["--manifest-path" "rust/Cargo.toml" "--workspace" "--bins"])
             :cwd repo-root :env rust-env))
         (if (not= (get rbuild :exit-code) 0)
           (do

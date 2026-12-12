@@ -4672,7 +4672,7 @@ let
             "kikko-sys-cli"
             "kikko-vm-cli"
           ];
-          rustCrates = [ "kikko-sys" "kikko-secbuf" "kikko-json" ];
+          rustCrates = [ "kikko-sys" "kikko-secbuf" "kikko-json" "kikko-wl-proto" ];
           obsoleteFiles = [
             ../resources/c
             ../rust/crates/kikko-jdn
@@ -4800,14 +4800,17 @@ let
           engBadWinCustom = vmLib.validateStorageAndAuthConfig { vmUserPrefix = "box-"; winVmUser = "box-10001"; };
           engBadWinWs     = vmLib.validateStorageAndAuthConfig { vmUserPrefix = "box-"; winVmUser = "box-ws"; };
         in {
-          allTwelveRustCratesPresent =
+          allThirteenRustCratesPresent =
             builtins.pathExists ../rust/Cargo.toml
             && builtins.pathExists ../rust/Cargo.lock
             && lib.all (c: builtins.pathExists (../rust/crates + "/${c}/src/lib.rs")) rustCrates
             && lib.all (b: builtins.pathExists (../rust/bins + "/${b}/src/main.rs")) rustBins;
-          zeroExternalCratesIoDeps =
-            !(hasSubstr "checksum =" cargoLockSrc)
-            && !(hasSubstr "registry+" cargoLockSrc);
+          singlePinnedLibcCrateOnly =
+            builtins.length (lib.splitString "checksum =" cargoLockSrc) == 2
+            && builtins.length (lib.splitString "registry+" cargoLockSrc) == 2
+            && hasSubstr "name = \"libc\"" cargoLockSrc
+            && hasSubstr "bcc35a38544a891a5f7c865aca548a982ccb3b8650a5b06d0fd33a10283c56fc" cargoLockSrc
+            && hasSubstr "kikko-cargo-vendor" ipcHelpersSrc;
           obsoleteCAndEmbeddedJanetFilesRemoved =
             lib.all (p: !(builtins.pathExists p)) obsoleteFiles
             && !(hasSubstr "janetStaticMusl" ipcHelpersSrc)
@@ -4885,8 +4888,8 @@ let
             && !(builtins.elem "rescript" vmLib.allLspServerKeys);
         };
       expected = {
-        allTwelveRustCratesPresent               = true;
-        zeroExternalCratesIoDeps                 = true;
+        allThirteenRustCratesPresent             = true;
+        singlePinnedLibcCrateOnly                = true;
         obsoleteCAndEmbeddedJanetFilesRemoved    = true;
         ipcHelpersUsesPkgsStaticOfflineLocked    = true;
         devUserNeverInProcInvariantEnforced      = true;

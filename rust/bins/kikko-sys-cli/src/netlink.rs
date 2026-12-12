@@ -379,12 +379,8 @@ pub fn netlink_netfilter_txrx(tx: &[u8]) -> Result<(u32, Vec<Vec<u8>>), String> 
         owned
     };
 
-    let mut local_nl = SockaddrNl {
-        nl_family: AF_NETLINK as u16,
-        nl_pad: 0,
-        nl_pid: 0,
-        nl_groups: 0,
-    };
+    let mut local_nl: SockaddrNl = unsafe { std::mem::zeroed() };
+    local_nl.nl_family = AF_NETLINK as u16;
     if unsafe {
         sys::bind(
             fd.as_raw_fd(),
@@ -408,12 +404,8 @@ pub fn netlink_netfilter_txrx(tx: &[u8]) -> Result<(u32, Vec<Vec<u8>>), String> 
     }
     let portid = local_nl.nl_pid;
 
-    let kernel_nl = SockaddrNl {
-        nl_family: AF_NETLINK as u16,
-        nl_pad: 0,
-        nl_pid: 0,
-        nl_groups: 0,
-    };
+    let mut kernel_nl: SockaddrNl = unsafe { std::mem::zeroed() };
+    kernel_nl.nl_family = AF_NETLINK as u16;
     let sent = loop {
         let r = unsafe {
             sys::sendto(

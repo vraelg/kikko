@@ -55,20 +55,35 @@ let
         platforms   = [ "x86_64-linux" "aarch64-linux" ];
       };
     };
+  libcTarball = final.buildPackages.fetchurl {
+    name   = "crate-libc-0.2.180.tar.gz";
+    url    = "https://static.crates.io/crates/libc/0.2.180/download";
+    sha256 = "sha256:bcc35a38544a891a5f7c865aca548a982ccb3b8650a5b06d0fd33a10283c56fc";
+  };
 in
 {
+  # Content-addressed 1-crate offline Cargo vendor directory (`libc 0.2.180` — zero transitive
+  # crates, zero proc-macros). Eliminates hand-mirrored ABI struct padding & arch-divergent
+  # constants in `kikko-sys` while preserving 100% offline static-PIE `musl` builds.
+  kikko-cargo-vendor = final.buildPackages.runCommand "kikko-cargo-vendor" {} ''
+    mkdir -p "$out"
+    tar -xzf "${libcTarball}" -C "$out"
+    printf '{"files":{},"package":"bcc35a38544a891a5f7c865aca548a982ccb3b8650a5b06d0fd33a10283c56fc"}\n' \
+      > "$out/libc-0.2.180/.cargo-checksum.json"
+  '';
+
   # Static-PIE `musl` Host/Guest boundary IPC, Wayland `SCM_RIGHTS`, CTAPHID & Operator CLIs:
-  #   - All 9 binaries built from `rust/` as zero-external-crate static-PIE `musl` Rust
-  #     (`kikko-wayland-relay`, `kikko-serial-hub`, `kikko-vsock-gate`,
-  #     `kikko-fido2-guest`, `kikko-mcast-join`, `kikko-fido2-broker`,
-  #     `kikko-guest-ipc`, `kikko-sys-cli`, `kikko-vm-cli`) — zero crates.io vendoring,
-  #     zero C source files, zero embedded `libjanet.a`.
+  #   - All 9 binaries built from `rust/` as static-PIE `musl` Rust using a single pinned
+  #     content-addressed `libc 0.2.180` crate (`kikko-cargo-vendor`; zero transitive crates,
+  #     zero C source files, zero embedded `libjanet.a`).
   # Zero `PT_INTERP` dynamic linker, zero `DT_NEEDED` shared libraries, zero `dlopen()`,
   # and zero runtime `/nix/store` references (`allowedReferences = []`).
   kikko-ipc-helpers =
     let
       staticPkgs  = final.pkgsStatic;
       rustTarget  = staticPkgs.stdenv.hostPlatform.rust.rustcTarget;
+      hostTarget  = final.buildPackages.stdenv.hostPlatform.rust.rustcTarget;
+      hostCc      = final.buildPackages.stdenv.cc;
       staticCc    = staticPkgs.stdenv.cc;
       rustcStatic = staticPkgs.buildPackages.rustc.out;
       cargoStatic = staticPkgs.buildPackages.cargo.out;
@@ -132,11 +147,19 @@ in
         chmod +x build/static-pie-cc
 
         CARGO_TARGET_UPPER="$(printf '%s' "$RUST_TARGET" | tr 'a-z-' 'A-Z_')"
+        CARGO_HOST_UPPER="$(printf '%s' "${hostTarget}" | tr 'a-z-' 'A-Z_')"
         export "CARGO_TARGET_''${CARGO_TARGET_UPPER}_LINKER=$PWD/build/static-pie-cc"
+        export "CARGO_TARGET_''${CARGO_HOST_UPPER}_LINKER=${hostCc}/bin/cc"
         export CARGO_HOME="$PWD/build/cargo-home"
         export CARGO_TARGET_DIR="$PWD/build/rust-target"
         export CARGO_INCREMENTAL=0
-        export RUSTFLAGS="-D warnings -C target-feature=-crt-static -C relocation-model=pie -C link-arg=-Wl,-z,relro,-z,now,-z,noexecstack -C link-arg=-Wl,--build-id=none --remap-path-prefix=${rustSrc}=src --remap-path-prefix=$PWD=/build --remap-path-prefix=${staticPkgs.musl}=/musl --remap-path-prefix=${rustcStatic}=/rustc"
+        cat > "$CARGO_HOME/config.toml" <<CFGEOF
+        [source.crates-io]
+        replace-with = "vendored-sources"
+        [source.vendored-sources]
+        directory = "${final.kikko-cargo-vendor}"
+        CFGEOF
+        export RUSTFLAGS="-D warnings -C target-feature=-crt-static -C relocation-model=pie -C link-arg=-Wl,-z,relro,-z,now,-z,noexecstack -C link-arg=-Wl,--build-id=none --remap-path-prefix=${rustSrc}=src --remap-path-prefix=${final.kikko-cargo-vendor}=/vendor --remap-path-prefix=$PWD=/build --remap-path-prefix=${staticPkgs.musl}=/musl --remap-path-prefix=${rustcStatic}=/rustc"
 
         cargo build \
           --offline \
@@ -165,104 +188,29 @@ in
           --out "${rustSrc}/crates/kikko-wl-proto/src/generated.rs" \
           --check
 
-        # Compile-time C11 `_Static_assert` ABI verification against actual Linux & musl headers,
-        # ensuring hand-mirrored constants and struct layouts in `kikko-sys` & `kikko-fido2-guest`
-        # never drift silently across kernel/libc upgrades.
+        # Slim compile-time C11 `_Static_assert` verification ONLY for raw Linux kernel UAPI
+        # structs/constants absent from musl `libc` (`statx`, `uhid_event`, `BLKALIGNOFF`,
+        # `FICLONE`, `NFT_MSG_*`). Standard POSIX/libc ABI structs & constants come from `libc`.
         cat > build/abi-check.c <<'ABIEOF'
         #define _GNU_SOURCE
-        #include <errno.h>
-        #include <fcntl.h>
-        #include <net/if.h>
-        #include <netinet/in.h>
-        #include <poll.h>
-        #include <signal.h>
         #include <stddef.h>
-        #include <sys/file.h>
-        #include <sys/inotify.h>
-        #include <sys/ioctl.h>
-        #include <sys/mount.h>
-        #include <sys/prctl.h>
-        #include <sys/resource.h>
-        #include <sys/socket.h>
-        #include <sys/statfs.h>
         #include <sys/statvfs.h>
-        #include <sys/syscall.h>
-        #include <sys/sysinfo.h>
-        #include <sys/un.h>
-        #include <termios.h>
-        #include <time.h>
         #include <linux/fs.h>
         #include <linux/netfilter/nf_tables.h>
-        #include <linux/netlink.h>
         #include <linux/stat.h>
         #include <linux/uhid.h>
-        #include <linux/vm_sockets.h>
 
-        _Static_assert(O_CREAT == 0x40, "O_CREAT mismatch");
-        _Static_assert(O_EXCL == 0x80, "O_EXCL mismatch");
-        _Static_assert(O_NOCTTY == 0x100, "O_NOCTTY mismatch");
-        _Static_assert(O_TRUNC == 0x200, "O_TRUNC mismatch");
-        _Static_assert(O_NONBLOCK == 0x800, "O_NONBLOCK mismatch");
-        _Static_assert(O_CLOEXEC == 0x80000, "O_CLOEXEC mismatch");
-        _Static_assert(O_PATH == 0x200000, "O_PATH mismatch");
-        #ifdef __x86_64__
-        _Static_assert(O_NOFOLLOW == 0x20000, "x86_64 O_NOFOLLOW mismatch");
-        _Static_assert(O_DIRECTORY == 0x10000, "x86_64 O_DIRECTORY mismatch");
-        _Static_assert(SYS_getdents64 == 217, "x86_64 SYS_getdents64 mismatch");
-        _Static_assert(SYS_statx == 332, "x86_64 SYS_statx mismatch");
-        #elif defined(__aarch64__)
-        _Static_assert(O_NOFOLLOW == 0x8000, "aarch64 O_NOFOLLOW mismatch");
-        _Static_assert(O_DIRECTORY == 0x4000, "aarch64 O_DIRECTORY mismatch");
-        _Static_assert(SYS_getdents64 == 61, "aarch64 SYS_getdents64 mismatch");
-        _Static_assert(SYS_statx == 291, "aarch64 SYS_statx mismatch");
-        #else
-        #error "Unsupported target architecture for kikko-ipc-helpers ABI check"
-        #endif
-        _Static_assert(AF_UNIX == 1, "AF_UNIX mismatch");
-        _Static_assert(AF_INET == 2, "AF_INET mismatch");
-        _Static_assert(AF_NETLINK == 16, "AF_NETLINK mismatch");
-        _Static_assert(AF_VSOCK == 40, "AF_VSOCK mismatch");
-        _Static_assert(SOCK_SEQPACKET == 5, "SOCK_SEQPACKET mismatch");
-        _Static_assert(EACCES == 13 && ELOOP == 40 && EPROTOTYPE == 91, "errno mismatch");
-        _Static_assert(PR_SET_DUMPABLE == 4 && PR_SET_NO_NEW_PRIVS == 38, "PR_SET_* mismatch");
-        _Static_assert(SO_PEERCRED == 17, "SO_PEERCRED mismatch");
-        _Static_assert(SCM_RIGHTS == 1, "SCM_RIGHTS mismatch");
-        _Static_assert(LOCK_EX == 2 && LOCK_NB == 4 && LOCK_UN == 8, "flock constants mismatch");
-        _Static_assert(CLOCK_MONOTONIC == 1 && CLOCK_BOOTTIME == 7, "CLOCK_* mismatch");
-        _Static_assert(SIGWINCH == 28, "SIGWINCH mismatch");
-        _Static_assert(MS_RDONLY == 1 && MS_NOSUID == 2 && MS_NODEV == 4 && MS_NOEXEC == 8 && MS_NOATIME == 1024 && MS_RELATIME == (1UL << 21), "MS_* mismatch");
-        _Static_assert(ST_RDONLY == 1 && ST_NOSUID == 2 && ST_NODEV == 4 && ST_NOEXEC == 8 && ST_NOATIME == 1024 && ST_RELATIME == 4096, "ST_* mismatch");
-        _Static_assert(sizeof(struct pollfd) == 8 && sizeof(struct rlimit) == 16, "pollfd/rlimit size mismatch");
-        _Static_assert(sizeof(struct ifreq) == 40 && sizeof(struct ip_mreq) == 8, "ifreq/ip_mreq size mismatch");
-        _Static_assert((unsigned int)SIOCGIFFLAGS == 0x8913U, "SIOCGIFFLAGS mismatch");
-        _Static_assert(sizeof(struct sockaddr_vm) == 16, "sockaddr_vm size mismatch");
-        _Static_assert(sizeof(struct sockaddr_un) == 110, "sockaddr_un size mismatch");
-        _Static_assert(sizeof(struct sockaddr_nl) == 12, "sockaddr_nl size mismatch");
-        _Static_assert(sizeof(struct msghdr) == 56, "msghdr size mismatch");
-        _Static_assert(offsetof(struct msghdr, msg_iov) == 16 && offsetof(struct msghdr, msg_control) == 32 && offsetof(struct msghdr, msg_flags) == 48, "msghdr layout mismatch");
-        _Static_assert(sizeof(struct cmsghdr) == 16, "cmsghdr size mismatch");
-        _Static_assert(offsetof(struct cmsghdr, cmsg_level) == 8 && offsetof(struct cmsghdr, cmsg_type) == 12, "cmsghdr layout mismatch");
-        _Static_assert(sizeof(struct ucred) == 12, "ucred size mismatch");
-        _Static_assert(sizeof(struct sigaction) >= 144, "sigaction size mismatch");
-        _Static_assert(sizeof(struct statfs) == 120, "statfs size mismatch");
-        _Static_assert(sizeof(struct statvfs) == 112, "statvfs size mismatch");
-        _Static_assert(sizeof(struct termios) == 60, "termios size mismatch");
-        _Static_assert(sizeof(struct sysinfo) >= 112, "sysinfo size mismatch");
-        _Static_assert(sizeof(struct inotify_event) == 16, "inotify_event size mismatch");
         _Static_assert(sizeof(struct statx) == 256, "statx size mismatch");
         _Static_assert(offsetof(struct statx, stx_mode) == 28 && offsetof(struct statx, stx_uid) == 20 && offsetof(struct statx, stx_gid) == 24 && offsetof(struct statx, stx_ino) == 32 && offsetof(struct statx, stx_size) == 40, "statx layout mismatch");
+        _Static_assert(STATX_BASIC_STATS == 0x07ffU, "STATX_BASIC_STATS mismatch");
+        _Static_assert(ST_RELATIME == 4096, "ST_RELATIME mismatch");
         _Static_assert(sizeof(struct uhid_event) == 4380, "uhid_event size mismatch");
         _Static_assert(offsetof(struct uhid_event, u.create2.rd_size) == 260 && offsetof(struct uhid_event, u.create2.bus) == 262 && offsetof(struct uhid_event, u.create2.rd_data) == 280, "uhid create2 layout mismatch");
         _Static_assert(offsetof(struct uhid_event, u.input2.size) == 4 && offsetof(struct uhid_event, u.input2.data) == 6, "uhid input2 layout mismatch");
         _Static_assert(offsetof(struct uhid_event, u.output.data) == 4 && offsetof(struct uhid_event, u.output.size) == 4100 && offsetof(struct uhid_event, u.output.rtype) == 4102, "uhid output layout mismatch");
         _Static_assert(UHID_CLOSE == 5 && UHID_OUTPUT == 6 && UHID_CREATE2 == 11 && UHID_INPUT2 == 12, "UHID_* mismatch");
-        _Static_assert((unsigned int)BLKSSZGET == 0x1268U, "BLKSSZGET mismatch");
-        _Static_assert((unsigned int)BLKPBSZGET == 0x127bU, "BLKPBSZGET mismatch");
         _Static_assert((unsigned int)BLKALIGNOFF == 0x127aU, "BLKALIGNOFF mismatch");
-        _Static_assert((unsigned int)BLKIOOPT == 0x1279U, "BLKIOOPT mismatch");
         _Static_assert((unsigned int)FICLONE == 0x40049409U, "FICLONE mismatch");
-        _Static_assert((unsigned int)TIOCGWINSZ == 0x5413U, "TIOCGWINSZ mismatch");
-        _Static_assert((unsigned int)TIOCSWINSZ == 0x5414U, "TIOCSWINSZ mismatch");
         _Static_assert(NFT_MSG_NEWSETELEM == 12 && NFT_MSG_GETSETELEM == 13 && NFT_MSG_DELSETELEM == 14, "NFT_MSG_* mismatch");
         int kikko_abi_check_ok(void) { return 0; }
         ABIEOF
@@ -301,6 +249,7 @@ in
           install -Dm0755 "build/''${name}" "$out/bin/''${name}"
           remove-references-to \
             -t "${rustSrc}" \
+            -t "${final.kikko-cargo-vendor}" \
             -t "${staticPkgs.musl}" \
             -t "${staticPkgs.stdenv.cc.cc}" \
             -t "${staticCc}" \
