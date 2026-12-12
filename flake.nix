@@ -1077,9 +1077,25 @@
         verify  = devToolingBySystem.${sys}.verifyShell;
       });
 
-      checks.x86_64-linux = {
-        nvim-config  = nvimConfigCheck;
-        helix-config = helixConfigCheck;
+      checks = {
+        x86_64-linux = {
+          nvim-config  = nvimConfigCheck;
+          helix-config = helixConfigCheck;
+          vm-runtime   = import ./tests/vm-runtime.nix {
+            pkgs              = nixpkgs.legacyPackages.x86_64-linux;
+            kikkoIpcHelpers   = pkgs.kikko-ipc-helpers;
+            kikkoWaypipeGuest = import ./pkgs/waypipe-local-clip.nix { pkgs = nixpkgs.legacyPackages.x86_64-linux; };
+            bricks            = import ./bricks;
+          };
+        };
+        aarch64-linux = {
+          vm-runtime = import ./tests/vm-runtime.nix {
+            pkgs              = nixpkgs.legacyPackages.aarch64-linux;
+            kikkoIpcHelpers   = ipcPkgsAarch64.kikko-ipc-helpers;
+            kikkoWaypipeGuest = import ./pkgs/waypipe-local-clip.nix { pkgs = nixpkgs.legacyPackages.aarch64-linux; };
+            bricks            = import ./bricks;
+          };
+        };
       };
 
       apps = {
