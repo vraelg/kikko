@@ -181,6 +181,7 @@
                 "resources/bin/kikko-sync-bundle.janet"
                 "resources/bin/kikko-hydrate.janet"
                 "scripts/check-gomplate.janet"
+                "scripts/gen-wl-proto.janet"
                 "scripts/kikko-brick.janet"
                 ".agents/hooks/pre-tool-gate.janet"]
     (when (common/file-exists? (common/path-join repo-root st-rel))

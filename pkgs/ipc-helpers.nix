@@ -105,7 +105,7 @@ in
         cargoStatic
         final.buildPackages.binutils
         final.buildPackages.removeReferencesTo
-        final.buildPackages.python3
+        final.buildPackages.janet
         final.buildPackages.wayland-scanner.out
         final.buildPackages.wayland-protocols
         final.buildPackages.wlr-protocols
@@ -181,7 +181,7 @@ in
         # Deterministic XML-to-Rust drift gate: verify `kikko-wl-proto/src/generated.rs`
         # matches locked upstream Wayland XMLs byte-for-byte (proving zero unexpected FDs
         # or server new_id events across the audited non-clipboard allowlist closure).
-        python3 "${repoRoot + "/scripts/gen-wl-proto.py"}" \
+        janet "${repoRoot + "/scripts/gen-wl-proto.janet"}" \
           --wayland-xml "${final.buildPackages.wayland-scanner.out}/share/wayland/wayland.xml" \
           --protocols-dir "${final.buildPackages.wayland-protocols}/share/wayland-protocols" \
           --wlr-dir "${final.buildPackages.wlr-protocols}/share/wlr-protocols" \

@@ -458,7 +458,7 @@ let
     "rust/crates/kikko-wl-proto/Cargo.toml"
     "rust/crates/kikko-wl-proto/src/lib.rs"
     "rust/crates/kikko-wl-proto/src/generated.rs"
-    "scripts/gen-wl-proto.py"
+    "scripts/gen-wl-proto.janet"
   ];
 
   hostGuiRustFiles = sharedRustCrateFiles ++ [

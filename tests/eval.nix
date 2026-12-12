@@ -4818,8 +4818,12 @@ let
             && hasSubstr "kikko-cargo-vendor" ipcHelpersSrc;
           obsoleteCAndEmbeddedJanetFilesRemoved =
             lib.all (p: !(builtins.pathExists p)) obsoleteFiles
+            && !(builtins.pathExists ../scripts/gen-wl-proto.py)
+            && builtins.pathExists ../scripts/gen-wl-proto.janet
+            && !(hasSubstr "python3" ipcHelpersSrc)
+            && hasSubstr "gen-wl-proto.janet" ipcHelpersSrc
             && !(hasSubstr "janetStaticMusl" ipcHelpersSrc)
-            && !(hasSubstr "final.buildPackages.janet" ipcHelpersSrc)
+            && !(hasSubstr "pkgsStatic.janet" ipcHelpersSrc)
             && !(hasSubstr "kikko-acpi-stop-win-vm" vmRuntimeSrc)
             && hasSubstr "acpiStopWinVm} win %i" vmRuntimeSrc;
           ipcHelpersUsesPkgsStaticOfflineLocked =
