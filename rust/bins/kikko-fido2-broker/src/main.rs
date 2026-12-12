@@ -610,8 +610,30 @@ fn inspect_client_pin_cbor(cbor: &[u8]) -> Option<u64> {
     inspect_client_pin_cbor_with_policy(cbor, false)
 }
 
-fn format_client_pin_desc_with_policy(cbor: &[u8], allow_ctap20_pin: bool) -> Option<String> {
+fn parse_allowed_rpids(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| sanitize_rp_id(s).map(|clean| clean.to_ascii_lowercase()))
+        .collect()
+}
+
+fn rpid_allowed(rp: &str, allowed: &[String]) -> bool {
+    allowed.is_empty() || allowed.iter().any(|a| a.eq_ignore_ascii_case(rp))
+}
+
+fn format_client_pin_desc_with_policy_and_rpids(
+    cbor: &[u8],
+    allow_ctap20_pin: bool,
+    allowed_rpids: &[String],
+) -> Option<String> {
     let (sc, rp_opt, perms_opt) = inspect_client_pin_cbor_detail_with_policy(cbor, allow_ctap20_pin)?;
+    if !allowed_rpids.is_empty() && matches!(sc, 0x05 | 0x06 | 0x09) {
+        let rp = rp_opt.as_deref()?;
+        if !rpid_allowed(rp, allowed_rpids) {
+            return None;
+        }
+    }
     let lbl = allowed_client_pin_label(sc, allow_ctap20_pin)?;
     let perm_tag = match perms_opt {
         Some(0x01) => " [mc]",
@@ -624,7 +646,7 @@ fn format_client_pin_desc_with_policy(cbor: &[u8], allow_ctap20_pin: bool) -> Op
 }
 
 fn format_client_pin_desc(cbor: &[u8]) -> Option<String> {
-    format_client_pin_desc_with_policy(cbor, false)
+    format_client_pin_desc_with_policy_and_rpids(cbor, false, &[])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -653,10 +675,11 @@ fn is_allowed_ctaphid_cmd(cmd: u8) -> bool {
     )
 }
 
-fn classify_ctaphid_packet_with_policy(
+fn classify_ctaphid_packet_full(
     pkt: &[u8; CTAPHID_PACKET_LEN],
     allow_u2f: bool,
     allow_ctap20_pin: bool,
+    allowed_rpids: &[String],
 ) -> PacketClass {
     let b4 = pkt[4];
     if (b4 & 0x80) == 0 {
@@ -676,7 +699,8 @@ fn classify_ctaphid_packet_with_policy(
         return if bcnt == 0 { PacketClass::Allow } else { PacketClass::DenyLen };
     }
     if cmd == CTAPHID_MSG {
-        if !allow_u2f {
+        // Legacy U2F carries SHA-256 appId hashes rather than cleartext RP-IDs; deny when RP-ID allowlist is active.
+        if !allow_u2f || !allowed_rpids.is_empty() {
             return PacketClass::DenyCmd;
         }
         return if bcnt > 0 && bcnt <= MAX_CEREMONY_CBOR_LEN {
@@ -709,10 +733,10 @@ fn classify_ctaphid_packet_with_policy(
                     PacketClass::ReassembleCbor(PendingKind::MakeCredential, bcnt)
                 } else {
                     match extract_ctap2_rp_id(0x01, &pkt[8..7 + bcnt]) {
-                        Some(rp) => PacketClass::Ceremony(format_ceremony_desc(
-                            "MakeCredential (Register Passkey)",
-                            Some(&rp),
-                        )),
+                        Some(rp) if rpid_allowed(&rp, allowed_rpids) => PacketClass::Ceremony(
+                            format_ceremony_desc("MakeCredential (Register Passkey)", Some(&rp)),
+                        ),
+                        Some(_) => PacketClass::DenyCbor,
                         None => PacketClass::DenyInvalidCbor,
                     }
                 }
@@ -724,10 +748,10 @@ fn classify_ctaphid_packet_with_policy(
                     PacketClass::ReassembleCbor(PendingKind::GetAssertion, bcnt)
                 } else {
                     match extract_ctap2_rp_id(0x02, &pkt[8..7 + bcnt]) {
-                        Some(rp) => PacketClass::Ceremony(format_ceremony_desc(
-                            "GetAssertion (Sign In with Passkey)",
-                            Some(&rp),
-                        )),
+                        Some(rp) if rpid_allowed(&rp, allowed_rpids) => PacketClass::Ceremony(
+                            format_ceremony_desc("GetAssertion (Sign In with Passkey)", Some(&rp)),
+                        ),
+                        Some(_) => PacketClass::DenyCbor,
                         None => PacketClass::DenyInvalidCbor,
                     }
                 }
@@ -742,7 +766,7 @@ fn classify_ctaphid_packet_with_policy(
                     PacketClass::ReassembleCbor(PendingKind::ClientPin, bcnt)
                 } else {
                     let cbor = &pkt[8..7 + bcnt];
-                    match format_client_pin_desc_with_policy(cbor, allow_ctap20_pin) {
+                    match format_client_pin_desc_with_policy_and_rpids(cbor, allow_ctap20_pin, allowed_rpids) {
                         Some(desc) => PacketClass::Ceremony(desc),
                         None => PacketClass::DenyCbor,
                     }
@@ -766,6 +790,14 @@ fn classify_ctaphid_packet_with_policy(
         };
     }
     PacketClass::DenyCmd
+}
+
+fn classify_ctaphid_packet_with_policy(
+    pkt: &[u8; CTAPHID_PACKET_LEN],
+    allow_u2f: bool,
+    allow_ctap20_pin: bool,
+) -> PacketClass {
+    classify_ctaphid_packet_full(pkt, allow_u2f, allow_ctap20_pin, &[])
 }
 
 fn classify_ctaphid_packet(pkt: &[u8; CTAPHID_PACKET_LEN]) -> PacketClass {
@@ -928,9 +960,20 @@ fn verify_peer_unix_uid(expected_uid: Option<&str>, kernel_uid: Option<u32>) -> 
 }
 
 const FIDO2_DENIAL_COOLDOWN_SECS: u64 = 5;
+const FIDO2_SAK_ARM_WINDOW_SECS: u64 = 10;
 
 fn now_monotonic_secs() -> u64 {
     sys::boottime_ms() / 1000
+}
+
+fn read_monotonic_ts_nofollow(path: &str) -> Option<u64> {
+    let fd = sys::open_fd(Path::new(path), O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0).ok()?;
+    let mut buf = [0u8; 32];
+    let n = unsafe { sys::read(fd.as_raw_fd(), buf.as_mut_ptr() as *mut c_void, buf.len()) };
+    if n <= 0 {
+        return None;
+    }
+    std::str::from_utf8(&buf[..n as usize]).ok()?.trim().parse::<u64>().ok()
 }
 
 fn denial_cooldown_path(vm_label: &str) -> Option<String> {
@@ -942,21 +985,19 @@ fn denial_cooldown_path(vm_label: &str) -> Option<String> {
 }
 
 fn denial_cooldown_active(path: &str, now_sec: u64) -> bool {
-    let Ok(fd) = sys::open_fd(Path::new(path), O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0) else {
-        return false;
-    };
-    let mut buf = [0u8; 32];
-    let n = unsafe { sys::read(fd.as_raw_fd(), buf.as_mut_ptr() as *mut c_void, buf.len()) };
-    if n <= 0 {
-        return false;
-    }
-    let Ok(raw) = std::str::from_utf8(&buf[..n as usize]) else {
-        return false;
-    };
-    let Ok(prev) = raw.trim().parse::<u64>() else {
+    let Some(prev) = read_monotonic_ts_nofollow(path) else {
         return false;
     };
     now_sec >= prev && now_sec.saturating_sub(prev) < FIDO2_DENIAL_COOLDOWN_SECS
+}
+
+/// Optional Host-owned physical Secure Attention Key (SAK) arming check for headless `sys-gui`.
+/// Fails closed if the file is missing, is a symlink (`O_NOFOLLOW`), or is older than 10 seconds.
+fn sak_armed_active(path: &str, now_sec: u64) -> bool {
+    let Some(armed) = read_monotonic_ts_nofollow(path) else {
+        return false;
+    };
+    now_sec >= armed && now_sec.saturating_sub(armed) <= FIDO2_SAK_ARM_WINDOW_SECS
 }
 
 /// Bounds continuation (`Cont`) packets forwarded to `/dev/hidraw*` after a multi-packet
@@ -1925,6 +1966,11 @@ fn run_prompt_server(sock_path: &str, peer_uid: u32) -> i32 {
 }
 
 fn prompt_ceremony_approval(vm_label: &str, ceremony_desc: &str, cid4: Option<[u8; 4]>) -> bool {
+    if let Some(sak_file) = std::env::var("KIKKO_FIDO2_SAK_FILE").ok().filter(|s| !s.is_empty()) {
+        if !sak_armed_active(&sak_file, now_monotonic_secs()) {
+            return false;
+        }
+    }
     if std::env::var("KIKKO_FIDO2_CONFIRM").ok().as_deref() == Some("0") {
         return true;
     }
@@ -2008,6 +2054,10 @@ fn run_broker() -> i32 {
     let vm_label = sanitize_label(std::env::var("KIKKO_VM_LABEL").ok().as_deref());
     let allow_u2f = std::env::var("KIKKO_FIDO2_ALLOW_U2F").ok().as_deref() == Some("1");
     let allow_ctap20_pin = std::env::var("KIKKO_FIDO2_ALLOW_CTAP20_PIN").ok().as_deref() == Some("1");
+    let allowed_rpids = std::env::var("KIKKO_FIDO2_ALLOWED_RPIDS")
+        .ok()
+        .map(|s| parse_allowed_rpids(&s))
+        .unwrap_or_default();
     let mut cid_state = CidState::new();
     let mut hid: Option<OpenHid> = None;
     let mut hid_lock: Option<OwnedFd> = None;
@@ -2092,7 +2142,7 @@ fn run_broker() -> i32 {
                 break;
             };
             let cid4: [u8; 4] = [pkt[0], pkt[1], pkt[2], pkt[3]];
-            let kind = classify_ctaphid_packet_with_policy(&pkt, allow_u2f, allow_ctap20_pin);
+            let kind = classify_ctaphid_packet_full(&pkt, allow_u2f, allow_ctap20_pin, &allowed_rpids);
 
             if kind != PacketClass::Cont {
                 pending_cbor = None;
@@ -2253,27 +2303,35 @@ fn run_broker() -> i32 {
                                     let cbor = &pend.buf[..pend.need];
                                     let (ceremony_desc, deny_status): (Option<String>, u8) = match pend.kind {
                                         PendingKind::ClientPin => (
-                                            format_client_pin_desc_with_policy(cbor, allow_ctap20_pin),
+                                            format_client_pin_desc_with_policy_and_rpids(
+                                                cbor,
+                                                allow_ctap20_pin,
+                                                &allowed_rpids,
+                                            ),
                                             CTAP2_ERR_OP_DENIED,
                                         ),
-                                        PendingKind::MakeCredential => (
-                                            extract_ctap2_rp_id(0x01, cbor).map(|rp| {
-                                                format_ceremony_desc(
+                                        PendingKind::MakeCredential => match extract_ctap2_rp_id(0x01, cbor) {
+                                            Some(rp) if rpid_allowed(&rp, &allowed_rpids) => (
+                                                Some(format_ceremony_desc(
                                                     "MakeCredential (Register Passkey)",
                                                     Some(&rp),
-                                                )
-                                            }),
-                                            CTAP2_ERR_INVALID_CBOR,
-                                        ),
-                                        PendingKind::GetAssertion => (
-                                            extract_ctap2_rp_id(0x02, cbor).map(|rp| {
-                                                format_ceremony_desc(
+                                                )),
+                                                CTAP2_ERR_INVALID_CBOR,
+                                            ),
+                                            Some(_) => (None, CTAP2_ERR_OP_DENIED),
+                                            None => (None, CTAP2_ERR_INVALID_CBOR),
+                                        },
+                                        PendingKind::GetAssertion => match extract_ctap2_rp_id(0x02, cbor) {
+                                            Some(rp) if rpid_allowed(&rp, &allowed_rpids) => (
+                                                Some(format_ceremony_desc(
                                                     "GetAssertion (Sign In with Passkey)",
                                                     Some(&rp),
-                                                )
-                                            }),
-                                            CTAP2_ERR_INVALID_CBOR,
-                                        ),
+                                                )),
+                                                CTAP2_ERR_INVALID_CBOR,
+                                            ),
+                                            Some(_) => (None, CTAP2_ERR_OP_DENIED),
+                                            None => (None, CTAP2_ERR_INVALID_CBOR),
+                                        },
                                     };
                                     match ceremony_desc {
                                         None => {
@@ -2743,6 +2801,47 @@ fn run_self_test(require_sys: bool) -> Result<(), String> {
     let _ = fs::remove_file(&cd_path);
     if !cd_hit || cd_exp || cd_sym_hit {
         return Err("denial_cooldown_active timing window / O_NOFOLLOW mismatch".into());
+    }
+
+    // Per-VM RP-ID allowlist & Host SAK arming tests (headless sys-gui defense)
+    let rplist = parse_allowed_rpids("GitHub.com, gitlab.com , bad\nname");
+    if rplist != vec!["github.com".to_string(), "gitlab.com".to_string()] {
+        return Err(format!("parse_allowed_rpids mismatch: {:?}", rplist));
+    }
+    if !matches!(classify_ctaphid_packet_full(&assert_rp_pkt, false, false, &rplist), PacketClass::Ceremony(_)) {
+        return Err("allowed rpId github.com was denied".into());
+    }
+    let deny_rplist = parse_allowed_rpids("bank.example");
+    if classify_ctaphid_packet_full(&assert_rp_pkt, false, false, &deny_rplist) != PacketClass::DenyCbor {
+        return Err("out-of-allowlist rpId github.com must deny with DenyCbor".into());
+    }
+    if classify_ctaphid_packet_full(&u2f_pkt, true, false, &rplist) != PacketClass::DenyCmd {
+        return Err("legacy U2F must deny when allowed_rpids is active".into());
+    }
+    let pin_unscoped = b"\xa3\x01\x01\x02\x09\x09\x02";
+    if format_client_pin_desc_with_policy_and_rpids(pin_unscoped, false, &rplist).is_some() {
+        return Err("unscoped ClientPIN 0x09 must deny when allowed_rpids is active".into());
+    }
+    if format_client_pin_desc_with_policy_and_rpids(pin_scoped, false, &rplist).is_none() {
+        return Err("scoped ClientPIN 0x09 matching allowed_rpids must pass".into());
+    }
+    if format_client_pin_desc_with_policy_and_rpids(pin_scoped, false, &deny_rplist).is_some() {
+        return Err("scoped ClientPIN 0x09 outside allowed_rpids must deny".into());
+    }
+    let sak_path = std::env::temp_dir().join(format!("kikko-fido2-sak-test-{}", unsafe { sys::getpid() }));
+    let sak_sym = std::env::temp_dir().join(format!("kikko-fido2-sak-sym-{}", unsafe { sys::getpid() }));
+    let sak_s = sak_path.to_string_lossy().to_string();
+    let sak_sym_s = sak_sym.to_string_lossy().to_string();
+    let _ = fs::remove_file(&sak_sym);
+    let _ = fs::write(&sak_path, "2000\n");
+    let _ = std::os::unix::fs::symlink(&sak_path, &sak_sym);
+    let sak_ok = sak_armed_active(&sak_s, 2008);
+    let sak_old = sak_armed_active(&sak_s, 2011);
+    let sak_sym_hit = sak_armed_active(&sak_sym_s, 2008);
+    let _ = fs::remove_file(&sak_sym);
+    let _ = fs::remove_file(&sak_path);
+    if !sak_ok || sak_old || sak_sym_hit {
+        return Err("sak_armed_active window / O_NOFOLLOW mismatch".into());
     }
     if classify_ctaphid_packet(&cont_pkt) != PacketClass::Cont { return Err("continuation mismatch".into()); }
 

@@ -564,6 +564,346 @@ fn cmd_scrub_clip() -> i32 {
     0
 }
 
+// =============================================================================
+// Strict Linear Unified-Diff / Patch Airlock Gate (`--validate-patch`)
+// =============================================================================
+
+const MAX_PATCH_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HUNK_LINES: usize = 100_000;
+
+#[derive(Debug, PartialEq, Eq)]
+struct PatchSummary {
+    files: usize,
+    hunks: usize,
+    added: usize,
+    removed: usize,
+}
+
+fn validate_patch_path(raw: &str) -> Result<(), String> {
+    if raw.is_empty() || raw.len() > 512 {
+        return Err("patch path empty or > 512 bytes".into());
+    }
+    if raw.starts_with('/') || raw.ends_with('/') || raw.contains("//") || raw.contains('\\') || raw.contains('"') {
+        return Err(format!("forbidden path syntax or C-quoting in '{}'", raw));
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'@' | b'+' | b'-'))
+    {
+        return Err(format!("disallowed character in patch path '{}'", raw));
+    }
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!("path traversal segment in '{}'", raw));
+        }
+        let lower = seg.to_ascii_lowercase();
+        let trimmed = lower.trim_end_matches('.');
+        if matches!(
+            trimmed,
+            ".git"
+                | ".gitmodules"
+                | ".gitattributes"
+                | ".envrc"
+                | ".direnv"
+                | ".vscode"
+                | ".nvim.lua"
+                | ".exrc"
+                | ".bashrc"
+                | ".bash_profile"
+                | ".profile"
+                | ".zshrc"
+                | ".zshenv"
+                | ".ssh"
+                | ".gnupg"
+        ) {
+            return Err(format!("forbidden execution/hook path segment '{}' in '{}'", seg, raw));
+        }
+    }
+    Ok(())
+}
+
+fn parse_diff_git_line(line: &str) -> Result<String, String> {
+    let rest = line
+        .strip_prefix("diff --git a/")
+        .ok_or_else(|| format!("expected 'diff --git a/<p> b/<p>', got: {}", line))?;
+    let (pa, pb) = rest
+        .split_once(" b/")
+        .ok_or_else(|| format!("malformed diff --git header: {}", line))?;
+    validate_patch_path(pa)?;
+    validate_patch_path(pb)?;
+    if pa != pb {
+        return Err(format!("path mismatch / rename forbidden in diff --git: '{}' vs '{}'", pa, pb));
+    }
+    Ok(pa.to_string())
+}
+
+fn parse_hunk_range(spec: &str, prefix: char) -> Result<usize, String> {
+    let rest = spec
+        .strip_prefix(prefix)
+        .ok_or_else(|| format!("malformed hunk range '{}'", spec))?;
+    let (start_s, cnt_s) = match rest.split_once(',') {
+        Some((a, b)) => (a, Some(b)),
+        None => (rest, None),
+    };
+    let _start = parse_u64_strict(start_s).ok_or_else(|| format!("invalid hunk start '{}'", start_s))?;
+    let cnt = match cnt_s {
+        Some(c) => parse_u64_strict(c).ok_or_else(|| format!("invalid hunk count '{}'", c))? as usize,
+        None => 1usize,
+    };
+    if cnt > MAX_HUNK_LINES {
+        return Err(format!("hunk line count {} exceeds cap {}", cnt, MAX_HUNK_LINES));
+    }
+    Ok(cnt)
+}
+
+fn parse_hunk_header(line: &str) -> Result<(usize, usize), String> {
+    let rest = line
+        .strip_prefix("@@ ")
+        .ok_or_else(|| format!("malformed hunk header: {}", line))?;
+    let end_idx = rest
+        .find(" @@")
+        .ok_or_else(|| format!("unterminated hunk header: {}", line))?;
+    let body = &rest[..end_idx];
+    let mut parts = body.split(' ');
+    let old_s = parts.next().ok_or("missing old hunk range")?;
+    let new_s = parts.next().ok_or("missing new hunk range")?;
+    if parts.next().is_some() {
+        return Err(format!("extra tokens in hunk header: {}", line));
+    }
+    Ok((parse_hunk_range(old_s, '-')?, parse_hunk_range(new_s, '+')?))
+}
+
+fn is_valid_git_hex(s: &str) -> bool {
+    (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn validate_mode_str(mode: &str, allow_exec: bool, is_old_or_del: bool) -> Result<(), String> {
+    match mode {
+        "100644" => Ok(()),
+        "100755" if allow_exec || is_old_or_del => Ok(()),
+        "100755" => Err("executable file mode 100755 rejected (pass --allow-exec-mode to permit)".into()),
+        "120000" => Err("symlink mode 120000 forbidden in patch airlock".into()),
+        "160000" => Err("gitlink/submodule mode 160000 forbidden in patch airlock".into()),
+        other => Err(format!("disallowed git file mode '{}'", other)),
+    }
+}
+
+/// Fail-closed linear finite-state unified-diff validator for the Guest -> Host patch airlock.
+/// Rejects binary patches, symlinks (`120000`), submodules (`160000`), renames/copies,
+/// C-quoted paths, `.git*`/hook/dotfile segments, unparsed preambles, hunk line-count
+/// mismatches, CR/NUL/ANSI/C0/C1/BiDi/Unicode-Tag/invalid-UTF-8 bytes, and >4 MiB payloads.
+fn validate_patch_strict(input: &[u8], allow_exec_mode: bool) -> Result<PatchSummary, String> {
+    if input.is_empty() {
+        return Err("empty patch payload".into());
+    }
+    if input.len() > MAX_PATCH_BYTES {
+        return Err(format!("patch exceeds {} byte cap", MAX_PATCH_BYTES));
+    }
+    let text = std::str::from_utf8(input).map_err(|_| "patch is not valid UTF-8".to_string())?;
+    for ch in text.chars() {
+        if ch == '\r' || ch == '\x1b' || is_forbidden_clip_char(ch) {
+            return Err(format!("forbidden control/bidi/escape character U+{:04X} in patch", ch as u32));
+        }
+    }
+
+    enum State {
+        ExpectDiff,
+        Headers {
+            path: String,
+            is_new: bool,
+            is_del: bool,
+            saw_minus: bool,
+        },
+        ExpectHunk {
+            had_hunk: bool,
+        },
+        InHunk {
+            old_rem: usize,
+            new_rem: usize,
+        },
+    }
+
+    let mut state = State::ExpectDiff;
+    let mut files = 0usize;
+    let mut hunks = 0usize;
+    let mut added = 0usize;
+    let mut removed = 0usize;
+
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    for (idx, line) in body.split('\n').enumerate() {
+        let lno = idx + 1;
+        match state {
+            State::ExpectDiff => {
+                let p = parse_diff_git_line(line).map_err(|e| format!("line {}: {}", lno, e))?;
+                files += 1;
+                state = State::Headers { path: p, is_new: false, is_del: false, saw_minus: false };
+            }
+            State::Headers { ref path, ref mut is_new, ref mut is_del, ref mut saw_minus } => {
+                if !*saw_minus {
+                    if let Some(m) = line.strip_prefix("old mode ") {
+                        validate_mode_str(m, allow_exec_mode, true)
+                            .map_err(|e| format!("line {}: {}", lno, e))?;
+                    } else if let Some(m) = line.strip_prefix("new mode ") {
+                        validate_mode_str(m, allow_exec_mode, false)
+                            .map_err(|e| format!("line {}: {}", lno, e))?;
+                    } else if let Some(m) = line.strip_prefix("new file mode ") {
+                        validate_mode_str(m, allow_exec_mode, false)
+                            .map_err(|e| format!("line {}: {}", lno, e))?;
+                        *is_new = true;
+                    } else if let Some(m) = line.strip_prefix("deleted file mode ") {
+                        validate_mode_str(m, allow_exec_mode, true)
+                            .map_err(|e| format!("line {}: {}", lno, e))?;
+                        *is_del = true;
+                    } else if let Some(rest) = line.strip_prefix("index ") {
+                        let mut parts = rest.split(' ');
+                        let hashes = parts.next().ok_or_else(|| format!("line {}: empty index header", lno))?;
+                        let (h1, h2) = hashes
+                            .split_once("..")
+                            .ok_or_else(|| format!("line {}: malformed index range", lno))?;
+                        if !is_valid_git_hex(h1) || !is_valid_git_hex(h2) {
+                            return Err(format!("line {}: invalid index hex", lno));
+                        }
+                        if let Some(m) = parts.next() {
+                            validate_mode_str(m, allow_exec_mode, true)
+                                .map_err(|e| format!("line {}: {}", lno, e))?;
+                        }
+                        if parts.next().is_some() {
+                            return Err(format!("line {}: extra tokens in index header", lno));
+                        }
+                    } else if line == "--- /dev/null" {
+                        if !*is_new {
+                            return Err(format!("line {}: '--- /dev/null' without new file mode", lno));
+                        }
+                        *saw_minus = true;
+                    } else if let Some(p) = line.strip_prefix("--- a/") {
+                        if p != path {
+                            return Err(format!("line {}: '--- a/{}' desynced from diff header '{}'", lno, p, path));
+                        }
+                        *saw_minus = true;
+                    } else if line.starts_with("diff --git ") && (*is_new || *is_del) {
+                        // Clean 0-byte created/deleted file without text hunks
+                        let np = parse_diff_git_line(line).map_err(|e| format!("line {}: {}", lno, e))?;
+                        files += 1;
+                        state = State::Headers { path: np, is_new: false, is_del: false, saw_minus: false };
+                    } else {
+                        return Err(format!("line {}: disallowed or unexpected patch header: {}", lno, line));
+                    }
+                } else {
+                    if line == "+++ /dev/null" {
+                        if !*is_del {
+                            return Err(format!("line {}: '+++ /dev/null' without deleted file mode", lno));
+                        }
+                    } else if let Some(p) = line.strip_prefix("+++ b/") {
+                        if p != path {
+                            return Err(format!("line {}: '+++ b/{}' desynced from diff header '{}'", lno, p, path));
+                        }
+                    } else {
+                        return Err(format!("line {}: expected '+++ b/{}' after '---', got: {}", lno, path, line));
+                    }
+                    state = State::ExpectHunk { had_hunk: false };
+                }
+            }
+            State::ExpectHunk { had_hunk } => {
+                if line.starts_with("@@ ") {
+                    let (old_cnt, new_cnt) = parse_hunk_header(line).map_err(|e| format!("line {}: {}", lno, e))?;
+                    hunks += 1;
+                    state = if old_cnt == 0 && new_cnt == 0 {
+                        State::ExpectHunk { had_hunk: true }
+                    } else {
+                        State::InHunk { old_rem: old_cnt, new_rem: new_cnt }
+                    };
+                } else if had_hunk && line.starts_with("diff --git ") {
+                    let np = parse_diff_git_line(line).map_err(|e| format!("line {}: {}", lno, e))?;
+                    files += 1;
+                    state = State::Headers { path: np, is_new: false, is_del: false, saw_minus: false };
+                } else {
+                    return Err(format!("line {}: unexpected content outside hunk: {}", lno, line));
+                }
+            }
+            State::InHunk { mut old_rem, mut new_rem } => {
+                if line == "\\ No newline at end of file" {
+                    // Valid git unified-diff trailer; does not change hunk counts
+                } else if let Some(b) = line.as_bytes().first() {
+                    match b {
+                        b' ' => {
+                            if old_rem == 0 || new_rem == 0 {
+                                return Err(format!("line {}: context line exceeds hunk count", lno));
+                            }
+                            old_rem -= 1;
+                            new_rem -= 1;
+                        }
+                        b'-' => {
+                            if old_rem == 0 {
+                                return Err(format!("line {}: deletion line exceeds hunk count", lno));
+                            }
+                            old_rem -= 1;
+                            removed += 1;
+                        }
+                        b'+' => {
+                            if new_rem == 0 {
+                                return Err(format!("line {}: addition line exceeds hunk count", lno));
+                            }
+                            new_rem -= 1;
+                            added += 1;
+                        }
+                        _ => return Err(format!("line {}: invalid hunk line prefix", lno)),
+                    }
+                } else {
+                    return Err(format!("line {}: empty unprefixed line inside hunk", lno));
+                }
+                state = if old_rem == 0 && new_rem == 0 {
+                    State::ExpectHunk { had_hunk: true }
+                } else {
+                    State::InHunk { old_rem, new_rem }
+                };
+            }
+        }
+    }
+
+    match state {
+        State::ExpectHunk { had_hunk: true } => Ok(PatchSummary { files, hunks, added, removed }),
+        State::Headers { is_new, is_del, saw_minus: false, .. } if is_new || is_del => {
+            Ok(PatchSummary { files, hunks, added, removed })
+        }
+        _ => Err("truncated or incomplete patch at EOF".into()),
+    }
+}
+
+fn cmd_validate_patch(allow_exec_mode: bool) -> i32 {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 32768];
+    loop {
+        let nr = unsafe { sys::read(STDIN_FILENO, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+        if nr < 0 {
+            if sys::last_errno() == EINTR {
+                continue;
+            }
+            return 1;
+        }
+        if nr == 0 {
+            break;
+        }
+        let got = nr as usize;
+        if raw.len().saturating_add(got) > MAX_PATCH_BYTES {
+            eprintln!("kikko-vsock-gate: patch payload exceeds 4 MiB limit");
+            return 3;
+        }
+        raw.extend_from_slice(&buf[..got]);
+    }
+    match validate_patch_strict(&raw, allow_exec_mode) {
+        Ok(_) => {
+            if !write_full_fd(STDOUT_FILENO, &raw) {
+                return 1;
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("kikko-vsock-gate --validate-patch REJECTED: {}", e);
+            1
+        }
+    }
+}
+
 fn is_valid_rfc3986_tail_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric()
         || matches!(
@@ -771,22 +1111,19 @@ fn cmd_connect(cid_str: &str, port_str: &str, max_wall_ms: Option<u64>, max_byte
     }
 }
 
-fn cmd_ch_connect(
+fn connect_ch_vsock(
     uds_path: &str,
-    port_str: &str,
-    max_wall_ms: Option<u64>,
-    max_bytes: Option<u64>,
+    port: u32,
+    wall_dl: Option<Instant>,
     upstream_uid: Option<u32>,
-) -> i32 {
-    let Some(port) = parse_u32_strict(port_str).filter(|&p| p > 0) else {
-        return 2;
-    };
-    let wall_dl = max_wall_ms.map(|m| Instant::now() + Duration::from_millis(m));
-    let conn_timeout_ms = max_wall_ms.map(|m| m.min(5000) as i32).unwrap_or(2000);
+) -> Result<OwnedFd, i32> {
+    let conn_timeout_ms = wall_dl
+        .map(|dl| dl.saturating_duration_since(Instant::now()).as_millis().min(5000).max(1) as i32)
+        .unwrap_or(2000);
     let sock = match sys::connect_unix_stream_verified(uds_path, true, conn_timeout_ms, upstream_uid) {
         Ok(fd) => fd,
-        Err(sys::ETIMEDOUT) => return 124,
-        Err(_) => return 1,
+        Err(sys::ETIMEDOUT) => return Err(124),
+        Err(_) => return Err(1),
     };
     let s = sock.as_raw_fd();
     let ack_dl = wall_dl
@@ -794,7 +1131,7 @@ fn cmd_ch_connect(
         .min(Instant::now() + Duration::from_millis(5000));
     let req = format!("CONNECT {}\n", port);
     if !write_full_fd_deadline(s, req.as_bytes(), ack_dl) {
-        return if Instant::now() >= ack_dl { 124 } else { 1 };
+        return Err(if Instant::now() >= ack_dl { 124 } else { 1 });
     }
 
     // Read hybrid-vsock handshake line (`OK <host_port>\n`) byte-by-byte within bounded wall time
@@ -803,7 +1140,7 @@ fn cmd_ch_connect(
     while pos + 1 < ack.len() {
         let now = Instant::now();
         if now >= ack_dl {
-            return 124;
+            return Err(124);
         }
         let rem = ack_dl.duration_since(now).as_millis().min(i32::MAX as u128) as c_int;
         let mut pfd = PollFd { fd: s, events: POLLIN, revents: 0 };
@@ -816,7 +1153,7 @@ fn cmd_ch_connect(
             break r;
         };
         if pr <= 0 {
-            return if pr == 0 { 124 } else { 1 };
+            return Err(if pr == 0 { 124 } else { 1 });
         }
         let mut ch = 0u8;
         let nr = loop {
@@ -830,7 +1167,7 @@ fn cmd_ch_connect(
             continue;
         }
         if nr != 1 {
-            return 1;
+            return Err(1);
         }
         ack[pos] = ch;
         pos += 1;
@@ -839,9 +1176,26 @@ fn cmd_ch_connect(
         }
     }
     if pos < 3 || ack[pos - 1] != b'\n' || &ack[..2] != b"OK" || !matches!(ack[2], b' ' | b'\r' | b'\n') {
-        return 1;
+        return Err(1);
     }
+    Ok(sock)
+}
 
+fn cmd_ch_connect(
+    uds_path: &str,
+    port_str: &str,
+    max_wall_ms: Option<u64>,
+    max_bytes: Option<u64>,
+    upstream_uid: Option<u32>,
+) -> i32 {
+    let Some(port) = parse_u32_strict(port_str).filter(|&p| p > 0) else {
+        return 2;
+    };
+    let wall_dl = max_wall_ms.map(|m| Instant::now() + Duration::from_millis(m));
+    let sock = match connect_ch_vsock(uds_path, port, wall_dl, upstream_uid) {
+        Ok(fd) => fd,
+        Err(rc) => return rc,
+    };
     let rem_wall_ms = match wall_dl {
         Some(dl) => {
             let now = Instant::now();
@@ -852,7 +1206,7 @@ fn cmd_ch_connect(
         }
         None => None,
     };
-    match pump_bidirectional_with_limits(STDIN_FILENO, STDOUT_FILENO, s, rem_wall_ms, max_bytes) {
+    match pump_bidirectional_with_limits(STDIN_FILENO, STDOUT_FILENO, sock.as_raw_fd(), rem_wall_ms, max_bytes) {
         PumpOutcome::Ok => 0,
         PumpOutcome::Truncated => 3,
         PumpOutcome::TimedOut => 124,
@@ -1100,6 +1454,19 @@ fn run_listen_loop(kind: ListenKind<'_>, opts: ListenOpts, mode: &str, target: &
                     }
                 }
                 let Some(up) = up_opt else {
+                    unsafe { sys::_exit(1) };
+                };
+                pump_bidirectional(cli_fd, cli_fd, up.as_raw_fd());
+                unsafe { sys::_exit(0) };
+            } else if mode == "--ch-target" {
+                if target.len() != 2 {
+                    unsafe { sys::_exit(2) };
+                }
+                let Some(ch_port) = parse_u32_strict(&target[1]).filter(|&p| p > 0) else {
+                    unsafe { sys::_exit(2) };
+                };
+                let dl = Some(Instant::now() + Duration::from_millis(5000));
+                let Ok(up) = connect_ch_vsock(&target[0], ch_port, dl, opts.upstream_uid) else {
                     unsafe { sys::_exit(1) };
                 };
                 pump_bidirectional(cli_fd, cli_fd, up.as_raw_fd());
@@ -1406,6 +1773,69 @@ fn run_self_test() -> Result<(), String> {
         }
     }
 
+    // Strict patch airlock validator (`--validate-patch`)
+    let ok_patch = concat!(
+        "diff --git a/src/lib.rs b/src/lib.rs\n",
+        "index 1111111..2222222 100644\n",
+        "--- a/src/lib.rs\n",
+        "+++ b/src/lib.rs\n",
+        "@@ -1,2 +1,3 @@\n",
+        " fn a() {}\n",
+        "+fn b() {}\n",
+        " fn c() {}\n",
+    );
+    let ps = validate_patch_strict(ok_patch.as_bytes(), false)
+        .map_err(|e| format!("valid patch rejected: {}", e))?;
+    if ps != (PatchSummary { files: 1, hunks: 1, added: 1, removed: 0 }) {
+        return Err(format!("patch summary mismatch: {:?}", ps));
+    }
+    let exec_patch = concat!(
+        "diff --git a/run.sh b/run.sh\n",
+        "new file mode 100755\n",
+        "--- /dev/null\n",
+        "+++ b/run.sh\n",
+        "@@ -0,0 +1 @@\n",
+        "+echo hi\n",
+    );
+    if validate_patch_strict(exec_patch.as_bytes(), false).is_ok() {
+        return Err("100755 new file mode must deny by default".into());
+    }
+    if validate_patch_strict(exec_patch.as_bytes(), true).is_err() {
+        return Err("100755 new file mode should pass when allow_exec_mode=true".into());
+    }
+    let bad_patches: &[&[u8]] = &[
+        // 1. Symlink escape (mode 120000)
+        b"diff --git a/esc b/esc\nnew file mode 120000\n--- /dev/null\n+++ b/esc\n@@ -0,0 +1 @@\n+/home/admin/.ssh\n",
+        // 2. Submodule / gitlink (mode 160000)
+        b"diff --git a/sub b/sub\nnew file mode 160000\n--- /dev/null\n+++ b/sub\n@@ -0,0 +1 @@\n+Subproject commit deadbeef\n",
+        // 3. C-quoted octal .git smuggling
+        b"diff --git \"a/\\056git/hooks/post-merge\" \"b/\\056git/hooks/post-merge\"\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n",
+        // 4. Direct .git / .gitmodules / .gitattributes / .envrc / .vscode / .nvim.lua
+        b"diff --git a/.git/config b/.git/config\n--- a/.git/config\n+++ b/.git/config\n@@ -1 +1 @@\n-a\n+b\n",
+        b"diff --git a/sub/.GITMODULES b/sub/.GITMODULES\n--- a/sub/.GITMODULES\n+++ b/sub/.GITMODULES\n@@ -1 +1 @@\n-a\n+b\n",
+        b"diff --git a/.envrc b/.envrc\n--- a/.envrc\n+++ b/.envrc\n@@ -1 +1 @@\n-a\n+b\n",
+        b"diff --git a/.vscode/tasks.json b/.vscode/tasks.json\n--- a/.vscode/tasks.json\n+++ b/.vscode/tasks.json\n@@ -1 +1 @@\n-a\n+b\n",
+        // 5. Header vs +++ desync
+        b"diff --git a/ok.rs b/ok.rs\n--- a/ok.rs\n+++ b/.git/config\n@@ -1 +1 @@\n-a\n+b\n",
+        // 6. GIT binary patch
+        b"diff --git a/a.bin b/a.bin\nindex 1111111..2222222 100644\nGIT binary patch\nliteral 1\nIcmZQz0000100000\n",
+        // 7. Rename header
+        b"diff --git a/a.rs b/b.rs\nrename from a.rs\nrename to b.rs\n",
+        // 8. Preamble smuggling before diff --git
+        b"From: evil\nSubject: spoof\n\ndiff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-a\n+b\n",
+        // 9. Hunk count mismatch
+        b"diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,2 +1,2 @@\n-a\n+b\n",
+        // 10. CR / ANSI ESC / Unicode Bidi Trojan Source
+        b"diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-a\n+b\r+evil\n",
+        b"diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-a\n+\x1b[31mred\n",
+        "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-a\n+\u{202E}bidi\n".as_bytes(),
+    ];
+    for (idx, bad) in bad_patches.iter().enumerate() {
+        if validate_patch_strict(bad, true).is_ok() {
+            return Err(format!("validate_patch_strict accepted hostile payload #{}", idx + 1));
+        }
+    }
+
     println!("kikko-vsock-gate self-test ok");
     Ok(())
 }
@@ -1454,7 +1884,7 @@ fn parse_listen_flags(tail: &[String]) -> Result<(ListenOpts, u32, usize), Strin
     let mut i = 0usize;
     while i < tail.len() {
         match tail[i].as_str() {
-            "--unix" | "--exec" => return Ok((opts, sock_mode, i)),
+            "--unix" | "--exec" | "--ch-target" => return Ok((opts, sock_mode, i)),
             "--mode" if i + 1 < tail.len() => {
                 sock_mode = match tail[i + 1].as_str() {
                     "0600" => 0o600,
@@ -1513,6 +1943,11 @@ fn main() {
     }
     if args.len() == 2 && args[1] == "--validate-url" {
         process::exit(cmd_validate_url());
+    }
+    if (args.len() == 2 || (args.len() == 3 && args[2] == "--allow-exec-mode"))
+        && args[1] == "--validate-patch"
+    {
+        process::exit(cmd_validate_patch(args.len() == 3));
     }
     if args.len() >= 4 && (args[1] == "--connect" || args[1] == "--ch-connect") {
         let (timeout_ms, max_bytes, upstream_uid) = match parse_connect_limits(&args[4..]) {
@@ -1590,6 +2025,7 @@ pub fn fuzz_target_entry(data: &[u8]) {
             assert!(!url.bytes().any(|b| b <= 0x20 || b >= 0x7F));
         }
     }
+    let _ = validate_patch_strict(data, false);
 }
 
 #[cfg(test)]
@@ -1694,6 +2130,31 @@ mod tests {
                 assert!(!host_only.starts_with("192.168."));
                 assert!(!host_only.starts_with("169.254."));
                 assert!(!auth.starts_with('['), "IPv6 literal escaped URL validator: {}", url);
+            }
+
+            // 3. Mutated patch payloads: symlinks, submodules, .git*, binary patches, and controls never pass
+            let patch_frags: &[&[u8]] = &[
+                b"diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-x\n+y\n",
+                b"new file mode 120000\n",
+                b"new file mode 160000\n",
+                b"GIT binary patch\n",
+                b"diff --git a/.git/hooks/pre-commit b/.git/hooks/pre-commit\n",
+                b"diff --git \"a/\\056git/config\" \"b/\\056git/config\"\n",
+                b"\r+evil\n",
+                b"\x1b]52;c;YQ==\x07\n",
+                "\u{202E}rtl\n".as_bytes(),
+            ];
+            let mut pbuf = Vec::with_capacity(256);
+            let np = ((rng.next() as usize) % 4) + 1;
+            for _ in 0..np {
+                pbuf.extend_from_slice(patch_frags[(rng.next() as usize) % patch_frags.len()]);
+            }
+            if validate_patch_strict(&pbuf, false).is_ok() {
+                let ps = std::str::from_utf8(&pbuf).expect("accepted patch must be UTF-8");
+                assert!(!ps.contains("120000") && !ps.contains("160000"));
+                assert!(!ps.contains("GIT binary patch"));
+                assert!(!ps.contains(".git/"));
+                assert!(!ps.contains('\r') && !ps.contains('\x1b') && !ps.contains('\u{202E}'));
             }
         }
     }
