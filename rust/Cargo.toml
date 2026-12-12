@@ -4,6 +4,7 @@ members = [
     "crates/kikko-sys",
     "crates/kikko-secbuf",
     "crates/kikko-json",
+    "crates/kikko-wl-proto",
     "bins/kikko-mcast-join",
     "bins/kikko-serial-hub",
     "bins/kikko-vsock-gate",

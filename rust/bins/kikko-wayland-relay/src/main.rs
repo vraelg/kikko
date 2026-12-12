@@ -17,6 +17,7 @@
 //!      from window titles, and enforces unforgeable title & `app_id` prefixes.
 //!   5. `--peer-uid <uid>`: kernel `SO_PEERCRED` peer UID enforcement.
 
+use std::collections::VecDeque;
 use std::ffi::{c_int, c_void};
 use std::fs;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -30,12 +31,17 @@ use kikko_sys::{
     self as sys, EAGAIN, EINTR, MAX_SCM_FDS, POLLERR, POLLHUP, POLLIN, POLLNVAL,
     POLLOUT, PollFd, SHUT_WR, SIGINT, SIGTERM, SOCK_CLOEXEC, SOCK_NONBLOCK,
 };
+use kikko_wl_proto::{
+    self as wl, is_clipboard_interface, is_gpu_interface, is_host_core_allowed,
+    wire::{push_u32_ne, read_u32_ne, wl_decode_string, wl_decode_string_lossy, wl_push_string},
+};
 
 const MAX_PAIRS: usize = 64;
 const DATA_BUF_LEN: usize = 65536;
 const MAX_MSGS_PER_TURN: usize = 16;
 const MAX_REGISTRY_IDS: usize = 32;
 const MAX_BLOCKED_GLOBALS: usize = 64;
+const MAX_ALLOWED_GLOBALS: usize = 128;
 const MAX_XDG_IDS: usize = 128;
 const MAX_HELD_INCOMPLETE_FDS: usize = 32;
 const PARSE_BUF_CAP: usize = DATA_BUF_LEN * 2;
@@ -47,124 +53,9 @@ extern "C" fn on_stop_sig(_sig: c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
 
-#[inline]
-fn read_u32_ne(b: &[u8], off: usize) -> u32 {
-    u32::from_ne_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-}
-
-#[inline]
-fn push_u32_ne(dst: &mut Vec<u8>, v: u32) {
-    dst.extend_from_slice(&v.to_ne_bytes());
-}
-
-fn wl_decode_string(msg: &[u8], off: usize) -> Option<(&str, usize)> {
-    if off + 4 > msg.len() {
-        return None;
-    }
-    let slen = read_u32_ne(msg, off) as usize;
-    let start = off + 4;
-    if slen == 0 || slen > 4096 {
-        return None;
-    }
-    let padded = (slen + 3) & !3;
-    if start + padded > msg.len() {
-        return None;
-    }
-    if msg[start + slen - 1] != 0 || msg[start..start + slen - 1].contains(&0) {
-        return None;
-    }
-    let s = std::str::from_utf8(&msg[start..start + slen - 1]).ok()?;
-    Some((s, start + padded))
-}
-
-fn wl_decode_string_lossy(msg: &[u8], off: usize) -> Option<(String, usize)> {
-    if off + 4 > msg.len() {
-        return None;
-    }
-    let slen = read_u32_ne(msg, off) as usize;
-    let start = off + 4;
-    if slen == 0 || slen > 4096 {
-        return None;
-    }
-    let padded = (slen + 3) & !3;
-    if start + padded > msg.len() {
-        return None;
-    }
-    if msg[start + slen - 1] != 0 || msg[start..start + slen - 1].contains(&0) {
-        return None;
-    }
-    Some((
-        String::from_utf8_lossy(&msg[start..start + slen - 1]).into_owned(),
-        start + padded,
-    ))
-}
-
-fn wl_push_string(dst: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
-    let slen = bytes.len() + 1;
-    let padded = (slen + 3) & !3;
-    push_u32_ne(dst, slen as u32);
-    dst.extend_from_slice(bytes);
-    dst.resize(dst.len() + (padded - bytes.len()), 0);
-}
-
-fn is_clipboard_interface(iface: &str) -> bool {
-    matches!(
-        iface,
-        "wl_data_device_manager"
-            | "zwp_primary_selection_device_manager_v1"
-            | "gtk_primary_selection_device_manager"
-            | "zwlr_data_control_manager_v1"
-            | "ext_data_control_manager_v1"
-    )
-}
-
-fn is_gpu_interface(iface: &str) -> bool {
-    matches!(
-        iface,
-        "zwp_linux_dmabuf_v1"
-            | "wl_drm"
-            | "wp_linux_drm_syncobj_manager_v1"
-            | "zwp_linux_explicit_synchronization_v1"
-            | "wp_drm_lease_device_v1"
-            | "wl_drm_lease_device_v1"
-    )
-}
-
-/// Audited Host Wayland global allowlist for isolated `waypipe --no-gpu` Guests.
-/// Explicitly excludes `wp_color_manager_v1` (ICC FDs into Host `lcms2`),
-/// `xdg_activation_v1` (focus stealing), `zwp_idle_inhibit_manager_v1` (blocks
-/// Host lockscreen), `zwp_keyboard_shortcuts_inhibit_manager_v1`, `zwlr_layer_shell_v1`,
-/// screencopy/capture, virtual-input, foreign-toplevel, and all GPU/DMABUF/DRM globals.
-fn is_allowed_host_core_interface(iface: &str) -> bool {
-    matches!(
-        iface,
-        "wl_compositor"
-            | "wl_subcompositor"
-            | "wl_shm"
-            | "wl_output"
-            | "wl_seat"
-            | "xdg_wm_base"
-            | "zxdg_decoration_manager_v1"
-            | "zxdg_output_manager_v1"
-            | "xdg_wm_dialog_v1"
-            | "xdg_toplevel_icon_manager_v1"
-            | "wp_viewporter"
-            | "wp_fractional_scale_manager_v1"
-            | "wp_presentation"
-            | "wp_single_pixel_buffer_manager_v1"
-            | "wp_alpha_modifier_v1"
-            | "wp_tearing_control_manager_v1"
-            | "wp_cursor_shape_manager_v1"
-            | "zwp_relative_pointer_manager_v1"
-            | "zwp_pointer_constraints_v1"
-            | "zwp_pointer_gestures_v1"
-            | "zwp_text_input_manager_v3"
-            | "zwp_text_input_manager_v1"
-            | "wp_content_type_manager_v1"
-            | "zwp_primary_selection_device_manager_v1"
-            | "wl_data_device_manager"
-    )
+fn is_regular_file_fd(fd: &OwnedFd) -> bool {
+    let f = std::mem::ManuallyDrop::new(unsafe { fs::File::from_raw_fd(fd.as_raw_fd()) });
+    f.metadata().map(|m| m.is_file()).unwrap_or(false)
 }
 
 #[derive(Clone, Default)]
@@ -187,6 +78,12 @@ impl RelayPolicy {
             || self.app_id_prefix.is_some()
     }
 
+    /// True when XML-verified non-clipboard/non-GPU allowlist guarantees
+    /// `wl_shm.create_pool` (1 `S_ISREG` FD) is the sole Client->Server FD request.
+    fn strict_client_fds(&self) -> bool {
+        self.allowlist && self.no_gpu && self.no_clipboard
+    }
+
     fn is_blocked_interface(&self, iface: &str) -> bool {
         if (self.no_clipboard && is_clipboard_interface(iface))
             || (self.no_gpu && is_gpu_interface(iface))
@@ -194,7 +91,7 @@ impl RelayPolicy {
             return true;
         }
         if self.allowlist {
-            return !is_allowed_host_core_interface(iface);
+            return !is_host_core_allowed(iface);
         }
         false
     }
@@ -278,12 +175,12 @@ impl OutQueue {
 
 struct WlStreamBuf {
     data: Vec<u8>,
-    fds: Vec<OwnedFd>,
+    fds: VecDeque<OwnedFd>,
 }
 
 impl WlStreamBuf {
     fn new() -> Self {
-        Self { data: Vec::with_capacity(4096), fds: Vec::new() }
+        Self { data: Vec::with_capacity(4096), fds: VecDeque::new() }
     }
 }
 
@@ -300,6 +197,8 @@ struct RelayPair {
     b_rx: Option<WlStreamBuf>,
     registry_ids: Vec<u32>,
     blocked_globals: Vec<u32>,
+    allowed_globals: Vec<(u32, String)>,
+    shm_ids: Vec<u32>,
     xdg_wm_base_ids: Vec<u32>,
     xdg_surface_ids: Vec<u32>,
     xdg_toplevel_ids: Vec<u32>,
@@ -321,6 +220,8 @@ impl RelayPair {
             b_rx: None,
             registry_ids: Vec::new(),
             blocked_globals: Vec::new(),
+            allowed_globals: Vec::new(),
+            shm_ids: Vec::new(),
             xdg_wm_base_ids: Vec::new(),
             xdg_surface_ids: Vec::new(),
             xdg_toplevel_ids: Vec::new(),
@@ -334,10 +235,53 @@ impl RelayPair {
 
     fn is_tracked_or_pending(&self, id: u32) -> bool {
         self.registry_ids.contains(&id)
+            || self.shm_ids.contains(&id)
             || self.xdg_wm_base_ids.contains(&id)
             || self.xdg_surface_ids.contains(&id)
             || self.xdg_toplevel_ids.contains(&id)
             || self.pending_delete_ids.contains(&id)
+    }
+
+    fn add_shm_id(&mut self, id: u32) -> bool {
+        if id == 0 || self.is_tracked_or_pending(id) || self.shm_ids.len() >= MAX_XDG_IDS {
+            return false;
+        }
+        self.shm_ids.push(id);
+        true
+    }
+
+    fn retire_shm_id(&mut self, id: u32) -> bool {
+        if let Some(pos) = self.shm_ids.iter().position(|&x| x == id) {
+            self.shm_ids.swap_remove(pos);
+        }
+        if !self.pending_delete_ids.contains(&id) {
+            if self.pending_delete_ids.len() >= MAX_XDG_IDS * 4 {
+                return false;
+            }
+            self.pending_delete_ids.push(id);
+        }
+        true
+    }
+
+    fn add_allowed_global(&mut self, name: u32, iface: &str) -> bool {
+        if let Some((_, existing)) = self.allowed_globals.iter().find(|(n, _)| *n == name) {
+            return existing == iface;
+        }
+        if self.allowed_globals.len() >= MAX_ALLOWED_GLOBALS {
+            return false;
+        }
+        self.allowed_globals.push((name, iface.to_string()));
+        true
+    }
+
+    fn has_allowed_global(&self, name: u32, iface: &str) -> bool {
+        self.allowed_globals.iter().any(|(n, i)| *n == name && i == iface)
+    }
+
+    fn remove_allowed_global(&mut self, name: u32) {
+        if let Some(pos) = self.allowed_globals.iter().position(|(n, _)| *n == name) {
+            self.allowed_globals.swap_remove(pos);
+        }
     }
 
     fn add_registry_id(&mut self, id: u32) -> bool {
@@ -761,10 +705,12 @@ fn filter_wayland_frames(
     from_client: bool,
     policy: &RelayPolicy,
     sb: &mut WlStreamBuf,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, Vec<OwnedFd>)> {
     let mut pos = 0usize;
     let mut out = Vec::with_capacity(sb.data.len());
+    let mut out_fds: Vec<OwnedFd> = Vec::new();
     let track_xdg = policy.title_prefix.is_some() || policy.app_id_prefix.is_some() || policy.no_fullscreen;
+    let strict_fds = from_client && policy.strict_client_fds();
 
     while pos + 8 <= sb.data.len() {
         let obj = read_u32_ne(&sb.data, pos);
@@ -784,9 +730,9 @@ fn filter_wayland_frames(
         let mut extra_frames: Vec<Vec<u8>> = Vec::new();
 
         if from_client {
-            if obj == 1 && op == 1 {
+            if obj == 1 && op == wl::wl_display::REQ_GET_REGISTRY {
                 // Fail closed on padded/truncated wl_display.get_registry (libwayland-server ignores trailing words)
-                if sz != 12 {
+                if sz != wl::wl_display::REQ_GET_REGISTRY_SIZE {
                     eprintln!(
                         "kikko-wayland-relay: rejected malformed wl_display.get_registry (sz={})",
                         sz
@@ -801,7 +747,7 @@ fn filter_wayland_frames(
                     );
                     return None;
                 }
-            } else if pair.has_registry_id(obj) && op == 0 {
+            } else if pair.has_registry_id(obj) && op == wl::wl_registry::REQ_BIND {
                 if sz < 24 {
                     eprintln!(
                         "kikko-wayland-relay: rejected malformed wl_registry.bind (sz={})",
@@ -819,8 +765,24 @@ fn filter_wayland_frames(
                             );
                             return None;
                         }
-                        if track_xdg && giface == "xdg_wm_base" {
-                            let new_id = read_u32_ne(msg, next_off + 4);
+                        if policy.allowlist && !pair.has_allowed_global(gname, giface) {
+                            eprintln!(
+                                "kikko-wayland-relay: rejected unadvertised wl_registry.bind ({}, name={})",
+                                giface, gname
+                            );
+                            return None;
+                        }
+                        let new_id = read_u32_ne(msg, next_off + 4);
+                        if strict_fds && giface == wl::wl_shm::INTERFACE {
+                            if !pair.add_shm_id(new_id) {
+                                eprintln!(
+                                    "kikko-wayland-relay: rejected wl_shm bind id/overflow (id={})",
+                                    new_id
+                                );
+                                return None;
+                            }
+                        }
+                        if track_xdg && giface == wl::xdg_wm_base::INTERFACE {
                             if !pair.add_xdg_wm_base_id(new_id) {
                                 eprintln!(
                                     "kikko-wayland-relay: rejected xdg_wm_base bind id/overflow (id={})",
@@ -838,15 +800,42 @@ fn filter_wayland_frames(
                         return None;
                     }
                 }
+            } else if strict_fds && pair.shm_ids.contains(&obj) {
+                if op == wl::wl_shm::REQ_CREATE_POOL {
+                    if sz != wl::wl_shm::REQ_CREATE_POOL_SIZE {
+                        eprintln!(
+                            "kikko-wayland-relay: rejected malformed wl_shm.create_pool (sz={})",
+                            sz
+                        );
+                        return None;
+                    }
+                    let Some(fd) = sb.fds.pop_front() else {
+                        eprintln!("kikko-wayland-relay: wl_shm.create_pool missing SCM_RIGHTS FD");
+                        return None;
+                    };
+                    if !is_regular_file_fd(&fd) {
+                        eprintln!("kikko-wayland-relay: rejected non-S_ISREG FD on wl_shm.create_pool");
+                        return None;
+                    }
+                    out_fds.push(fd);
+                } else if op == wl::wl_shm::REQ_RELEASE {
+                    if sz != wl::wl_shm::REQ_RELEASE_SIZE || !pair.retire_shm_id(obj) {
+                        eprintln!(
+                            "kikko-wayland-relay: rejected malformed wl_shm.release (sz={})",
+                            sz
+                        );
+                        return None;
+                    }
+                }
             } else if track_xdg && pair.xdg_wm_base_ids.contains(&obj) {
-                if op == 0 {
-                    if sz != 8 || !pair.retire_xdg_id(obj) {
+                if op == wl::xdg_wm_base::REQ_DESTROY {
+                    if sz != wl::xdg_wm_base::REQ_DESTROY_SIZE || !pair.retire_xdg_id(obj) {
                         eprintln!("kikko-wayland-relay: rejected malformed xdg_wm_base.destroy (sz={})", sz);
                         return None;
                     }
-                } else if op == 2 {
+                } else if op == wl::xdg_wm_base::REQ_GET_XDG_SURFACE {
                     // Fail closed on padded xdg_wm_base.get_xdg_surface(id: new_id, surface: object)
-                    if sz != 16 {
+                    if sz != wl::xdg_wm_base::REQ_GET_XDG_SURFACE_SIZE {
                         eprintln!("kikko-wayland-relay: rejected malformed xdg_wm_base.get_xdg_surface (sz={})", sz);
                         return None;
                     }
@@ -860,14 +849,14 @@ fn filter_wayland_frames(
                     }
                 }
             } else if track_xdg && pair.xdg_surface_ids.contains(&obj) {
-                if op == 0 {
-                    if sz != 8 || !pair.retire_xdg_id(obj) {
+                if op == wl::xdg_surface::REQ_DESTROY {
+                    if sz != wl::xdg_surface::REQ_DESTROY_SIZE || !pair.retire_xdg_id(obj) {
                         eprintln!("kikko-wayland-relay: rejected malformed xdg_surface.destroy (sz={})", sz);
                         return None;
                     }
-                } else if op == 1 {
+                } else if op == wl::xdg_surface::REQ_GET_TOPLEVEL {
                     // Fail closed on padded xdg_surface.get_toplevel(id: new_id)
-                    if sz != 12 {
+                    if sz != wl::xdg_surface::REQ_GET_TOPLEVEL_SIZE {
                         eprintln!("kikko-wayland-relay: rejected malformed xdg_surface.get_toplevel (sz={})", sz);
                         return None;
                     }
@@ -882,25 +871,25 @@ fn filter_wayland_frames(
                     // Immediately label every new toplevel on frame 0 so clients that omit
                     // optional set_title / set_app_id cannot evade VM title chrome or borders.
                     if let Some(ref pfx) = policy.title_prefix {
-                        extra_frames.push(encode_wl_string_request(new_id, 2, pfx));
+                        extra_frames.push(encode_wl_string_request(new_id, wl::xdg_toplevel::REQ_SET_TITLE, pfx));
                     }
                     if let Some(ref pfx) = policy.app_id_prefix {
                         let def_id = sanitize_window_app_id("app", pfx);
-                        extra_frames.push(encode_wl_string_request(new_id, 3, &def_id));
+                        extra_frames.push(encode_wl_string_request(new_id, wl::xdg_toplevel::REQ_SET_APP_ID, &def_id));
                     }
                 }
             } else if track_xdg && pair.xdg_toplevel_ids.contains(&obj) {
-                if op == 0 {
-                    if sz != 8 || !pair.retire_xdg_id(obj) {
+                if op == wl::xdg_toplevel::REQ_DESTROY {
+                    if sz != wl::xdg_toplevel::REQ_DESTROY_SIZE || !pair.retire_xdg_id(obj) {
                         eprintln!("kikko-wayland-relay: rejected malformed xdg_toplevel.destroy (sz={})", sz);
                         return None;
                     }
-                } else if op == 2 {
+                } else if op == wl::xdg_toplevel::REQ_SET_TITLE {
                     if let Some(ref pfx) = policy.title_prefix {
                         match wl_decode_string_lossy(msg, 8) {
                             Some((raw_title, next_off)) if next_off == sz => {
                                 let safe = sanitize_window_title(&raw_title, pfx);
-                                rewritten = Some(encode_wl_string_request(obj, 2, &safe));
+                                rewritten = Some(encode_wl_string_request(obj, wl::xdg_toplevel::REQ_SET_TITLE, &safe));
                             }
                             _ => {
                                 eprintln!("kikko-wayland-relay: rejected malformed xdg_toplevel.set_title");
@@ -908,12 +897,12 @@ fn filter_wayland_frames(
                             }
                         }
                     }
-                } else if op == 3 {
+                } else if op == wl::xdg_toplevel::REQ_SET_APP_ID {
                     if let Some(ref pfx) = policy.app_id_prefix {
                         match wl_decode_string_lossy(msg, 8) {
                             Some((raw_id, next_off)) if next_off == sz => {
                                 let safe = sanitize_window_app_id(&raw_id, pfx);
-                                rewritten = Some(encode_wl_string_request(obj, 3, &safe));
+                                rewritten = Some(encode_wl_string_request(obj, wl::xdg_toplevel::REQ_SET_APP_ID, &safe));
                             }
                             _ => {
                                 eprintln!("kikko-wayland-relay: rejected malformed xdg_toplevel.set_app_id");
@@ -921,34 +910,40 @@ fn filter_wayland_frames(
                             }
                         }
                     }
-                } else if op == 11 && policy.no_fullscreen {
+                } else if op == wl::xdg_toplevel::REQ_SET_FULLSCREEN && policy.no_fullscreen {
                     // xdg_toplevel.set_fullscreen(nullable output): 12 bytes, zero new_id, zero FDs.
                     // Strip so hostile Guests cannot hide VM trust borders or spoof lockscreen/launcher.
-                    if sz != 12 {
+                    if sz != wl::xdg_toplevel::REQ_SET_FULLSCREEN_SIZE {
                         eprintln!("kikko-wayland-relay: rejected malformed xdg_toplevel.set_fullscreen (sz={})", sz);
                         return None;
                     }
                     drop_frame = true;
                 }
             }
-        } else if obj == 1 && op == 1 && sz == 12 {
+        } else if obj == 1 && op == wl::wl_display::EV_DELETE_ID && sz == wl::wl_display::EV_DELETE_ID_SIZE {
             let del_id = read_u32_ne(msg, 8);
             pair.on_server_delete_id(del_id);
-        } else if pair.has_registry_id(obj) && op == 0 && sz >= 20 {
+        } else if pair.has_registry_id(obj) && op == wl::wl_registry::EV_GLOBAL && sz >= 20 {
             let gname = read_u32_ne(msg, 8);
             if let Some((giface, next_off)) = wl_decode_string(msg, 12) {
-                if next_off + 4 <= sz && policy.is_blocked_interface(giface) {
-                    if !pair.add_blocked_global(gname) {
+                if next_off + 4 <= sz {
+                    if policy.is_blocked_interface(giface) {
+                        if !pair.add_blocked_global(gname) {
+                            return None;
+                        }
+                        drop_frame = true;
+                    } else if policy.allowlist && !pair.add_allowed_global(gname, giface) {
                         return None;
                     }
-                    drop_frame = true;
                 }
             }
-        } else if pair.has_registry_id(obj) && op == 1 && sz == 12 {
+        } else if pair.has_registry_id(obj) && op == wl::wl_registry::EV_GLOBAL_REMOVE && sz == wl::wl_registry::EV_GLOBAL_REMOVE_SIZE {
             let gname = read_u32_ne(msg, 8);
             // Retain blocked global name so multi-registry clients also strip subsequent global_remove events
             if pair.has_blocked_global(gname) {
                 drop_frame = true;
+            } else {
+                pair.remove_allowed_global(gname);
             }
         }
 
@@ -966,7 +961,15 @@ fn filter_wayland_frames(
     if pos > 0 {
         sb.data.drain(..pos);
     }
-    Some(out)
+    // Under XML-proven strict C->S FD accounting, reject unsolicited FDs once all buffered bytes are parsed.
+    if strict_fds && sb.data.is_empty() && !sb.fds.is_empty() {
+        eprintln!(
+            "kikko-wayland-relay: rejected {} unsolicited SCM_RIGHTS FD(s) on non-wl_shm frame",
+            sb.fds.len()
+        );
+        return None;
+    }
+    Some((out, out_fds))
 }
 
 enum PumpRes {
@@ -1038,7 +1041,7 @@ fn pump_direction(
             sb.data.extend_from_slice(&data_buf[..res.nbytes]);
             sb.fds.extend(res.fds);
 
-            let filtered = match filter_wayland_frames(pair, from_client, policy, &mut sb) {
+            let (filtered, strict_out_fds) = match filter_wayland_frames(pair, from_client, policy, &mut sb) {
                 Some(f) => f,
                 None => return PumpRes::Error,
             };
@@ -1048,13 +1051,17 @@ fn pump_direction(
             // attaching all buffered FDs to the first non-empty emitted chunk satisfies
             // libwayland's arrive-at-or-before invariant.
             if filtered.is_empty() {
-                if sb.fds.len() > MAX_HELD_INCOMPLETE_FDS {
+                if !strict_out_fds.is_empty() || sb.fds.len() > MAX_HELD_INCOMPLETE_FDS {
                     return PumpRes::Error;
                 }
                 if from_client { pair.a_rx = Some(sb); } else { pair.b_rx = Some(sb); }
                 continue;
             }
-            let fds_to_send = std::mem::take(&mut sb.fds);
+            let fds_to_send = if from_client && policy.strict_client_fds() {
+                strict_out_fds
+            } else {
+                sb.fds.drain(..).collect()
+            };
             if from_client { pair.a_rx = Some(sb); } else { pair.b_rx = Some(sb); }
 
             let q = if from_client { &mut pair.a_to_b } else { &mut pair.b_to_a };
@@ -1139,7 +1146,7 @@ fn test_no_clipboard_filter() -> Result<(), String> {
     push_u32_ne(&mut a_rx.data, (12u32 << 16) | 1);
     push_u32_ne(&mut a_rx.data, 2);
 
-    let out = filter_wayland_frames(&mut pair, true, &clip_policy, &mut a_rx).ok_or("get_registry rejected")?;
+    let (out, _) = filter_wayland_frames(&mut pair, true, &clip_policy, &mut a_rx).ok_or("get_registry rejected")?;
     if out.len() != 12 || !pair.has_registry_id(2) {
         return Err("get_registry tracking failed".into());
     }
@@ -1158,7 +1165,7 @@ fn test_no_clipboard_filter() -> Result<(), String> {
     push_u32_ne(&mut b_rx.data, (12u32 << 16) | 1);
     push_u32_ne(&mut b_rx.data, 5);
 
-    let out = filter_wayland_frames(&mut pair, false, &clip_policy, &mut b_rx).ok_or("global filter failed")?;
+    let (out, _) = filter_wayland_frames(&mut pair, false, &clip_policy, &mut b_rx).ok_or("global filter failed")?;
     if !b_rx.data.is_empty() {
         return Err("b_rx leftover bytes".into());
     }
@@ -1279,7 +1286,7 @@ fn test_no_gpu_and_xdg_sanitization() -> Result<(), String> {
     b_rx.data.extend(build_wl_global_event(2, 11, "wl_drm", 2));
     b_rx.data.extend(build_wl_global_event(2, 12, "wp_linux_drm_syncobj_manager_v1", 1));
     b_rx.data.extend(build_wl_global_event(2, 13, "xdg_wm_base", 6));
-    let out = filter_wayland_frames(&mut pair, false, &pol, &mut b_rx).ok_or("gpu global filter failed")?;
+    let (out, _) = filter_wayland_frames(&mut pair, false, &pol, &mut b_rx).ok_or("gpu global filter failed")?;
     let (kept_iface, _) = wl_decode_string(&out, 12).ok_or("missing xdg_wm_base")?;
     if kept_iface != "xdg_wm_base" || !pair.has_blocked_global(10) || !pair.has_blocked_global(11) || !pair.has_blocked_global(12) {
         return Err("GPU globals were not stripped cleanly".into());
@@ -1311,7 +1318,7 @@ fn test_no_gpu_and_xdg_sanitization() -> Result<(), String> {
     // xdg_toplevel(22).set_app_id with spoofed compositor/host app_id
     a_rx.data.extend(encode_wl_string_request(22, 3, "org.hyprland.hyprlock/../../evil"));
 
-    let out_c = filter_wayland_frames(&mut pair, true, &pol, &mut a_rx).ok_or("xdg filter failed")?;
+    let (out_c, _) = filter_wayland_frames(&mut pair, true, &pol, &mut a_rx).ok_or("xdg filter failed")?;
     let mut p = 0usize;
     let mut titles: Vec<String> = Vec::new();
     let mut app_ids: Vec<String> = Vec::new();
@@ -1360,7 +1367,7 @@ fn test_no_gpu_and_xdg_sanitization() -> Result<(), String> {
     push_u32_ne(&mut a_rx.data, latin1.len() as u32);
     a_rx.data.extend_from_slice(latin1);
     a_rx.data.resize(a_rx.data.len() + (lpad - latin1.len()), 0);
-    let out_l1 = filter_wayland_frames(&mut pair, true, &pol, &mut a_rx)
+    let (out_l1, _) = filter_wayland_frames(&mut pair, true, &pol, &mut a_rx)
         .ok_or("non-UTF-8 set_title disconnected client instead of lossy sanitizing")?;
     let (l1_title, _) = wl_decode_string(&out_l1, 8).ok_or("missing lossy title")?;
     if !l1_title.starts_with("[antigravity] caf") {
@@ -1608,19 +1615,35 @@ fn test_allowlist_no_fullscreen_and_28fd_cap() -> Result<(), String> {
     }
 
     // Server advertises wl_compositor (allowed), wp_color_manager_v1 (blocked),
-    // zwp_idle_inhibit_manager_v1 (blocked), xdg_activation_v1 (blocked), xdg_wm_base (allowed).
+    // zwp_idle_inhibit_manager_v1 (blocked), xdg_activation_v1 (blocked), xdg_wm_base (allowed), wl_shm (allowed).
     let mut srv_sb = WlStreamBuf::new();
     srv_sb.data.extend(build_wl_global_event(2, 1, "wl_compositor", 5));
     srv_sb.data.extend(build_wl_global_event(2, 2, "wp_color_manager_v1", 1));
     srv_sb.data.extend(build_wl_global_event(2, 3, "zwp_idle_inhibit_manager_v1", 1));
     srv_sb.data.extend(build_wl_global_event(2, 4, "xdg_activation_v1", 1));
     srv_sb.data.extend(build_wl_global_event(2, 5, "xdg_wm_base", 5));
-    let filtered_srv = filter_wayland_frames(&mut pair, false, &pol, &mut srv_sb)
+    srv_sb.data.extend(build_wl_global_event(2, 6, "wl_shm", 1));
+    let (filtered_srv, _) = filter_wayland_frames(&mut pair, false, &pol, &mut srv_sb)
         .ok_or_else(|| "server allowlist filter failed".to_string())?;
     let expected_len = build_wl_global_event(2, 1, "wl_compositor", 5).len()
-        + build_wl_global_event(2, 5, "xdg_wm_base", 5).len();
+        + build_wl_global_event(2, 5, "xdg_wm_base", 5).len()
+        + build_wl_global_event(2, 6, "wl_shm", 1).len();
     if filtered_srv.len() != expected_len {
         return Err(format!("allowlist failed to strip dangerous globals (got {}, want {})", filtered_srv.len(), expected_len));
+    }
+
+    // Client tries to bind an unadvertised global name=99 -> MUST fail closed under --allowlist
+    let mut bad_bind = WlStreamBuf::new();
+    push_u32_ne(&mut bad_bind.data, 2);
+    push_u32_ne(&mut bad_bind.data, 0);
+    push_u32_ne(&mut bad_bind.data, 99);
+    wl_push_string(&mut bad_bind.data, "wl_compositor");
+    push_u32_ne(&mut bad_bind.data, 5);
+    push_u32_ne(&mut bad_bind.data, 77);
+    let bbsz = (bad_bind.data.len() as u32) << 16;
+    bad_bind.data[4..8].copy_from_slice(&bbsz.to_ne_bytes());
+    if filter_wayland_frames(&mut pair, true, &pol, &mut bad_bind).is_some() {
+        return Err("unadvertised global bind was not rejected under --allowlist".into());
     }
 
     // Client binds xdg_wm_base(id=10), get_xdg_surface(11, surf=9), get_toplevel(12), set_fullscreen(output=0)
@@ -1648,8 +1671,11 @@ fn test_allowlist_no_fullscreen_and_28fd_cap() -> Result<(), String> {
     push_u32_ne(&mut cli_xdg.data, 12);
     push_u32_ne(&mut cli_xdg.data, (12 << 16) | 11);
     push_u32_ne(&mut cli_xdg.data, 0);
-    let out_xdg = filter_wayland_frames(&mut pair, true, &pol, &mut cli_xdg)
+    let (out_xdg, out_xdg_fds) = filter_wayland_frames(&mut pair, true, &pol, &mut cli_xdg)
         .ok_or_else(|| "xdg fullscreen strip failed".to_string())?;
+    if !out_xdg_fds.is_empty() {
+        return Err("unexpected FD emitted for non-shm xdg frames".into());
+    }
     // Scan emitted frames to ensure op 11 on obj 12 was stripped while frame-0 set_title/set_app_id exist
     let mut p = 0;
     let mut saw_fs = false;
@@ -1665,6 +1691,64 @@ fn test_allowlist_no_fullscreen_and_28fd_cap() -> Result<(), String> {
     }
     if saw_fs || !saw_title {
         return Err(format!("set_fullscreen strip check failed (saw_fs={} saw_title={})", saw_fs, saw_title));
+    }
+
+    // Strict XML-driven S_ISREG FD gating: bind wl_shm(id=20), allow S_ISREG, reject pipe & unsolicited FDs
+    let mut bind_shm = WlStreamBuf::new();
+    push_u32_ne(&mut bind_shm.data, 2);
+    push_u32_ne(&mut bind_shm.data, 0);
+    push_u32_ne(&mut bind_shm.data, 6);
+    wl_push_string(&mut bind_shm.data, "wl_shm");
+    push_u32_ne(&mut bind_shm.data, 1);
+    push_u32_ne(&mut bind_shm.data, 20);
+    let bssz = (bind_shm.data.len() as u32) << 16;
+    bind_shm.data[4..8].copy_from_slice(&bssz.to_ne_bytes());
+    filter_wayland_frames(&mut pair, true, &pol, &mut bind_shm)
+        .ok_or_else(|| "wl_shm bind failed".to_string())?;
+
+    // Regular file (S_ISREG) on wl_shm.create_pool -> MUST PASS
+    let reg_path = format!("/tmp/kikko-wl-shm-test-{}", process::id());
+    let reg_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&reg_path)
+        .map_err(|e| format!("create reg shm test file: {}", e))?;
+    let _ = fs::remove_file(&reg_path);
+    let mut shm_ok = WlStreamBuf::new();
+    push_u32_ne(&mut shm_ok.data, 20);
+    push_u32_ne(&mut shm_ok.data, (16 << 16) | 0);
+    push_u32_ne(&mut shm_ok.data, 21);
+    push_u32_ne(&mut shm_ok.data, 4096);
+    shm_ok.fds.push_back(OwnedFd::from(reg_file));
+    let (_, shm_fds) = filter_wayland_frames(&mut pair, true, &pol, &mut shm_ok)
+        .ok_or_else(|| "S_ISREG wl_shm.create_pool was wrongly rejected".to_string())?;
+    if shm_fds.len() != 1 {
+        return Err("S_ISREG wl_shm.create_pool did not forward 1 FD".into());
+    }
+
+    // Pipe FD (!S_ISREG) on wl_shm.create_pool -> MUST FAIL CLOSED
+    let (bad_pipe_r, _bad_pipe_w) = sys::pipe2_cloexec().map_err(|e| format!("{}", e))?;
+    let mut shm_bad = WlStreamBuf::new();
+    push_u32_ne(&mut shm_bad.data, 20);
+    push_u32_ne(&mut shm_bad.data, (16 << 16) | 0);
+    push_u32_ne(&mut shm_bad.data, 22);
+    push_u32_ne(&mut shm_bad.data, 4096);
+    shm_bad.fds.push_back(bad_pipe_r);
+    if filter_wayland_frames(&mut pair, true, &pol, &mut shm_bad).is_some() {
+        return Err("non-S_ISREG pipe FD on wl_shm.create_pool was not rejected".into());
+    }
+
+    // Unsolicited FD attached to wl_display.sync -> MUST FAIL CLOSED
+    let (unsol_r, _unsol_w) = sys::pipe2_cloexec().map_err(|e| format!("{}", e))?;
+    let mut sync_bad = WlStreamBuf::new();
+    push_u32_ne(&mut sync_bad.data, 1);
+    push_u32_ne(&mut sync_bad.data, (12 << 16) | 0);
+    push_u32_ne(&mut sync_bad.data, 23);
+    sync_bad.fds.push_back(unsol_r);
+    if filter_wayland_frames(&mut pair, true, &pol, &mut sync_bad).is_some() {
+        return Err("unsolicited SCM_RIGHTS FD on wl_display.sync was not rejected".into());
     }
 
     // 2. Verify >28 FD burst splits into <=28-FD sendmsg calls without MSG_CTRUNC

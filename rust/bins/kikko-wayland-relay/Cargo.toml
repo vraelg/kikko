@@ -6,3 +6,4 @@ publish = false
 
 [dependencies]
 kikko-sys = { path = "../../crates/kikko-sys" }
+kikko-wl-proto = { path = "../../crates/kikko-wl-proto" }

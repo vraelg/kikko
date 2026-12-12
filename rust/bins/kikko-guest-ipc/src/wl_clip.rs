@@ -33,6 +33,10 @@ use kikko_sys::{
     self as sys, EAGAIN, EINTR, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, SHUT_WR,
     SIGINT, SIGTERM, SOCK_CLOEXEC, SOCK_NONBLOCK,
 };
+use kikko_wl_proto::{
+    self as wl, is_guest_upstream_allowed as is_allowed_upstream_global,
+    wire::{enc_empty, enc_global, enc_str, enc_u32, push_u32_ne, read_u32_ne, wl_decode_string, wl_push_string},
+};
 
 const MAX_CLIENTS: usize = 64;
 const MAX_SYNTH_OBJS: usize = 512;
@@ -60,122 +64,11 @@ extern "C" fn on_stop_sig(_sig: c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
 
-#[inline]
-fn read_u32_ne(b: &[u8], off: usize) -> u32 {
-    u32::from_ne_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-}
-
-#[inline]
-fn push_u32_ne(dst: &mut Vec<u8>, v: u32) {
-    dst.extend_from_slice(&v.to_ne_bytes());
-}
-
-fn wl_decode_string(msg: &[u8], off: usize) -> Option<(&str, usize)> {
-    if off + 4 > msg.len() {
-        return None;
-    }
-    let slen = read_u32_ne(msg, off) as usize;
-    let start = off + 4;
-    if slen == 0 || slen > 4096 {
-        return None;
-    }
-    let padded = (slen + 3) & !3;
-    if start + padded > msg.len() {
-        return None;
-    }
-    if msg[start + slen - 1] != 0 || msg[start..start + slen - 1].contains(&0) {
-        return None;
-    }
-    let s = std::str::from_utf8(&msg[start..start + slen - 1]).ok()?;
-    Some((s, start + padded))
-}
-
-fn wl_push_string(dst: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
-    let slen = bytes.len() + 1;
-    let padded = (slen + 3) & !3;
-    push_u32_ne(dst, slen as u32);
-    dst.extend_from_slice(bytes);
-    dst.resize(dst.len() + (padded - bytes.len()), 0);
-}
-
-fn enc_empty(obj: u32, op: u16) -> Vec<u8> {
-    let mut b = Vec::with_capacity(8);
-    push_u32_ne(&mut b, obj);
-    push_u32_ne(&mut b, (8u32 << 16) | op as u32);
-    b
-}
-
-fn enc_u32(obj: u32, op: u16, arg0: u32) -> Vec<u8> {
-    let mut b = Vec::with_capacity(12);
-    push_u32_ne(&mut b, obj);
-    push_u32_ne(&mut b, (12u32 << 16) | op as u32);
-    push_u32_ne(&mut b, arg0);
-    b
-}
-
-fn enc_str(obj: u32, op: u16, s: &str) -> Vec<u8> {
-    let mut b = Vec::with_capacity(16 + s.len());
-    push_u32_ne(&mut b, obj);
-    push_u32_ne(&mut b, 0);
-    wl_push_string(&mut b, s);
-    let total = b.len() as u32;
-    b[4..8].copy_from_slice(&((total << 16) | op as u32).to_ne_bytes());
-    b
-}
-
-fn enc_global(reg_id: u32, name: u32, iface: &str, ver: u32) -> Vec<u8> {
-    let mut b = Vec::with_capacity(32 + iface.len());
-    push_u32_ne(&mut b, reg_id);
-    push_u32_ne(&mut b, 0);
-    push_u32_ne(&mut b, name);
-    wl_push_string(&mut b, iface);
-    push_u32_ne(&mut b, ver);
-    let total = b.len() as u32;
-    b[4..8].copy_from_slice(&(total << 16).to_ne_bytes());
-    b
-}
-
-fn is_allowed_upstream_global(iface: &str) -> bool {
-    matches!(
-        iface,
-        "wl_compositor"
-            | "wl_subcompositor"
-            | "wl_shm"
-            | "wl_seat"
-            | "wl_output"
-            | "xdg_wm_base"
-            | "zxdg_decoration_manager_v1"
-            | "xdg_activation_v1"
-            | "xdg_toplevel_icon_manager_v1"
-            | "xdg_wm_dialog_v1"
-            | "xdg_system_bell_v1"
-            | "wp_viewporter"
-            | "wp_fractional_scale_manager_v1"
-            | "wp_single_pixel_buffer_manager_v1"
-            | "wp_presentation"
-            | "wp_content_type_manager_v1"
-            | "wp_tearing_control_manager_v1"
-            | "wp_alpha_modifier_v1"
-            | "wp_fifo_manager_v1"
-            | "wp_commit_timing_manager_v1"
-            | "wp_cursor_shape_manager_v1"
-            | "zwp_text_input_manager_v3"
-            | "zwp_text_input_manager_v1"
-            | "zwp_relative_pointer_manager_v1"
-            | "zwp_pointer_constraints_v1"
-            | "zwp_pointer_gestures_v1"
-            | "zwp_idle_inhibit_manager_v1"
-            | "zwp_keyboard_shortcuts_inhibit_manager_v1"
-            | "xdg_output_manager_v1"
-    )
-}
-
 fn is_synth_global(name: u32, iface: &str) -> Option<SynthGlobalKind> {
     match (name, iface) {
-        (SYNTH_GLOBAL_DATA_DEV_MGR, "wl_data_device_manager") => Some(SynthGlobalKind::DataDevMgr),
-        (SYNTH_GLOBAL_EXT_DATA_CTRL, "ext_data_control_manager_v1") => Some(SynthGlobalKind::ExtDataCtrl),
-        (SYNTH_GLOBAL_WLR_DATA_CTRL, "zwlr_data_control_manager_v1") => Some(SynthGlobalKind::WlrDataCtrl),
+        (SYNTH_GLOBAL_DATA_DEV_MGR, wl::wl_data_device_manager::INTERFACE) => Some(SynthGlobalKind::DataDevMgr),
+        (SYNTH_GLOBAL_EXT_DATA_CTRL, wl::ext_data_control_manager_v1::INTERFACE) => Some(SynthGlobalKind::ExtDataCtrl),
+        (SYNTH_GLOBAL_WLR_DATA_CTRL, wl::zwlr_data_control_manager_v1::INTERFACE) => Some(SynthGlobalKind::WlrDataCtrl),
         _ => None,
     }
 }

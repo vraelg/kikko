@@ -454,6 +454,10 @@ let
     "rust/crates/kikko-secbuf/src/lib.rs"
     "rust/crates/kikko-json/Cargo.toml"
     "rust/crates/kikko-json/src/lib.rs"
+    "rust/crates/kikko-wl-proto/Cargo.toml"
+    "rust/crates/kikko-wl-proto/src/lib.rs"
+    "rust/crates/kikko-wl-proto/src/generated.rs"
+    "scripts/gen-wl-proto.py"
   ];
 
   hostGuiRustFiles = sharedRustCrateFiles ++ [

@@ -8,3 +8,4 @@ publish = false
 kikko-sys = { path = "../../crates/kikko-sys" }
 kikko-secbuf = { path = "../../crates/kikko-secbuf" }
 kikko-json = { path = "../../crates/kikko-json" }
+kikko-wl-proto = { path = "../../crates/kikko-wl-proto" }

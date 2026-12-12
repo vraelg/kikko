@@ -90,6 +90,10 @@ in
         cargoStatic
         final.buildPackages.binutils
         final.buildPackages.removeReferencesTo
+        final.buildPackages.python3
+        final.buildPackages.wayland-scanner.out
+        final.buildPackages.wayland-protocols
+        final.buildPackages.wlr-protocols
       ];
       buildPhase = ''
         runHook preBuild
@@ -151,6 +155,16 @@ in
       '';
       checkPhase = ''
         runHook preCheck
+        # Deterministic XML-to-Rust drift gate: verify `kikko-wl-proto/src/generated.rs`
+        # matches locked upstream Wayland XMLs byte-for-byte (proving zero unexpected FDs
+        # or server new_id events across the audited non-clipboard allowlist closure).
+        python3 "${repoRoot + "/scripts/gen-wl-proto.py"}" \
+          --wayland-xml "${final.buildPackages.wayland-scanner.out}/share/wayland/wayland.xml" \
+          --protocols-dir "${final.buildPackages.wayland-protocols}/share/wayland-protocols" \
+          --wlr-dir "${final.buildPackages.wlr-protocols}/share/wlr-protocols" \
+          --out "${rustSrc}/crates/kikko-wl-proto/src/generated.rs" \
+          --check
+
         # Compile-time C11 `_Static_assert` ABI verification against actual Linux & musl headers,
         # ensuring hand-mirrored constants and struct layouts in `kikko-sys` & `kikko-fido2-guest`
         # never drift silently across kernel/libc upgrades.

@@ -23,6 +23,7 @@ dependencies = [
  "kikko-json",
  "kikko-secbuf",
  "kikko-sys",
+ "kikko-wl-proto",
 ]
 
 [[package]]
@@ -83,4 +84,9 @@ name = "kikko-wayland-relay"
 version = "0.1.0"
 dependencies = [
  "kikko-sys",
+ "kikko-wl-proto",
 ]
+
+[[package]]
+name = "kikko-wl-proto"
+version = "0.3.0"
