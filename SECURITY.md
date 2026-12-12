@@ -6,7 +6,7 @@ Security reports should target Kikko's active **two-realm brick architecture**:
 
 - **Bare Encrypted Starter**: [`templates/bare/`](./templates/bare/INSTALL.md)
 - **Foundation Bricks & Disko Layouts**: [`bricks/`](./bricks/default.nix), [`bricks/disko/`](./bricks/disko/default.nix)
-- **Isolation Bricks**: [`bricks/vm-isolated-host.nix`](./bricks/vm-isolated-host.nix), [`bricks/vm-gui-wayland.nix`](./bricks/vm-gui-wayland.nix), [`bricks/vm-app-guests.nix`](./bricks/vm-app-guests.nix)
+- **Isolation Bricks**: [`bricks/vm-isolated-host.nix`](./bricks/vm-isolated-host.nix), [`bricks/vm-gui-wayland.nix`](./bricks/vm-gui-wayland.nix), [`bricks/vm-patch-airlock.nix`](./bricks/vm-patch-airlock.nix), [`bricks/vm-app-guests.nix`](./bricks/vm-app-guests.nix), [`bricks/vm-gpu-passthrough.nix`](./bricks/vm-gpu-passthrough.nix)
 - **Static-PIE `musl` Rust Boundary Tools**: `rust/bins/{kikko-wayland-relay,kikko-fido2-broker,kikko-vsock-gate,kikko-guest-ipc,kikko-fido2-guest,kikko-serial-hub,kikko-mcast-join}` and `rust/crates/*` built by [`pkgs/ipc-helpers.nix`](./pkgs/ipc-helpers.nix)
 - **Catalog, Seal & Verification CLI**: [`bricks/appliances.nix`](./bricks/appliances.nix), [`scripts/kikko-brick.janet`](./scripts/kikko-brick.janet), [`scripts/gen-wl-proto.janet`](./scripts/gen-wl-proto.janet)
 

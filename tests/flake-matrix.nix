@@ -1000,16 +1000,16 @@ in
     in
     if (c.schemaVersion or 0) != 2 then
       throw "flake.lib.brickCatalog schemaVersion mismatch (expected 2)!"
-    else if builtins.length (builtins.attrNames (c.foundation.bricks or {})) != 8 || builtins.length (builtins.attrNames (c.isolation.bricks or {})) != 3 then
-      throw "flake.lib.brickCatalog expected 8 foundation + 3 isolation bricks!"
+    else if builtins.length (builtins.attrNames (c.foundation.bricks or {})) != 9 || builtins.length (builtins.attrNames (c.isolation.bricks or {})) != 5 then
+      throw "flake.lib.brickCatalog expected 9 foundation + 5 isolation bricks!"
     else if builtins.length (builtins.attrNames (c.isolation.containedApps or {})) != 4 then
       throw "flake.lib.brickCatalog expected 4 open containedApps!"
     else if !containedPackagesOk then
       throw "flake.lib.brickCatalog containedApps referenced missing or disallowed nixpkgs package attribute!"
     else if (c.bootstrapContract.installedBootstrapperOnHost or true) != false then
       throw "flake.lib.brickCatalog must preserve installedBootstrapperOnHost = false!"
-    else if builtins.length (builtins.attrNames (c.appliances or {})) != 5 then
-      throw "flake.lib.brickCatalog expected 5 transparent appliances!"
+    else if builtins.length (builtins.attrNames (c.appliances or {})) != 6 then
+      throw "flake.lib.brickCatalog expected 6 transparent appliances!"
     else if builtins.stringLength raw < 2000 then
       throw "flake.lib.brickCatalog JSON unexpectedly empty!"
     else
@@ -1422,6 +1422,98 @@ in
             (builtins.seq ephXfs.system.build.toplevel.drvPath
               (builtins.seq ephZfs.system.build.toplevel.drvPath
                 (mkDmSys "tuigreet").config.system.build.toplevel.drvPath))));
+
+  studioWorkstationGpuPassthrough =
+    let
+      lib = flake.inputs.nixpkgs.lib;
+      nm  = flake.nixosModules;
+      sys = flake.inputs.nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          flake.inputs.disko.nixosModules.disko
+          flake.diskoModules.btrfs-luks2
+          ../templates/bare/configuration.nix
+          nm.polkit-ban
+          nm.mounts-softpanorama
+          nm.pam-hardening
+          nm.net-dnscrypt-nftables
+          nm.wifi-iwd-impala
+          nm.desktop-hyprland-seatd
+          nm.kernel-hardened
+          nm.vm-isolated-host
+          nm.vm-gpu-passthrough
+          {
+            kikko.bricks.mountsSoftpanorama.banProcGroupUsers   = [ "admin" ];
+            kikko.bricks.wifiIwdImpala.users                    = [ "admin" ];
+            kikko.bricks.desktopHyprlandSeatd.users             = [ "admin" ];
+            kikko.bricks.vmIsolatedHost.bridgeUsers             = [ "admin" ];
+            kikko.bricks.kernelHardened.allowUnprivilegedUserns = true;
+            kikko.bricks.kernelHardened.enableVfio              = true;
+            kikko.bricks.vmGpuPassthrough = {
+              users = [ "admin" ];
+              vms = {
+                studio = {
+                  uid           = 10300;
+                  cid           = 300;
+                  pciBdfs       = [ "0000:01:00.0" "0000:01:00.1" ];
+                  gpuLeaseGroup = "dgpu-0";
+                  memoryMiB     = 16384;
+                  vcpus         = 8;
+                  offline       = true;
+                };
+                comfyui = {
+                  uid           = 10301;
+                  cid           = 301;
+                  pciBdfs       = [ "0000:01:00.0" "0000:01:00.1" ];
+                  gpuLeaseGroup = "dgpu-0";
+                  memoryMiB     = 12288;
+                  vcpus         = 4;
+                  offline       = false;
+                };
+              };
+            };
+          }
+        ];
+      };
+      c       = sys.config;
+      kcfg    = c.boot.kernelPackages.kernel.configfile.moduleStructuredConfig.intermediateNixConfig;
+      rescue  = c.specialisation.rescue-no-vfio.configuration;
+      svcs    = c.systemd.services;
+      mkNegSys = extraMod: flake.inputs.nixpkgs.lib.nixosSystem {
+        system  = "x86_64-linux";
+        modules = [
+          flake.inputs.disko.nixosModules.disko
+          flake.diskoModules.ext4-luks2
+          ../templates/bare/configuration.nix
+          nm.vm-gpu-passthrough
+          extraMod
+        ];
+      };
+      hasFailedAssert = s: builtins.any (a: !a.assertion) s.config.assertions;
+      negKvmfr = hasFailedAssert (mkNegSys { boot.kernelModules = [ "kvmfr" ]; });
+      negAcs   = hasFailedAssert (mkNegSys { boot.kernelParams = [ "pcie_acs_override=downstream,multifunction" ]; });
+      negIds   = hasFailedAssert (mkNegSys { boot.kernelParams = [ "vfio-pci.ids=10de:2684" ]; });
+      negBdf   = hasFailedAssert (mkNegSys {
+        kikko.bricks.vmGpuPassthrough.vms = {
+          a = { uid = 10310; cid = 310; pciBdfs = [ "0000:01:00.0" ]; };
+          b = { uid = 10311; cid = 311; pciBdfs = [ "0000:01:00.0" ]; };
+        };
+      });
+    in
+    if (builtins.filter (a: !a.assertion) c.assertions) != [] then
+      throw "studioWorkstationGpuPassthrough failed assertions!"
+    else if !(lib.hasInfix "IOMMUFD y" kcfg) || !(lib.hasInfix "VFIO_DEVICE_CDEV y" kcfg) || !(lib.hasInfix "VFIO_PCI m" kcfg) || !(lib.hasInfix "VFIO_PCI_VGA n" kcfg) || !(lib.hasInfix "KVM_VFIO y" kcfg) || !(lib.hasInfix "VFIO_NOIOMMU? n" kcfg) then
+      throw "kernel-hardened enableVfio did not enable IOMMUFD/VFIO_DEVICE_CDEV/VFIO_PCI/KVM_VFIO while keeping VFIO_PCI_VGA=n and VFIO_NOIOMMU=n!"
+    else if !(builtins.elem "kikko-gpu-vm-comfyui.service" (svcs.kikko-gpu-vm-studio.conflicts or [])) || !(builtins.elem "kikko-gpu-vm-studio.service" (svcs.kikko-vfio-preflight-comfyui.conflicts or [])) then
+      throw "vm-gpu-passthrough missing gpuLeaseGroup Conflicts= on VM and preflight services!"
+    else if !(svcs ? kikko-gpu-passt-comfyui) || (svcs ? kikko-gpu-passt-studio) || (svcs.kikko-gpu-vm-comfyui.serviceConfig.PrivateNetwork or false) != true then
+      throw "vm-gpu-passthrough did not wire rootless passt for online comfyui while keeping offline studio & QEMU PrivateNetwork=true!"
+    else if (rescue.kikko.bricks.vmGpuPassthrough.enable or true) != false || (rescue.kikko.bricks.kernelHardened.tier or "") != "stock-6.18" || (rescue.kikko.bricks.kernelHardened.enableVfio or true) != false then
+      throw "vm-gpu-passthrough specialisation.rescue-no-vfio did not strip VFIO and switch to stock-6.18!"
+    else if !negKvmfr || !negAcs || !negIds || !negBdf then
+      throw "vm-gpu-passthrough negative safety assertions failed (kvmfr/pcie_acs_override/vfio-pci.ids/unleased BDF conflict)!"
+    else
+      c.system.build.toplevel.drvPath;
 
   defaultWorkstationGuard =
     let

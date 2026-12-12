@@ -6788,6 +6788,15 @@ let
             && hasSubstr "kikko-empty-module-sig-key" brickSrcs."kernel-hardened"
             && hasSubstr "@@ -4,5 +4,5 @@" brickSrcs."kernel-hardened"
             && hasSubstr "PRIVATE KEY" brickSrcs."kernel-hardened"
+            && hasSubstr "enableVfio" brickSrcs."kernel-hardened"
+            && hasSubstr "pcie_acs_override" brickSrcs."kernel-hardened"
+            && hasSubstr "kikko-vfio-preflight-" brickSrcs."vm-gpu-passthrough"
+            && hasSubstr "driver_override" brickSrcs."vm-gpu-passthrough"
+            && hasSubstr "gpuLeaseGroup" brickSrcs."vm-gpu-passthrough"
+            && hasSubstr "kikko-vm-deliver" brickSrcs."vm-gpu-passthrough"
+            && hasSubstr "rescue-no-vfio" brickSrcs."vm-gpu-passthrough"
+            && hasSubstr "kikko-vfio-audit" brickSrcs."vm-gpu-passthrough"
+            && !(hasSubstr "\"virtio-balloon-pci\"" brickSrcs."vm-gpu-passthrough")
             && hasSubstr "kikko-persist-audit" brickSrcs."ephemeral-root"
             && hasSubstr "bsdtar --format mtree" brickSrcs."ephemeral-root"
             && hasSubstr "users.mutableUsers == false" brickSrcs."ephemeral-root"
@@ -6857,6 +6866,10 @@ let
             && (catalog.bootstrapContract.securityPolicy.net-dnscrypt-nftables.extraInputRules or "x") == ""
             && (catalog.bootstrapContract.securityPolicy.net-dnscrypt-nftables.allowedTcpPorts or [ 1 ]) == []
             && (catalog.bootstrapContract.securityPolicy.vm-patch-airlock.allowExecMode or true) == false
+            && (catalog.bootstrapContract.securityPolicy.vm-gpu-passthrough.defaultOffline or false) == true
+            && (catalog.bootstrapContract.securityPolicy.vm-gpu-passthrough.allowLookingGlass or true) == false
+            && (catalog.bootstrapContract.securityPolicy.vm-gpu-passthrough.allowUnsafeReset or true) == false
+            && (catalog.bootstrapContract.securityPolicy.vm-gpu-passthrough.enableRescueBootEntry or false) == true
             && builtins.all (ca: (catalog.isolation.containedApps.${ca}.sharedDirReadOnly or false) == true) containedAppNames
             && (catalog.bootstrapContract.securityPolicy.vm-gui-wayland.isolateWaypipeUid or false) == true
             && (catalog.bootstrapContract.securityPolicy.vm-gui-wayland.isolateFido2Uid or false) == true
@@ -6896,7 +6909,7 @@ let
             && builtins.elem "SHA256SUMS" (catalog.bootstrapContract.emittedFiles or [])
             && builtins.elem "baseline.tar" (catalog.bootstrapContract.emittedFiles or [])
             && builtins.length foundationBrickNames == 9
-            && builtins.length isolationBrickNames == 4
+            && builtins.length isolationBrickNames == 5
             && builtins.all (b: !(builtins.elem b isolationBrickNames)) foundationBrickNames
             && builtins.all (b: catalog.foundation.bricks.${b}.realm == "foundation") foundationBrickNames
             && builtins.all (b: catalog.isolation.bricks.${b}.realm == "isolation") isolationBrickNames
@@ -6931,12 +6944,13 @@ let
             && catalog.isolation.containedApps.firefox.fido2 == true
             && catalog.isolation.containedApps.libreoffice.offline == true
             && catalog.isolation.containedApps.dev-sandbox.urlBroker == true
-            && builtins.length appNames == 5
+            && builtins.length appNames == 6
             && builtins.elem "bare" appNames
             && builtins.elem "server-airlock" appNames
             && builtins.elem "laptop-minimal" appNames
             && builtins.elem "hypervisor-minimal" appNames
             && builtins.elem "app-hypervisor" appNames
+            && builtins.elem "studio-workstation" appNames
             && builtins.all (an:
               let a = catalog.appliances.${an}; in
               (catalog.foundation.diskoModules ? ${a.defaultDisko})
@@ -6965,7 +6979,8 @@ let
             && builtins.elem "vm-gui-wayland" brickNames
             && builtins.elem "vm-patch-airlock" brickNames
             && builtins.elem "vm-app-guests" brickNames
-            && builtins.length brickNames == 13
+            && builtins.elem "vm-gpu-passthrough" brickNames
+            && builtins.length brickNames == 14
             && allBricksPureAndSmall
             && criticalBrickRegressionsGuarded;
 

@@ -7,11 +7,11 @@
   Accentuates the architectural boundary between:
   1. **`foundation`**: bare-metal Host OS plumbing — Disko storage layouts with
      exact LiveUSB recovery specs (`disko --mode mount` + offline `cryptsetup`/
-     `lvm`/`zpool` + `mount` sequences) and 8 Host hardening/network/desktop/kernel
+     `lvm`/`zpool` + `mount` sequences) and 9 Host hardening/storage/network/desktop/kernel
      bricks (zero user applications, zero compilers, zero unfree software).
-  2. **`isolation`**: VM containment machinery (3 VM/Wayland/App-VM bricks + 7
-     static-PIE `musl` Rust boundary daemons backed by a single pinned `libc`
-     crate) and an open catalog of
+  2. **`isolation`**: VM containment machinery (5 VM/Wayland/Airlock/App-VM/GPU-VFIO
+     bricks + 7 static-PIE `musl` Rust boundary daemons backed by a single pinned
+     `libc` crate) and an open catalog of
      VM-isolated ancillary applications (`containedApps`) quarantined strictly
      inside KVM Guests with explicit per-Guest `allowUnfreePackages` allowlists.
 
@@ -301,6 +301,19 @@ let
       implies              = [ "vm-isolated-host" "vm-gui-wayland" ];
       conflicts            = [];
       description          = "Declarative NixOS GUI App VMs (Antigravity, Firefox, LibreOffice, Dev Sandbox) with immutable SquashFS + volatile tmpfs /nix/.rw-store, decoupled Guest waypipe --local-clipboard (Host waypipe stays stock), per-VM vhost-user vsock, and per-Guest allowUnfreePackages allowlists.";
+    };
+    vm-gpu-passthrough = withProvenance {
+      realm                = "isolation";
+      file                 = "bricks/vm-gpu-passthrough.nix";
+      optionRoot           = "kikko.bricks.vmGpuPassthrough";
+      layer                = "vm";
+      standaloneCopy       = true;
+      requiresBuildOrCache = false;
+      userOption           = "kikko.bricks.vmGpuPassthrough.users";
+      userKnob             = "users";
+      implies              = [];
+      conflicts            = [];
+      description          = "Architecture A Dual-GPU Studio & AI-GPU VFIO Passthrough VMs (BDF-only driver_override, IOMMU/reset preflight, exclusive gpuLeaseGroup Conflicts, 3-volume virtio-blk airlock + kikko-vm-deliver, direct DP/HDMI default banning kvmfr.ko, and specialisation.rescue-no-vfio).";
     };
   };
 
@@ -717,6 +730,13 @@ in
       ephemeral-root = {
         enable = true;
       };
+      vm-gpu-passthrough = {
+        enable                = true;
+        defaultOffline        = true;
+        enableRescueBootEntry = true;
+        allowLookingGlass     = false;
+        allowUnsafeReset      = false;
+      };
     };
     substituterPolicy = {
       requireSignedPaths       = true;
@@ -785,6 +805,11 @@ in
       whenAll = [ "vm-app-guests" "kernel-hardened" ];
       set     = { "kikko.bricks.kernelHardened.allowUnprivilegedUserns" = true; };
       reason  = "App VM virtiofsd and passt bridges require unprivileged user namespaces on the Host.";
+    }
+    {
+      whenAll = [ "vm-gpu-passthrough" "kernel-hardened" ];
+      set     = { "kikko.bricks.kernelHardened.enableVfio" = true; };
+      reason  = "VFIO PCIe GPU passthrough requires VFIO, VFIO_PCI, and IOMMUFD enabled in the hardened Host kernel (VFIO_NOIOMMU remains disabled).";
     }
     {
       whenBrick  = "kernel-hardened";
@@ -881,6 +906,26 @@ in
       ];
       optionalBricks       = [ "ssh-sftp-airlock" "kernel-hardened" ];
       defaultContainedApps = [ "antigravity" "firefox" ];
+      whenBrickEnabled = {};
+    };
+
+    studio-workstation = mkAppliance {
+      description  = "Architecture A dual-GPU creative/AI workstation: hardened iGPU Wayland Host + VFIO dGPU Studio/AI VMs (BDF-only driver_override, exclusive lease groups, 3-volume virtio-blk airlock + kikko-vm-deliver, specialisation.rescue-no-vfio).";
+      defaultDisko = "btrfs-luks2";
+      foundationBricks = [
+        "polkit-ban"
+        "mounts-softpanorama"
+        "pam-hardening"
+        "net-dnscrypt-nftables"
+        "wifi-iwd-impala"
+        "desktop-hyprland-seatd"
+      ];
+      isolationBricks = [
+        "vm-isolated-host"
+        "vm-gpu-passthrough"
+      ];
+      optionalBricks       = [ "ephemeral-root" "ssh-sftp-airlock" "kernel-hardened" "vm-gui-wayland" "vm-patch-airlock" "vm-app-guests" ];
+      defaultContainedApps = [];
       whenBrickEnabled = {};
     };
   };

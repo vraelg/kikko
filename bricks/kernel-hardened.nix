@@ -31,55 +31,58 @@
 let
   # --- config.h ---
   defaults = {
-    enable                  = true;        # Hardened Linux 6.18 LTS kernel, Lockdown LSM, sysctls, blacklists
-    tier                    = "strict";    # "strict" | "balanced" | "stock-6.18"
-    toolchain               = "gcc";       # "gcc" | "clang-cfi" (LLVM KCFI; no out-of-tree kmods)
-    signingMode             = "ephemeral"; # "ephemeral" | "reproducible-deferred" | "reproducible-external"
-    trustedCertFile         = null;        # Public X.509 PEM cert path for "reproducible-external"
-    externalModulesSigned   = false;       # True after offline .ko signing with trustedCertFile's key
-    enableHardenedPatchset  = true;        # Pinned anthraxx/linux-hardened v6.18.63-hardened1
-    filesystem              = "btrfs";     # "btrfs" | "ext4" | "xfs" | "bcachefs" | "zfs"
-    enableLvm               = false;       # Retain LVM2 / dm-thin support
-    enableWifi              = true;        # Retain Wi-Fi (cfg80211/mac80211) drivers
-    enableWebcam            = false;       # Opt-in USB UVC webcam support on strict tier
-    enableIntelMei          = false;       # Opt-in Intel MEI (permanently opt-in)
-    disableBluetooth        = true;        # Compile out and blacklist Bluetooth drivers
-    disableThunderbolt      = false;       # Compile out and blacklist Thunderbolt/USB4 DMA
-    disableSmt              = false;       # Disable CPU SMT (nosmt=force, l1tf=full,force)
-    disableIpv6             = true;        # ipv6.disable=1 + suppress unprefixed NixOS IPv6 sysctls
-    allowUnprivilegedUserns = false;       # kernel.unprivileged_userns_clone=1 (for virtiofsd/passt)
-    hasOutOfTreeKmods       = false;       # Defer Lockdown latch post-udev for out-of-tree kmods
+    enable = true; # Hardened Linux 6.18 LTS, Lockdown LSM, sysctls, blacklists
+    tier = "strict"; # "strict" | "balanced" | "stock-6.18"
+    toolchain = "gcc"; # "gcc" | "clang-cfi" (LLVM KCFI; no out-of-tree kmods)
+    signingMode = "ephemeral"; # "ephemeral" | "reproducible-deferred" | "reproducible-external"
+    trustedCertFile = null; # Public X.509 PEM cert path for "reproducible-external"
+    externalModulesSigned = false; # True after offline .ko signing with trustedCertFile's key
+    enableHardenedPatchset = true; # Pinned anthraxx/linux-hardened v6.18.63-hardened1
+    filesystem = "btrfs"; # "btrfs" | "ext4" | "xfs" | "bcachefs" | "zfs"
+    enableLvm = false; # Retain LVM2 / dm-thin support
+    enableWifi = true; # Retain Wi-Fi (cfg80211/mac80211) drivers
+    enableWebcam = false; # Opt-in USB UVC webcam support on strict tier
+    enableIntelMei = false; # Opt-in Intel MEI (permanently opt-in)
+    disableBluetooth = true; # Compile out and blacklist Bluetooth drivers
+    disableThunderbolt = false; # Compile out and blacklist Thunderbolt/USB4 DMA
+    disableSmt = false; # Disable CPU SMT (nosmt=force, l1tf=full,force)
+    disableIpv6 = true; # ipv6.disable=1 + suppress unprefixed NixOS IPv6 sysctls
+    allowUnprivilegedUserns = false; # kernel.unprivileged_userns_clone=1 (for virtiofsd/passt)
+    enableVfio = false; # Retain VFIO/VFIO_PCI/IOMMUFD for GPU passthrough (VFIO_NOIOMMU off)
+    hasOutOfTreeKmods = false; # Defer Lockdown latch post-udev for out-of-tree kmods
   };
   # --- /config.h ---
 
-  cfg        = config.kikko.bricks.kernelHardened;
-  mkOpt      = type: name: description: lib.mkOption { inherit type description; default = defaults.${name}; };
-  mkBool     = mkOpt lib.types.bool;
-  kconfig    = import ../modules/kernel/kconfig.nix { inherit lib; };
+  cfg = config.kikko.bricks.kernelHardened;
+  mkOpt = type: name: description: lib.mkOption { inherit type description; default = defaults.${name}; };
+  mkBool = mkOpt lib.types.bool;
+  kconfig = import ../modules/kernel/kconfig.nix { inherit lib; };
   kernelsLib = import ../lib/kernels.nix { inherit lib; };
 
-  isStrict        = cfg.tier == "strict";
-  isBalanced      = cfg.tier == "balanced";
-  isStock         = cfg.tier == "stock-6.18";
-  usesPatch       = (!isStock) && cfg.enableHardenedPatchset;
-  isReproDeferred       = cfg.signingMode == "reproducible-deferred";
-  isReproExternal       = cfg.signingMode == "reproducible-external";
-  isAarch64             = pkgs.stdenv.hostPlatform.isAarch64;
+  isStrict = cfg.tier == "strict";
+  isBalanced = cfg.tier == "balanced";
+  isStock = cfg.tier == "stock-6.18";
+  usesPatch = (!isStock) && cfg.enableHardenedPatchset;
+  isReproDeferred = cfg.signingMode == "reproducible-deferred";
+  isReproExternal = cfg.signingMode == "reproducible-external";
+  isAarch64 = pkgs.stdenv.hostPlatform.isAarch64;
   hasRealOutOfTreeKmods = cfg.hasOutOfTreeKmods || cfg.filesystem == "bcachefs" || cfg.filesystem == "zfs";
-  deferLockdown         = hasRealOutOfTreeKmods || isReproDeferred || (isReproExternal && !cfg.externalModulesSigned);
-  targetLockdown        = if isBalanced then "integrity" else "confidentiality";
+  deferLockdown = hasRealOutOfTreeKmods || isReproDeferred || (isReproExternal && !cfg.externalModulesSigned);
+  targetLockdown = if isBalanced then "integrity" else "confidentiality";
 
   kconfigInput = {
-    filesystem         = cfg.filesystem;
-    lvm                = { enable = cfg.enableLvm; thinPool = cfg.enableLvm; };
-    enableWifi         = cfg.enableWifi;
-    enableWebcam       = cfg.enableWebcam;
-    enableIntelMei     = cfg.enableIntelMei;
-    disableBluetooth   = cfg.disableBluetooth;
+    filesystem = cfg.filesystem;
+    lvm = { enable = cfg.enableLvm; thinPool = cfg.enableLvm; };
+    enableWifi = cfg.enableWifi;
+    enableWebcam = cfg.enableWebcam;
+    enableIntelMei = cfg.enableIntelMei;
+    disableBluetooth = cfg.disableBluetooth;
     disableThunderbolt = cfg.disableThunderbolt;
-    hasOutOfTreeKmods  = deferLockdown;
+    hasOutOfTreeKmods = deferLockdown;
   } // lib.optionalAttrs isAarch64 {
     inherit isAarch64;
+  } // lib.optionalAttrs cfg.enableVfio {
+    hasVfioPassthrough = true;
   };
 
   emptySigKeyPatch = {
@@ -159,6 +162,7 @@ in
     disableSmt = mkBool "disableSmt" "Disable CPU SMT.";
     disableIpv6 = mkBool "disableIpv6" "Pass ipv6.disable=1 and suppress IPv6 sysctls.";
     allowUnprivilegedUserns = mkBool "allowUnprivilegedUserns" "Allow unprivileged userns (for virtiofsd/passt).";
+    enableVfio = mkBool "enableVfio" "Retain VFIO, VFIO_PCI, and IOMMUFD for PCIe GPU passthrough (VFIO_NOIOMMU remains hard-disabled).";
     hasOutOfTreeKmods = mkBool "hasOutOfTreeKmods" "Defer Lockdown post-udev for out-of-tree kmods.";
   };
 
@@ -236,55 +240,55 @@ in
 
     boot.kernel.sysctl =
       {
-        "dev.tty.ldisc_autoload"           = 0;
-        "fs.suid_dumpable"                 = 0;
-        "fs.protected_hardlinks"           = 1;
-        "fs.protected_symlinks"            = 1;
-        "fs.protected_fifos"               = 2;
-        "fs.protected_regular"             = 2;
-        "kernel.kptr_restrict"             = if isBalanced then 1 else 2;
-        "kernel.dmesg_restrict"            = 1;
-        "-kernel.sysrq"                    = 0;
-        "-kernel.io_uring_disabled"        = 2;
+        "dev.tty.ldisc_autoload" = 0;
+        "fs.suid_dumpable" = 0;
+        "fs.protected_hardlinks" = 1;
+        "fs.protected_symlinks" = 1;
+        "fs.protected_fifos" = 2;
+        "fs.protected_regular" = 2;
+        "kernel.kptr_restrict" = if isBalanced then 1 else 2;
+        "kernel.dmesg_restrict" = 1;
+        "-kernel.sysrq" = 0;
+        "-kernel.io_uring_disabled" = 2;
         "kernel.unprivileged_bpf_disabled" = 1;
-        "-kernel.perf_event_paranoid"      = if isBalanced then 1 else if usesPatch then 3 else 2;
-        "kernel.yama.ptrace_scope"         = 1;
-        "-kernel.kexec_load_disabled"      = 1;
-        "net.core.bpf_jit_harden"          = 2;
-        "net.ipv4.tcp_syncookies"          = 1;
-        "net.ipv4.tcp_rfc1337"             = 1;
-        "vm.mmap_min_addr"                 = 65536;
-        "-vm.unprivileged_userfaultfd"     = 0;
-        "net.ipv4.conf.*.rp_filter"        = lib.mkForce 1;
+        "-kernel.perf_event_paranoid" = if isBalanced then 1 else if usesPatch then 3 else 2;
+        "kernel.yama.ptrace_scope" = 1;
+        "-kernel.kexec_load_disabled" = 1;
+        "net.core.bpf_jit_harden" = 2;
+        "net.ipv4.tcp_syncookies" = 1;
+        "net.ipv4.tcp_rfc1337" = 1;
+        "vm.mmap_min_addr" = 65536;
+        "-vm.unprivileged_userfaultfd" = 0;
+        "net.ipv4.conf.*.rp_filter" = lib.mkForce 1;
       }
       // lib.optionalAttrs (!(config.systemd.coredump.enable or false)) {
-        "kernel.core_pattern"  = lib.mkForce null;
+        "kernel.core_pattern" = lib.mkForce null;
         "-kernel.core_pattern" = "|${falseBin}";
       }
       // lib.optionalAttrs (!isAarch64) {
-        "-vm.mmap_rnd_bits"        = 32;
+        "-vm.mmap_rnd_bits" = 32;
         "-vm.mmap_rnd_compat_bits" = 16;
       }
       // mkIpv4Conf {
-        rp_filter           = 1;
-        accept_redirects    = 0;
-        secure_redirects    = 0;
-        send_redirects      = 0;
+        rp_filter = 1;
+        accept_redirects = 0;
+        secure_redirects = 0;
+        send_redirects = 0;
         accept_source_route = 0;
-        log_martians        = 1;
+        log_martians = 1;
       }
       // lib.optionalAttrs cfg.disableIpv6 {
-        "net.ipv6.conf.all.disable_ipv6"     = lib.mkForce null;
+        "net.ipv6.conf.all.disable_ipv6" = lib.mkForce null;
         "net.ipv6.conf.default.disable_ipv6" = lib.mkForce null;
         "net.ipv6.conf.default.use_tempaddr" = lib.mkForce null;
       }
       // lib.optionalAttrs usesPatch {
         # Suppress unprefixed key so ASCII `-` < `k` sort never lets security.unprivilegedUsernsClone win.
-        "kernel.unprivileged_userns_clone"    = lib.mkForce null;
-        "-kernel.unprivileged_userns_clone"   = if cfg.allowUnprivilegedUserns then 1 else 0;
-        "-kernel.tiocsti_restrict"            = 1;
+        "kernel.unprivileged_userns_clone" = lib.mkForce null;
+        "-kernel.unprivileged_userns_clone" = if cfg.allowUnprivilegedUserns then 1 else 0;
+        "-kernel.tiocsti_restrict" = 1;
         "-kernel.device_sidechannel_restrict" = 1;
-        "-net.ipv4.tcp_simult_connect"        = 0;
+        "-net.ipv4.tcp_simult_connect" = 0;
       };
 
     boot.extraModprobeConfig = lib.concatStringsSep "\n\n" (
@@ -330,6 +334,10 @@ in
       {
         assertion = !(((config.kikko.bricks or {}).vmIsolatedHost or {}).enable or false) || cfg.allowUnprivilegedUserns;
         message   = "kernelHardened: vm-isolated-host requires allowUnprivilegedUserns = true for virtiofsd/passt user namespaces.";
+      }
+      {
+        assertion = !(builtins.any (p: lib.hasInfix "pcie_acs_override" p || lib.hasInfix "allow_unsafe_interrupts" p) (config.boot.kernelParams or []));
+        message   = "kernelHardened: pcie_acs_override and vfio_iommu_type1.allow_unsafe_interrupts are forbidden (violates IOMMU DMA isolation).";
       }
     ];
   };

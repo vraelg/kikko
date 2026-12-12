@@ -546,10 +546,14 @@ let
       VFIO_NOIOMMU                   = lib.mkForce (option no);
     }
     // (if hasVfioPassthrough then {
-      # Declarative PCIe VFIO passthrough (`hardware.vfioPci != []`)
+      # Declarative PCIe VFIO passthrough (`hardware.vfioPci != []`, `vm-gpu-passthrough`, `vm-sys-gui`)
       VFIO                           = module;
       VFIO_PCI                       = module;
       VFIO_IOMMU_TYPE1               = module;
+      IOMMUFD                        = yes;
+      VFIO_DEVICE_CDEV               = yes;
+      KVM_VFIO                       = yes;
+      VFIO_PCI_VGA                   = no;
     } else (unsetAll [
       "KVM_VFIO"
       "VFIO_PCI_VGA"
