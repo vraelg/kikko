@@ -37,29 +37,37 @@ sudo nixos-install --flake /mnt/etc/nixos#myhost && sudo nixos-enter --root /mnt
 sync && sudo umount -R /mnt && sudo cryptsetup close crypted-root && sudo reboot
 ```
 
-Once booted into your encrypted TTY, either **import** bricks via `inputs.kikko.nixosModules.<brick>` or **copy** standalone files from `./bricks/` straight into `./bricks/` and drop Kikko as a flake input (every brick uses standard `{ config, lib, pkgs, ... }:` arguments — zero `kikkoVars`, zero `specialArgs`, zero templating):
+Once booted into your encrypted TTY (or before rebooting on Wi-Fi-only laptops — include `wifi-iwd-impala`), either **import** bricks via `inputs.kikko.nixosModules.<brick>` (uncomment `kikko` in `flake.nix`) or **copy** standalone foundation files from `./bricks/` straight into `./bricks/` and drop Kikko as a flake input (every brick uses standard `{ config, lib, pkgs, ... }:` arguments — zero `kikkoVars`, zero `specialArgs`, zero templating; `vm-gui-wayland` and `vm-app-guests` are flake-linked for Kikko's static-PIE Rust tools):
 
 ```nix
-# Inside your flake.nix `modules = [ ... ];`:
+# Inside your templates/bare/flake.nix `modules = [ ... ];` (after uncommenting `inputs.kikko`):
 modules = [
   disko.nixosModules.disko
-  kikko.diskoModules.btrfs-luks2
+  ./disko.nix                                        # Keeps your configured target disk!
   ./configuration.nix
-  kikko.nixosModules.polkit-ban             # Ban Polkit from the Host closure
-  kikko.nixosModules.mounts-softpanorama    # /proc hidepid=2, noexec /tmp & /dev/shm, input/proc guards
-  kikko.nixosModules.pam-hardening          # faillock, securetty, umask 0027, zero-timeout sudo
-  kikko.nixosModules.net-dnscrypt-nftables  # Local encrypted DNS, fail-closed port-53 reject, NTS chrony
-  kikko.nixosModules.desktop-hyprland-seatd # Polkit-free seatd + Hyprland + PipeWire (no display manager)
+  inputs.kikko.nixosModules.polkit-ban               # Ban Polkit from the Host closure
+  inputs.kikko.nixosModules.mounts-softpanorama      # /proc hidepid=2, noexec /tmp & /dev/shm, input/proc guards
+  inputs.kikko.nixosModules.pam-hardening            # faillock, securetty, umask 0027, zero-timeout sudo
+  inputs.kikko.nixosModules.net-dnscrypt-nftables    # Local encrypted DNS, fail-closed port 53/853 reject, NTS chrony
+  inputs.kikko.nixosModules.desktop-hyprland-seatd   # Polkit-free seatd + Hyprland (TTY default, opt-in tuigreet/ly/agreety)
+  {
+    kikko.bricks.desktopHyprlandSeatd.users = [ "admin" ];
+    # Optional minimalist Polkit-free display manager: "none" (default, run `kikko-hyprland`) | "tuigreet" | "ly" | "agreety"
+    # kikko.bricks.desktopHyprlandSeatd.displayManager = "tuigreet";
+  }
 ];
 ```
 
-### Option B — Emit & Verify a Vendored Brick Tree Offline
+### Option B — Emit & Verify a Brick Tree Offline
 
-Use the zero-dependency reference CLI ([`scripts/kikko-brick.janet`](./scripts/kikko-brick.janet)) to materialize a self-owned NixOS tree (`flake.nix`, `disko.nix`, `configuration.nix`, vendored `./bricks/`, `RECOVERY.md`, `PROVENANCE.json`) from `flake.lib.brickCatalog` and verify `bodySha256` offline:
+From a local clone (inside `nix develop .#verify` or any shell with `janet` and `nix`), use the zero-dependency reference CLI ([`scripts/kikko-brick.janet`](./scripts/kikko-brick.janet)) to materialize plain self-owned NixOS files (`vendored` with a pinned `flake.lock` seed for foundation appliances, or `flake-linked` with `containedApps` for `app-hypervisor`) and verify `bodySha256` offline:
 
 ```bash
+git clone https://github.com/vraelg/kikko && cd kikko
+nix --experimental-features "nix-command flakes" develop .#verify
 janet ./scripts/kikko-brick.janet list
 janet ./scripts/kikko-brick.janet emit --out /tmp/my-host --appliance laptop-minimal --host box --user admin --disk /dev/nvme0n1
+janet ./scripts/kikko-brick.janet emit --out /tmp/my-hv   --appliance app-hypervisor --host hv  --user admin --disk /dev/nvme0n1
 janet ./scripts/kikko-brick.janet verify /tmp/my-host
 ```
 
@@ -67,10 +75,10 @@ janet ./scripts/kikko-brick.janet verify /tmp/my-host
 
 ## Two Realms at a Glance
 
-- **Foundation (`foundation`)** — 8 Host OS bricks (`polkit-ban`, `mounts-softpanorama`, `pam-hardening`, `wifi-iwd-impala`, `net-dnscrypt-nftables`, `ssh-sftp-airlock`, `kernel-hardened`, `desktop-hyprland-seatd`) + 4 dual-mode Disko layouts (`btrfs-luks2`, `ext4-luks2`, `xfs-thin-lvm`, `zfs-native`) with offline LiveUSB recovery specs. Zero user apps, zero compilers, zero unfree software.
-- **Isolation (`isolation`)** — 3 VM containment bricks (`vm-isolated-host` with headless `pkgs.qemu_test` & per-VM `vhost-device-vsock`, `vm-gui-wayland` with isolated `kikko-wp-*` `waypipe --no-gpu` UIDs & frame-0 `xdg_toplevel` anti-spoofing, `vm-app-guests` with Guest-local `wayland-clip-proxy` & per-Guest `allowUnfreePackages`), 7 standalone static-PIE `musl` Rust tools (`allowedReferences = []`), and 4 declarative App Guests (`antigravity`, `firefox`, `libreoffice`, `dev-sandbox`).
+- **Foundation (`foundation`)** — 8 Host OS bricks (`polkit-ban`, `mounts-softpanorama`, `pam-hardening`, `wifi-iwd-impala`, `net-dnscrypt-nftables`, `ssh-sftp-airlock`, `kernel-hardened`, `desktop-hyprland-seatd` with TTY default + opt-in Polkit-free `tuigreet`/`ly`/`agreety`) + 4 dual-mode Disko layouts (`btrfs-luks2`, `ext4-luks2`, `xfs-thin-lvm`, `zfs-native`) with offline LiveUSB recovery specs. Zero user apps, zero compilers, zero unfree software.
+- **Isolation (`isolation`)** — 3 VM containment bricks (`vm-isolated-host` with headless `pkgs.qemu_test` & per-VM `vhost-device-vsock`, `vm-gui-wayland` with isolated `kikko-wp-*` `waypipe --no-gpu` UIDs, strict Wayland `--allowlist --no-fullscreen`, & linear Rust `--scrub-clip`/`--validate-url`, `vm-app-guests` with Guest-local `wayland-clip-proxy` & per-Guest `allowUnfreePackages`), 7 standalone static-PIE `musl` Rust tools (`allowedReferences = []`), and 4 declarative App Guests (`antigravity`, `firefox`, `libreoffice`, `dev-sandbox`).
 
-See **[docs/bricks.md](./docs/bricks.md)** for the full brick catalog, `app-hypervisor` composition recipe, standalone Rust tools, and residual threat model.
+See **[docs/bricks.md](./docs/bricks.md)** for the full brick catalog and `app-hypervisor` recipe, and **[docs/security-audit-guide.md](./docs/security-audit-guide.md)** for the trust-boundary matrix, Host parser inventory, and invariant ledger.
 
 ---
 
@@ -81,7 +89,7 @@ See **[docs/bricks.md](./docs/bricks.md)** for the full brick catalog, `app-hype
 nix --experimental-features "nix-command flakes" develop .#verify
 
 just verify                              # 5-stage suite (Janet, shellcheck, Rust, nix-parse, nixdoc, eval, docs)
-janet ./scripts/verify.janet --flake     # Full 69-target real-Nixpkgs .drvPath matrix
+janet ./scripts/verify.janet --flake     # Full real-Nixpkgs .drvPath & rendered-config matrix
 ```
 
 ---
@@ -89,6 +97,7 @@ janet ./scripts/verify.janet --flake     # Full 69-target real-Nixpkgs .drvPath 
 ## Documentation
 
 - **[docs/bricks.md](./docs/bricks.md)** — Complete brick, Disko, Rust tool & appliance catalog, composition recipes, and residual threat model
+- **[docs/security-audit-guide.md](./docs/security-audit-guide.md)** — Audit scope, trust-boundary UID/socket/sudo matrix, Host parser inventory, and machine-checked invariant ledger
 - **[templates/bare/INSTALL.md](./templates/bare/INSTALL.md)** — Manual bare-starter install & zero-network LiveUSB rescue guide
 - **[docs/roadmap.md](./docs/roadmap.md)** — Two-realm brick architecture, design rules, and KikkoScript (`kk`) roadmap
 - **[docs/kernels.md](./docs/kernels.md)** — Pinned `anthraxx/linux-hardened`, reproducible signing modes, and binary cache matrix

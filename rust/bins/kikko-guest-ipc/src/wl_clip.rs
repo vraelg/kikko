@@ -355,6 +355,7 @@ struct ClientConn {
     next_server_id: u32,
     free_server_ids: Vec<u32>,
     offers: Vec<SynthOffer>,
+    evicted_offers: VecDeque<(u32, bool)>,
 }
 
 impl ClientConn {
@@ -390,6 +391,7 @@ impl ClientConn {
             next_server_id: SERVER_ID_BASE,
             free_server_ids: Vec::new(),
             offers: Vec::new(),
+            evicted_offers: VecDeque::new(),
         }
     }
 
@@ -453,15 +455,19 @@ impl ClientConn {
 
     fn alloc_server_id(&mut self) -> Option<u32> {
         if self.offers.len() >= MAX_OFFERS {
-            // Evict the oldest stale offer (leaving its server ID unrecycled until destroy)
-            // instead of violently disconnecting busy GTK4/Qt6/Electron/Firefox clients.
+            // Evict the oldest stale offer into `evicted_offers` so late client
+            // `destroy`/`accept`/`finish` frames absorb cleanly instead of killing the client.
             if let Some((oldest_idx, _)) = self
                 .offers
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, o)| o.generation)
             {
-                self.offers.swap_remove(oldest_idx);
+                let ev = self.offers.swap_remove(oldest_idx);
+                if self.evicted_offers.len() >= MAX_SYNTH_OBJS {
+                    self.evicted_offers.pop_front();
+                }
+                self.evicted_offers.push_back((ev.obj_id, ev.is_ctrl));
             }
         }
         if let Some(id) = self.free_server_ids.pop() {
@@ -960,6 +966,33 @@ fn process_client_frames(
                 return false;
             }
             continue;
+        }
+        // Absorb late teardown/no-op frames for previously evicted stale offers while
+        // still failing closed on unknown/forged synthetic IDs (>= 0xFF00_0000).
+        if let Some(epos) = c.evicted_offers.iter().position(|&(id, _)| id == obj) {
+            let is_ctrl = c.evicted_offers[epos].1;
+            let rx_op: u16 = if is_ctrl { 0 } else { 1 };
+            let dest_op: u16 = if is_ctrl { 1 } else { 2 };
+            if op == dest_op && sz == 8 {
+                c.evicted_offers.remove(epos);
+                c.free_server_ids.push(obj);
+                continue;
+            } else if !is_ctrl && matches!(op, 0 | 3 | 4) {
+                continue;
+            } else if op == rx_op {
+                // Pop and close the receive pipe FD gracefully so client gets EOF without FD desync.
+                let Some((mime, next_off)) = wl_decode_string(&msg, 8) else {
+                    return false;
+                };
+                if next_off != sz || mime.len() > MAX_MIME_LEN {
+                    return false;
+                }
+                let Some(_fd) = c.cli_rx.fds.pop_front() else {
+                    return false;
+                };
+                continue;
+            }
+            return false;
         }
         // Fail closed on unknown/destroyed synthetic server-allocated offer IDs (>= 0xFF00_0000):
         // NEVER forward them upstream where they would desync SCM_RIGHTS FDs or trigger INVALID_OBJECT.

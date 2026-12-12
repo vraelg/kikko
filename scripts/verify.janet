@@ -561,7 +561,7 @@
        "barePlusAllPhase2ABricks" "standaloneDiskoModulesMatrix"
        "standaloneRustStaticTools" "tuiContractJsonExport"
        "brickCatalogJsonExport" "vmGuiWaylandStandaloneBrick"
-       "appliancesMaterializedMatrix"])
+       "appliancesMaterializedMatrix" "preAuditHardeningMatrix"])
     (def all-matrix-keys (array/concat @[] expected-drv-keys @["defaultWorkstationGuard"]))
     (def batch-size 20)
     (def mparsed @{})

@@ -1276,6 +1276,109 @@ in
                           (builtins.seq ffBuilt.guestStoreImg.drvPath
                             ahCfg.system.build.toplevel.drvPath)))))))));
 
+  preAuditHardeningMatrix =
+    let
+      lib = flake.inputs.nixpkgs.lib;
+      nm  = flake.nixosModules;
+      mkDmSys = dm: flake.inputs.nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          flake.inputs.disko.nixosModules.disko
+          ../templates/bare/disko.nix
+          ../templates/bare/configuration.nix
+          nm.polkit-ban
+          nm.mounts-softpanorama
+          nm.pam-hardening
+          nm.desktop-hyprland-seatd
+          {
+            services.homed.enable = true;
+            services.userdbd.silenceHighSystemUsers = true;
+            kikko.bricks.pamHardening.pwqualityEnable = true;
+            kikko.bricks.desktopHyprlandSeatd = {
+              users          = [ "admin" ];
+              displayManager = dm;
+            };
+          }
+        ];
+      };
+      dmChecks = dm:
+        let
+          c        = (mkDmSys dm).config;
+          loginTxt = c.security.pam.services.login.text or "";
+          dmPamOk  =
+            if dm == "none" then
+              !c.services.greetd.enable && !c.services.displayManager.ly.enable
+            else if dm == "ly" then
+              c.services.displayManager.ly.enable
+              && !(c.services.displayManager.ly.x11Support or true)
+              && lib.hasInfix "pam_faillock.so" (c.security.pam.services.ly.text or "")
+              && lib.hasInfix "pam_securetty.so" (c.security.pam.services.ly.text or "")
+            else
+              c.services.greetd.enable
+              && lib.hasInfix "pam_faillock.so" (c.security.pam.services.greetd.text or "")
+              && lib.hasInfix "pam_securetty.so" (c.security.pam.services.greetd.text or "");
+        in
+        c.security.polkit.enable == false
+        && c.services.xserver.enable == false
+        && (builtins.filter (a: !a.assertion) c.assertions) == []
+        && lib.hasInfix "pam_securetty.so" loginTxt
+        && lib.hasInfix "pam_faillock.so" loginTxt
+        && lib.hasInfix "pam_pwquality.so" loginTxt
+        && (c.users.groups.proc.gid or 0) == 21
+        && builtins.elem "proc" (c.systemd.services.dbus-broker.serviceConfig.SupplementaryGroups or [])
+        && dmPamOk;
+
+      unfreeLeakSys = flake.inputs.nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          flake.inputs.disko.nixosModules.disko
+          ../templates/bare/disko.nix
+          ../templates/bare/configuration.nix
+          nm.vm-isolated-host
+          nm.vm-gui-wayland
+          nm.vm-app-guests
+          {
+            nixpkgs.config.allowUnfreePredicate = _: true;
+            kikko.bricks.vmAppGuests = {
+              users = [ "admin" ];
+              apps.leaktest = {
+                uid         = 10250;
+                cid         = 250;
+                allowUnfree = false;
+                command     = "antigravity";
+                packages    = p: [ p.antigravity ];
+              };
+            };
+          }
+        ];
+      };
+      unfreeLeakBlocked = !(builtins.tryEval (builtins.deepSeq unfreeLeakSys.config.systemd.services.kikko-vm-app-leaktest.serviceConfig.ExecStart true)).success;
+
+      badZfsSys = flake.inputs.nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          flake.inputs.disko.nixosModules.disko
+          flake.diskoModules.zfs-native
+          ../templates/bare/configuration.nix
+          { kikko.disko.zfsHostId = "8425e349"; }
+        ];
+      };
+      badZfsRejected = builtins.any (a: !a.assertion) badZfsSys.config.assertions;
+
+      armDiskoDrv    = flake.packages.aarch64-linux.disko.drvPath;
+      armDevNoX86Fd  = !(builtins.any (p: lib.hasInfix "OVMFFull" (p.name or "")) flake.packages.aarch64-linux.dev-tools.paths);
+    in
+    if !(builtins.all dmChecks [ "none" "tuigreet" "ly" "agreety" ]) then
+      throw "preAuditHardeningMatrix: displayManager / PAM / homed / dbus-broker proc check failed!"
+    else if !unfreeLeakBlocked then
+      throw "preAuditHardeningMatrix: Host allowUnfreePredicate leaked into free App Guest!"
+    else if !badZfsRejected then
+      throw "preAuditHardeningMatrix: zfs-native failed to reject colliding Minimal ISO hostId 8425e349!"
+    else if !armDevNoX86Fd then
+      throw "preAuditHardeningMatrix: packages.aarch64-linux.dev-tools pulled x86_64 OVMFFull!"
+    else
+      builtins.seq armDiskoDrv (mkDmSys "tuigreet").config.system.build.toplevel.drvPath;
+
   defaultWorkstationGuard =
     let
       wCfg = flake.nixosConfigurations.workstation.config;

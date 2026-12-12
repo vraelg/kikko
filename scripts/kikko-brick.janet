@@ -663,15 +663,30 @@
       (when-let [seed-lock (build-vendored-flake-lock repo-root)]
         (spit (common/path-join out-dir "flake.lock") (string (json/encode seed-lock) "\n"))))
     (do
-      (emit-generated "generated:flake-linked/flake.nix" "flake.nix"
-        (render-flake-linked-nix app-name host-name sys-arch kikko-url selected))
-      (emit-generated "generated:flake-linked/kikko-bricks.nix" "kikko-bricks.nix"
-        (render-kikko-bricks-nix catalog selected patches user-name selected-apps))
+      # Validate & type-coerce flake and per-brick patches against each source file's `# --- config.h ---`
+      # so flake-linked `--set` obeys the exact same key allowlist and literal grammar as vendored mode.
+      (def flake-res (patch-content (slurp (common/path-join repo-root "templates/bare/flake.nix"))
+                                    "templates/bare/flake.nix"
+                                    (sort-by first (pairs (get patches "flake")))))
+      (def eff-host (or (unquote-nix-str (get-in flake-res [:after :bindings "hostName" :lit])) host-name))
+      (def eff-sys  (or (unquote-nix-str (get-in flake-res [:after :bindings "system" :lit]))   sys-arch))
+      (def validated-patches @{})
       (each b selected
         (def bmeta (get-in catalog ["bricks" b]))
-        (put linked-digests b {"file" (get bmeta "file")
+        (def bfile (get bmeta "file"))
+        (def kvs (sort-by first (pairs (get patches b))))
+        (def res (patch-content (slurp (common/path-join repo-root bfile)) bfile kvs))
+        (def vp @{})
+        (each [k _] kvs
+          (put vp k (get-in res [:after :bindings k :lit])))
+        (put validated-patches b vp)
+        (put linked-digests b {"file" bfile
                                "sha256" (get bmeta "sha256")
-                               "bodySha256" (get bmeta "bodySha256")}))))
+                               "bodySha256" (get bmeta "bodySha256")}))
+      (emit-generated "generated:flake-linked/flake.nix" "flake.nix"
+        (render-flake-linked-nix app-name eff-host eff-sys kikko-url selected))
+      (emit-generated "generated:flake-linked/kikko-bricks.nix" "kikko-bricks.nix"
+        (render-kikko-bricks-nix catalog selected validated-patches user-name selected-apps))))
 
   # Compute effective Disko knobs for RECOVERY.md & PROVENANCE.json parity
   (def disko-info (analyze-file (slurp (common/path-join out-dir "disko.nix")) "disko.nix"))
@@ -999,11 +1014,17 @@
 
     (def d3 (common/path-join tmp-base "app-hv"))
     (def p3 (cmd-emit repo-root cat {:out d3 :appliance "app-hypervisor" :host "workstation" :user "alice"
-                                     :disk "/dev/nvme0n1" :kikko-url (string "path:" repo-root)}))
+                                     :disk "/dev/nvme0n1" :kikko-url (string "path:" repo-root)
+                                     :sets @["pam-hardening:umask=0077"]}))
     (when (not= (get p3 "emitMode") "flake-linked")
       (error "app-hypervisor did not auto-select flake-linked mode"))
     (when (not= (get-in p3 ["guestUnfreeAllowlists" "antigravity" 0]) "antigravity")
       (error "app-hypervisor did not populate guestUnfreeAllowlists for antigravity"))
+    (when (not (string/find "kikko.bricks.pamHardening.umask = \"0077\";" (slurp (common/path-join d3 "kikko-bricks.nix"))))
+      (error "flake-linked emit did not type-coerce pam-hardening:umask=0077 to quoted string"))
+    (expect-err "flake-linked-unknown-key"
+      |(cmd-emit repo-root cat {:out (common/path-join tmp-base "bad-fl") :appliance "app-hypervisor"
+                                :sets @["pam-hardening:noSuchKnob=1"]}))
     (cmd-verify d3 cat false)
     (each rel (common/walk-files d3 (fn [r _] (string/has-suffix? ".nix" r)))
       (def pr (common/run-proc ["nix-instantiate" "--parse" (common/path-join d3 rel)]))

@@ -3491,6 +3491,9 @@ let
           flakeExportsMultiArchDevTooling =
             hasSubstr "devSystems = [ \"x86_64-linux\" \"aarch64-linux\" ];" flakeSrc
             && hasSubstr "ovmfFullX86Fd = nixpkgs.legacyPackages.x86_64-linux.OVMFFull.fd;" flakeSrc
+            && hasSubstr "devPkgs.OVMF.fd" flakeSrc
+            && hasSubstr "diskoPkgAarch64 = disko.packages.aarch64-linux.disko;" flakeSrc
+            && hasSubstr "disko               = diskoPkgAarch64;" flakeSrc
             && hasSubstr "devPkgs.janet" flakeSrc
             && hasSubstr "devPkgs.gcc" flakeSrc
             && hasSubstr "devPkgs.pkgsStatic.buildPackages.rustc.out" flakeSrc
@@ -6711,6 +6714,10 @@ let
             && hasSubstr "--rlimit-nofile=16384" brickSrcs."vm-isolated-host"
             && hasSubstr "--translate-uid=squash-host:" brickSrcs."vm-isolated-host"
             && hasSubstr "[ \"$$\" -ne 1 ]" brickSrcs."vm-isolated-host"
+            && hasSubstr "198.18.0.0/15" brickSrcs."vm-isolated-host"
+            && hasSubstr "64:ff9b::/96" brickSrcs."vm-isolated-host"
+            && hasSubstr "-a" brickSrcs."vm-isolated-host"
+            && hasSubstr "10.0.2.15" brickSrcs."vm-isolated-host"
             && hasSubstr "OPEN_URL" brickSrcs."vm-gui-wayland"
             && hasSubstr "Deny\\nCopy URL\\nOpen URL" brickSrcs."vm-gui-wayland"
             && hasSubstr "waypipe --no-gpu" brickSrcs."vm-gui-wayland"
@@ -6720,6 +6727,12 @@ let
             && hasSubstr "AssertPathExists" brickSrcs."vm-gui-wayland"
             && !(hasSubstr "ConditionPathExists" brickSrcs."vm-gui-wayland")
             && hasSubstr "--upstream-uid" brickSrcs."vm-gui-wayland"
+            && hasSubstr "--allowlist" brickSrcs."vm-gui-wayland"
+            && hasSubstr "--no-fullscreen" brickSrcs."vm-gui-wayland"
+            && hasSubstr "--validate-url" brickSrcs."vm-gui-wayland"
+            && hasSubstr "--scrub-clip" brickSrcs."vm-gui-wayland"
+            && !(hasSubstr "\\xc2[\\x80-\\x9f]" brickSrcs."vm-gui-wayland")
+            && hasSubstr "LimitCORE" brickSrcs."vm-gui-wayland"
             && hasSubstr "PUSH_LEN" brickSrcs."vm-gui-wayland"
             && hasSubstr "kikko-waypipe-" brickSrcs."vm-gui-wayland"
             && hasSubstr "--peer-uid" brickSrcs."vm-gui-wayland"
@@ -6730,14 +6743,29 @@ let
             && hasSubstr "exec 9>&-" brickSrcs."vm-gui-wayland"
             && hasSubstr "shopt -s nullglob" brickSrcs."desktop-hyprland-seatd"
             && hasSubstr "HYPRLAND_INSTANCE_SIGNATURE" brickSrcs."desktop-hyprland-seatd"
+            && hasSubstr "displayManager" brickSrcs."desktop-hyprland-seatd"
+            && hasSubstr "tuigreet" brickSrcs."desktop-hyprland-seatd"
+            && hasSubstr "agreety" brickSrcs."desktop-hyprland-seatd"
+            && hasSubstr "x11Support" brickSrcs."desktop-hyprland-seatd"
+            && hasSubstr "hyprctl" brickSrcs."desktop-hyprland-seatd"
             && hasSubstr "windowrule = border_color" brickSrcs."desktop-hyprland-seatd"
             && !(hasSubstr "windowrulev2" brickSrcs."desktop-hyprland-seatd")
+            && hasSubstr "lib.recursiveUpdate" brickSrcs."pam-hardening"
+            && hasSubstr "greetd" brickSrcs."pam-hardening"
+            && hasSubstr "dbus-broker" brickSrcs."mounts-softpanorama"
+            && hasSubstr "th dport { 53, 853 } reject" brickSrcs."net-dnscrypt-nftables"
+            && hasSubstr "UsePAM" brickSrcs."ssh-sftp-airlock"
             && hasSubstr "reproducible-deferred" brickSrcs."kernel-hardened"
             && hasSubstr "reproducible-external" brickSrcs."kernel-hardened"
+            && hasSubstr "signedKernelPackages" brickSrcs."kernel-hardened"
+            && hasSubstr "intel_iommu=on" brickSrcs."kernel-hardened"
             && hasSubstr "kikko-empty-module-sig-key" brickSrcs."kernel-hardened"
+            && hasSubstr "@@ -4,5 +4,5 @@" brickSrcs."kernel-hardened"
             && hasSubstr "PRIVATE KEY" brickSrcs."kernel-hardened"
             && hasSubstr "SUBSYSTEM==\"hidraw\", GROUP=\"fido\"" brickSrcs."vm-app-guests"
             && hasSubstr "GROUP=\"kikko-uhid\"" brickSrcs."vm-app-guests"
+            && hasSubstr "allowUnfreePredicate" brickSrcs."vm-app-guests"
+            && hasSubstr "StartLimitIntervalSec" brickSrcs."vm-app-guests"
             && hasSubstr "wayland-clip-proxy" brickSrcs."vm-app-guests"
             && hasSubstr "LAUNCH_LEN" brickSrcs."vm-app-guests";
           allDiskoBricksPureAndSmall = builtins.all (n:

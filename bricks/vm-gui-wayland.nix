@@ -392,8 +392,8 @@ let
               echo "kikko-vm-url-handler-${name}: openCommand not executable: ''${OPEN_CMD[0]:-empty}" >&2
               deny
             fi
-            # Launch outside this service's cgroup so restarting kikko-vm-url-gate-* never kills the browser.
-            if ! ${pkgs.systemd}/bin/systemd-run --user --scope --quiet -- "''${OPEN_CMD[@]}" "$URL" </dev/null >/dev/null 2>&1 & then
+            # Launch in a transient user unit so restarting kikko-vm-url-gate-* never kills the browser.
+            if ! ${pkgs.systemd}/bin/systemd-run --user --quiet --collect -- "''${OPEN_CMD[@]}" "$URL" </dev/null >/dev/null 2>&1; then
               "''${OPEN_CMD[@]}" "$URL" </dev/null >/dev/null 2>&1 &
             fi
             ${pkgs.libnotify}/bin/notify-send "Kikko URL Gate [${name}]" "Opened: ''${PREVIEW}" >/dev/null 2>&1 || true

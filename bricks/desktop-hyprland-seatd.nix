@@ -71,15 +71,10 @@ let
     export XDG_RUNTIME_DIR="''${XDG_RUNTIME_DIR:-/run/user/$UID}"
 
     WPID=""
-    HYPR_PID=""
     cleanup() {
       if [ -n "$WPID" ]; then
         kill "$WPID" 2>/dev/null || true
         wait "$WPID" 2>/dev/null || true
-      fi
-      if [ -n "$HYPR_PID" ]; then
-        kill "$HYPR_PID" 2>/dev/null || true
-        wait "$HYPR_PID" 2>/dev/null || true
       fi
       ${pkgs.systemd}/bin/systemctl --user stop graphical-session.target 2>/dev/null || true
       ${pkgs.systemd}/bin/systemctl --user unset-environment WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE 2>/dev/null || true
@@ -182,7 +177,8 @@ in
 
     # Optional minimalist Polkit-free, X11-free TUI/TTY display managers (default "none" = pure TTY).
     services.greetd = lib.mkIf (cfg.displayManager == "tuigreet" || cfg.displayManager == "agreety") {
-      enable = true;
+      enable         = true;
+      useTextGreeter = true;
       settings.default_session = {
         user    = "greeter";
         command =
