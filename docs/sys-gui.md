@@ -54,7 +54,7 @@ Verify four hardware invariants before enabling either brick:
    - `root.raw` (`rootGiB`): Guest OS disk.
    - `scratch.raw` (`scratchGiB`): Local NVMe-backed scratch/render cache.
    - `libraryRoImg`: Optional read-only raw image for shared fonts, LUTs, stock assets, or LLM/diffusion model weights.
-   - `deliver.raw` (`deliverGiB`): Dedicated export volume extracted strictly after the VM stops via `kikko-vm-deliver <vm> <dest-dir>` (loop-mounted `ro,nosuid,nodev,noexec`, copying only regular files with `--no-dereference --no-preserve=mode,ownership` and rejecting sensitive destinations like `/etc`, `/boot`, `~/.ssh`, `~/.config`).
+   - `deliver.raw` (`deliverGiB`): Dedicated export volume extracted strictly after the VM stops via `kikko-vm-deliver <vm> <dest-dir>` (strictly in userspace via `e2fsprogs` `debugfs` — zero ring-0 kernel ext4 mount — into a fresh `mktemp -d` subdirectory, extracting only regular non-dotfile paths with mode `0644` and rejecting sensitive destinations like `/etc`, `/boot`, `/root`, `/var`, `/usr`, `/run`, `~/.ssh`, `~/.config`).
 4. **Zero `virtio-balloon-pci`**: Omitted deliberately because dynamic ballooning conflicts with VFIO DMA memory pinning (`LimitMEMLOCK = memoryMiB + 512M`).
 
 ---

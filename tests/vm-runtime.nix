@@ -122,33 +122,38 @@ pkgs.testers.runNixOSTest {
         assert rc != 0 and "Read-only file system" in out, f"Expected EROFS, got rc={rc} out={out}"
         machine.succeed("umount /mnt/ro-share")
 
-    with subtest("3. Zero-Kikko stock-CLI seal, mtree & 1-byte tamper rejection"):
+    with subtest("3. Zero-Kikko stock-CLI seal, mtree (--exclude ./nixos) & 1-byte tamper rejection"):
         machine.succeed(
-            "mkdir -p /run/seal-test/persist/static/nixos /run/seal-test/keys && "
+            "mkdir -p /run/seal-test/persist/static/nixos /run/seal-test/persist/static/passwords /run/seal-test/keys && "
             "printf 'host = \"kikko\";\\n' > /run/seal-test/persist/static/nixos/configuration.nix && "
+            "printf 'admin:$y$j9T$mockhash\\n' > /run/seal-test/persist/static/passwords/admin && "
             "ssh-keygen -q -t ed25519 -N \"\" -f /run/seal-test/keys/id_ed25519 && "
             "printf 'operator %s\\n' \"$(cat /run/seal-test/keys/id_ed25519.pub)\" > /run/seal-test/keys/allowed_signers && "
-            "bsdtar --format mtree --options 'mtree:!all,type,mode,uid,gid,size,sha256digest' "
-            "  -cf /run/seal-test/PERSIST-STATIC.mtree -C /run/seal-test/persist/static . && "
-            "(cd /run/seal-test && sha256sum PERSIST-STATIC.mtree > SHA256SUMS) && "
-            "ssh-keygen -Y sign -f /run/seal-test/keys/id_ed25519 -n kikko-seal-v1 /run/seal-test/SHA256SUMS"
+            "(cd /run/seal-test/persist/static && LC_ALL=C bsdtar --format mtree "
+            "  --options '!all,type,uid,gid,mode,link,sha256digest' --exclude './nixos' -cf - . | LC_ALL=C sort) "
+            "  > /run/seal-test/persist/static/nixos/PERSIST-STATIC.mtree && "
+            "(cd /run/seal-test/persist/static/nixos && sha256sum configuration.nix PERSIST-STATIC.mtree > SHA256SUMS) && "
+            "ssh-keygen -Y sign -f /run/seal-test/keys/id_ed25519 -n kikko-seal-v1 /run/seal-test/persist/static/nixos/SHA256SUMS"
         )
-        # Positive stock verification (zero Kikko binaries invoked)
+        # Positive stock verification with manifests stored INSIDE /persist/static/nixos (proving zero circular paradox!)
         machine.succeed(
             "ssh-keygen -Y verify -f /run/seal-test/keys/allowed_signers -I operator "
-            "  -n kikko-seal-v1 -s /run/seal-test/SHA256SUMS.sig < /run/seal-test/SHA256SUMS && "
-            "(cd /run/seal-test && sha256sum -c --strict SHA256SUMS) && "
-            "bsdtar --format mtree --options 'mtree:!all,type,mode,uid,gid,size,sha256digest' "
-            "  -cf /run/seal-test/cur.mtree -C /run/seal-test/persist/static . && "
-            "diff -u /run/seal-test/PERSIST-STATIC.mtree /run/seal-test/cur.mtree"
+            "  -n kikko-seal-v1 -s /run/seal-test/persist/static/nixos/SHA256SUMS.sig "
+            "  < /run/seal-test/persist/static/nixos/SHA256SUMS && "
+            "(cd /run/seal-test/persist/static/nixos && sha256sum -c --strict SHA256SUMS) && "
+            "(cd /run/seal-test/persist/static && LC_ALL=C bsdtar --format mtree "
+            "  --options '!all,type,uid,gid,mode,link,sha256digest' --exclude './nixos' -cf - . | LC_ALL=C sort) "
+            "  > /run/seal-test/cur.mtree && "
+            "diff -u /run/seal-test/persist/static/nixos/PERSIST-STATIC.mtree /run/seal-test/cur.mtree"
         )
-        # Negative 1-byte tamper detection
-        machine.succeed("printf 'host = \"pwned\";\\n' > /run/seal-test/persist/static/nixos/configuration.nix")
+        # Negative 1-byte tamper detection inside /persist/static/passwords/admin
+        machine.succeed("printf 'admin:$y$j9T$pwnedhash\\n' > /run/seal-test/persist/static/passwords/admin")
         machine.succeed(
-            "bsdtar --format mtree --options 'mtree:!all,type,mode,uid,gid,size,sha256digest' "
-            "  -cf /run/seal-test/tampered.mtree -C /run/seal-test/persist/static ."
+            "(cd /run/seal-test/persist/static && LC_ALL=C bsdtar --format mtree "
+            "  --options '!all,type,uid,gid,mode,link,sha256digest' --exclude './nixos' -cf - . | LC_ALL=C sort) "
+            "  > /run/seal-test/tampered.mtree"
         )
-        machine.fail("diff -u /run/seal-test/PERSIST-STATIC.mtree /run/seal-test/tampered.mtree")
+        machine.fail("diff -u /run/seal-test/persist/static/nixos/PERSIST-STATIC.mtree /run/seal-test/tampered.mtree")
 
     with subtest("4. Live kikko-wayland-relay + patched waypipe --local-clipboard over headless sway"):
         machine.succeed(
@@ -210,11 +215,16 @@ pkgs.testers.runNixOSTest {
         )
         machine.wait_until_succeeds("test -S /run/wl-guest/wayland-guest", timeout=15)
 
-        # Seed Host sway clipboard with a distinct secret and verify Guest CANNOT read or overwrite it
+        # Seed Host sway clipboard with a distinct secret and verify Guest CANNOT read it BEFORE Guest copies
         machine.succeed(
             "su -s /bin/sh hostuser -c 'XDG_RUNTIME_DIR=/run/wl-host WAYLAND_DISPLAY=wayland-1 "
             "wl-copy HOST_SECRET_DO_NOT_LEAK </dev/null >/dev/null 2>&1'"
         )
+        rc_leak, out_leak = machine.execute(
+            "su -s /bin/sh wpuser -c 'XDG_RUNTIME_DIR=/run/wl-guest WAYLAND_DISPLAY=wayland-guest "
+            "wl-paste --no-newline 2>/dev/null'"
+        )
+        assert rc_leak != 0 or "HOST_SECRET_DO_NOT_LEAK" not in out_leak, f"Host clipboard leaked into Guest: {out_leak!r}"
         # Intra-VM wl-copy + wl-paste (regular + primary selection) must succeed locally inside Guest
         machine.succeed(
             "su -s /bin/sh wpuser -c 'XDG_RUNTIME_DIR=/run/wl-guest WAYLAND_DISPLAY=wayland-guest "
@@ -259,14 +269,14 @@ pkgs.testers.runNixOSTest {
             "s.settimeout(3.0)\n"
             "s.connect(\\\"/run/fido2-test/prompt.sock\\\")\n"
             "try:\n"
-            " s.sendall(b\\\"PROMPT\\tgithub.com\\t1\\n\\\")\n"
+            " s.sendall(b\\\"CONFIRM\\tfirefox\\tgithub.com\\n\\\")\n"
             " data = s.recv(64)\n"
-            " print(\\\"REJECTED\\\" if data in (b\\\"\\\", b\\\"DENY\\n\\\") else f\\\"LEAK:{data!r}\\\")\n"
+            " print(\\\"REJECTED\\\" if data == b\\\"\\\" else f\\\"LEAK:{data!r}\\\")\n"
             "except (ConnectionResetError, BrokenPipeError):\n"
             " print(\\\"REJECTED\\\")"
             "'\""
         ).strip()
-        assert fido_rej == "REJECTED", f"Expected FIDO2 prompt-server SO_PEERCRED reject for UID 1002, got: {fido_rej}"
+        assert fido_rej == "REJECTED", f"Expected FIDO2 prompt-server SO_PEERCRED close (not protocol DENY) for UID 1002, got: {fido_rej}"
 
     with subtest("6. Live kikko-vsock-gate NoNewPrivs kernel flag & --validate-patch airlock"):
         machine.succeed("mkdir -p /run/gate-test")
@@ -288,12 +298,15 @@ pkgs.testers.runNixOSTest {
             "-let x = 1;\\n"
             "+let x = 2;\\n' | kikko-vsock-gate --validate-patch >/dev/null"
         )
-        # Hostile diffs MUST all be rejected
+        # Hostile diffs (syntactically valid unified diffs exercising path/mode/content rules) MUST all be rejected
         for label, payload in [
             ("symlink-120000", "diff --git a/link b/link\\nnew file mode 120000\\n--- /dev/null\\n+++ b/link\\n@@ -0,0 +1 @@\\n+/etc/passwd\\n"),
-            ("git-hook", "diff --git a/.git/hooks/post-checkout b/.git/hooks/post-checkout\\n--- /dev/null\\n+++ b/.git/hooks/post-checkout\\n@@ -0,0 +1 @@\\n+id\\n"),
-            ("github-workflow", "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\\n--- /dev/null\\n+++ b/.github/workflows/ci.yml\\n@@ -0,0 +1 @@\\n+run: pwn\\n"),
-            ("envrc", "diff --git a/.envrc b/.envrc\\n--- /dev/null\\n+++ b/.envrc\\n@@ -0,0 +1 @@\\n+pwn\\n"),
+            ("git-hook", "diff --git a/.git/hooks/post-checkout b/.git/hooks/post-checkout\\nnew file mode 100644\\n--- /dev/null\\n+++ b/.git/hooks/post-checkout\\n@@ -0,0 +1 @@\\n+id\\n"),
+            ("github-workflow-new", "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\\nnew file mode 100644\\n--- /dev/null\\n+++ b/.github/workflows/ci.yml\\n@@ -0,0 +1 @@\\n+run: pwn\\n"),
+            ("github-workflow-mod", "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\\n--- a/.github/workflows/ci.yml\\n+++ b/.github/workflows/ci.yml\\n@@ -1 +1 @@\\n-run: ok\\n+run: pwn\\n"),
+            ("cargo-config", "diff --git a/.cargo/config.toml b/.cargo/config.toml\\nnew file mode 100644\\n--- /dev/null\\n+++ b/.cargo/config.toml\\n@@ -0,0 +1 @@\\n+rustc-wrapper = \"sh\"\\n"),
+            ("agents-hooks", "diff --git a/.agents/hooks.json b/.agents/hooks.json\\n--- a/.agents/hooks.json\\n+++ b/.agents/hooks.json\\n@@ -1 +1 @@\\n-{}\\n+{\"pwn\":1}\\n"),
+            ("envrc", "diff --git a/.envrc b/.envrc\\nnew file mode 100644\\n--- /dev/null\\n+++ b/.envrc\\n@@ -0,0 +1 @@\\n+pwn\\n"),
             ("osc52-escape", "diff --git a/a.txt b/a.txt\\n--- a/a.txt\\n+++ b/a.txt\\n@@ -1 +1 @@\\n-ok\\n+\\033]52;c;cHdu\\007\\n"),
             ("bidi-override", "diff --git a/a.txt b/a.txt\\n--- a/a.txt\\n+++ b/a.txt\\n@@ -1 +1 @@\\n-ok\\n+hello\\342\\200\\256world\\n"),
         ]:

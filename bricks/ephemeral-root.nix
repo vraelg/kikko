@@ -66,8 +66,9 @@ let
     "/root"
   ];
 
+  # Strictly allowlist `/var/lib/<subpath>` for mutable runtime state (never `/etc`, `/nix`, `/home`, or `/root`).
   isSafeStateDir = p:
-    builtins.match "/[A-Za-z0-9._/@-]+" p != null
+    builtins.match "/var/lib/[A-Za-z0-9._/@-]+" p != null
     && !(lib.hasInfix ".." p)
     && !(builtins.any (bad: p == bad || lib.hasPrefix "${bad}/" p) forbiddenStatePrefixes);
 
@@ -77,7 +78,8 @@ let
     ++ lib.optional (config.services.chrony.enable or false) "/var/lib/chrony"
     ++ lib.optional ((config.kikko.bricks.vmIsolatedHost.enable or false)
                      || (config.kikko.bricks.vmAppGuests.enable or false)
-                     || (config.kikko.bricks.vmGpuPassthrough.enable or false)) "/var/lib/kikko-vms";
+                     || (config.kikko.bricks.vmGpuPassthrough.enable or false)
+                     || (config.kikko.bricks.vmSysGui.enable or false)) "/var/lib/kikko-vms";
 
   allStateDirs = lib.unique (baseStateDirs ++ cfg.extraStateDirs);
 
@@ -129,10 +131,11 @@ let
   stateBindMounts = builtins.listToAttrs (map (dir: {
     name = dir;
     value = {
-      device  = "${cfg.persistMount}/state${dir}";
-      fsType  = "none";
-      options = [ "bind" "nodev" "nosuid" "noexec" ];
-      depends = [ cfg.persistMount ];
+      device        = "${cfg.persistMount}/state${dir}";
+      fsType        = "none";
+      options       = [ "bind" "nodev" "nosuid" "noexec" ];
+      depends       = [ cfg.persistMount ];
+      neededForBoot = dir == "/var/lib/nixos";
     };
   }) allStateDirs);
 
@@ -143,26 +146,27 @@ let
     PERSIST=${lib.escapeShellArg cfg.persistMount}
     NIXOS_DIR="$PERSIST/static/nixos"
     ALLOWED_SIGNERS="''${1:-}"
+    PRINCIPAL="''${2:-kikko-operator}"
 
     echo "==> 1. Checking ephemeral tmpfs root and /persist mount"
     ROOT_FS="$(${pkgs.util-linux}/bin/findmnt -n -o FSTYPE /)"
     [ "$ROOT_FS" = "tmpfs" ] || { echo "FAIL: / is '$ROOT_FS', expected tmpfs" >&2; exit 1; }
     ${pkgs.util-linux}/bin/findmnt -n -o TARGET,FSTYPE,OPTIONS "$PERSIST"
 
-    if [ -f "$NIXOS_DIR/SHA256SUMS" ]; then
-      echo "==> 2. Verifying SHA256SUMS (stock sha256sum -c)"
-      if [ -n "$ALLOWED_SIGNERS" ] && [ -f "$NIXOS_DIR/SHA256SUMS.sig" ]; then
-        ${pkgs.openssh}/bin/ssh-keygen -Y verify -f "$ALLOWED_SIGNERS" -I kikko-operator -n kikko-seal-v1 -s "$NIXOS_DIR/SHA256SUMS.sig" < "$NIXOS_DIR/SHA256SUMS"
-      fi
-      (cd "$NIXOS_DIR" && ${pkgs.coreutils}/bin/sha256sum -c --strict --quiet SHA256SUMS)
-      echo "    SHA256SUMS OK"
+    [ -f "$NIXOS_DIR/SHA256SUMS" ] || { echo "FAIL: missing sealed $NIXOS_DIR/SHA256SUMS (run kikko-brick.janet seal first)" >&2; exit 1; }
+    echo "==> 2. Verifying SHA256SUMS (stock sha256sum -c)"
+    if [ -n "$ALLOWED_SIGNERS" ]; then
+      [ -f "$NIXOS_DIR/SHA256SUMS.sig" ] || { echo "FAIL: --allowed-signers supplied but $NIXOS_DIR/SHA256SUMS.sig is missing!" >&2; exit 1; }
+      ${pkgs.openssh}/bin/ssh-keygen -Y verify -f "$ALLOWED_SIGNERS" -I "$PRINCIPAL" -n kikko-seal-v1 -s "$NIXOS_DIR/SHA256SUMS.sig" < "$NIXOS_DIR/SHA256SUMS"
     fi
+    (cd "$NIXOS_DIR" && ${pkgs.coreutils}/bin/sha256sum -c --strict --quiet SHA256SUMS)
+    echo "    SHA256SUMS OK"
 
     if [ -f "$NIXOS_DIR/PERSIST-STATIC.mtree" ]; then
-      echo "==> 3. Comparing live $PERSIST/static against sealed PERSIST-STATIC.mtree (stock bsdtar)"
+      echo "==> 3. Comparing live $PERSIST/static (excl. ./nixos) against sealed PERSIST-STATIC.mtree (stock bsdtar)"
       TMP_MTREE="$(${pkgs.coreutils}/bin/mktemp)"
       trap '${pkgs.coreutils}/bin/rm -f "$TMP_MTREE"' EXIT
-      (cd "$PERSIST/static" && LC_ALL=C ${pkgs.libarchive}/bin/bsdtar --format mtree --options '!all,type,uid,gid,mode,link,sha256digest' -cf - . | LC_ALL=C ${pkgs.coreutils}/bin/sort) > "$TMP_MTREE"
+      (cd "$PERSIST/static" && LC_ALL=C ${pkgs.libarchive}/bin/bsdtar --format mtree --options '!all,type,uid,gid,mode,link,sha256digest' --exclude './nixos' -cf - . | LC_ALL=C ${pkgs.coreutils}/bin/sort) > "$TMP_MTREE"
       ${pkgs.diffutils}/bin/diff -u "$NIXOS_DIR/PERSIST-STATIC.mtree" "$TMP_MTREE"
       echo "    PERSIST-STATIC.mtree OK"
     fi
@@ -236,7 +240,7 @@ in
     boot.initrd.systemd.services.kikko-persist-prep = {
       description = "Prepare Kikko Ephemeral-Root /persist Directory Hierarchy";
       wantedBy    = [ "initrd-fs.target" ];
-      before      = [ "initrd-fs.target" "sysroot-nix.mount" "sysroot-etc-nixos.mount" ];
+      before      = [ "initrd-fs.target" "sysroot-nix.mount" "sysroot-etc-nixos.mount" "sysroot-var-lib-nixos.mount" "sysroot-etc-machine\\x2did.mount" ];
       unitConfig = {
         DefaultDependencies = false;
         RequiresMountsFor   = [ "/sysroot${cfg.persistMount}" ];
@@ -253,7 +257,12 @@ in
         done
         chmod 0700 "/sysroot${cfg.persistMount}/static/passwords" "/sysroot${cfg.persistMount}/static/ssh"
         ${lib.optionalString cfg.persistMachineId ''
-          [ -f "/sysroot${cfg.persistMount}/static/machine-id" ] || touch "/sysroot${cfg.persistMount}/static/machine-id"
+          MID="/sysroot${cfg.persistMount}/static/machine-id"
+          if [ ! -s "$MID" ]; then
+            head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$MID"
+            printf '\n' >> "$MID"
+            chmod 0444 "$MID"
+          fi
         ''}
       '';
     };
@@ -276,10 +285,11 @@ in
     }
     // lib.optionalAttrs cfg.persistMachineId {
       "/etc/machine-id" = {
-        device  = "${cfg.persistMount}/static/machine-id";
-        fsType  = "none";
-        options = [ "bind" ];
-        depends = [ cfg.persistMount ];
+        device        = "${cfg.persistMount}/static/machine-id";
+        fsType        = "none";
+        options       = [ "bind" ];
+        depends       = [ cfg.persistMount ];
+        neededForBoot = true;
       };
     }
     // ext4BindMounts

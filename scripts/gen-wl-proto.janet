@@ -59,7 +59,7 @@
 (def- clipboard-set
   (let [t @{}] (each x clipboard-blocklist (put t x true)) t))
 
-# Guest `wl_clip.rs` upstream allowlist: exact Host non-clipboard core allowlist.
+# Guest non-clipboard upstream allowlist (exact Host non-clipboard core allowlist).
 (def- guest-upstream-allowlist
   (filter |(not (get clipboard-set $)) host-core-allowlist))
 
@@ -452,7 +452,7 @@
              "XML-verified Host Wayland core global allowlist (`kikko-wayland-relay --allowlist`)."
              host-core-allowlist)
   (emit-list "GUEST_UPSTREAM_ALLOWLIST"
-             "XML-verified Guest upstream global allowlist (`wl_clip.rs`; exact Host non-clipboard core)."
+             "XML-verified non-clipboard core global allowlist (exact Host core minus clipboard)."
              guest-upstream-allowlist)
   (emit-list "CLIPBOARD_BLOCKLIST"
              "Clipboard and primary-selection globals stripped by Host `--no-clipboard`."

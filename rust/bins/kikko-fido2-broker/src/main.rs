@@ -610,12 +610,26 @@ fn inspect_client_pin_cbor(cbor: &[u8]) -> Option<u64> {
     inspect_client_pin_cbor_with_policy(cbor, false)
 }
 
-fn parse_allowed_rpids(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| sanitize_rp_id(s).map(|clean| clean.to_ascii_lowercase()))
-        .collect()
+fn parse_allowed_rpids_strict(raw: &str) -> Result<Vec<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for tok in trimmed.split(',') {
+        let item = tok.trim();
+        if item.is_empty() {
+            return Err("empty entry in KIKKO_FIDO2_ALLOWED_RPIDS".into());
+        }
+        let Some(clean) = sanitize_rp_id(item) else {
+            return Err(format!("invalid RP ID '{}' in KIKKO_FIDO2_ALLOWED_RPIDS", item));
+        };
+        out.push(clean.to_ascii_lowercase());
+    }
+    if out.is_empty() {
+        return Err("KIKKO_FIDO2_ALLOWED_RPIDS resolved to empty set".into());
+    }
+    Ok(out)
 }
 
 fn rpid_allowed(rp: &str, allowed: &[String]) -> bool {
@@ -2054,10 +2068,16 @@ fn run_broker() -> i32 {
     let vm_label = sanitize_label(std::env::var("KIKKO_VM_LABEL").ok().as_deref());
     let allow_u2f = std::env::var("KIKKO_FIDO2_ALLOW_U2F").ok().as_deref() == Some("1");
     let allow_ctap20_pin = std::env::var("KIKKO_FIDO2_ALLOW_CTAP20_PIN").ok().as_deref() == Some("1");
-    let allowed_rpids = std::env::var("KIKKO_FIDO2_ALLOWED_RPIDS")
-        .ok()
-        .map(|s| parse_allowed_rpids(&s))
-        .unwrap_or_default();
+    let allowed_rpids = match std::env::var("KIKKO_FIDO2_ALLOWED_RPIDS") {
+        Ok(s) => match parse_allowed_rpids_strict(&s) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("kikko-fido2-broker: failing closed on invalid KIKKO_FIDO2_ALLOWED_RPIDS: {}", e);
+                return 1;
+            }
+        },
+        Err(_) => Vec::new(),
+    };
     let mut cid_state = CidState::new();
     let mut hid: Option<OpenHid> = None;
     let mut hid_lock: Option<OwnedFd> = None;
@@ -2803,15 +2823,23 @@ fn run_self_test(require_sys: bool) -> Result<(), String> {
         return Err("denial_cooldown_active timing window / O_NOFOLLOW mismatch".into());
     }
 
-    // Per-VM RP-ID allowlist & Host SAK arming tests (headless sys-gui defense)
-    let rplist = parse_allowed_rpids("GitHub.com, gitlab.com , bad\nname");
+    // Per-VM RP-ID allowlist & Host SAK arming tests (headless sys-gui defense; strict fail-closed parsing)
+    let rplist = parse_allowed_rpids_strict("GitHub.com, gitlab.com")
+        .map_err(|e| format!("parse_allowed_rpids_strict valid failed: {}", e))?;
     if rplist != vec!["github.com".to_string(), "gitlab.com".to_string()] {
-        return Err(format!("parse_allowed_rpids mismatch: {:?}", rplist));
+        return Err(format!("parse_allowed_rpids_strict mismatch: {:?}", rplist));
+    }
+    if parse_allowed_rpids_strict("https://github.com").is_ok()
+        || parse_allowed_rpids_strict("github.com, bad\nname").is_ok()
+        || parse_allowed_rpids_strict("github.com,").is_ok()
+    {
+        return Err("parse_allowed_rpids_strict failed to reject malformed allowlist entry (fail-open bug)".into());
     }
     if !matches!(classify_ctaphid_packet_full(&assert_rp_pkt, false, false, &rplist), PacketClass::Ceremony(_)) {
         return Err("allowed rpId github.com was denied".into());
     }
-    let deny_rplist = parse_allowed_rpids("bank.example");
+    let deny_rplist = parse_allowed_rpids_strict("bank.example")
+        .map_err(|e| format!("parse_allowed_rpids_strict single failed: {}", e))?;
     if classify_ctaphid_packet_full(&assert_rp_pkt, false, false, &deny_rplist) != PacketClass::DenyCbor {
         return Err("out-of-allowlist rpId github.com must deny with DenyCbor".into());
     }

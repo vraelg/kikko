@@ -1,6 +1,6 @@
 --- a/src/local_clip.rs
 +++ b/src/local_clip.rs
-@@ -0,0 +1,1073 @@
+@@ -0,0 +1,1105 @@
 +/* SPDX-License-Identifier: GPL-3.0-or-later */
 +/*! Guest-local Wayland clipboard hub & interceptor (`--local-clipboard`).
 + *
@@ -350,6 +350,7 @@
 +
 +struct DeviceState {
 +    proto: ClipProto,
++    version: u32,
 +    last_sent_gen: [u64; 2],
 +}
 +
@@ -374,7 +375,7 @@
 +pub struct LocalClipWorker {
 +    hub_fd: Option<OwnedFd>,
 +    dummy_ids: BTreeMap<ObjId, DummyIdState>,
-+    managers: BTreeMap<ObjId, ClipProto>,
++    managers: BTreeMap<ObjId, (ClipProto, u32)>,
 +    devices: BTreeMap<ObjId, DeviceState>,
 +    sources: BTreeMap<ObjId, SourceState>,
 +    offers: BTreeMap<ObjId, OfferState>,
@@ -384,6 +385,7 @@
 +    next_offer_id: u32,
 +    free_offer_ids: VecDeque<ObjId>,
 +    out_queue: VecDeque<LocalOutMsg>,
++    fatal_overflow: bool,
 +}
 +
 +impl LocalClipWorker {
@@ -401,6 +403,7 @@
 +            next_offer_id: OFFER_ID_START,
 +            free_offer_ids: VecDeque::new(),
 +            out_queue: VecDeque::new(),
++            fatal_overflow: false,
 +        };
 +        w.handle_hub_readable();
 +        w
@@ -411,7 +414,7 @@
 +    }
 +
 +    pub fn has_pending_output(&self) -> bool {
-+        !self.out_queue.is_empty()
++        self.fatal_overflow || !self.out_queue.is_empty()
 +    }
 +
 +    pub fn is_dummy_id(&self, id: ObjId) -> bool {
@@ -467,13 +470,13 @@
 +
 +    /** Bind one of our synthetic clipboard managers and emit a 12-byte `wl_display.sync`
 +     * placeholder upstream so server-side object ID allocation never drifts. */
-+    pub fn bind_manager(&mut self, id: u32, oid: ObjId, dst: &mut &mut [u8]) {
++    pub fn bind_manager(&mut self, id: u32, version: u32, oid: ObjId, dst: &mut &mut [u8]) {
 +        let proto = match id {
 +            GLOBAL_WL_DATA_DEVICE_MANAGER => ClipProto::Wl,
 +            GLOBAL_ZWLR_DATA_CONTROL_MANAGER => ClipProto::Zwlr,
 +            _ => ClipProto::Ext,
 +        };
-+        self.managers.insert(oid, proto);
++        self.managers.insert(oid, (proto, version));
 +        self.register_dummy_id(oid, dst);
 +    }
 +
@@ -539,6 +542,9 @@
 +    /** Flush queued synthetic Wayland events (and `SCM_RIGHTS` pipe fds) to `progfd`.
 +     * Returns true on socket EOF/reset. */
 +    pub fn flush_to_client(&mut self, progfd: &OwnedFd) -> Result<bool, String> {
++        if self.fatal_overflow {
++            return Ok(true);
++        }
 +        while let Some(front) = self.out_queue.front_mut() {
 +            let slice = &front.bytes[front.offset..];
 +            let iovs = [IoSlice::new(slice)];
@@ -586,8 +592,8 @@
 +        remaining_bytes: usize,
 +        in_fds: &mut VecDeque<OwnedFd>,
 +    ) -> Result<bool, String> {
-+        if let Some(&proto) = self.managers.get(&object_id) {
-+            return self.handle_manager_req(proto, object_id, opcode, msg, dst, remaining_bytes);
++        if let Some(&(proto, version)) = self.managers.get(&object_id) {
++            return self.handle_manager_req(proto, version, object_id, opcode, msg, dst, remaining_bytes);
 +        }
 +        if let Some(proto) = self.devices.get(&object_id).map(|d| d.proto) {
 +            self.handle_device_req(proto, object_id, opcode, msg)?;
@@ -607,6 +613,7 @@
 +    fn handle_manager_req(
 +        &mut self,
 +        proto: ClipProto,
++        version: u32,
 +        mgr_id: ObjId,
 +        opcode: usize,
 +        msg: &[u8],
@@ -653,6 +660,7 @@
 +                    dev_id,
 +                    DeviceState {
 +                        proto,
++                        version,
 +                        last_sent_gen: [0, 0],
 +                    },
 +                );
@@ -663,7 +671,7 @@
 +                } else if proto != ClipProto::Wl {
 +                    self.send_selection_to_device(dev_id, SLOT_CLIPBOARD);
 +                }
-+                if proto != ClipProto::Wl {
++                if proto == ClipProto::Ext || (proto == ClipProto::Zwlr && version >= 2) {
 +                    self.send_selection_to_device(dev_id, SLOT_PRIMARY);
 +                }
 +                Ok(true)
@@ -913,7 +921,11 @@
 +        let targets: Vec<ObjId> = self
 +            .devices
 +            .iter()
-+            .filter(|(_, d)| slot == SLOT_CLIPBOARD || d.proto != ClipProto::Wl)
++            .filter(|(_, d)| {
++                slot == SLOT_CLIPBOARD
++                    || d.proto == ClipProto::Ext
++                    || (d.proto == ClipProto::Zwlr && d.version >= 2)
++            })
 +            .map(|(id, _)| *id)
 +            .collect();
 +        for dev_id in targets {
@@ -921,22 +933,39 @@
 +        }
 +    }
 +
-+    fn alloc_offer_id(&mut self) -> ObjId {
++    fn alloc_offer_id(&mut self) -> Option<ObjId> {
 +        if let Some(reused) = self.free_offer_ids.pop_front() {
-+            return reused;
++            return Some(reused);
 +        }
-+        let id = ObjId(self.next_offer_id);
 +        if self.next_offer_id < OFFER_ID_END {
++            let id = ObjId(self.next_offer_id);
 +            self.next_offer_id += 1;
++            return Some(id);
 +        }
-+        id
++        let cur_gen = self.cur_gen;
++        let stale: Vec<ObjId> = self
++            .offers
++            .iter()
++            .filter(|(_, o)| o.gen != cur_gen[o.slot])
++            .map(|(id, _)| *id)
++            .collect();
++        for id in stale {
++            self.offers.remove(&id);
++            self.free_offer_ids.push_back(id);
++        }
++        if let Some(reused) = self.free_offer_ids.pop_front() {
++            return Some(reused);
++        }
++        error!("local-clip offer ID space exhausted; closing connection");
++        self.fatal_overflow = true;
++        None
 +    }
 +
 +    fn send_selection_to_device(&mut self, dev_id: ObjId, slot: usize) {
-+        let Some(proto) = self.devices.get(&dev_id).map(|d| d.proto) else {
++        let Some((proto, version)) = self.devices.get(&dev_id).map(|d| (d.proto, d.version)) else {
 +            return;
 +        };
-+        if slot == SLOT_PRIMARY && proto == ClipProto::Wl {
++        if slot == SLOT_PRIMARY && !(proto == ClipProto::Ext || (proto == ClipProto::Zwlr && version >= 2)) {
 +            return;
 +        }
 +        let gen = self.cur_gen[slot];
@@ -952,7 +981,9 @@
 +            return;
 +        }
 +
-+        let offer_id = self.alloc_offer_id();
++        let Some(offer_id) = self.alloc_offer_id() else {
++            return;
++        };
 +        self.offers.insert(offer_id, OfferState { proto, slot, gen });
 +
 +        let mimes = &self.cur_mimes[slot];
@@ -1041,7 +1072,8 @@
 +
 +    fn push_client_msg(&mut self, bytes: Vec<u8>, fds: Vec<OwnedFd>) {
 +        if self.out_queue.len() >= MAX_OUT_QUEUE {
-+            error!("local-clip client output queue full, dropping event");
++            error!("local-clip client output queue full; closing connection to prevent ID desync");
++            self.fatal_overflow = true;
 +            return;
 +        }
 +        self.out_queue.push_back(LocalOutMsg {
@@ -1303,7 +1335,7 @@
          compression,
          video,
          threads: *threads,
-@@ -2651,6 +2687,23 @@
+@@ -2651,6 +2687,24 @@
  
              set_cloexec(&wayland_fd, true)?;
  
@@ -1312,7 +1344,8 @@
 +                    .into_string()
 +                    .ok()
 +                    .and_then(|x| x.parse::<i32>().ok())
-+                    .ok_or_else(|| tag!("Failed to parse WAYPIPE_CLIP_FD"))?;
++                    .filter(|&v| v >= 3)
++                    .ok_or_else(|| tag!("Failed to parse valid WAYPIPE_CLIP_FD (>= 3)"))?;
 +                let fd = unsafe {
 +                    // SAFETY: inherited socketpair fd passed exclusively from parent `waypipe server`.
 +                    OwnedFd::from_raw_fd(RawFd::from(raw))
@@ -1327,7 +1360,7 @@
              let link_fd = if let Some(s) = wayland_socket {
                  /* For test use: provide the upstream Waypipe connection through WAYLAND_SOCKET.
                   * (To reduce the risk of unexpected connections, the downstream Wayland connection
-@@ -2665,7 +2718,7 @@
+@@ -2665,7 +2719,7 @@
                  )?
              };
  
@@ -1572,7 +1605,7 @@
 +                if let Some(ref mut lc) = glob.local_clip {
 +                    if LocalClipWorker::is_local_global(id, name) {
 +                        check_space!(length_req_wl_display_sync(), 0, remaining_space);
-+                        lc.bind_manager(id, oid, dst);
++                        lc.bind_manager(id, version, oid, dst);
 +                        return Ok(ProcMsg::Done);
 +                    }
 +                }

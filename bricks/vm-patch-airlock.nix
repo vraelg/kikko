@@ -120,12 +120,11 @@ let
     XDG_CFG="''${XDG_CONFIG_HOME:-$HOME/.config}/kikko/config"
     if [ -f "$XDG_CFG" ] && [ ! -L "$XDG_CFG" ]; then
       PERM="$(${pkgs.coreutils}/bin/stat -c '%a' "$XDG_CFG" 2>/dev/null || echo 777)"
-      case "$PERM" in
-        *00|*40|*0|*4)
-          CFG_V="$(${pkgs.gawk}/bin/awk -F '=' '/^[[:space:]]*diff-viewer[[:space:]]*=/ { gsub(/[[:space:]"]/, "", $2); print $2; exit }' "$XDG_CFG")"
-          case "$CFG_V" in auto|delta|diffr|diff) VIEWER="$CFG_V" ;; esac
-          ;;
-      esac
+      OWNER="$(${pkgs.coreutils}/bin/stat -c '%u' "$XDG_CFG" 2>/dev/null || echo -1)"
+      if [ "$OWNER" = "$(${pkgs.coreutils}/bin/id -u)" ] && [[ "$PERM" =~ ^[0-7]{3,4}$ ]] && (( (8#$PERM & 0022) == 0 )); then
+        CFG_V="$(${pkgs.gawk}/bin/awk -F '=' '/^[[:space:]]*diff-viewer[[:space:]]*=/ { gsub(/[[:space:]"]/, "", $2); print $2; exit }' "$XDG_CFG")"
+        case "$CFG_V" in auto|delta|diffr|diff) VIEWER="$CFG_V" ;; esac
+      fi
     fi
 
     render_patch() {
@@ -153,9 +152,9 @@ let
     render_patch
 
     if [ "$APPLY" = "1" ]; then
+      ${pkgs.git}/bin/git -c core.hooksPath=/dev/null -c core.symlinks=false -c core.fsmonitor=false -c protocol.allow=never apply --index --check "$PATCH_FILE"
       BRANCH="kikko/''${VM}-$(${pkgs.coreutils}/bin/date +%Y%m%d-%H%M%S)"
       ${pkgs.git}/bin/git -c core.hooksPath=/dev/null -c core.symlinks=false -c core.fsmonitor=false -c protocol.allow=never checkout -b "$BRANCH"
-      ${pkgs.git}/bin/git -c core.hooksPath=/dev/null -c core.symlinks=false -c core.fsmonitor=false -c protocol.allow=never apply --index --check "$PATCH_FILE"
       ${pkgs.git}/bin/git -c core.hooksPath=/dev/null -c core.symlinks=false -c core.fsmonitor=false -c protocol.allow=never apply --index "$PATCH_FILE"
       echo "kikko-vm-export-patch: staged validated diff on quarantine branch '$BRANCH' (review with git diff --cached before commit)." >&2
     fi
@@ -169,10 +168,10 @@ let
     fi
     VM="$1"
     REPO="$2"
-    BARE="$3"
+    BARE="$(${pkgs.coreutils}/bin/realpath -e "$3" 2>/dev/null || echo "")"
     case "$VM"   in ""|*[!A-Za-z0-9._-]*) echo "kikko-vm-git-fetch: invalid VM name" >&2; exit 1 ;; esac
     case "$REPO" in ""|.|..|*/*|*[!A-Za-z0-9._-]*) echo "kikko-vm-git-fetch: invalid repo name" >&2; exit 1 ;; esac
-    if [ ! -d "$BARE" ] || [ "$(${pkgs.git}/bin/git --git-dir="$BARE" rev-parse --is-bare-repository 2>/dev/null || echo false)" != "true" ]; then
+    if [ -z "$BARE" ] || [ ! -d "$BARE" ] || [ "$(${pkgs.git}/bin/git --git-dir="$BARE" rev-parse --is-bare-repository 2>/dev/null || echo false)" != "true" ]; then
       echo "kikko-vm-git-fetch: refusing non-bare destination '$BARE' (initialize with: git init --bare <dest.git>)" >&2
       exit 1
     fi

@@ -601,13 +601,25 @@ fn validate_patch_path(raw: &str) -> Result<(), String> {
         if matches!(
             trimmed,
             ".git"
+                | ".github"
+                | ".gitconfig"
+                | ".git-credentials"
+                | ".githooks"
                 | ".gitmodules"
                 | ".gitattributes"
+                | ".husky"
+                | ".cargo"
+                | ".npmrc"
+                | ".config"
+                | ".helix"
+                | ".agents"
+                | ".local"
                 | ".envrc"
                 | ".direnv"
                 | ".vscode"
                 | ".nvim.lua"
                 | ".exrc"
+                | ".vimrc"
                 | ".bashrc"
                 | ".bash_profile"
                 | ".profile"
@@ -1087,11 +1099,7 @@ fn cmd_peer_cid() -> i32 {
     }
 }
 
-fn cmd_connect(cid_str: &str, port_str: &str, max_wall_ms: Option<u64>, max_bytes: Option<u64>) -> i32 {
-    let Some(cid) = parse_u32_strict(cid_str).filter(|&c| c >= 3) else {
-        eprintln!("kikko-vsock-gate: invalid Guest CID '{}'", cid_str);
-        return 2;
-    };
+fn cmd_connect_cid(cid: u32, port_str: &str, max_wall_ms: Option<u64>, max_bytes: Option<u64>) -> i32 {
     let Some(port) = parse_u32_strict(port_str).filter(|&p| p > 0) else {
         eprintln!("kikko-vsock-gate: invalid AF_VSOCK port '{}'", port_str);
         return 2;
@@ -1109,6 +1117,18 @@ fn cmd_connect(cid_str: &str, port_str: &str, max_wall_ms: Option<u64>, max_byte
         PumpOutcome::Truncated => 3,
         PumpOutcome::TimedOut => 124,
     }
+}
+
+fn cmd_connect(cid_str: &str, port_str: &str, max_wall_ms: Option<u64>, max_bytes: Option<u64>) -> i32 {
+    let Some(cid) = parse_u32_strict(cid_str).filter(|&c| c >= 3) else {
+        eprintln!("kikko-vsock-gate: invalid Guest CID '{}'", cid_str);
+        return 2;
+    };
+    cmd_connect_cid(cid, port_str, max_wall_ms, max_bytes)
+}
+
+fn cmd_connect_host(port_str: &str, max_wall_ms: Option<u64>, max_bytes: Option<u64>) -> i32 {
+    cmd_connect_cid(2, port_str, max_wall_ms, max_bytes)
 }
 
 fn connect_ch_vsock(
@@ -1672,8 +1692,16 @@ fn run_self_test() -> Result<(), String> {
         return Err("ch-connect self-test failed".into());
     }
 
-    if cmd_connect("2", "8200", None, None) != 2 || cmd_connect("200", "0", None, None) != 2 {
-        return Err("cmd_connect validation failed".into());
+    if cmd_connect("2", "8200", None, None) != 2 || cmd_connect("200", "0", None, None) != 2 || cmd_connect_host("0", None, None) != 2 {
+        return Err("cmd_connect / cmd_connect_host validation failed".into());
+    }
+    if validate_patch_path(".github/workflows/ci.yml").is_ok()
+        || validate_patch_path(".cargo/config.toml").is_ok()
+        || validate_patch_path(".agents/hooks.json").is_ok()
+        || validate_patch_path(".gitconfig").is_ok()
+        || validate_patch_path(".githooks/pre-commit").is_ok()
+    {
+        return Err("validate_patch_path failed to block CI/cargo/agent/git-hook path".into());
     }
 
     // Kernel SO_PEERCRED UID verification for --listen-unix
@@ -1966,6 +1994,20 @@ fn main() {
         } else {
             process::exit(cmd_ch_connect(&args[2], &args[3], timeout_ms, max_bytes, upstream_uid));
         }
+    }
+    if args.len() >= 3 && args[1] == "--connect-host" {
+        let (timeout_ms, max_bytes, upstream_uid) = match parse_connect_limits(&args[3..]) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("kikko-vsock-gate: {}", e);
+                process::exit(2);
+            }
+        };
+        if upstream_uid.is_some() {
+            eprintln!("kikko-vsock-gate: --upstream-uid is only valid with --ch-connect");
+            process::exit(2);
+        }
+        process::exit(cmd_connect_host(&args[2], timeout_ms, max_bytes));
     }
     if args.len() >= 6 && (args[1] == "--listen" || args[1] == "--listen-unix") {
         let (opts, sock_mode, mode_rel) = match parse_listen_flags(&args[4..]) {

@@ -63,7 +63,7 @@ pub const HOST_CORE_ALLOWLIST: &[&str] = &[
     "wl_data_device_manager",
 ];
 
-/// XML-verified Guest upstream global allowlist (`wl_clip.rs`; exact Host non-clipboard core).
+/// XML-verified non-clipboard core global allowlist (exact Host core minus clipboard).
 pub const GUEST_UPSTREAM_ALLOWLIST: &[&str] = &[
     "wl_compositor",
     "wl_subcompositor",

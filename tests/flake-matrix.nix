@@ -1373,7 +1373,7 @@ in
       armDevNoX86Fd  = !(builtins.any (p: lib.hasInfix "OVMFFull" (p.name or "")) flake.packages.aarch64-linux.dev-tools.paths);
 
       # Phase 4: Verify FS-agnostic ephemeral-root evaluates cleanly across ALL 4 Disko layouts!
-      mkEphemeralSys = layoutName: diskoMod: flake.inputs.nixpkgs.lib.nixosSystem {
+      mkEphemeralSys = layoutName: diskoMod: extraEph: flake.inputs.nixpkgs.lib.nixosSystem {
         system = "x86_64-linux";
         modules = [
           flake.inputs.disko.nixosModules.disko
@@ -1381,29 +1381,42 @@ in
           ../templates/bare/configuration.nix
           nm.ephemeral-root
           {
-            kikko.bricks.ephemeralRoot.layout = layoutName;
-            users.users.admin.hashedPassword  = "$6$rounds=5000$test$test";
+            kikko.bricks.ephemeralRoot       = { layout = layoutName; } // extraEph;
+            users.users.admin.hashedPassword = "$6$rounds=5000$test$test";
           }
         ];
       };
-      ephBtrfs = (mkEphemeralSys "btrfs" flake.diskoModules.btrfs-luks2).config;
-      ephExt4  = (mkEphemeralSys "ext4"  flake.diskoModules.ext4-luks2).config;
-      ephXfs   = (mkEphemeralSys "xfs"   flake.diskoModules.xfs-thin-lvm).config;
-      ephZfs   = (mkEphemeralSys "zfs"   flake.diskoModules.zfs-native).config;
+      ephBtrfs = (mkEphemeralSys "btrfs" flake.diskoModules.btrfs-luks2 { persistMachineId = true; }).config;
+      ephExt4  = (mkEphemeralSys "ext4"  flake.diskoModules.ext4-luks2  {}).config;
+      ephXfs   = (mkEphemeralSys "xfs"   flake.diskoModules.xfs-thin-lvm {}).config;
+      ephZfs   = (mkEphemeralSys "zfs"   flake.diskoModules.zfs-native  {}).config;
       ephOk =
         builtins.all (c:
           (c.fileSystems."/".fsType or "") == "tmpfs"
           && (c.fileSystems."/persist".neededForBoot or false) == true
           && (c.fileSystems."/etc/nixos".device or "") == "/persist/static/nixos"
           && (c.fileSystems."/var/lib/nixos".device or "") == "/persist/state/var/lib/nixos"
+          && (c.fileSystems."/var/lib/nixos".neededForBoot or false) == true
           && c.users.mutableUsers == false
           && c.boot.initrd.systemd.enable == true
           && (builtins.filter (a: !a.assertion) c.assertions) == []
         ) [ ephBtrfs ephExt4 ephXfs ephZfs ]
+        && (ephBtrfs.fileSystems."/etc/machine-id".neededForBoot or false) == true
+        && !(ephExt4.fileSystems ? "/etc/machine-id")
         && ephBtrfs.services.btrfs.autoScrub.fileSystems == [ "/persist" ]
         && (ephExt4.fileSystems."/nix".device or "") == "/persist/nix"
         && (ephExt4.fileSystems."/nix".neededForBoot or false) == true
-        && (ephZfs.fileSystems."/persist".fsType or "") == "zfs";
+        && (ephZfs.fileSystems."/persist".fsType or "") == "zfs"
+        && builtins.any (a: !a.assertion) (flake.inputs.nixpkgs.lib.nixosSystem {
+          system = "x86_64-linux";
+          modules = [
+            flake.inputs.disko.nixosModules.disko
+            flake.diskoModules.ext4-luks2
+            ../templates/bare/configuration.nix
+            nm.ephemeral-root
+            { kikko.bricks.ephemeralRoot.extraStateDirs = [ "/etc/nixos" ]; users.users.admin.hashedPassword = "$6$rounds=5000$test$test"; }
+          ];
+        }).config.assertions;
     in
     if !(builtins.all dmChecks [ "none" "tuigreet" "ly" "agreety" ]) then
       throw "preAuditHardeningMatrix: displayManager / PAM / homed / dbus-broker proc check failed!"
@@ -1449,6 +1462,7 @@ in
             kikko.bricks.vmIsolatedHost.bridgeUsers             = [ "admin" ];
             kikko.bricks.kernelHardened.allowUnprivilegedUserns = true;
             kikko.bricks.kernelHardened.enableVfio              = true;
+            kikko.bricks.kernelHardened.toolchain               = "clang-cfi";
             kikko.bricks.vmGpuPassthrough = {
               users = [ "admin" ];
               vms = {
@@ -1499,19 +1513,44 @@ in
           b = { uid = 10311; cid = 311; pciBdfs = [ "0000:01:00.0" ]; };
         };
       });
+      armVfioCfg = (flake.inputs.nixpkgs.lib.nixosSystem {
+        system = "aarch64-linux";
+        modules = [
+          flake.inputs.disko.nixosModules.disko
+          flake.diskoModules.ext4-luks2
+          ../templates/bare/configuration.nix
+          nm.kernel-hardened
+          { kikko.bricks.kernelHardened.enableVfio = true; }
+        ];
+      }).config.boot.kernelPackages.kernel.configfile.moduleStructuredConfig.intermediateNixConfig;
+      negRpId = hasFailedAssert (flake.inputs.nixpkgs.lib.nixosSystem {
+        system  = "x86_64-linux";
+        modules = [
+          flake.inputs.disko.nixosModules.disko
+          flake.diskoModules.ext4-luks2
+          ../templates/bare/configuration.nix
+          nm.vm-gui-wayland
+          {
+            kikko.bricks.vmGuiWayland = {
+              users = [ "admin" ];
+              vms.bad = { cid = 211; fido2 = { enable = true; allowedRpIds = [ "https://github.com" ]; }; };
+            };
+          }
+        ];
+      });
     in
-    if (builtins.filter (a: !a.assertion) c.assertions) != [] then
-      throw "studioWorkstationGpuPassthrough failed assertions!"
-    else if !(lib.hasInfix "IOMMUFD y" kcfg) || !(lib.hasInfix "VFIO_DEVICE_CDEV y" kcfg) || !(lib.hasInfix "VFIO_PCI m" kcfg) || !(lib.hasInfix "VFIO_PCI_VGA n" kcfg) || !(lib.hasInfix "KVM_VFIO y" kcfg) || !(lib.hasInfix "VFIO_NOIOMMU? n" kcfg) then
-      throw "kernel-hardened enableVfio did not enable IOMMUFD/VFIO_DEVICE_CDEV/VFIO_PCI/KVM_VFIO while keeping VFIO_PCI_VGA=n and VFIO_NOIOMMU=n!"
-    else if !(builtins.elem "kikko-gpu-vm-comfyui.service" (svcs.kikko-gpu-vm-studio.conflicts or [])) || !(builtins.elem "kikko-gpu-vm-studio.service" (svcs.kikko-vfio-preflight-comfyui.conflicts or [])) then
-      throw "vm-gpu-passthrough missing gpuLeaseGroup Conflicts= on VM and preflight services!"
-    else if !(svcs ? kikko-gpu-passt-comfyui) || (svcs ? kikko-gpu-passt-studio) || (svcs.kikko-gpu-vm-comfyui.serviceConfig.PrivateNetwork or false) != true then
-      throw "vm-gpu-passthrough did not wire rootless passt for online comfyui while keeping offline studio & QEMU PrivateNetwork=true!"
-    else if (rescue.kikko.bricks.vmGpuPassthrough.enable or true) != false || (rescue.kikko.bricks.kernelHardened.tier or "") != "stock-6.18" || (rescue.kikko.bricks.kernelHardened.enableVfio or true) != false then
-      throw "vm-gpu-passthrough specialisation.rescue-no-vfio did not strip VFIO and switch to stock-6.18!"
-    else if !negKvmfr || !negAcs || !negIds || !negBdf then
-      throw "vm-gpu-passthrough negative safety assertions failed (kvmfr/pcie_acs_override/vfio-pci.ids/unleased BDF conflict)!"
+    if (builtins.filter (a: !a.assertion) c.assertions) != [] || (builtins.filter (a: !a.assertion) rescue.assertions) != [] then
+      throw "studioWorkstationGpuPassthrough (or its clang-cfi rescue specialisation) failed assertions!"
+    else if !(lib.hasInfix "IOMMUFD y" kcfg) || !(lib.hasInfix "VFIO_DEVICE_CDEV y" kcfg) || !(lib.hasInfix "VFIO_PCI m" kcfg) || !(lib.hasInfix "VFIO_PCI_VGA? n" kcfg) || !(lib.hasInfix "KVM_VFIO y" kcfg) || !(lib.hasInfix "VFIO_NOIOMMU? n" kcfg) || !(lib.hasInfix "VFIO_PCI_VGA? n" armVfioCfg) then
+      throw "kernel-hardened enableVfio did not enable IOMMUFD/VFIO_DEVICE_CDEV/VFIO_PCI/KVM_VFIO cleanly across x86_64 & aarch64!"
+    else if !(builtins.elem "kikko-gpu-vm-comfyui.service" (svcs.kikko-gpu-vm-studio.conflicts or [])) || !(builtins.elem "kikko-vfio-preflight-studio.service" (svcs.kikko-vfio-preflight-comfyui.conflicts or [])) || (svcs.kikko-vfio-preflight-studio.unitConfig.StopWhenUnneeded or false) != true then
+      throw "vm-gpu-passthrough missing gpuLeaseGroup Conflicts= (incl. preflight) or StopWhenUnneeded!"
+    else if !(svcs ? kikko-gpu-passt-comfyui) || (svcs ? kikko-gpu-passt-studio) || (svcs.kikko-gpu-vm-comfyui.serviceConfig.PrivateNetwork or false) != true || !(lib.hasInfix "--map-host-loopback none" (svcs.kikko-gpu-passt-comfyui.serviceConfig.ExecStart or "")) || !(builtins.elem "127.0.0.0/8" (svcs.kikko-gpu-passt-comfyui.serviceConfig.IPAddressDeny or [])) then
+      throw "vm-gpu-passthrough passt missing --map-host-loopback none, 127.0.0.0/8 IPAddressDeny, or QEMU PrivateNetwork=true!"
+    else if (rescue.kikko.bricks.vmGpuPassthrough.enable or true) != false || (rescue.kikko.bricks.kernelHardened.tier or "") != "stock-6.18" || (rescue.kikko.bricks.kernelHardened.toolchain or "") != "gcc" || (rescue.kikko.bricks.kernelHardened.enableVfio or true) != false then
+      throw "vm-gpu-passthrough specialisation.rescue-no-vfio did not strip VFIO and switch to stock-6.18/gcc!"
+    else if !negKvmfr || !negAcs || !negIds || !negBdf || !negRpId then
+      throw "vm-gpu-passthrough / vm-gui-wayland negative safety assertions failed!"
     else
       c.system.build.toplevel.drvPath;
 
@@ -1539,6 +1578,7 @@ in
             kikko.bricks.vmIsolatedHost.bridgeUsers             = [ "admin" ];
             kikko.bricks.kernelHardened.allowUnprivilegedUserns = true;
             kikko.bricks.kernelHardened.enableVfio              = true;
+            kikko.bricks.kernelHardened.toolchain               = "clang-cfi";
             kikko.bricks.vmSysGui = {
               gpuBdfs           = [ "0000:01:00.0" "0000:01:00.1" ];
               usbControllerBdfs = [ "0000:06:00.3" ];
@@ -1567,8 +1607,28 @@ in
           nm.vm-sys-gui
         ];
       }).config.assertions;
+      negDom0Wayland = builtins.any (a: !a.assertion) (flake.inputs.nixpkgs.lib.nixosSystem {
+        system  = "x86_64-linux";
+        modules = [
+          flake.inputs.disko.nixosModules.disko
+          flake.diskoModules.ext4-luks2
+          ../templates/bare/configuration.nix
+          nm.vm-gui-wayland
+          nm.vm-sys-gui
+        ];
+      }).config.assertions;
+      negLyNoPass = builtins.any (a: !a.assertion) (flake.inputs.nixpkgs.lib.nixosSystem {
+        system  = "x86_64-linux";
+        modules = [
+          flake.inputs.disko.nixosModules.disko
+          flake.diskoModules.ext4-luks2
+          ../templates/bare/configuration.nix
+          nm.vm-sys-gui
+          { kikko.bricks.vmSysGui.displayManager = "ly"; }
+        ];
+      }).config.assertions;
     in
-    if (builtins.filter (a: !a.assertion) c.assertions) != [] then
+    if (builtins.filter (a: !a.assertion) c.assertions) != [] || (builtins.filter (a: !a.assertion) rescue.assertions) != [] then
       throw "headlessSysGuiArchitectureB failed assertions!"
     else if (c.programs.hyprland.enable or false) != false || (c.services.xserver.enable or false) != false then
       throw "headlessSysGuiArchitectureB leaked Hyprland or X11 onto Dom0!"
@@ -1580,12 +1640,14 @@ in
       throw "sys-gui Guest is not ephemeral RAM-only, offline, or missing readiness/App bridge services!"
     else if !(svcs ? kikko-sys-gui-handoff) || !(svcs ? kikko-sys-gui) || !(svcs ? kikko-sys-gui-watchdog) || !(svcs ? kikko-sys-gui-console-restore) || !(svcs ? kikko-sysgui-bridge-firefox) then
       throw "headlessSysGuiArchitectureB missing handoff/VM/watchdog/restore/star-bridge units on Dom0!"
+    else if (svcs.kikko-vsock-sys-gui.serviceConfig.UMask or "") != "0007" || !(builtins.elem "d /run/kikko-vsock-bridge-app-firefox 3770 root kikko-vm-10201 -" c.systemd.tmpfiles.rules) then
+      throw "vm-sys-gui missing UMask=0007 on kikko-vsock-sys-gui or tmpfiles rule for /run/kikko-vsock-bridge-app-firefox!"
     else if (svcs.kikko-sysgui-bridge-firefox.serviceConfig.MemoryMax or "") != "16M" || (svcs.kikko-sysgui-bridge-firefox.serviceConfig.PrivateNetwork or false) != true || !(lib.hasInfix "--ch-target" (svcs.kikko-sysgui-bridge-firefox.serviceConfig.ExecStart or "")) then
       throw "kikko-sysgui-bridge-firefox is not a 16M PrivateNetwork zero-parser --ch-target star-bridge!"
-    else if (rescue.kikko.bricks.vmSysGui.enable or true) != false || (rescue.kikko.bricks.kernelHardened.tier or "") != "stock-6.18" || (rescue.kikko.bricks.kernelHardened.enableVfio or true) != false || (lib.hasInfix "blacklist amdgpu" (rescue.boot.extraModprobeConfig or "")) || (builtins.elem "vfio_pci" (rescue.boot.kernelModules or [])) then
+    else if (rescue.kikko.bricks.vmSysGui.enable or true) != false || (rescue.kikko.bricks.kernelHardened.tier or "") != "stock-6.18" || (rescue.kikko.bricks.kernelHardened.toolchain or "") != "gcc" || (rescue.kikko.bricks.kernelHardened.enableVfio or true) != false || (lib.hasInfix "blacklist amdgpu" (rescue.boot.extraModprobeConfig or "")) || (builtins.elem "vfio_pci" (rescue.boot.kernelModules or [])) then
       throw "specialisation.host-tty-rescue leaked vmSysGui, GPU blacklists, or vfio_pci!"
-    else if !negDom0Gui then
-      throw "vm-sys-gui failed to reject desktop-hyprland-seatd enabled on Dom0!"
+    else if !negDom0Gui || !negDom0Wayland || !negLyNoPass then
+      throw "vm-sys-gui negative assertions failed (desktop-hyprland-seatd / vm-gui-wayland / ly-without-password)!"
     else
       builtins.seq gImg.drvPath c.system.build.toplevel.drvPath;
 

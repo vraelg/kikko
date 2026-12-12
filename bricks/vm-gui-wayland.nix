@@ -696,56 +696,35 @@ in
 
   config = lib.mkIf cfg.enable {
     assertions = [
-      {
-        assertion = builtins.all (n: builtins.match "[A-Za-z0-9._-]+" n != null) (builtins.attrNames cfg.vms);
-        message   = "kikko.bricks.vmGuiWayland.vms: VM names must match [A-Za-z0-9._-]+.";
-      }
-      {
-        assertion = builtins.length (lib.unique cids) == builtins.length cids;
-        message   = "kikko.bricks.vmGuiWayland.vms: duplicate AF_VSOCK CID across VMs.";
-      }
-      {
-        assertion = builtins.length (lib.unique allPorts) == builtins.length allPorts;
-        message   = "kikko.bricks.vmGuiWayland.vms: duplicate Host port across wayland/audio/fido2/urlBroker listeners.";
-      }
-      {
-        assertion = builtins.all (c: c >= 3) cids;
-        message   = "kikko.bricks.vmGuiWayland.vms: Guest AF_VSOCK CID must be >= 3.";
-      }
-      {
-        assertion = builtins.all (v: v.vsockUds == null || (v.peerUid != null && v.peerUid >= 10000)) vmList;
-        message   = "kikko.bricks.vmGuiWayland.vms: setting vsockUds requires peerUid >= 10000 for kernel SO_PEERCRED verification.";
-      }
+      { assertion = builtins.all (n: builtins.match "[A-Za-z0-9._-]+" n != null) (builtins.attrNames cfg.vms); message = "kikko.bricks.vmGuiWayland.vms: VM names must match [A-Za-z0-9._-]+."; }
+      { assertion = builtins.length (lib.unique cids) == builtins.length cids; message = "kikko.bricks.vmGuiWayland.vms: duplicate AF_VSOCK CID across VMs."; }
+      { assertion = builtins.length (lib.unique allPorts) == builtins.length allPorts; message = "kikko.bricks.vmGuiWayland.vms: duplicate Host port across listeners."; }
+      { assertion = builtins.all (c: c >= 3) cids; message = "kikko.bricks.vmGuiWayland.vms: Guest AF_VSOCK CID must be >= 3."; }
+      { assertion = builtins.all (v: v.vsockUds == null || (v.peerUid != null && v.peerUid >= 10000)) vmList; message = "kikko.bricks.vmGuiWayland.vms: vsockUds requires peerUid >= 10000 for SO_PEERCRED."; }
       {
         assertion = !cfg.isolateWaypipeUid || (
           builtins.all (u: u >= 20000 && (u < 30000 || u > 31000) && u < 60000) wpUids
           && builtins.length (lib.unique wpUids) == builtins.length wpUids
           && builtins.all (u: !(builtins.elem u peerUids)) wpUids
         );
-        message   = "kikko.bricks.vmGuiWayland.vms: waypipeUid must be in 20000..59999 (excluding 30000..31000 nixbld), unique, and disjoint from peerUid.";
+        message = "kikko.bricks.vmGuiWayland.vms: waypipeUid must be in 20000..59999 (excluding nixbld), unique, and disjoint from peerUid.";
       }
-      {
-        assertion = !(privSysUnits != [] && uniqUsers != []) || (useDoas || useSudo || useSudoRs);
-        message   = "kikko.bricks.vmGuiWayland: isolateWaypipeUid/isolateFido2Uid with users requires security.doas, security.sudo, or security.sudo-rs.";
-      }
+      { assertion = !(privSysUnits != [] && uniqUsers != []) || (useDoas || useSudo || useSudoRs); message = "kikko.bricks.vmGuiWayland: isolateWaypipeUid/isolateFido2Uid with users requires doas/sudo/sudo-rs."; }
       {
         assertion = !isoFido2 || (
           cfg.fido2Uid >= 20000 && (cfg.fido2Uid < 30000 || cfg.fido2Uid > 31000) && cfg.fido2Uid < 60000
-          && !(builtins.elem cfg.fido2Uid wpUids)
-          && !(builtins.elem cfg.fido2Uid peerUids)
+          && !(builtins.elem cfg.fido2Uid wpUids) && !(builtins.elem cfg.fido2Uid peerUids)
         );
-        message   = "kikko.bricks.vmGuiWayland: fido2Uid must be in 20000..59999 (excluding 30000..31000 nixbld) and disjoint from waypipeUid/peerUid.";
+        message = "kikko.bricks.vmGuiWayland: fido2Uid must be in 20000..59999 (excluding nixbld) and disjoint from waypipeUid/peerUid.";
+      }
+      { assertion = !isoFido2 || builtins.all (v: !v.fido2.enable || v.vsockUds == null || v.peerGroup != null) vmList; message = "kikko.bricks.vmGuiWayland.vms: isolateFido2Uid + vsockUds + fido2 requires peerGroup."; }
+      {
+        assertion = builtins.all (v: v.borderColor == null || builtins.match "(rgba\\([0-9a-fA-F]{8}\\)|rgb\\([0-9a-fA-F]{6}\\))( (rgba\\([0-9a-fA-F]{8}\\)|rgb\\([0-9a-fA-F]{6}\\)))?" v.borderColor != null) vmList;
+        message = "kikko.bricks.vmGuiWayland.vms: invalid borderColor token.";
       }
       {
-        assertion = !isoFido2 || builtins.all (v: !v.fido2.enable || v.vsockUds == null || v.peerGroup != null) vmList;
-        message   = "kikko.bricks.vmGuiWayland.vms: isolateFido2Uid + vsockUds + fido2.enable requires peerGroup (e.g. kikko-vm-<peerUid>).";
-      }
-      {
-        assertion = builtins.all (v:
-          v.borderColor == null
-          || builtins.match "(rgba\\([0-9a-fA-F]{8}\\)|rgb\\([0-9a-fA-F]{6}\\))( (rgba\\([0-9a-fA-F]{8}\\)|rgb\\([0-9a-fA-F]{6}\\)))?" v.borderColor != null
-        ) vmList;
-        message   = "kikko.bricks.vmGuiWayland.vms: borderColor must be null or 1-2 Hyprland rgb(RRGGBB)/rgba(RRGGBBAA) tokens.";
+        assertion = builtins.all (v: builtins.all (rp: builtins.match "^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$" rp != null) (v.fido2.allowedRpIds or [])) vmList;
+        message = "kikko.bricks.vmGuiWayland.vms: fido2.allowedRpIds must contain bare RFC 1035 RP IDs (e.g. 'github.com').";
       }
     ];
 

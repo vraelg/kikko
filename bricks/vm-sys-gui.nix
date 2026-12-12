@@ -311,7 +311,7 @@ let
             for ((i = 0; i < 300; i++)); do
               cards=(/dev/dri/card*)
               if [ "''${#cards[@]}" -gt 0 ] && ${gPkgs.systemd}/bin/systemctl is-active --quiet seatd.service; then
-                if printf 'SYS_GUI_READY\n' | ${vsockGateBin} --connect 2 ${toString cfg.watchdogPort} --timeout-ms 5000; then
+                if printf 'SYS_GUI_READY\n' | ${vsockGateBin} --connect-host ${toString cfg.watchdogPort} --timeout-ms 5000; then
                   exit 0
                 fi
               fi
@@ -475,6 +475,18 @@ let
     done
   '';
 
+  waitSocksBin = pkgs.writeShellScript "kikko-sys-gui-wait-socks" ''
+    set -euo pipefail
+    for sock in "$@"; do
+      ok=0
+      for ((i = 0; i < 100; i++)); do
+        if [ -S "$sock" ]; then ok=1; break; fi
+        ${pkgs.coreutils}/bin/sleep 0.05
+      done
+      [ "$ok" = "1" ] || { echo "kikko-sys-gui-wait-socks: timed out on $sock" >&2; exit 1; }
+    done
+  '';
+
   # Automatic Host TTY1 console restore triggered if sys-gui fails to send SYS_GUI_READY within timeout.
   consoleRestoreScript = pkgs.writeShellScript "kikko-sys-gui-console-restore" ''
     set -euo pipefail
@@ -489,8 +501,18 @@ let
       if [ -w "$dev/driver/unbind" ]; then
         printf '%s' "$bdf" > "$dev/driver/unbind" 2>/dev/null || true
       fi
+      # Load native DRM driver bypassing our Stage-2 modprobe blacklist so drivers_probe rebinds display.
+      vend="$(cat "$dev/vendor" 2>/dev/null || echo "")"
+      case "$vend" in
+        0x1002) ${pkgs.kmod}/bin/modprobe --ignore-install amdgpu 2>/dev/null || true ;;
+        0x8086) ${pkgs.kmod}/bin/modprobe --ignore-install i915 2>/dev/null || ${pkgs.kmod}/bin/modprobe --ignore-install xe 2>/dev/null || true ;;
+        0x10de) ${pkgs.kmod}/bin/modprobe --ignore-install nouveau 2>/dev/null || true ;;
+      esac
       printf '%s' "$bdf" > /sys/bus/pci/drivers_probe 2>/dev/null || true
     done
+    if [ -w /sys/bus/platform/drivers/simple-framebuffer/bind ]; then
+      printf 'simple-framebuffer.0' > /sys/bus/platform/drivers/simple-framebuffer/bind 2>/dev/null || true
+    fi
     for vt in /sys/class/vtconsole/vtcon*; do
       [ -w "$vt/bind" ] && printf '1\n' > "$vt/bind" || true
     done
@@ -647,50 +669,18 @@ in
         "kikko.bricks.vmSysGui: gpuBdfs is empty; inspect hardware with kikko-vfio-audit and configure gpuBdfs before starting kikko-sys-gui.service.";
 
     assertions = [
-      {
-        assertion = !(config.programs.hyprland.enable or false) && !(config.services.xserver.enable or false);
-        message   = "kikko.bricks.vmSysGui: Dom0 Host MUST stay 100% headless (programs.hyprland.enable and services.xserver.enable must be false).";
-      }
-      {
-        assertion = !(((config.kikko.bricks or {}).desktopHyprlandSeatd or {}).enable or false);
-        message   = "kikko.bricks.vmSysGui: disable desktop-hyprland-seatd on Dom0 Host (vm-sys-gui runs it inside the ephemeral sys-gui Guest instead).";
-      }
-      {
-        assertion = cfg.uid >= 10000 && cfg.uid <= 39999 && cfg.cid >= 3 && cfg.cid <= 999;
-        message   = "kikko.bricks.vmSysGui: uid must be in 10000..39999 and cid in 3..999.";
-      }
-      {
-        assertion = cfg.memoryMiB >= 1024 && cfg.vcpus >= 1 && cfg.watchdogTimeoutSec >= 10 && cfg.watchdogTimeoutSec <= 300;
-        message   = "kikko.bricks.vmSysGui: require memoryMiB >= 1024, vcpus >= 1, watchdogTimeoutSec in 10..300.";
-      }
-      {
-        assertion = builtins.all isValidBdf allBdfs;
-        message   = "kikko.bricks.vmSysGui: all gpuBdfs and usbControllerBdfs must match 0000:BB:DD.F.";
-      }
-      {
-        assertion = builtins.length (lib.unique allBdfs) == builtins.length allBdfs;
-        message   = "kikko.bricks.vmSysGui: duplicate PCI BDF across gpuBdfs / usbControllerBdfs.";
-      }
-      {
-        assertion = builtins.all (n: builtins.match "[A-Za-z0-9._-]+" n != null) appNames;
-        message   = "kikko.bricks.vmSysGui.appVms: names must match [A-Za-z0-9._-]+.";
-      }
-      {
-        assertion = builtins.all (a: a.uid >= 10000 && a.uid != cfg.uid && a.cid >= 3 && a.cid != cfg.cid && a.waylandPort != cfg.watchdogPort && isValidCol a.borderColor) appList;
-        message   = "kikko.bricks.vmSysGui.appVms: invalid UID/CID/port collision with sys-gui or invalid borderColor.";
-      }
-      {
-        assertion = builtins.length (lib.unique (map (a: a.waylandPort) appList)) == builtins.length appList;
-        message   = "kikko.bricks.vmSysGui.appVms: duplicate waylandPort across bridged App VMs.";
-      }
-      {
-        assertion = !(builtins.any (m: lib.hasInfix "kvmfr" (toString m)) ((config.boot.kernelModules or []) ++ (config.boot.extraModulePackages or [])));
-        message   = "kikko.bricks.vmSysGui: out-of-tree kvmfr.ko is forbidden.";
-      }
-      {
-        assertion = !(builtins.any (p: lib.hasInfix "pcie_acs_override" p || lib.hasInfix "allow_unsafe_interrupts" p || lib.hasInfix "vfio-pci.ids=" p) (config.boot.kernelParams or []));
-        message   = "kikko.bricks.vmSysGui: pcie_acs_override, allow_unsafe_interrupts, and wildcard vfio-pci.ids= are forbidden.";
-      }
+      { assertion = !(config.programs.hyprland.enable or false) && !(config.services.xserver.enable or false); message = "kikko.bricks.vmSysGui: Dom0 Host MUST stay 100% headless (Hyprland and X11 forbidden)."; }
+      { assertion = !(((config.kikko.bricks or {}).desktopHyprlandSeatd or {}).enable or false); message = "kikko.bricks.vmSysGui: disable desktop-hyprland-seatd on Dom0 (runs inside sys-gui)."; }
+      { assertion = !(((config.kikko.bricks or {}).vmGuiWayland or {}).enable or false); message = "kikko.bricks.vmSysGui: vm-gui-wayland conflicts with headless Dom0 star-bridge (sys-gui runs Wayland bridges)."; }
+      { assertion = cfg.guestHashedPassword != null || (cfg.displayManager != "ly" && cfg.displayManager != "none"); message = "kikko.bricks.vmSysGui: displayManager 'ly'/'none' requires guestHashedPassword (tuigreet/agreety autologin via initial_session)."; }
+      { assertion = cfg.uid >= 10000 && cfg.uid <= 39999 && cfg.cid >= 3 && cfg.cid <= 999; message = "kikko.bricks.vmSysGui: uid must be in 10000..39999 and cid in 3..999."; }
+      { assertion = cfg.memoryMiB >= 1024 && cfg.vcpus >= 1 && cfg.watchdogTimeoutSec >= 10 && cfg.watchdogTimeoutSec <= 300; message = "kikko.bricks.vmSysGui: invalid memoryMiB/vcpus/watchdogTimeoutSec."; }
+      { assertion = builtins.all isValidBdf allBdfs && builtins.length (lib.unique allBdfs) == builtins.length allBdfs; message = "kikko.bricks.vmSysGui: gpuBdfs/usbControllerBdfs must be unique 0000:BB:DD.F strings."; }
+      { assertion = builtins.all (n: builtins.match "[A-Za-z0-9._-]+" n != null) appNames; message = "kikko.bricks.vmSysGui.appVms: names must match [A-Za-z0-9._-]+."; }
+      { assertion = builtins.all (a: a.uid >= 10000 && a.uid != cfg.uid && a.cid >= 3 && a.cid != cfg.cid && a.waylandPort != cfg.watchdogPort && isValidCol a.borderColor) appList; message = "kikko.bricks.vmSysGui.appVms: invalid UID/CID/port collision or borderColor."; }
+      { assertion = builtins.length (lib.unique (map (a: a.waylandPort) appList)) == builtins.length appList; message = "kikko.bricks.vmSysGui.appVms: duplicate waylandPort across bridged App VMs."; }
+      { assertion = !(builtins.any (m: lib.hasInfix "kvmfr" (toString m)) ((config.boot.kernelModules or []) ++ (config.boot.extraModulePackages or []))); message = "kikko.bricks.vmSysGui: out-of-tree kvmfr.ko is forbidden."; }
+      { assertion = !(builtins.any (p: lib.hasInfix "pcie_acs_override" p || lib.hasInfix "allow_unsafe_interrupts" p || lib.hasInfix "vfio-pci.ids=" p) (config.boot.kernelParams or [])); message = "kikko.bricks.vmSysGui: pcie_acs_override, allow_unsafe_interrupts, and vfio-pci.ids= are forbidden."; }
     ];
 
     # Two-Stage simpledrm -> vfio-pci: blacklist native DRM drivers in Stage-2 while leaving
@@ -731,21 +721,28 @@ in
       "d ${cfg.stateDir}/sys-gui 0700 ${sysGuiUser} ${sysGuiUser} -"
       "d ${sysGuiBrDir} 3770 root ${sysGuiUser} -"
       "d /run/kikko-sys-gui-watchdog 0700 root root -"
-    ];
+    ] ++ map (a: "d /run/kikko-vsock-bridge-app-${a.name} 3770 root ${cfg.userPrefix}${toString a.uid} -") appList;
 
     systemd.services = {
       kikko-vsock-sys-gui = {
         description = "Kikko Per-VM vhost-device-vsock Daemon (sys-gui)";
         after = [ "systemd-tmpfiles-setup.service" ];
         requires = [ "systemd-tmpfiles-setup.service" ];
-        unitConfig.PartOf = [ "kikko-sys-gui.service" ];
+        unitConfig = {
+          PartOf = [ "kikko-sys-gui.service" ];
+          StopWhenUnneeded = true;
+        };
         serviceConfig = {
           Type = "simple";
           User = sysGuiUser;
           Group = sysGuiUser;
+          UMask = "0007";
           RuntimeDirectory = "kikko-vsock-sys-gui";
           RuntimeDirectoryMode = "0700";
+          ExecStartPre = "-${pkgs.coreutils}/bin/rm -f ${sysGuiVsock} ${sysGuiBrUds}";
           ExecStart = "${pkgs.vhost-device-vsock}/bin/vhost-device-vsock --vm guest-cid=${toString cfg.cid},socket=${sysGuiVsock},uds-path=${sysGuiBrUds}";
+          ExecStartPost = "${waitSocksBin} ${sysGuiVsock} ${sysGuiBrUds}";
+          ExecStopPost = "-${pkgs.coreutils}/bin/rm -f ${sysGuiVsock} ${sysGuiBrUds}";
           NoNewPrivileges = true;
           PrivateTmp = true;
           PrivateNetwork = true;
@@ -766,7 +763,10 @@ in
       kikko-sys-gui-handoff = {
         description = "Kikko Two-Stage simpledrm -> vfio-pci Handoff (sys-gui)";
         after = [ "local-fs.target" "systemd-udev-settle.service" ];
-        unitConfig.PartOf = [ "kikko-sys-gui.service" ];
+        unitConfig = {
+          PartOf = [ "kikko-sys-gui.service" ];
+          StopWhenUnneeded = true;
+        };
         serviceConfig = {
           Type = "oneshot";
           RemainAfterExit = true;
@@ -896,6 +896,7 @@ in
         })
         (lib.optionalAttrs (options.kikko.bricks ? kernelHardened) {
           kikko.bricks.kernelHardened.tier       = lib.mkForce "stock-6.18";
+          kikko.bricks.kernelHardened.toolchain  = lib.mkForce "gcc";
           kikko.bricks.kernelHardened.enableVfio = lib.mkForce false;
         })
       ];

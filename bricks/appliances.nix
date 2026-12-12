@@ -326,7 +326,7 @@ let
       userOption           = null;
       userKnob             = null;
       implies              = [];
-      conflicts            = [ "desktop-hyprland-seatd" ];
+      conflicts            = [ "desktop-hyprland-seatd" "vm-gui-wayland" ];
       description          = "Architecture B Headless Dom0 + Ephemeral Offline sys-gui GPU-Passthrough Compositor VM (two-stage simpledrm->vfio-pci handoff, 45s SYS_GUI_READY watchdog + TTY1 auto-restore, zero-parser 16MiB dom0 star-bridge, reusing desktop-hyprland-seatd inside sys-gui, and specialisation.host-tty-rescue).";
     };
   };

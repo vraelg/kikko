@@ -347,7 +347,21 @@ let
   '';
 
   # Host deliver airlock CLI: safely extracts finished renders from a stopped GPU VM's `deliver.raw`
-  # mounted strictly `ro,nosuid,nodev,noexec` (zero symlinks, zero special devices, never writable Host $HOME).
+  # Wait for a Unix socket created by a Type=simple helper daemon (avoids QEMU connect races).
+  waitSockBin = pkgs.writeShellScript "kikko-gpu-wait-sock" ''
+    set -euo pipefail
+    SOCK="$1"
+    for ((i = 0; i < 100; i++)); do
+      [ -S "$SOCK" ] && exit 0
+      ${pkgs.coreutils}/bin/sleep 0.05
+    done
+    echo "kikko-gpu-wait-sock: timed out waiting for $SOCK" >&2
+    exit 1
+  '';
+
+  # Host deliver airlock CLI: extracts finished renders strictly in USERSPACE via `debugfs`
+  # (ZERO ring-0 kernel ext4 mount!), into a fresh staging subdir inside `$REAL_DEST`
+  # (never overwriting existing files/symlinks), allowing only regular non-dotfile paths.
   deliverCli = pkgs.writeShellScriptBin "kikko-vm-deliver" ''
     set -euo pipefail
     if [ "$#" -ne 2 ]; then
@@ -362,27 +376,59 @@ let
       exit 1
     fi
     IMG=${lib.escapeShellArg cfg.stateDir}"/gpu-''${VM}/deliver.raw"
-    [ -f "$IMG" ] || { echo "kikko-vm-deliver: missing $IMG" >&2; exit 1; }
+    [ -f "$IMG" ] && [ ! -L "$IMG" ] || { echo "kikko-vm-deliver: missing $IMG" >&2; exit 1; }
     REAL_DEST="$(${pkgs.coreutils}/bin/realpath -m "$DEST")"
     case "$REAL_DEST" in
-      /|/etc|/etc/*|/boot|/boot/*|/nix|/nix/*|*/.ssh|*/.ssh/*|*/.gnupg|*/.gnupg/*|*/.config|*/.config/*)
+      /|/etc|/etc/*|/boot|/boot/*|/nix|/nix/*|/root|/root/*|/var|/var/*|/usr|/usr/*|/run|/run/*|*/.ssh|*/.ssh/*|*/.gnupg|*/.gnupg/*|*/.config|*/.config/*|*/.local|*/.local/*)
         echo "kikko-vm-deliver: refusing sensitive destination '$REAL_DEST'" >&2
         exit 1 ;;
     esac
     ${pkgs.coreutils}/bin/mkdir -p "$REAL_DEST"
-    MNT="$(${pkgs.coreutils}/bin/mktemp -d /run/kikko-deliver.XXXXXX)"
-    cleanup() { ${pkgs.util-linux}/bin/umount "$MNT" 2>/dev/null || true; ${pkgs.coreutils}/bin/rmdir "$MNT" 2>/dev/null || true; }
-    trap cleanup EXIT
-    ${pkgs.util-linux}/bin/mount -o loop,ro,nosuid,nodev,noexec "$IMG" "$MNT"
-    # Copy ONLY regular files with safe non-executable modes (skipping symlinks, FIFOs, sockets, and device nodes).
-    (cd "$MNT" && ${pkgs.findutils}/bin/find . -maxdepth 8 -type f -not -name 'lost+found' -print0 \
-      | ${pkgs.findutils}/bin/xargs -0 -r -I{} ${pkgs.coreutils}/bin/cp --parents --no-dereference --no-preserve=mode,ownership --preserve=timestamps -- {} "$REAL_DEST/")
-    echo "kikko-vm-deliver: extracted regular files from $IMG -> $REAL_DEST"
+    OUT_DIR="$(${pkgs.coreutils}/bin/mktemp -d "$REAL_DEST/kikko-deliver-''${VM}.XXXXXX")"
+    COUNT=0
+
+    # Walk ext4 image strictly in userspace via debugfs; reject all dotfiles, symlinks, devices, and lost+found.
+    extract_dir() {
+      local in_dir="$1" out_dir="$2" depth="$3"
+      [ "$depth" -le 8 ] || return 0
+      while IFS='/' read -r _empty _ino mode _uid _gid name _size _rest; do
+        [ -n "$name" ] || continue
+        [ "$name" = "." ] || [ "$name" = ".." ] || [ "$name" = "lost+found" ] && continue
+        # Require leading alphanumeric char: structurally blocks all dotfiles (.bashrc/.git/.envrc/.ssh) & metachars.
+        if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+          echo "kikko-vm-deliver: skipping disallowed entry '$in_dir/$name'" >&2
+          continue
+        fi
+        local child_in
+        if [ "$in_dir" = "/" ]; then child_in="/$name"; else child_in="$in_dir/$name"; fi
+        case "$mode" in
+          100*)
+            ${pkgs.e2fsprogs}/bin/debugfs -R "dump $child_in $out_dir/$name" "$IMG" >/dev/null 2>&1
+            ${pkgs.coreutils}/bin/chmod 0644 "$out_dir/$name"
+            COUNT=$((COUNT + 1))
+            ;;
+          040*)
+            ${pkgs.coreutils}/bin/mkdir -p "$out_dir/$name"
+            ${pkgs.coreutils}/bin/chmod 0755 "$out_dir/$name"
+            extract_dir "$child_in" "$out_dir/$name" $((depth + 1))
+            ;;
+          *)
+            echo "kikko-vm-deliver: skipping non-regular entry '$child_in' (mode=$mode)" >&2
+            ;;
+        esac
+      done < <(${pkgs.e2fsprogs}/bin/debugfs -R "ls -p $in_dir" "$IMG" 2>/dev/null)
+    }
+
+    extract_dir "/" "$OUT_DIR" 0
+    echo "kikko-vm-deliver: extracted $COUNT regular file(s) in userspace from $IMG -> $OUT_DIR"
   '';
 
   leaseConflictsFor = name: vm:
     if vm.gpuLeaseGroup == null then []
-    else map (other: "kikko-gpu-vm-${other}.service") (
+    else lib.concatMap (other: [
+      "kikko-gpu-vm-${other}.service"
+      "kikko-vfio-preflight-${other}.service"
+    ]) (
       builtins.filter (other: other != name && cfg.vms.${other}.gpuLeaseGroup == vm.gpuLeaseGroup) vmNames
     );
 
@@ -546,10 +592,13 @@ in
         {
           name = prefSvc;
           value = {
-            description       = "Kikko Fail-Closed VFIO IOMMU/Reset Preflight & BDF Binding (${name})";
-            conflicts         = leases;
-            after             = leases;
-            unitConfig.PartOf = [ "${vmSvc}.service" ];
+            description = "Kikko Fail-Closed VFIO IOMMU/Reset Preflight & BDF Binding (${name})";
+            conflicts   = leases;
+            after       = leases;
+            unitConfig = {
+              PartOf           = [ "${vmSvc}.service" ];
+              StopWhenUnneeded = true;
+            };
             serviceConfig = {
               Type            = "oneshot";
               RemainAfterExit = true;
@@ -606,16 +655,22 @@ in
       ] ++ lib.optional (!vm.offline) {
         name = passtSvc;
         value = {
-          description       = "Kikko Rootless passt Network Proxy for GPU VM (${name})";
-          after             = [ "network.target" ];
-          unitConfig.PartOf = [ "${vmSvc}.service" ];
+          description = "Kikko Rootless passt Network Proxy for GPU VM (${name})";
+          after       = [ "network.target" ];
+          unitConfig = {
+            PartOf           = [ "${vmSvc}.service" ];
+            StopWhenUnneeded = true;
+          };
           serviceConfig = {
             Type                    = "simple";
             User                    = u;
             Group                   = u;
             RuntimeDirectory        = "kikko-gpu-passt-${name}";
             RuntimeDirectoryMode    = "0700";
-            ExecStart               = "${pkgs.passt}/bin/passt -f -q --socket /run/kikko-gpu-passt-${name}/passt.sock";
+            ExecStartPre            = "-${pkgs.coreutils}/bin/rm -f /run/kikko-gpu-passt-${name}/passt.sock";
+            ExecStart               = "${pkgs.passt}/bin/passt -f -q --no-map-gw --map-host-loopback none --no-dhcp-search -4 --socket /run/kikko-gpu-passt-${name}/passt.sock";
+            ExecStartPost           = "${waitSockBin} /run/kikko-gpu-passt-${name}/passt.sock";
+            ExecStopPost            = "-${pkgs.coreutils}/bin/rm -f /run/kikko-gpu-passt-${name}/passt.sock";
             NoNewPrivileges         = true;
             PrivateTmp              = true;
             ProtectHome             = true;
@@ -624,7 +679,11 @@ in
             ProtectKernelModules    = true;
             ProtectControlGroups    = true;
             DevicePolicy            = "closed";
-            IPAddressDeny           = [ "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "169.254.0.0/16" "100.64.0.0/10" ];
+            IPAddressDeny           = [
+              "127.0.0.0/8" "0.0.0.0/8" "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16"
+              "169.254.0.0/16" "100.64.0.0/10" "198.18.0.0/15" "224.0.0.0/4" "240.0.0.0/4"
+              "::1/128" "::ffff:0:0/96" "fc00::/7" "fe80::/10" "ff00::/8"
+            ];
             RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_NETLINK" ];
             LimitCORE               = 0;
           };
@@ -657,6 +716,7 @@ in
         }
         (lib.optionalAttrs (options.kikko.bricks ? kernelHardened) {
           kikko.bricks.kernelHardened.tier       = lib.mkForce "stock-6.18";
+          kikko.bricks.kernelHardened.toolchain  = lib.mkForce "gcc";
           kikko.bricks.kernelHardened.enableVfio = lib.mkForce false;
         })
         (lib.optionalAttrs (options.kikko.bricks ? desktopHyprlandSeatd) {

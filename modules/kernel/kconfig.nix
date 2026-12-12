@@ -553,7 +553,7 @@ let
       IOMMUFD                        = yes;
       VFIO_DEVICE_CDEV               = yes;
       KVM_VFIO                       = yes;
-      VFIO_PCI_VGA                   = no;
+      VFIO_PCI_VGA                   = option no;
     } else (unsetAll [
       "KVM_VFIO"
       "VFIO_PCI_VGA"

@@ -545,10 +545,10 @@
   (w "# 2. Verify every tracked file, PROVENANCE.json, RECOVERY.md, flake.lock, and baseline.tar:")
   (w "sha256sum -c --strict SHA256SUMS")
   (w "# 3. Inspect exact drift against the sealed declarative baseline (plain POSIX tar + diff):")
-  (w "TMP=$(mktemp -d) && tar -xf baseline.tar -C \"$TMP\" && LC_ALL=C diff -ruN \"$TMP\" . ; rm -rf \"$TMP\"")
-  (w "# 4. Optional: verify /boot (BOOT.sha256) and /persist/static (PERSIST-STATIC.mtree via stock bsdtar):")
+  (w "TMP=$(mktemp -d) && tar -xf baseline.tar -C \"$TMP\" && LC_ALL=C diff -ruN --no-dereference \"$TMP\" . ; rm -rf \"$TMP\"")
+  (w "# 4. Optional: verify /boot (BOOT.sha256) and /persist/static excl. ./nixos (PERSIST-STATIC.mtree via stock bsdtar):")
   (w "[ -f BOOT.sha256 ] && (cd /boot && sha256sum -c --strict /etc/nixos/BOOT.sha256)")
-  (w "[ -f PERSIST-STATIC.mtree ] && (cd /persist/static && LC_ALL=C bsdtar --format mtree --options '!all,type,uid,gid,mode,link,sha256digest' -cf - . | LC_ALL=C sort | diff -u /etc/nixos/PERSIST-STATIC.mtree -)")
+  (w "[ -f PERSIST-STATIC.mtree ] && (cd /persist/static && LC_ALL=C bsdtar --format mtree --options '!all,type,uid,gid,mode,link,sha256digest' --exclude './nixos' -cf - . | LC_ALL=C sort | diff -u /etc/nixos/PERSIST-STATIC.mtree -)")
   (w "```")
   (string buf))
 
@@ -848,10 +848,10 @@
   tar-path)
 
 (defn- write-persist-static-mtree
-  "Generate a sorted POSIX mtree manifest of `persist-static-dir` using stock `bsdtar`."
+  "Generate a sorted POSIX mtree manifest of `persist-static-dir` (excl. `./nixos` which is covered by `SHA256SUMS`) using stock `bsdtar`."
   [persist-static-dir out-path]
   (def bsdtar (or (common/which "bsdtar") (error "bsdtar (libarchive) not found on PATH for --persist-static")))
-  (def r (common/run-proc [bsdtar "--format" "mtree" "--options" "!all,type,uid,gid,mode,link,sha256digest" "-cf" "-" "."]
+  (def r (common/run-proc [bsdtar "--format" "mtree" "--options" "!all,type,uid,gid,mode,link,sha256digest" "--exclude" "./nixos" "-cf" "-" "."]
                           :cwd persist-static-dir
                           :env {"LC_ALL" "C" "TZ" "UTC"}))
   (when (not= (get r :exit-code) 0)
@@ -861,8 +861,21 @@
   (spit out-path sorted-txt)
   sorted-txt)
 
+(defn- forbidden-diff-cp?
+  [cp]
+  (or (and (< cp 0x20) (not= cp 0x0a) (not= cp 0x09))
+      (= cp 0x7f)
+      (and (>= cp 0x80) (<= cp 0x9f))
+      (= cp 0x034f)
+      (= cp 0x061c)
+      (and (>= cp 0x200b) (<= cp 0x200f))
+      (and (>= cp 0x2028) (<= cp 0x202e))
+      (and (>= cp 0x2066) (<= cp 0x2069))
+      (= cp 0xfeff)
+      (and (>= cp 0xe0000) (<= cp 0xe007f))))
+
 (defn- scrub-terminal-escapes
-  "Strip ANSI CSI/OSC/ESC, C0 controls (except LF/TAB), DEL, CR, C1, and Unicode BiDi overrides from untrusted diff text."
+  "Decode valid UTF-8 codepoints (dropping invalid/truncated bytes to prevent byte-reassembly attacks), strip ANSI ESC/CSI/OSC/DCS/APC, C0/DEL/CR/C1, BiDi, zero-width, and Unicode Tag codepoints."
   [s]
   (def out @"")
   (def n (length s))
@@ -883,7 +896,7 @@
                 (++ i))
               (when (< i n) (++ i)))
 
-            (= nb (chr "]"))
+            (or (= nb (chr "]")) (= nb (chr "P")) (= nb (chr "_")) (= nb (chr "^")) (= nb (chr "X")))
             (do
               (++ i)
               (while (< i n)
@@ -896,20 +909,53 @@
 
             (++ i))))
 
-      (and (= b 0xc2) (< (+ i 1) n) (>= (get s (+ i 1)) 0x80) (<= (get s (+ i 1)) 0x9f))
-      (set i (+ i 2))
+      (< b 0x80)
+      (do
+        (when (not (forbidden-diff-cp? b))
+          (buffer/push-byte out b))
+        (++ i))
 
-      (and (= b 0xe2) (< (+ i 2) n)
-           (or (and (= (get s (+ i 1)) 0x80)
-                    (or (= (get s (+ i 2)) 0x8e) (= (get s (+ i 2)) 0x8f)
-                        (and (>= (get s (+ i 2)) 0xaa) (<= (get s (+ i 2)) 0xae))))
-               (and (= (get s (+ i 1)) 0x81)
-                    (>= (get s (+ i 2)) 0xa6) (<= (get s (+ i 2)) 0xa9))))
-      (set i (+ i 3))
+      (and (>= b 0xc2) (<= b 0xdf) (< (+ i 1) n))
+      (let [b1 (get s (+ i 1))]
+        (if (= (band b1 0xc0) 0x80)
+          (do
+            (def cp (bor (blshift (band b 0x1f) 6) (band b1 0x3f)))
+            (when (and (>= cp 0x80) (not (forbidden-diff-cp? cp)))
+              (buffer/push-byte out b)
+              (buffer/push-byte out b1))
+            (set i (+ i 2)))
+          (++ i)))
 
-      (or (= b 0x0a) (= b 0x09) (and (>= b 0x20) (<= b 0x7e)) (>= b 0x80))
-      (do (buffer/push-byte out b) (++ i))
+      (and (>= b 0xe0) (<= b 0xef) (< (+ i 2) n))
+      (let [b1 (get s (+ i 1))
+            b2 (get s (+ i 2))]
+        (if (and (= (band b1 0xc0) 0x80) (= (band b2 0xc0) 0x80))
+          (do
+            (def cp (bor (blshift (band b 0x0f) 12) (blshift (band b1 0x3f) 6) (band b2 0x3f)))
+            (when (and (>= cp 0x800) (or (< cp 0xd800) (> cp 0xdfff)) (not (forbidden-diff-cp? cp)))
+              (buffer/push-byte out b)
+              (buffer/push-byte out b1)
+              (buffer/push-byte out b2))
+            (set i (+ i 3)))
+          (++ i)))
 
+      (and (>= b 0xf0) (<= b 0xf4) (< (+ i 3) n))
+      (let [b1 (get s (+ i 1))
+            b2 (get s (+ i 2))
+            b3 (get s (+ i 3))]
+        (if (and (= (band b1 0xc0) 0x80) (= (band b2 0xc0) 0x80) (= (band b3 0xc0) 0x80))
+          (do
+            (def cp (bor (blshift (band b 0x07) 18) (blshift (band b1 0x3f) 12)
+                         (blshift (band b2 0x3f) 6) (band b3 0x3f)))
+            (when (and (>= cp 0x10000) (<= cp 0x10ffff) (not (forbidden-diff-cp? cp)))
+              (buffer/push-byte out b)
+              (buffer/push-byte out b1)
+              (buffer/push-byte out b2)
+              (buffer/push-byte out b3))
+            (set i (+ i 4)))
+          (++ i)))
+
+      # Drop any lone continuation or invalid UTF-8 lead byte so byte-reassembly is impossible.
       (++ i)))
   (string out))
 
@@ -1592,18 +1638,66 @@
         (error (string "RECOVERY.md missing effective LUKS mapperName: " (get meta "mapperName"))))))
   {:parsed parsed :hw-sha hw-sha})
 
+(defn- assert-no-symlink-ancestors-or-target
+  "Reject any symlink along existing ancestors of `path` or at `path` itself before writing."
+  [path label]
+  (def parts (string/split "/" path))
+  (var cur (if (string/has-prefix? "/" path) "" "."))
+  (each seg parts
+    (when (not= seg "")
+      (set cur (if (= cur "") (string "/" seg) (string cur "/" seg)))
+      (when-let [st (os/lstat cur)]
+        (when (= (get st :mode) :link)
+          (error (string label ": refusing symlink path component '" cur "'")))))))
+
+(defn- assert-safe-baseline-tar
+  "Verify `baseline.tar` SHA-256 against `PROVENANCE.json` (verifying `.sig` first when requested) and reject any non-regular or traversal tar member."
+  [dir tar-path tar-bin &opt vopts]
+  (def prov-path (common/path-join dir "PROVENANCE.json"))
+  (assert-regular-file prov-path "PROVENANCE.json")
+  (def opts (or vopts {}))
+  (def sig-req (or (truthy? (get opts :require-signature)) (truthy? (get opts :allowed-signers))))
+  (def prov-raw
+    (if sig-req
+      (do
+        (assert-regular-file (common/path-join dir "PROVENANCE.json.sig") "PROVENANCE.json.sig")
+        (verify-provenance-signature dir (get opts :allowed-signers) (get opts :principal)))
+      (slurp prov-path)))
+  (def prov (json/decode prov-raw))
+  (def want-sha (get prov "baselineTarSha256"))
+  (when (or (not (string? want-sha)) (nil? (peg/match hex64-peg want-sha)))
+    (error "PROVENANCE.json missing valid baselineTarSha256 (refusing untrusted baseline.tar)"))
+  (def got-sha (sha256-str (slurp tar-path)))
+  (when (not= got-sha want-sha)
+    (error (string "baseline.tar sha256 mismatch (got " got-sha ", expected " want-sha "; refusing tampered archive)")))
+  # Inspect tar headers before extraction: allow strictly regular files (`-`) with clean relative paths.
+  (def lr (common/run-proc [tar-bin "-tvf" tar-path] :env {"LC_ALL" "C"}))
+  (when (not= (get lr :exit-code) 0)
+    (error (string "failed to inspect baseline.tar headers: " (get lr :stderr))))
+  (each ln (filter |(not= $ "") (string/split "\n" (get lr :stdout)))
+    (when (not (string/has-prefix? "-" ln))
+      (error (string "baseline.tar contains forbidden non-regular member (symlink/hardlink/device/dir): " ln)))
+    (def toks (filter |(not= $ "") (string/split " " ln)))
+    (def member (if (>= (length toks) 6) (string/join (array/slice toks 5) " ") ""))
+    (when (or (= member "") (string/has-prefix? "/" member)
+              (string/find ".." member) (string/find " -> " member))
+      (error (string "baseline.tar contains forbidden member path: " ln)))))
+
 (defn- run-drift-diff
-  "Snapshot live declarative files into a private 0700 tmpdir, compare against verified `baseline.tar`, scrub terminal escapes, and format via XDG viewer."
-  [dir &opt explicit-viewer]
+  "Snapshot live declarative files into an atomic 0700 tmpdir, verify & compare against `baseline.tar`, scrub terminal escapes, and format via XDG viewer."
+  [dir &opt explicit-viewer vopts]
   (def tar-path (common/path-join dir "baseline.tar"))
   (assert-regular-file tar-path "baseline.tar")
   (def tar-bin (or (common/which "tar") (error "tar not found on PATH")))
   (def diff-bin (or (common/which "diff") (error "diff not found on PATH")))
+  (def mktemp-bin (or (common/which "mktemp") (error "mktemp not found on PATH")))
+  (assert-safe-baseline-tar dir tar-path tar-bin vopts)
   (def xdg-cfg (read-xdg-diff-config))
   (def viewer (resolve-diff-viewer explicit-viewer xdg-cfg))
-  (def tmp (string "/tmp/kikko-diff-" (common/unique-tmp-tag)))
-  (os/mkdir tmp)
-  (os/chmod tmp 8r700)
+  (def mkr (common/run-proc [mktemp-bin "-d" "/tmp/kikko-diff-XXXXXX"]))
+  (when (not= (get mkr :exit-code) 0)
+    (error (string "mktemp -d failed: " (get mkr :stderr))))
+  (def tmp (string/trim (get mkr :stdout)))
   (defer (rm-rf tmp)
     (def base-dir (common/path-join tmp "baseline"))
     (def live-dir (common/path-join tmp "live"))
@@ -1622,7 +1716,7 @@
       (def dst (common/path-join live-dir rel))
       (mkdir-p (common/parent-dir dst))
       (spit dst (slurp (common/path-join dir rel))))
-    (def dr (common/run-proc [diff-bin "-ruN" base-dir live-dir] :env {"LC_ALL" "C"}))
+    (def dr (common/run-proc [diff-bin "-ruN" "--no-dereference" base-dir live-dir] :env {"LC_ALL" "C"}))
     (def raw-diff (get dr :stdout))
     (def clean-paths (string/replace-all (string live-dir "/") "live/"
                        (string/replace-all (string base-dir "/") "sealed/" raw-diff)))
@@ -1635,17 +1729,20 @@
 
 (defn- run-sandboxed-emit
   "Execute `emit` inside `bwrap --unshare-all --clearenv --new-session --die-with-parent` into an isolated staging dir and audit output."
-  [repo-root raw-args out-dir]
+  [repo-root raw-args out-dir &opt cat-p]
   (def bwrap (or (common/which "bwrap")
                  (error "--sandbox requested but `bwrap` (bubblewrap) was not found on PATH (refusing silent downgrade)")))
   (def janet-bin (os/realpath (or (common/which "janet") (error "janet not found on PATH"))))
   (def janet-dir (common/parent-dir janet-bin))
   (def sha-dir (if-let [sb (common/which "sha256sum")] (common/parent-dir (os/realpath sb)) "/usr/bin"))
-  (def tmp (string "/tmp/kikko-bwrap-emit-" (common/unique-tmp-tag)))
-  (os/mkdir tmp)
-  (os/chmod tmp 8r700)
+  (def mktemp-bin (or (common/which "mktemp") (error "mktemp not found on PATH")))
+  (assert-no-symlink-ancestors-or-target out-dir "emit --sandbox --out")
+  (def mkr (common/run-proc [mktemp-bin "-d" "/tmp/kikko-bwrap-emit-XXXXXX"]))
+  (when (not= (get mkr :exit-code) 0)
+    (error (string "mktemp -d failed: " (get mkr :stderr))))
+  (def tmp (string/trim (get mkr :stdout)))
   (defer (rm-rf tmp)
-    (def cat (load-catalog repo-root nil))
+    (def cat (load-catalog repo-root cat-p))
     (def cat-file (common/path-join tmp "catalog.json"))
     (spit cat-file (string (json/encode cat) "\n"))
     (def stage-out (common/path-join tmp "out"))
@@ -1686,6 +1783,7 @@
     (mkdir-p out-dir)
     (each rel produced
       (def dst (common/path-join out-dir rel))
+      (assert-no-symlink-ancestors-or-target dst "emit --sandbox writeback")
       (mkdir-p (common/parent-dir dst))
       (spit dst (slurp (common/path-join stage-out rel))))
     (get r :stdout)))
@@ -1946,6 +2044,10 @@
             (string/find "\r" clean-diff) (string/find "\xe2\x80\xae" clean-diff)
             (not (string/find "+RED BIDIOK\n" clean-diff)))
     (error (string "scrub-terminal-escapes leaked control sequence: " (string/format "%q" clean-diff))))
+  # Interleaved-NUL byte-reassembly bypass regression test (Finding #8)
+  (def reasm (scrub-terminal-escapes "\xc2\x00\x9b31m\xe2\x00\x80\xaeHI"))
+  (when (not= reasm "31mHI")
+    (error (string "scrub-terminal-escapes byte-reassembly bypass: " (string/format "%q" reasm))))
 
   # Tamper a file after seal -> run-drift-diff must report exact hunk while cmd-verify fails
   (def p-pam-d1 (common/path-join d1 "bricks/pam-hardening.nix"))
@@ -1959,6 +2061,12 @@
   (def dclean (run-drift-diff d1 "diff"))
   (when (get dclean :has-diff)
     (error "run-drift-diff reported false drift on clean sealed tree"))
+  # Tampered baseline.tar must fail closed in run-drift-diff (Finding #3)
+  (def bt-path (common/path-join d1 "baseline.tar"))
+  (def orig-bt (string (slurp bt-path)))
+  (spit bt-path "tampered-tar-bytes")
+  (expect-err "tampered-baseline-tar-rejected" |(run-drift-diff d1 "diff"))
+  (spit bt-path orig-bt)
 
   # XDG config safety: reject symlink & world-writable XDG config
   (def fake-xdg (common/path-join tmp-base "xdg"))
@@ -1981,7 +2089,7 @@
 (defn- run-self-test
   [repo-root]
   (def cat (load-catalog repo-root nil))
-  # 1. Byte-exact sha256 + bodySha256 parity across ALL 19 cataloged files
+  # 1. Byte-exact sha256 + bodySha256 parity across ALL 23 cataloged files
   (var checked 0)
   (defn check-catalog-file [rel meta]
     (def info (analyze-file (slurp (common/path-join repo-root rel)) rel))
@@ -1995,7 +2103,7 @@
   (each [_ b] (pairs (get cat "bricks")) (check-catalog-file (get b "file") b))
   (each [_ d] (pairs (get cat "diskoModules")) (check-catalog-file (get d "file") d))
   (each [rel f] (pairs (get-in cat ["bootstrapContract" "bareTemplateFiles"])) (check-catalog-file rel f))
-  (when (< checked 19) (error (string "expected >= 19 cataloged files, got " checked)))
+  (when (< checked 23) (error (string "expected >= 23 cataloged files, got " checked)))
 
   # 2. Fail-closed redactor & literal-smuggling negative cases
   (expect-err "nested"       |(analyze-file "a\n# --- config.h ---\n# --- config.h ---\n# --- /config.h ---\n" "t"))
@@ -2445,7 +2553,7 @@
       (if sandbox?
         (do
           (def out-dir (or (get opts :out) (error "emit --sandbox requires --out <dir>")))
-          (prin (run-sandboxed-emit repo-root rest out-dir)))
+          (prin (run-sandboxed-emit repo-root rest out-dir cat-p)))
         (do
           (def prov (cmd-emit repo-root (load-catalog repo-root cat-p) opts))
           (print (json/encode {"ok" true "out" (get opts :out) "emitMode" (get prov "emitMode")
@@ -2496,7 +2604,7 @@
         ([err]
           (when (and show-diff (common/file-exists? (common/path-join dir "baseline.tar")))
             (try
-              (let [dres (run-drift-diff dir diff-viewer)]
+              (let [dres (run-drift-diff dir diff-viewer vopts)]
                 (when (get dres :has-diff)
                   (eprint (string "--- Drift against sealed baseline.tar (viewer=" (get dres :viewer) ") ---"))
                   (eprin (get dres :rendered))))

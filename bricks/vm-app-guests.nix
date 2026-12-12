@@ -486,7 +486,7 @@ let
                   PATCH)
                     BASE="''${BASE:-HEAD~1}"
                     case "$BASE" in ""|-*|*[!A-Za-z0-9._/~^-]*) exit 1 ;; esac
-                    exec ${gPkgs.git}/bin/git -C "$DIR" diff --no-ext-diff --no-textconv --no-renames --no-binary "$BASE..HEAD"
+                    exec ${gPkgs.git}/bin/git -C "$DIR" diff --no-ext-diff --no-textconv --no-renames "$BASE..HEAD"
                     ;;
                   UPLOAD_PACK)
                     exec ${gPkgs.git}/bin/git-upload-pack --strict "$DIR"
