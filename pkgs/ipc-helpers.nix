@@ -89,7 +89,7 @@ in
       cargoStatic = staticPkgs.buildPackages.cargo.out;
       rustSrc     = prev.lib.cleanSourceWith {
         src = repoRoot + "/rust";
-        filter = path: type: !(type == "directory" && baseNameOf path == "target");
+        filter = path: type: !(type == "directory" && (baseNameOf path == "target" || baseNameOf path == "fuzz"));
       };
     in
     staticPkgs.stdenv.mkDerivation {

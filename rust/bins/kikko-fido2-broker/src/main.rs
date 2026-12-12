@@ -1127,18 +1127,22 @@ fn write_hid_pkt(fd: RawFd, pkt: &[u8; CTAPHID_PACKET_LEN], report_id: u8) -> bo
 /// serialize access to physical `/dev/hidrawN` transactions and Fuzzel prompts.
 fn open_hid_lock_file() -> Option<OwnedFd> {
     let mut candidates = Vec::new();
+    let uid = unsafe { sys::getuid() };
+    // When `KIKKO_FIDO2_LOCK_PATH` is explicitly configured (e.g. shared `/run/kikko-fido2/hid.lock`
+    // across `PrivateTmp=true` per-VM broker services), NEVER fall back to per-service `/tmp`.
     if let Ok(p) = std::env::var("KIKKO_FIDO2_LOCK_PATH") {
         if !p.is_empty() {
             candidates.push(p);
         }
     }
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        if !dir.is_empty() {
-            candidates.push(format!("{}/kikko-fido2-hid.lock", dir));
+    if candidates.is_empty() {
+        if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+            if !dir.is_empty() {
+                candidates.push(format!("{}/kikko-fido2-hid.lock", dir));
+            }
         }
+        candidates.push(format!("/tmp/kikko-fido2-hid-{}.lock", uid));
     }
-    let uid = unsafe { sys::getuid() };
-    candidates.push(format!("/tmp/kikko-fido2-hid-{}.lock", uid));
 
     for path in candidates {
         if let Ok(fd) = sys::open_fd(
@@ -1823,6 +1827,8 @@ fn run_prompt_server(sock_path: &str, peer_uid: u32) -> i32 {
             return 1;
         }
     };
+    use std::os::unix::fs::MetadataExt;
+    let bound_id = fs::symlink_metadata(sock_path).ok().map(|m| (m.dev(), m.ino()));
 
     while !PROMPT_STOP.load(Ordering::SeqCst) {
         let mut pfd = PollFd { fd: listen_fd.as_raw_fd(), events: POLLIN, revents: 0 };
@@ -1841,8 +1847,12 @@ fn run_prompt_server(sock_path: &str, peer_uid: u32) -> i32 {
         handle_prompt_conn(conn, peer_uid, &mut |vm, desc| prompt_ceremony_local(vm, desc, None));
     }
 
-    if let Ok(cpath) = CString::new(sock_path) {
-        unsafe { sys::unlink(cpath.as_ptr()) };
+    if let (Some((bdev, bino)), Ok(cur)) = (bound_id, fs::symlink_metadata(sock_path)) {
+        if cur.dev() == bdev && cur.ino() == bino {
+            if let Ok(cpath) = CString::new(sock_path) {
+                unsafe { sys::unlink(cpath.as_ptr()) };
+            }
+        }
     }
     0
 }
@@ -2722,12 +2732,109 @@ fn main() {
     process::exit(run_broker());
 }
 
+/// Coverage-guided libFuzzer entry point invoked by `rust/fuzz/fuzz_targets/fido2_cbor.rs`.
+#[allow(dead_code)]
+pub fn fuzz_target_entry(data: &[u8]) {
+    let mut pkt = [0u8; CTAPHID_PACKET_LEN];
+    let n = data.len().min(CTAPHID_PACKET_LEN);
+    pkt[..n].copy_from_slice(&data[..n]);
+    let cls = classify_ctaphid_packet_with_policy(&pkt, false);
+    let _ = classify_ctaphid_packet_with_policy(&pkt, true);
+    if (pkt[4] & 0x80) != 0 && ((pkt[4] & 0x7F) == CTAPHID_MSG || (pkt[4] & 0x7F) >= 0x40) {
+        assert_eq!(cls, PacketClass::DenyCmd);
+    }
+    if let Some(sub) = inspect_client_pin_cbor(data) {
+        assert!(matches!(sub, 0x01 | 0x02 | 0x05 | 0x06 | 0x07 | 0x09));
+    }
+    let _ = format_client_pin_desc(data);
+    let _ = extract_ctap2_rp_id(0x01, data);
+    let _ = extract_ctap2_rp_id(0x02, data);
+    let _ = inspect_fido_hid_descriptor(data);
+    let _ = parse_prompt_request(data);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    struct XorShift64(u64);
+    impl XorShift64 {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn fill(&mut self, buf: &mut [u8]) {
+            for b in buf.iter_mut() {
+                *b = (self.next() >> 56) as u8;
+            }
+        }
+    }
+
     #[test]
     fn self_test_passes() {
         run_self_test().expect("fido2-broker self-test");
+    }
+
+    #[test]
+    fn fuzz_fido2_cbor_ctaphid_and_hid_rd_10k() {
+        let mut rng = XorShift64(0xD1B5_4A32_D192_ED03);
+        let mut pkt = [0u8; CTAPHID_PACKET_LEN];
+        let mut buf = Vec::with_capacity(256);
+
+        for iter in 0..10_000usize {
+            // 1. Mutated CTAPHID 64-byte frames
+            rng.fill(&mut pkt);
+            let cls_no_u2f = classify_ctaphid_packet_with_policy(&pkt, false);
+            let _ = classify_ctaphid_packet_with_policy(&pkt, true);
+            if (pkt[4] & 0x80) != 0 {
+                let cmd = pkt[4] & 0x7F;
+                if cmd == CTAPHID_MSG {
+                    assert_eq!(cls_no_u2f, PacketClass::DenyCmd, "U2F CTAPHID_MSG escaped default deny");
+                }
+                if cmd >= 0x40 {
+                    assert_eq!(cls_no_u2f, PacketClass::DenyCmd, "vendor CTAPHID cmd 0x{:02x} escaped deny", cmd);
+                }
+            }
+
+            // 2. Mutated CBOR payloads -> inspect_client_pin_cbor, format_client_pin_desc, extract_ctap2_rp_id
+            let len = (rng.next() as usize) % 220;
+            buf.resize(len, 0);
+            rng.fill(&mut buf);
+            if let Some(sub) = inspect_client_pin_cbor(&buf) {
+                assert!(
+                    matches!(sub, 0x01 | 0x02 | 0x05 | 0x06 | 0x07 | 0x09),
+                    "disallowed ClientPIN subcommand 0x{:02x} bypassed validator",
+                    sub
+                );
+            }
+            let _ = format_client_pin_desc(&buf);
+            let _ = extract_ctap2_rp_id(0x01, &buf);
+            let _ = extract_ctap2_rp_id(0x02, &buf);
+
+            // 3. Explicit negative security invariants with random trailing fuzz
+            if iter % 4 == 0 {
+                let mut bad_pin = vec![0xA2, 0x01, 0x01, 0x02, if (iter & 4) == 0 { 0x03 } else { 0x04 }];
+                bad_pin.extend_from_slice(&buf[..buf.len().min(16)]);
+                assert!(inspect_client_pin_cbor(&bad_pin).is_none(), "setPIN/changePIN bypassed validator");
+
+                let mut silent_ga = b"\xa2\x01\x6agithub.com\x05\xa1\x62up\xf4".to_vec();
+                silent_ga.extend_from_slice(&buf[..buf.len().min(16)]);
+                assert!(extract_ctap2_rp_id(0x02, &silent_ga).is_none(), "up:false GetAssertion bypassed validator");
+            }
+
+            // 4. Mutated USB HID 1.11 report descriptors
+            let _ = inspect_fido_hid_descriptor(&buf);
+
+            // 5. Mutated prompt-server wire lines
+            if let Some((vm, desc)) = parse_prompt_request(&buf) {
+                assert!(!vm.is_empty() && vm.len() <= 64);
+                assert!(!desc.is_empty() && desc.len() <= 160);
+                assert!(desc.bytes().all(|b| (0x20..=0x7E).contains(&b)));
+            }
+        }
     }
 }

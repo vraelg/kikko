@@ -10,7 +10,8 @@
      `lvm`/`zpool` + `mount` sequences) and 8 Host hardening/network/desktop/kernel
      bricks (zero user applications, zero compilers, zero unfree software).
   2. **`isolation`**: VM containment machinery (3 VM/Wayland/App-VM bricks + 7
-     zero-crate static-PIE `musl` Rust boundary daemons) and an open catalog of
+     static-PIE `musl` Rust boundary daemons backed by a single pinned `libc`
+     crate) and an open catalog of
      VM-isolated ancillary applications (`containedApps`) quarantined strictly
      inside KVM Guests with explicit per-Guest `allowUnfreePackages` allowlists.
 
@@ -660,20 +661,25 @@ in
         blockDirectDns = true;
       };
       ssh-sftp-airlock = {
+        enable       = true;
         passwordAuth = false;
       };
       kernel-hardened = {
+        enable                 = true;
         enableHardenedPatchset = true;
         enableIntelMei         = false;
       };
       vm-isolated-host = {
+        enable           = true;
         vsockBackend     = "vhost-user";
         blockVmLanEgress = true;
       };
       vm-gui-wayland = {
-        isolateWaypipeUid    = true;
-        isolateFido2Uid      = true;
-        defaultClipboardMode = "explicit";
+        enable                   = true;
+        isolateWaypipeUid        = true;
+        isolateFido2Uid          = true;
+        defaultClipboardMode     = "explicit";
+        defaultFido2ConfirmTouch = true;
       };
     };
     substituterPolicy = {

@@ -15,6 +15,7 @@ members = [
     "bins/kikko-vm-cli",
     "bins/kikko-sys-cli",
 ]
+exclude = ["fuzz"]
 
 [profile.release]
 opt-level = "s"

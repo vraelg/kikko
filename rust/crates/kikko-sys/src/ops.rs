@@ -1003,7 +1003,9 @@ pub fn sd_notify_to(sock_spec: &str, msg: &str) -> Result<bool, c_int> {
     }
     let mut addr: sys::SockaddrUn = unsafe { zeroed() };
     addr.sun_family = sys::AF_UNIX as u16;
-    addr.sun_path[..bytes.len()].copy_from_slice(bytes);
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), addr.sun_path.as_mut_ptr() as *mut u8, bytes.len());
+    }
     if is_abstract {
         addr.sun_path[0] = 0;
     }

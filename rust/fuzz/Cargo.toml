@@ -1,0 +1,36 @@
+[package]
+name = "kikko-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kikko-sys = { path = "../crates/kikko-sys" }
+kikko-wl-proto = { path = "../crates/kikko-wl-proto" }
+
+[[bin]]
+name = "wayland_relay"
+path = "fuzz_targets/wayland_relay.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fido2_cbor"
+path = "fuzz_targets/fido2_cbor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vsock_gate_filters"
+path = "fuzz_targets/vsock_gate_filters.rs"
+test = false
+doc = false
+bench = false

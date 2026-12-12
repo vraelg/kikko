@@ -1571,12 +1571,127 @@ fn main() {
     process::exit(2);
 }
 
+/// Coverage-guided libFuzzer entry point invoked by `rust/fuzz/fuzz_targets/vsock_gate_filters.rs`.
+#[allow(dead_code)]
+pub fn fuzz_target_entry(data: &[u8]) {
+    let scrubbed = scrub_clipboard_bytes(data);
+    let s = std::str::from_utf8(&scrubbed).expect("scrub_clipboard_bytes emitted invalid UTF-8");
+    for ch in s.chars() {
+        assert_ne!(ch, '\x1b');
+        assert!(!is_forbidden_clip_char(ch));
+    }
+    if let Ok(line) = std::str::from_utf8(data) {
+        if let Some((url, preview)) = validate_url_strict(line) {
+            assert!(url.starts_with("http://") || url.starts_with("https://"));
+            assert!(!preview.is_empty());
+            assert!(!url.bytes().any(|b| b <= 0x20 || b >= 0x7F));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    struct XorShift64(u64);
+    impl XorShift64 {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+    }
+
     #[test]
     fn self_test_passes() {
         run_self_test().expect("vsock-gate self-test");
+    }
+
+    #[test]
+    fn fuzz_vsock_gate_scrub_and_url_10k() {
+        let mut rng = XorShift64(0xA076_1D64_78BD_642F);
+
+        let clip_frags: &[&[u8]] = &[
+            b"hello world",
+            b"\x1b[31mRED\x1b[0m",
+            b"\x1b]52;c;cHduZWQ=\x07",
+            b"\x1b]0;title\x1b\\",
+            b"\x1bP1+q\x1b\\",
+            b"\x1b_apc\x1b\\",
+            b"\xc2\x9b31m",
+            b"\xe2\x80\xaeRTLO",
+            b"\xe2\x81\xa6LRI",
+            b"\x00\x01\x07\x08\x7f\t\n",
+            b"\xff\xfe\xfd",
+        ];
+
+        let url_hosts = [
+            "127.0.0.1", "localhost", "foo.local", "10.0.0.1", "172.16.0.1",
+            "192.168.1.1", "169.254.169.254", "100.64.0.1", "[::1]",
+            "[::ffff:127.0.0.1]", "0x7f000001", "2130706433", "0177.0.0.1",
+            "example.com", "user@example.com", "github.com:443", "1.1.1.1",
+        ];
+        let url_schemes = ["http://", "https://", "file://", "javascript:", "ftp://", "HTTP://", ""];
+
+        let mut clip_in = Vec::with_capacity(256);
+        for iter in 0..10_000usize {
+            // 1. Mutated clipboard payloads: must be valid UTF-8 and zero ESC/C0/C1/bidi survivors
+            clip_in.clear();
+            let pieces = ((rng.next() as usize) % 8) + 1;
+            for _ in 0..pieces {
+                if (rng.next() & 1) == 0 {
+                    clip_in.extend_from_slice(clip_frags[(rng.next() as usize) % clip_frags.len()]);
+                } else {
+                    let n = (rng.next() as usize) % 24;
+                    for _ in 0..n {
+                        clip_in.push((rng.next() >> 56) as u8);
+                    }
+                }
+            }
+            let scrubbed = scrub_clipboard_bytes(&clip_in);
+            let s = std::str::from_utf8(&scrubbed).expect("scrub_clipboard_bytes emitted non-UTF-8");
+            for ch in s.chars() {
+                assert_ne!(ch, '\x1b', "ESC survived scrub_clipboard_bytes");
+                assert!(!is_forbidden_clip_char(ch), "forbidden control/bidi char U+{:04X} survived scrub", ch as u32);
+            }
+
+            // 2. Mutated URL payloads: SSRF/userinfo/non-http(s)/control escapes forbidden
+            let cand = if (iter & 1) == 0 {
+                let sch = url_schemes[(rng.next() as usize) % url_schemes.len()];
+                let host = url_hosts[(rng.next() as usize) % url_hosts.len()];
+                let tail_n = (rng.next() as usize) % 32;
+                let mut tail = String::with_capacity(tail_n);
+                for _ in 0..tail_n {
+                    tail.push(((rng.next() as u8) % 95 + 32) as char);
+                }
+                format!("{}{}/{}", sch, host, tail)
+            } else {
+                let n = (rng.next() as usize) % 128;
+                let mut raw = vec![0u8; n];
+                for b in raw.iter_mut() {
+                    *b = (rng.next() >> 56) as u8;
+                }
+                String::from_utf8_lossy(&raw).into_owned()
+            };
+            if let Some((url, preview)) = validate_url_strict(&cand) {
+                assert!(url.starts_with("http://") || url.starts_with("https://"), "non-http(s) URL escaped: {}", url);
+                assert!(!preview.is_empty());
+                assert!(!url.bytes().any(|b| b <= 0x20 || b >= 0x7F), "control/space byte escaped: {:?}", url);
+                let after_scheme = url.split_once("://").unwrap().1;
+                let auth = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+                assert!(!auth.contains('@'), "userinfo '@' escaped URL validator: {}", url);
+                let host_only = auth.split(':').next().unwrap_or("").to_ascii_lowercase();
+                assert_ne!(host_only, "localhost");
+                assert!(!host_only.ends_with(".local"));
+                assert!(!host_only.starts_with("127."));
+                assert!(!host_only.starts_with("10."));
+                assert!(!host_only.starts_with("192.168."));
+                assert!(!host_only.starts_with("169.254."));
+                assert!(!auth.starts_with('['), "IPv6 literal escaped URL validator: {}", url);
+            }
+        }
     }
 }

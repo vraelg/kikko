@@ -4803,6 +4803,11 @@ let
           allThirteenRustCratesPresent =
             builtins.pathExists ../rust/Cargo.toml
             && builtins.pathExists ../rust/Cargo.lock
+            && hasSubstr "exclude = [\"fuzz\"]" (builtins.readFile ../rust/Cargo.toml)
+            && builtins.pathExists ../rust/fuzz/Cargo.toml
+            && builtins.pathExists ../rust/fuzz/fuzz_targets/wayland_relay.rs
+            && builtins.pathExists ../rust/fuzz/fuzz_targets/fido2_cbor.rs
+            && builtins.pathExists ../rust/fuzz/fuzz_targets/vsock_gate_filters.rs
             && lib.all (c: builtins.pathExists (../rust/crates + "/${c}/src/lib.rs")) rustCrates
             && lib.all (b: builtins.pathExists (../rust/bins + "/${b}/src/main.rs")) rustBins;
           singlePinnedLibcCrateOnly =

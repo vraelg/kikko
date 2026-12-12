@@ -528,10 +528,19 @@
 
 (defn- ensure-out-of-band-path
   [tree-dir candidate label]
+  (def lst (os/lstat candidate))
+  (when (nil? lst)
+    (error (string label " not found: " candidate)))
+  (when (= (get lst :mode) :link)
+    (error (string "refusing symlink for " label " ('" candidate "') (trust anchor must be a regular out-of-band file)")))
   (def c-dir (canonical-path tree-dir))
   (def c-cand (canonical-path candidate))
+  (def c-parent (canonical-path (common/parent-dir candidate)))
+  (def dir-pfx (if (= c-dir "/") "/" (string c-dir "/")))
   (when (or (= c-cand c-dir)
-            (string/has-prefix? (string c-dir "/") c-cand))
+            (string/has-prefix? dir-pfx c-cand)
+            (= c-parent c-dir)
+            (string/has-prefix? dir-pfx c-parent))
     (error (string "refusing in-tree " label " ('" candidate "') inside target directory '" tree-dir
                    "' (trust anchor must live out-of-band)")))
   c-cand)
@@ -639,7 +648,7 @@
   (when (not= (get r :exit-code) 0)
     (error (string "detached OpenSSH signature verification FAILED for " prov-path ": "
                    (string/trim (string (get r :stdout) " " (get r :stderr))))))
-  true)
+  prov-raw)
 
 (defn- cmd-emit
   [repo-root catalog opts]
@@ -982,7 +991,18 @@
     (when (and catalog (get tentry "catalogSha256") (not= actual (get tentry "catalogSha256")))
       (error (string trel ": transitive file drifted from catalogSha256"))))
 
-  # Cross-file consistency: flake.nix:hostName == configuration.nix:hostName & bricks list matches
+  # Cross-file consistency: vendoredBrickDigests completeness, hostName parity, and bricks list match
+  (def p-bricks (or (get prov "bricks") @[]))
+  (each req-rel ["flake.nix" "disko.nix" "configuration.nix"]
+    (when (nil? (get parsed req-rel))
+      (error (string "PROVENANCE.json vendoredBrickDigests missing required file '" req-rel "'"))))
+  (if (= emit-mode "vendored")
+    (each b p-bricks
+      (def brel (string "bricks/" b ".nix"))
+      (when (nil? (get parsed brel))
+        (error (string "PROVENANCE.json vendoredBrickDigests missing required brick file '" brel "'"))))
+    (when (nil? (get parsed "kikko-bricks.nix"))
+      (error "PROVENANCE.json vendoredBrickDigests missing required flake-linked file 'kikko-bricks.nix'")))
   (def f-host (get-in parsed ["flake.nix" :bindings "hostName" :lit]))
   (def c-host (get-in parsed ["configuration.nix" :bindings "hostName" :lit]))
   (when (not= f-host c-host)
@@ -994,7 +1014,6 @@
         (error (string "flake.nix lists brick '" b "' but bricks/" b ".nix is missing"))))
     (when (not (common/file-exists? (common/path-join dir "kikko-bricks.nix")))
       (error "flake-linked tree missing kikko-bricks.nix")))
-  (def p-bricks (or (get prov "bricks") @[]))
   (when (not= (string/join f-bricks ",") (string/join p-bricks ","))
     (error (string "flake.nix bricks [" (string/join f-bricks ",") "] diverged from PROVENANCE.json [" (string/join p-bricks ",") "]")))
 
@@ -1026,27 +1045,32 @@
   (def req-sig (truthy? (get opts :require-signature)))
   (def allowed-signers (get opts :allowed-signers))
   (def principal (get opts :principal))
+  (def sig-requested (or req-sig (truthy? allowed-signers)))
+  # Cryptographic signature verification ALWAYS implies strict-sealed enforcement so
+  # verifying a signature can never leave localSha256 or flake.lock unverified.
+  (def eff-strict (or strict-sealed? sig-requested))
 
-  # Verify detached OpenSSH signature BEFORE parsing or trusting PROVENANCE.json.
-  (when (or req-sig allowed-signers)
-    (verify-provenance-signature dir allowed-signers principal))
+  # Verify detached OpenSSH signature BEFORE parsing and decode those exact verified bytes (no TOCTOU).
+  (def prov-raw
+    (if sig-requested
+      (verify-provenance-signature dir allowed-signers principal)
+      (slurp prov-path)))
 
-  (def prov (json/decode (slurp prov-path)))
-  (when (and req-sig (not= (get prov "stage") "sealed"))
-    (error (string "--require-signature requires PROVENANCE.json stage='sealed' (got '" (get prov "stage") "')")))
+  (def prov (json/decode prov-raw))
+  (when (and sig-requested (not= (get prov "stage") "sealed"))
+    (error (string "signature verification requires PROVENANCE.json stage='sealed' (got '" (get prov "stage") "')")))
   (def parsed (verify-core dir prov catalog true))
   (enforce-security-policy dir prov parsed catalog @{})
 
-  # Verify RECOVERY.md against recoveryMdSha256 whenever recorded (pre-seal AND sealed)
-  (when-let [rec-sha (get prov "recoveryMdSha256")]
-    (when (and (string? rec-sha) (not= rec-sha ""))
-      (when (nil? (peg/match hex64-peg rec-sha))
-        (error "PROVENANCE.json recoveryMdSha256 must be 64 lowercase hex characters"))
-      (when (not= (sha256-str (slurp (common/path-join dir "RECOVERY.md"))) rec-sha)
-        (error "RECOVERY.md sha256 does not match PROVENANCE.json recoveryMdSha256 (recovery guide altered)"))))
+  # Fail closed on missing/invalid/drifted recoveryMdSha256 (always populated by emit & seal)
+  (def rec-sha (get prov "recoveryMdSha256"))
+  (when (or (not (string? rec-sha)) (nil? (peg/match hex64-peg rec-sha)))
+    (error "PROVENANCE.json missing valid 64-char hex recoveryMdSha256"))
+  (when (not= (sha256-str (slurp (common/path-join dir "RECOVERY.md"))) rec-sha)
+    (error "RECOVERY.md sha256 does not match PROVENANCE.json recoveryMdSha256 (recovery guide altered)"))
 
   # Strict sealed check (verifies exact localSha256 of every file + RECOVERY.md + flake.lock digest & pinned inputs)
-  (when strict-sealed?
+  (when eff-strict
     (when (not= (get prov "stage") "sealed")
       (error (string "PROVENANCE.json stage is '" (get prov "stage") "' (expected 'sealed')")))
     (each [rel entry] (pairs (get prov "vendoredBrickDigests"))
@@ -1059,11 +1083,6 @@
         (error (string "sealed provenance missing " k))))
     (when (nil? (peg/match hex64-peg (get prov "bootAssetSha256")))
       (error "sealed bootAssetSha256 must be 64 lowercase hex characters"))
-    (when (nil? (peg/match hex64-peg (get prov "recoveryMdSha256")))
-      (error "sealed recoveryMdSha256 must be 64 lowercase hex characters"))
-    (def rec-raw (slurp (common/path-join dir "RECOVERY.md")))
-    (when (not= (sha256-str rec-raw) (get prov "recoveryMdSha256"))
-      (error "RECOVERY.md sha256 does not match sealed recoveryMdSha256 (recovery guide altered after seal)"))
     (def lock-p (common/path-join dir "flake.lock"))
     (when (not (common/file-exists? lock-p))
       (error "missing flake.lock for --strict-sealed verification"))
@@ -1082,6 +1101,9 @@
   (def lock-path (common/path-join dir "flake.lock"))
   (when (not (common/file-exists? prov-path)) (error "missing PROVENANCE.json"))
   (when (not (common/file-exists? lock-path)) (error "missing flake.lock — run `nix flake lock` first"))
+  # Validate out-of-band signing key BEFORE mutating PROVENANCE.json or RECOVERY.md
+  (when sign-key
+    (ensure-out-of-band-path dir sign-key "--sign-key"))
   (when (or (nil? toplevel) (not (string/has-prefix? "/nix/store/" toplevel)))
     (error "seal requires --toplevel /nix/store/..."))
   (when (or (nil? boot-sha) (nil? (peg/match hex64-peg boot-sha)))
@@ -1379,12 +1401,27 @@
       (cmd-seal d1 nil good-top good-sha false {:sign-key priv-key})
       (cmd-verify d1 nil true {:allowed-signers allowed-oob :principal "kikko-test" :require-signature true})
 
-      # Reject in-tree allowed_signers (trust anchor must be out-of-band)
+      # Reject in-tree allowed_signers AND in-tree symlink pointing out-of-band
       (def in-tree-signers (common/path-join d1 "allowed_signers"))
       (spit in-tree-signers (slurp allowed-oob))
       (expect-err "in-tree-allowed-signers"
         |(cmd-verify d1 nil true {:allowed-signers in-tree-signers :principal "kikko-test" :require-signature true}))
       (os/rm in-tree-signers)
+      (def sym-signers (common/path-join d1 "sym_signers"))
+      (common/run-proc ["ln" "-s" allowed-oob sym-signers])
+      (expect-err "in-tree-symlink-allowed-signers"
+        |(cmd-verify d1 nil true {:allowed-signers sym-signers :principal "kikko-test" :require-signature true}))
+      (os/rm sym-signers)
+
+      # Signature verification MUST imply strict-sealed (localSha256 + flake.lock) even when strict-sealed? = false
+      (spit p-pam2 (get (patch-content sealed-pam "pam-hardening.nix" [["umask" "0027"]]) :content))
+      (expect-err "sig-implies-strict-local-sha"
+        |(cmd-verify d1 nil false {:allowed-signers allowed-oob :principal "kikko-test" :require-signature true}))
+      (spit p-pam2 sealed-pam)
+      (spit lock-p bad-rev-lock)
+      (expect-err "sig-implies-strict-flake-lock"
+        |(cmd-verify d1 nil false {:allowed-signers allowed-oob :principal "kikko-test" :require-signature true}))
+      (spit lock-p good-lock)
 
       # Reject wrong principal, tampered PROVENANCE.json, tampered RECOVERY.md, and unsealed tree
       (expect-err "wrong-sig-principal"

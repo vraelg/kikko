@@ -535,12 +535,13 @@ let
     case "$ACTION" in start|stop|restart|status) ;; *) echo "kikko-gui-bridge: invalid action '$ACTION'" >&2; exit 1 ;; esac
     case "$NAME" in ""|*[!A-Za-z0-9._-]*) echo "kikko-gui-bridge: invalid VM name '$NAME'" >&2; exit 1 ;; esac
 
-    [ -n "''${WAYLAND_DISPLAY:-}" ] && ${pkgs.systemd}/bin/systemctl --user import-environment WAYLAND_DISPLAY XDG_RUNTIME_DIR 2>/dev/null || true
+    SC="${pkgs.systemd}/bin/systemctl"
+    [ -n "''${WAYLAND_DISPLAY:-}" ] && "$SC" --user import-environment WAYLAND_DISPLAY XDG_RUNTIME_DIR 2>/dev/null || true
     WL_UNIT="kikko-vm-wayland-''${NAME}.service"
     UNITS=("$WL_UNIT")
     for opt in audio fido2 url-gate; do
       u="kikko-vm-''${opt}-''${NAME}.service"
-      ${pkgs.systemd}/bin/systemctl --user cat "$u" >/dev/null 2>&1 && UNITS+=("$u")
+      "$SC" --user cat "$u" >/dev/null 2>&1 && UNITS+=("$u")
     done
     ISO_WP="${if cfg.isolateWaypipeUid then "1" else "0"}"
     ISO_FIDO2="${if isoFido2 then "1" else "0"}"
@@ -548,9 +549,10 @@ let
     [ "$ISO_WP" = "1" ] && WP_UNIT="kikko-waypipe-''${NAME}.service"
     RELAY_SOCK="/run/kikko-wp-''${NAME}/relay.sock"
     SYS_FIDO2=""
-    if [ "$ISO_FIDO2" = "1" ] && ${pkgs.systemd}/bin/systemctl cat "kikko-fido2-''${NAME}.service" >/dev/null 2>&1; then
+    PROMPT_UNIT=""
+    if [ "$ISO_FIDO2" = "1" ] && "$SC" cat "kikko-fido2-''${NAME}.service" >/dev/null 2>&1; then
       SYS_FIDO2="kikko-fido2-''${NAME}.service"
-      UNITS+=("kikko-fido2-prompt.service")
+      PROMPT_UNIT="kikko-fido2-prompt.service"
     fi
 
     wait_relay() {
@@ -558,7 +560,7 @@ let
       local i
       for ((i = 0; i < 60; i++)); do
         [ -S "$RELAY_SOCK" ] && return 0
-        if ! ${pkgs.systemd}/bin/systemctl --user is-active --quiet "$WL_UNIT"; then
+        if ! "$SC" --user is-active --quiet "$WL_UNIT"; then
           echo "kikko-gui-bridge: $WL_UNIT exited before binding $RELAY_SOCK" >&2
           return 1
         fi
@@ -570,36 +572,41 @@ let
 
     case "$ACTION" in
       start)
-        ${pkgs.systemd}/bin/systemctl --user start "''${UNITS[@]}"
+        [ -n "$PROMPT_UNIT" ] && "$SC" --user start "$PROMPT_UNIT"
+        "$SC" --user start "''${UNITS[@]}"
         wait_relay
-        [ -n "$WP_UNIT" ] && ${privBin} ${pkgs.systemd}/bin/systemctl start "$WP_UNIT"
-        [ -n "$SYS_FIDO2" ] && ${privBin} ${pkgs.systemd}/bin/systemctl start "$SYS_FIDO2"
+        [ -n "$WP_UNIT" ] && ${privBin} "$SC" start "$WP_UNIT"
+        [ -n "$SYS_FIDO2" ] && ${privBin} "$SC" start "$SYS_FIDO2"
         exit 0
         ;;
       stop)
         wp_rc=0; f_rc=0; u_rc=0
-        [ -n "$SYS_FIDO2" ] && { ${privBin} ${pkgs.systemd}/bin/systemctl stop "$SYS_FIDO2" || f_rc=$?; }
-        [ -n "$WP_UNIT" ] && { ${privBin} ${pkgs.systemd}/bin/systemctl stop "$WP_UNIT" || wp_rc=$?; }
-        ${pkgs.systemd}/bin/systemctl --user stop "''${UNITS[@]}" || u_rc=$?
+        # Keep shared singleton kikko-fido2-prompt.service running for other active FIDO2 VMs.
+        [ -n "$SYS_FIDO2" ] && { ${privBin} "$SC" stop "$SYS_FIDO2" || f_rc=$?; }
+        [ -n "$WP_UNIT" ] && { ${privBin} "$SC" stop "$WP_UNIT" || wp_rc=$?; }
+        "$SC" --user stop "''${UNITS[@]}" || u_rc=$?
         [ "$f_rc" -ne 0 ] && exit "$f_rc"
         [ "$wp_rc" -ne 0 ] && exit "$wp_rc"
         exit "$u_rc"
         ;;
       restart)
-        [ -n "$SYS_FIDO2" ] && { ${privBin} ${pkgs.systemd}/bin/systemctl stop "$SYS_FIDO2" 2>/dev/null || true; }
-        [ -n "$WP_UNIT" ] && { ${privBin} ${pkgs.systemd}/bin/systemctl stop "$WP_UNIT" 2>/dev/null || true; }
-        ${pkgs.systemd}/bin/systemctl --user restart "''${UNITS[@]}"
+        [ -n "$SYS_FIDO2" ] && { ${privBin} "$SC" stop "$SYS_FIDO2" 2>/dev/null || true; }
+        [ -n "$WP_UNIT" ] && { ${privBin} "$SC" stop "$WP_UNIT" 2>/dev/null || true; }
+        [ -n "$PROMPT_UNIT" ] && "$SC" --user start "$PROMPT_UNIT"
+        "$SC" --user restart "''${UNITS[@]}"
         wait_relay
-        [ -n "$WP_UNIT" ] && ${privBin} ${pkgs.systemd}/bin/systemctl start "$WP_UNIT"
-        [ -n "$SYS_FIDO2" ] && ${privBin} ${pkgs.systemd}/bin/systemctl start "$SYS_FIDO2"
+        [ -n "$WP_UNIT" ] && ${privBin} "$SC" start "$WP_UNIT"
+        [ -n "$SYS_FIDO2" ] && ${privBin} "$SC" start "$SYS_FIDO2"
         exit 0
         ;;
       status)
-        u_rc=0; wp_rc=0; f_rc=0
-        ${pkgs.systemd}/bin/systemctl --no-pager --user status "''${UNITS[@]}" || u_rc=$?
-        [ -n "$WP_UNIT" ] && { ${pkgs.systemd}/bin/systemctl --no-pager status "$WP_UNIT" || wp_rc=$?; }
-        [ -n "$SYS_FIDO2" ] && { ${pkgs.systemd}/bin/systemctl --no-pager status "$SYS_FIDO2" || f_rc=$?; }
+        u_rc=0; wp_rc=0; f_rc=0; p_rc=0
+        "$SC" --no-pager --user status "''${UNITS[@]}" || u_rc=$?
+        [ -n "$PROMPT_UNIT" ] && { "$SC" --no-pager --user status "$PROMPT_UNIT" || p_rc=$?; }
+        [ -n "$WP_UNIT" ] && { "$SC" --no-pager status "$WP_UNIT" || wp_rc=$?; }
+        [ -n "$SYS_FIDO2" ] && { "$SC" --no-pager status "$SYS_FIDO2" || f_rc=$?; }
         [ "$f_rc" -ne 0 ] && exit "$f_rc"
+        [ "$p_rc" -ne 0 ] && exit "$p_rc"
         [ "$wp_rc" -ne 0 ] && exit "$wp_rc"
         exit "$u_rc"
         ;;
@@ -722,6 +729,10 @@ in
           && !(builtins.elem cfg.fido2Uid peerUids)
         );
         message   = "kikko.bricks.vmGuiWayland: fido2Uid must be in 20000..59999 (excluding 30000..31000 nixbld) and disjoint from waypipeUid/peerUid.";
+      }
+      {
+        assertion = !isoFido2 || builtins.all (v: !v.fido2.enable || v.vsockUds == null || v.peerGroup != null) vmList;
+        message   = "kikko.bricks.vmGuiWayland.vms: isolateFido2Uid + vsockUds + fido2.enable requires peerGroup (e.g. kikko-vm-<peerUid>).";
       }
       {
         assertion = builtins.all (v:

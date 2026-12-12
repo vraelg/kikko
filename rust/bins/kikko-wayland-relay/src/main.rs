@@ -40,8 +40,8 @@ const MAX_PAIRS: usize = 64;
 const DATA_BUF_LEN: usize = 65536;
 const MAX_MSGS_PER_TURN: usize = 16;
 const MAX_REGISTRY_IDS: usize = 32;
-const MAX_BLOCKED_GLOBALS: usize = 64;
-const MAX_ALLOWED_GLOBALS: usize = 128;
+const MAX_BLOCKED_GLOBALS: usize = 512;
+const MAX_ALLOWED_GLOBALS: usize = 256;
 const MAX_XDG_IDS: usize = 128;
 const MAX_HELD_INCOMPLETE_FDS: usize = 32;
 const PARSE_BUF_CAP: usize = DATA_BUF_LEN * 2;
@@ -2155,12 +2155,202 @@ fn main() {
     }
 }
 
+/// Seed a live `RelayPair` with registry `id=2`, advertised globals (`wl_compositor=1`,
+/// `wl_shm=2`, `xdg_wm_base=3`), and bound objects (`xdg_wm_base=10`, `xdg_surface=11`,
+/// `xdg_toplevel=12`, `wl_shm=13`) so fuzz harnesses actually reach every XDG, SHM, and
+/// registry parser branch.
+#[allow(dead_code)]
+fn seed_fuzz_pair(pol: &RelayPolicy) -> Option<RelayPair> {
+    let f0 = sys::open_fd(std::path::Path::new("/dev/null"), sys::O_RDONLY | sys::O_CLOEXEC, 0).ok()?;
+    let f1 = sys::open_fd(std::path::Path::new("/dev/null"), sys::O_RDONLY | sys::O_CLOEXEC, 0).ok()?;
+    let mut pair = RelayPair::new(f0, f1);
+
+    // C->S: wl_display(1).get_registry(new_id=2)
+    let mut cli_reg = WlStreamBuf::new();
+    push_u32_ne(&mut cli_reg.data, 1);
+    push_u32_ne(&mut cli_reg.data, (12 << 16) | 1);
+    push_u32_ne(&mut cli_reg.data, 2);
+    filter_wayland_frames(&mut pair, true, pol, &mut cli_reg)?;
+
+    // S->C: advertise wl_compositor(1), wl_shm(2), xdg_wm_base(3)
+    let mut srv = WlStreamBuf::new();
+    srv.data.extend(build_wl_global_event(2, 1, "wl_compositor", 5));
+    srv.data.extend(build_wl_global_event(2, 2, "wl_shm", 1));
+    srv.data.extend(build_wl_global_event(2, 3, "xdg_wm_base", 5));
+    filter_wayland_frames(&mut pair, false, pol, &mut srv)?;
+
+    // C->S: bind xdg_wm_base(name=3 -> id=10), bind wl_shm(name=2 -> id=13),
+    //       xdg_wm_base(10).get_xdg_surface(id=11, surface=1), xdg_surface(11).get_toplevel(id=12)
+    let mut cli_bind = WlStreamBuf::new();
+    for (gname, iface, ver, new_id) in [(3u32, "xdg_wm_base", 5u32, 10u32), (2u32, "wl_shm", 1u32, 13u32)] {
+        let start = cli_bind.data.len();
+        push_u32_ne(&mut cli_bind.data, 2);
+        push_u32_ne(&mut cli_bind.data, 0);
+        push_u32_ne(&mut cli_bind.data, gname);
+        wl_push_string(&mut cli_bind.data, iface);
+        push_u32_ne(&mut cli_bind.data, ver);
+        push_u32_ne(&mut cli_bind.data, new_id);
+        let sz = ((cli_bind.data.len() - start) as u32) << 16;
+        cli_bind.data[start + 4..start + 8].copy_from_slice(&sz.to_ne_bytes());
+    }
+    // xdg_wm_base(10).get_xdg_surface(new_id=11, surface=1) -> op 2, 16 B
+    push_u32_ne(&mut cli_bind.data, 10);
+    push_u32_ne(&mut cli_bind.data, (16 << 16) | 2);
+    push_u32_ne(&mut cli_bind.data, 11);
+    push_u32_ne(&mut cli_bind.data, 1);
+    // xdg_surface(11).get_toplevel(new_id=12) -> op 1, 12 B
+    push_u32_ne(&mut cli_bind.data, 11);
+    push_u32_ne(&mut cli_bind.data, (12 << 16) | 1);
+    push_u32_ne(&mut cli_bind.data, 12);
+    filter_wayland_frames(&mut pair, true, pol, &mut cli_bind)?;
+
+    Some(pair)
+}
+
+/// Coverage-guided libFuzzer entry point invoked by `rust/fuzz/fuzz_targets/wayland_relay.rs`.
+#[allow(dead_code)]
+pub fn fuzz_target_entry(data: &[u8]) {
+    if data.is_empty() {
+        return;
+    }
+    let from_client = (data[0] & 1) != 0;
+    let pol = RelayPolicy {
+        allowlist: true,
+        no_clipboard: true,
+        no_gpu: true,
+        no_fullscreen: true,
+        title_prefix: Some("[vm] ".into()),
+        app_id_prefix: Some("kikko-vm.vm.".into()),
+    };
+    let Some(mut pair) = seed_fuzz_pair(&pol) else {
+        return;
+    };
+    let mut sb = WlStreamBuf::new();
+    sb.data.extend_from_slice(&data[1..]);
+    let _ = filter_wayland_frames(&mut pair, from_client, &pol, &mut sb);
+    let s = String::from_utf8_lossy(data);
+    let t = sanitize_window_title(&s, "[vm] ");
+    assert!(t.starts_with("[vm] ") && !t.chars().any(is_unsafe_title_char));
+    let a = sanitize_window_app_id(&s, "kikko-vm.vm.");
+    assert!(a.starts_with("kikko-vm.vm."));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    struct XorShift64(u64);
+    impl XorShift64 {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn fill(&mut self, buf: &mut [u8]) {
+            for b in buf.iter_mut() {
+                *b = (self.next() >> 56) as u8;
+            }
+        }
+    }
+
     #[test]
     fn self_test_passes() {
         run_self_test().expect("wayland-relay self-test");
+    }
+
+    #[test]
+    fn fuzz_wayland_relay_frames_10k() {
+        let pol = RelayPolicy {
+            allowlist: true,
+            no_clipboard: true,
+            no_gpu: true,
+            no_fullscreen: true,
+            title_prefix: Some("[vm] ".into()),
+            app_id_prefix: Some("kikko-vm.vm.".into()),
+        };
+        let mut rng = XorShift64(0x9E37_79B9_7F4A_7C15);
+
+        let blocked_ifaces = [
+            "wl_data_device_manager",
+            "zwlr_data_control_manager_v1",
+            "ext_data_control_manager_v1",
+            "zwp_linux_dmabuf_v1",
+            "zwlr_screencopy_manager_v1",
+            "zwp_virtual_keyboard_manager_v1",
+            "wp_security_context_manager_v1",
+        ];
+
+        for iter in 0..10_000usize {
+            let mut pair = seed_fuzz_pair(&pol).expect("seed_fuzz_pair");
+            debug_assert!(pair.shm_ids.contains(&13) && pair.xdg_wm_base_ids.contains(&10) && pair.xdg_surface_ids.contains(&11) && pair.xdg_toplevel_ids.contains(&12));
+
+            let mode = iter % 5;
+            if mode == 0 {
+                // Pure random / truncated wire bytes in either direction must never panic
+                let len = (rng.next() as usize) % 192;
+                let mut sb = WlStreamBuf::new();
+                sb.data.resize(len, 0);
+                rng.fill(&mut sb.data);
+                let _ = filter_wayland_frames(&mut pair, (iter & 1) == 0, &pol, &mut sb);
+            } else if mode == 1 {
+                // Random blocked interface bind MUST fail closed
+                let iface = blocked_ifaces[(rng.next() as usize) % blocked_ifaces.len()];
+                let gname = ((rng.next() as u32) % 1000).saturating_add(1);
+                let mut sb = WlStreamBuf::new();
+                push_u32_ne(&mut sb.data, 2);
+                push_u32_ne(&mut sb.data, 0);
+                push_u32_ne(&mut sb.data, gname);
+                wl_push_string(&mut sb.data, iface);
+                push_u32_ne(&mut sb.data, 1);
+                push_u32_ne(&mut sb.data, 50);
+                let sz = (sb.data.len() as u32) << 16;
+                sb.data[4..8].copy_from_slice(&sz.to_ne_bytes());
+                assert!(
+                    filter_wayland_frames(&mut pair, true, &pol, &mut sb).is_none(),
+                    "blocked interface '{}' escaped allowlist",
+                    iface
+                );
+            } else if mode == 2 {
+                // Random title / app_id sanitization must never strip prefix or emit unsafe control/bidi chars
+                let mut raw_bytes = vec![0u8; (rng.next() as usize) % 96];
+                rng.fill(&mut raw_bytes);
+                let raw_s = String::from_utf8_lossy(&raw_bytes);
+                let t = sanitize_window_title(&raw_s, "[vm] ");
+                assert!(t.starts_with("[vm] "));
+                assert!(!t.chars().any(is_unsafe_title_char));
+                let a = sanitize_window_app_id(&raw_s, "kikko-vm.vm.");
+                assert!(a.starts_with("kikko-vm.vm."));
+                assert!(a.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')));
+            } else if mode == 3 {
+                // Attaching a non-S_ISREG pipe FD to any client frame MUST fail closed
+                let (pr, _pw) = sys::pipe2_cloexec().expect("pipe");
+                let mut sb = WlStreamBuf::new();
+                push_u32_ne(&mut sb.data, 13);
+                push_u32_ne(&mut sb.data, (16 << 16) | 0);
+                push_u32_ne(&mut sb.data, 99);
+                push_u32_ne(&mut sb.data, 4096);
+                sb.fds.push_back(pr);
+                assert!(
+                    filter_wayland_frames(&mut pair, true, &pol, &mut sb).is_none(),
+                    "non-regular pipe FD escaped strict_client_fds"
+                );
+            } else {
+                // Structured frame header with mutated payload/opcode/size
+                let mut sb = WlStreamBuf::new();
+                let obj = [1u32, 2, 10, 11, 12, 13][(rng.next() as usize) % 6];
+                let op = (rng.next() & 0x0F) as u16;
+                let words = ((rng.next() as usize) % 16) + 2;
+                let sz = (words * 4) as u32;
+                push_u32_ne(&mut sb.data, obj);
+                push_u32_ne(&mut sb.data, (sz << 16) | (op as u32));
+                let mut body = vec![0u8; (words - 2) * 4];
+                rng.fill(&mut body);
+                sb.data.extend_from_slice(&body);
+                let _ = filter_wayland_frames(&mut pair, (iter & 1) == 0, &pol, &mut sb);
+            }
+        }
     }
 }
