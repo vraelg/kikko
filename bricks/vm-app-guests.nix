@@ -805,6 +805,7 @@ in
         cid           = app.cid;
         vsockUds      = if effVsockBackend == "vhost-user" then "/run/kikko-vsock-bridge-app-${name}/vsock.sock" else null;
         peerUid       = app.uid;
+        peerGroup     = if effVsockBackend == "vhost-user" then "${isoCfg.userPrefix}${toString app.uid}" else null;
         waylandPort   = app.waylandPort;
         clipPort      = app.clipPort;
         clipboardMode = app.clipboardMode;

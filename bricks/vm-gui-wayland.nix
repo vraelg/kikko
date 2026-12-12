@@ -39,9 +39,11 @@ let
   # --- config.h ---
   defaults = {
     enable                   = true;        # Host-side authenticated Wayland/audio/FIDO2/URL bridges
-    users                    = [];          # Desktop users granted waypipe bridge groups (+ fido when enabled)
+    users                    = [];          # Desktop users granted waypipe/fido2-prompt bridge groups
     isolateWaypipeUid        = true;        # Run each VM's Host waypipe client under its own locked system UID
     waypipeUserPrefix        = "kikko-wp-"; # POSIX account prefix for isolated per-VM waypipe clients
+    isolateFido2Uid          = true;        # Run FIDO2 broker under locked kikko-fido2 UID (desktop users have zero fido group)
+    fido2Uid                 = 20990;       # Static UID/GID for privilege-separated kikko-fido2 system account
     defaultWaylandPort       = 5200;        # Default Host port for waypipe --vsock
     defaultClipboardMode     = "explicit";  # "explicit" (--no-clipboard) | "shared"
     defaultAudioPort         = 6200;        # Default Host port for user-session PipeWire-Pulse
@@ -69,6 +71,7 @@ let
       cid           = lib.mkOption { type = lib.types.int; description = "Expected Guest `AF_VSOCK` CID (`>= 3`)."; };
       vsockUds      = mkSub (lib.types.nullOr lib.types.str) null "Per-VM `vhost-device-vsock` bridge UDS (`<vsockUds>_<port>` + `SO_PEERCRED`).";
       peerUid       = mkSub (lib.types.nullOr lib.types.int) null "Expected Host VM UID (`>= 10000`) enforced via `SO_PEERCRED`.";
+      peerGroup     = mkSub (lib.types.nullOr lib.types.str) null "Host group owning `dirOf vsockUds` for isolated FIDO2 broker access (e.g. `kikko-vm-20010`).";
       waypipeUid    = mkSub lib.types.int (40000 + config.cid) "Dedicated UID/GID (`>= 20000`, outside `30000..31000` nixbld, `< 60000`) isolating Host `waypipe`.";
       waylandPort   = mkSub lib.types.int defaults.defaultWaylandPort "Host port for `waypipe --vsock`.";
       clipPort      = mkSub lib.types.int (8000 + config.cid) "Guest control/clipboard port.";
@@ -92,11 +95,17 @@ let
     };
   });
 
-  relayBin   = "${cfg.packages.waylandRelay}/bin/kikko-wayland-relay";
-  gateBin    = "${cfg.packages.vsockGate}/bin/kikko-vsock-gate";
-  fido2Bin   = "${cfg.packages.fido2Broker}/bin/kikko-fido2-broker";
-  anyFido2   = lib.any (v: v.fido2.enable) (builtins.attrValues cfg.vms);
-  vmList     = lib.mapAttrsToList (name: vm: vm // { inherit name; }) cfg.vms;
+  relayBin       = "${cfg.packages.waylandRelay}/bin/kikko-wayland-relay";
+  gateBin        = "${cfg.packages.vsockGate}/bin/kikko-vsock-gate";
+  fido2Bin       = "${cfg.packages.fido2Broker}/bin/kikko-fido2-broker";
+  fido2Vms       = lib.filterAttrs (_: vm: vm.fido2.enable) cfg.vms;
+  anyFido2       = fido2Vms != {};
+  isoFido2       = cfg.isolateFido2Uid && anyFido2;
+  fido2User      = "kikko-fido2";
+  fido2LockDir   = "/run/kikko-fido2";
+  fido2PromptDir = "/run/kikko-fido2-prompt";
+  fido2PromptSock = "${fido2PromptDir}/prompt.sock";
+  vmList         = lib.mapAttrsToList (name: vm: vm // { inherit name; }) cfg.vms;
   uniqUsers  = lib.unique cfg.users;
   cids       = map (v: v.cid) vmList;
   wpUids     = map (v: v.waypipeUid) vmList;
@@ -304,6 +313,16 @@ let
     set -euo pipefail
     ${detectWaylandEnv}
     exec ${fido2Bin} "$@"
+  '';
+
+  fido2PromptBin = pkgs.writeShellScript "kikko-vm-fido2-prompt" ''
+    set -euo pipefail
+    ${detectWaylandEnv}
+    if [ -z "$WL_SOCK" ] || [ ! -S "$WL_SOCK" ]; then
+      echo "kikko-vm-fido2-prompt: no Wayland socket under $XDG_DIR" >&2
+      exit 1
+    fi
+    exec ${fido2Bin} --prompt-server ${lib.escapeShellArg fido2PromptSock} --peer-uid ${toString cfg.fido2Uid}
   '';
 
   mkUrlHandler = name: vm:
@@ -523,70 +542,113 @@ let
       u="kikko-vm-''${opt}-''${NAME}.service"
       ${pkgs.systemd}/bin/systemctl --user cat "$u" >/dev/null 2>&1 && UNITS+=("$u")
     done
+    ISO_WP="${if cfg.isolateWaypipeUid then "1" else "0"}"
+    ISO_FIDO2="${if isoFido2 then "1" else "0"}"
+    WP_UNIT=""
+    [ "$ISO_WP" = "1" ] && WP_UNIT="kikko-waypipe-''${NAME}.service"
+    RELAY_SOCK="/run/kikko-wp-''${NAME}/relay.sock"
+    SYS_FIDO2=""
+    if [ "$ISO_FIDO2" = "1" ] && ${pkgs.systemd}/bin/systemctl cat "kikko-fido2-''${NAME}.service" >/dev/null 2>&1; then
+      SYS_FIDO2="kikko-fido2-''${NAME}.service"
+      UNITS+=("kikko-fido2-prompt.service")
+    fi
 
-    ${if cfg.isolateWaypipeUid then ''
-      WP_UNIT="kikko-waypipe-''${NAME}.service"
-      RELAY_SOCK="/run/kikko-wp-''${NAME}/relay.sock"
-      wait_relay() {
-        local i
-        for ((i = 0; i < 60; i++)); do
-          [ -S "$RELAY_SOCK" ] && return 0
-          if ! ${pkgs.systemd}/bin/systemctl --user is-active --quiet "$WL_UNIT"; then
-            echo "kikko-gui-bridge: $WL_UNIT exited before binding $RELAY_SOCK" >&2
-            return 1
-          fi
-          ${pkgs.coreutils}/bin/sleep 0.05
-        done
-        echo "kikko-gui-bridge: timed out waiting for $RELAY_SOCK" >&2
-        return 1
-      }
-      case "$ACTION" in
-        start)
-          ${pkgs.systemd}/bin/systemctl --user start "''${UNITS[@]}"
-          wait_relay
-          exec ${privBin} ${pkgs.systemd}/bin/systemctl start "$WP_UNIT"
-          ;;
-        stop)
-          wp_rc=0; u_rc=0
-          ${privBin} ${pkgs.systemd}/bin/systemctl stop "$WP_UNIT" || wp_rc=$?
-          ${pkgs.systemd}/bin/systemctl --user stop "''${UNITS[@]}" || u_rc=$?
-          [ "$wp_rc" -ne 0 ] && exit "$wp_rc"
-          exit "$u_rc"
-          ;;
-        restart)
-          ${privBin} ${pkgs.systemd}/bin/systemctl stop "$WP_UNIT" 2>/dev/null || true
-          ${pkgs.systemd}/bin/systemctl --user restart "''${UNITS[@]}"
-          wait_relay
-          exec ${privBin} ${pkgs.systemd}/bin/systemctl start "$WP_UNIT"
-          ;;
-        status)
-          u_rc=0; wp_rc=0
-          ${pkgs.systemd}/bin/systemctl --no-pager --user status "''${UNITS[@]}" || u_rc=$?
-          ${pkgs.systemd}/bin/systemctl --no-pager status "$WP_UNIT" || wp_rc=$?
-          [ "$wp_rc" -ne 0 ] && exit "$wp_rc"
-          exit "$u_rc"
-          ;;
-      esac
-    '' else ''
-      if [ "$ACTION" = "status" ]; then
-        exec ${pkgs.systemd}/bin/systemctl --no-pager --user status "''${UNITS[@]}"
-      fi
-      exec ${pkgs.systemd}/bin/systemctl --user "$ACTION" "''${UNITS[@]}"
-    ''}
+    wait_relay() {
+      [ -n "$WP_UNIT" ] || return 0
+      local i
+      for ((i = 0; i < 60; i++)); do
+        [ -S "$RELAY_SOCK" ] && return 0
+        if ! ${pkgs.systemd}/bin/systemctl --user is-active --quiet "$WL_UNIT"; then
+          echo "kikko-gui-bridge: $WL_UNIT exited before binding $RELAY_SOCK" >&2
+          return 1
+        fi
+        ${pkgs.coreutils}/bin/sleep 0.05
+      done
+      echo "kikko-gui-bridge: timed out waiting for $RELAY_SOCK" >&2
+      return 1
+    }
+
+    case "$ACTION" in
+      start)
+        ${pkgs.systemd}/bin/systemctl --user start "''${UNITS[@]}"
+        wait_relay
+        [ -n "$WP_UNIT" ] && ${privBin} ${pkgs.systemd}/bin/systemctl start "$WP_UNIT"
+        [ -n "$SYS_FIDO2" ] && ${privBin} ${pkgs.systemd}/bin/systemctl start "$SYS_FIDO2"
+        exit 0
+        ;;
+      stop)
+        wp_rc=0; f_rc=0; u_rc=0
+        [ -n "$SYS_FIDO2" ] && { ${privBin} ${pkgs.systemd}/bin/systemctl stop "$SYS_FIDO2" || f_rc=$?; }
+        [ -n "$WP_UNIT" ] && { ${privBin} ${pkgs.systemd}/bin/systemctl stop "$WP_UNIT" || wp_rc=$?; }
+        ${pkgs.systemd}/bin/systemctl --user stop "''${UNITS[@]}" || u_rc=$?
+        [ "$f_rc" -ne 0 ] && exit "$f_rc"
+        [ "$wp_rc" -ne 0 ] && exit "$wp_rc"
+        exit "$u_rc"
+        ;;
+      restart)
+        [ -n "$SYS_FIDO2" ] && { ${privBin} ${pkgs.systemd}/bin/systemctl stop "$SYS_FIDO2" 2>/dev/null || true; }
+        [ -n "$WP_UNIT" ] && { ${privBin} ${pkgs.systemd}/bin/systemctl stop "$WP_UNIT" 2>/dev/null || true; }
+        ${pkgs.systemd}/bin/systemctl --user restart "''${UNITS[@]}"
+        wait_relay
+        [ -n "$WP_UNIT" ] && ${privBin} ${pkgs.systemd}/bin/systemctl start "$WP_UNIT"
+        [ -n "$SYS_FIDO2" ] && ${privBin} ${pkgs.systemd}/bin/systemctl start "$SYS_FIDO2"
+        exit 0
+        ;;
+      status)
+        u_rc=0; wp_rc=0; f_rc=0
+        ${pkgs.systemd}/bin/systemctl --no-pager --user status "''${UNITS[@]}" || u_rc=$?
+        [ -n "$WP_UNIT" ] && { ${pkgs.systemd}/bin/systemctl --no-pager status "$WP_UNIT" || wp_rc=$?; }
+        [ -n "$SYS_FIDO2" ] && { ${pkgs.systemd}/bin/systemctl --no-pager status "$SYS_FIDO2" || f_rc=$?; }
+        [ "$f_rc" -ne 0 ] && exit "$f_rc"
+        [ "$wp_rc" -ne 0 ] && exit "$wp_rc"
+        exit "$u_rc"
+        ;;
+    esac
   '';
+
+  privSysUnits =
+    lib.optionals cfg.isolateWaypipeUid (map (n: "kikko-waypipe-${n}.service") (builtins.attrNames cfg.vms))
+    ++ lib.optionals isoFido2 (map (n: "kikko-fido2-${n}.service") (builtins.attrNames fido2Vms));
 
   sudoWaypipeRules = lib.mkAfter [
     {
       users    = uniqUsers;
       runAs    = "root";
-      commands = lib.concatMap (name:
+      commands = lib.concatMap (unit:
         map (act: {
-          command = "${pkgs.systemd}/bin/systemctl ${act} kikko-waypipe-${name}.service";
+          command = "${pkgs.systemd}/bin/systemctl ${act} ${unit}";
           options = [ "NOPASSWD" ];
         }) [ "start" "stop" "restart" ]
-      ) (builtins.attrNames cfg.vms);
+      ) privSysUnits;
     }
   ];
+
+  sysSandbox = {
+    Type                    = "simple";
+    UMask                   = "0007";
+    CapabilityBoundingSet   = "";
+    NoNewPrivileges         = true;
+    LimitCORE               = 0;
+    PrivateTmp              = true;
+    PrivateNetwork          = true;
+    DevicePolicy            = "closed";
+    ProtectSystem           = "strict";
+    ProtectHome             = "tmpfs";
+    ProtectHostname         = true;
+    ProtectClock            = true;
+    ProtectKernelTunables   = true;
+    ProtectKernelModules    = true;
+    ProtectKernelLogs       = true;
+    ProtectControlGroups    = true;
+    ProtectProc             = "invisible";
+    InaccessiblePaths       = [ "-/run/dbus" "-/run/systemd" ];
+    LockPersonality         = true;
+    RestrictNamespaces      = true;
+    RestrictRealtime        = true;
+    RestrictSUIDSGID        = true;
+    SystemCallArchitectures = "native";
+    SystemCallFilter        = [ "~io_uring_setup" "~io_uring_enter" "~io_uring_register" "~@mount" "~@clock" "~@cpu-emulation" "~@debug" "~@module" "~@obsolete" "~@raw-io" "~@reboot" "~@swap" ];
+  };
 
   bordersConfText =
     "# Kikko VM window trust chrome (Hyprland 0.53+/0.55+ syntax; cannot be spoofed by Guests)\n"
@@ -599,9 +661,11 @@ in
 {
   options.kikko.bricks.vmGuiWayland = {
     enable            = mkOpt lib.types.bool                   "enable"            "Enable Host-side authenticated Wayland/audio/FIDO2/URL bridges.";
-    users             = mkOpt (lib.types.listOf lib.types.str) "users"             "Desktop users granted per-VM `waypipe` bridge groups (and `fido` when FIDO2 enabled).";
+    users             = mkOpt (lib.types.listOf lib.types.str) "users"             "Desktop users granted per-VM `waypipe`/`fido2-prompt` bridge groups (never `fido` when `isolateFido2Uid = true`).";
     isolateWaypipeUid = mkOpt lib.types.bool                   "isolateWaypipeUid" "Run each VM's Host `waypipe client` under its own locked system UID (zero `$HOME`/`fido`/`sudo`).";
     waypipeUserPrefix = mkOpt lib.types.str                    "waypipeUserPrefix" "POSIX account prefix for isolated per-VM `waypipe` system accounts.";
+    isolateFido2Uid   = mkOpt lib.types.bool                   "isolateFido2Uid"   "Privilege-separate `kikko-fido2-broker` into locked `kikko-fido2` system UID (removes `fido` from desktop users).";
+    fido2Uid          = mkOpt lib.types.int                    "fido2Uid"          "Static UID/GID (`20000..59999`, outside `30000..31000` nixbld) for `kikko-fido2`.";
     packages = {
       waylandRelay = mkSub lib.types.package (pkgs.kikko-wayland-relay or localIpc.kikko-wayland-relay) "Static-PIE `kikko-wayland-relay` binary package.";
       vsockGate    = mkSub lib.types.package (pkgs.kikko-vsock-gate    or localIpc.kikko-vsock-gate)    "Static-PIE `kikko-vsock-gate` binary package.";
@@ -648,8 +712,16 @@ in
         message   = "kikko.bricks.vmGuiWayland.vms: waypipeUid must be in 20000..59999 (excluding 30000..31000 nixbld), unique, and disjoint from peerUid.";
       }
       {
-        assertion = !(cfg.isolateWaypipeUid && uniqUsers != [] && cfg.vms != {}) || (useDoas || useSudo || useSudoRs);
-        message   = "kikko.bricks.vmGuiWayland: isolateWaypipeUid = true with users requires security.doas, security.sudo, or security.sudo-rs.";
+        assertion = !(privSysUnits != [] && uniqUsers != []) || (useDoas || useSudo || useSudoRs);
+        message   = "kikko.bricks.vmGuiWayland: isolateWaypipeUid/isolateFido2Uid with users requires security.doas, security.sudo, or security.sudo-rs.";
+      }
+      {
+        assertion = !isoFido2 || (
+          cfg.fido2Uid >= 20000 && (cfg.fido2Uid < 30000 || cfg.fido2Uid > 31000) && cfg.fido2Uid < 60000
+          && !(builtins.elem cfg.fido2Uid wpUids)
+          && !(builtins.elem cfg.fido2Uid peerUids)
+        );
+        message   = "kikko.bricks.vmGuiWayland: fido2Uid must be in 20000..59999 (excluding 30000..31000 nixbld) and disjoint from waypipeUid/peerUid.";
       }
       {
         assertion = builtins.all (v:
@@ -662,12 +734,22 @@ in
 
     users.groups = lib.mkMerge [
       (lib.mkIf anyFido2 { fido = {}; })
+      (lib.mkIf isoFido2 { ${fido2User}.gid = cfg.fido2Uid; })
       (lib.mkIf cfg.isolateWaypipeUid (
         lib.mapAttrs' (_: vm: lib.nameValuePair (wpUserOf vm) { gid = vm.waypipeUid; }) cfg.vms
       ))
     ];
 
     users.users = lib.mkMerge [
+      (lib.mkIf isoFido2 {
+        ${fido2User} = {
+          isSystemUser = true;
+          uid          = cfg.fido2Uid;
+          group        = fido2User;
+          extraGroups  = [ "fido" ];
+          description  = "Privilege-separated CTAPHID/FIDO2 security-key broker";
+        };
+      })
       (lib.mkIf cfg.isolateWaypipeUid (
         lib.mapAttrs' (name: vm:
           let u = wpUserOf vm; in
@@ -682,93 +764,113 @@ in
       ))
       (lib.mkIf ((anyFido2 || (cfg.isolateWaypipeUid && wpGroups != [])) && uniqUsers != []) (
         lib.genAttrs uniqUsers (_: {
-          extraGroups = lib.optional anyFido2 "fido" ++ lib.optionals cfg.isolateWaypipeUid wpGroups;
+          extraGroups =
+            lib.optional (anyFido2 && !cfg.isolateFido2Uid) "fido"
+            ++ lib.optional isoFido2 fido2User
+            ++ lib.optionals cfg.isolateWaypipeUid wpGroups;
         })
       ))
     ];
 
-    systemd.tmpfiles.rules = lib.optionals cfg.isolateWaypipeUid (
-      lib.mapAttrsToList (name: vm:
-        let u = wpUserOf vm; in
-        # Root-owned sticky+setgid 3770: neither kikko-wp-* nor desktop user can unlink/squat the other's socket.
-        "d /run/kikko-wp-${name} 3770 root ${u} -"
-      ) cfg.vms
-    );
+    systemd.tmpfiles.rules =
+      lib.optionals cfg.isolateWaypipeUid (
+        lib.mapAttrsToList (name: vm:
+          let u = wpUserOf vm; in
+          # Root-owned sticky+setgid 3770: neither kikko-wp-* nor desktop user can unlink/squat the other's socket.
+          "d /run/kikko-wp-${name} 3770 root ${u} -"
+        ) cfg.vms
+      )
+      ++ lib.optionals isoFido2 [
+        "d ${fido2LockDir} 0700 ${fido2User} ${fido2User} -"
+        # Root-owned sticky+setgid 3770: desktop user binds prompt.sock; kikko-fido2 connects with SO_PEERCRED verification.
+        "d ${fido2PromptDir} 3770 root ${fido2User} -"
+      ];
 
-    systemd.services = lib.optionalAttrs cfg.isolateWaypipeUid (
-      lib.mapAttrs' (name: vm:
-        let
-          u         = wpUserOf vm;
-          wpDir     = "/run/kikko-wp-${name}";
-          relaySock = "${wpDir}/relay.sock";
-          wpSock    = "${wpDir}/waypipe.sock";
-        in
-        lib.nameValuePair "kikko-waypipe-${name}" {
-          description = "Isolated Host waypipe client (${name}, UID ${toString vm.waypipeUid})";
-          unitConfig  = {
-            AssertPathExists      = relaySock;
-            StartLimitIntervalSec = 10;
-            StartLimitBurst       = 5;
-          };
-          serviceConfig = {
-            Type                    = "simple";
-            User                    = u;
-            Group                   = u;
-            UMask                   = "0007";
-            RuntimeDirectory        = "kikko-wp-run-${name}";
-            RuntimeDirectoryMode    = "0700";
-            Environment             = [ "XDG_RUNTIME_DIR=/run/kikko-wp-run-${name}" "WAYLAND_DISPLAY=${relaySock}" ];
-            ExecStartPre            = lib.escapeShellArgs [ "${wpPreflightBin}" relaySock wpSock ];
-            # Title prefix is enforced at the trusted Host boundary by kikko-wayland-relay (avoid double prefix).
-            ExecStart               = lib.escapeShellArgs [ "${pkgs.waypipe}/bin/waypipe" "--no-gpu" "--threads" "4" "-s" wpSock "client" ];
-            ExecStartPost           = lib.escapeShellArgs [ "${wpWaitSockBin}" wpSock ];
-            ExecStopPost            = "-${pkgs.coreutils}/bin/rm -f ${wpSock}";
-            Restart                 = "always";
-            RestartSec              = 2;
-            CapabilityBoundingSet   = "";
-            NoNewPrivileges         = true;
-            PrivateTmp              = true;
-            PrivateNetwork          = true;
-            DevicePolicy            = "closed";
-            ProtectSystem           = "strict";
-            ProtectHome             = "tmpfs";
-            ProtectHostname         = true;
-            ProtectClock            = true;
-            ProtectKernelTunables   = true;
-            ProtectKernelModules    = true;
-            ProtectKernelLogs       = true;
-            ProtectControlGroups    = true;
-            ProtectProc             = "invisible";
-            InaccessiblePaths       = [ "-/run/dbus" "-/run/systemd" ];
-            LockPersonality         = true;
-            RestrictNamespaces      = true;
-            RestrictRealtime        = true;
-            RestrictSUIDSGID        = true;
-            RestrictAddressFamilies = [ "AF_UNIX" ];
-            SystemCallArchitectures = "native";
-            SystemCallFilter        = [ "~io_uring_setup" "~io_uring_enter" "~io_uring_register" "~@mount" "~@clock" "~@cpu-emulation" "~@debug" "~@module" "~@obsolete" "~@raw-io" "~@reboot" "~@swap" ];
-            ReadWritePaths          = [ wpDir ];
-            MemoryMax               = "1G";
-            TasksMax                = 128;
-            OOMScoreAdjust          = 500;
-          };
-        }
-      ) cfg.vms
-    );
+    systemd.services = lib.mkMerge [
+      (lib.optionalAttrs cfg.isolateWaypipeUid (
+        lib.mapAttrs' (name: vm:
+          let
+            u         = wpUserOf vm;
+            wpDir     = "/run/kikko-wp-${name}";
+            relaySock = "${wpDir}/relay.sock";
+            wpSock    = "${wpDir}/waypipe.sock";
+          in
+          lib.nameValuePair "kikko-waypipe-${name}" {
+            description = "Isolated Host waypipe client (${name}, UID ${toString vm.waypipeUid})";
+            unitConfig  = {
+              AssertPathExists      = relaySock;
+              StartLimitIntervalSec = 10;
+              StartLimitBurst       = 5;
+            };
+            serviceConfig = sysSandbox // {
+              User                    = u;
+              Group                   = u;
+              RuntimeDirectory        = "kikko-wp-run-${name}";
+              RuntimeDirectoryMode    = "0700";
+              Environment             = [ "XDG_RUNTIME_DIR=/run/kikko-wp-run-${name}" "WAYLAND_DISPLAY=${relaySock}" ];
+              ExecStartPre            = lib.escapeShellArgs [ "${wpPreflightBin}" relaySock wpSock ];
+              # Title prefix is enforced at the trusted Host boundary by kikko-wayland-relay (avoid double prefix).
+              ExecStart               = lib.escapeShellArgs [ "${pkgs.waypipe}/bin/waypipe" "--no-gpu" "--threads" "4" "-s" wpSock "client" ];
+              ExecStartPost           = lib.escapeShellArgs [ "${wpWaitSockBin}" wpSock ];
+              ExecStopPost            = "-${pkgs.coreutils}/bin/rm -f ${wpSock}";
+              Restart                 = "always";
+              RestartSec              = 2;
+              RestrictAddressFamilies = [ "AF_UNIX" ];
+              ReadWritePaths          = [ wpDir ];
+              MemoryMax               = "1G";
+              TasksMax                = 128;
+              OOMScoreAdjust          = 500;
+            };
+          }
+        ) cfg.vms
+      ))
+      (lib.optionalAttrs isoFido2 (
+        lib.mapAttrs' (name: vm:
+          lib.nameValuePair "kikko-fido2-${name}" {
+            description = "Privilege-separated CTAPHID/FIDO2 Broker (${name}, UID ${toString cfg.fido2Uid})";
+            environment = {
+              KIKKO_VM_LABEL           = name;
+              KIKKO_EXPECTED_CID       = toString vm.cid;
+              KIKKO_FIDO2_CONFIRM      = if vm.fido2.confirmTouch then "1" else "0";
+              KIKKO_FIDO2_LOCK_PATH    = "${fido2LockDir}/hid.lock";
+              KIKKO_FIDO2_COOLDOWN_DIR = fido2LockDir;
+              KIKKO_FIDO2_PROMPT_SOCK  = fido2PromptSock;
+              KIKKO_FIDO2_PROMPT_USERS = lib.concatStringsSep "," uniqUsers;
+            } // lib.optionalAttrs (vm.vsockUds != null) {
+              KIKKO_ALLOW_UNIX_PEER = "1";
+              KIKKO_EXPECTED_UID    = toString vm.peerUid;
+            };
+            serviceConfig = sysSandbox // {
+              User                    = fido2User;
+              Group                   = fido2User;
+              SupplementaryGroups     = [ "fido" ] ++ lib.optional (vm.peerGroup != null) vm.peerGroup;
+              ExecStart               = "${lib.escapeShellArgs (mkGateListenArgs vm vm.fido2.port 2 500)} --exec ${fido2Bin}";
+              Restart                 = "on-failure";
+              RestartSec              = 2;
+              DeviceAllow             = [ "char-hidraw rw" ];
+              RestrictAddressFamilies = if vm.vsockUds != null then [ "AF_UNIX" ] else [ "AF_UNIX" "AF_VSOCK" ];
+              ReadWritePaths          = [ fido2LockDir ] ++ lib.optional (vm.vsockUds != null) (builtins.dirOf vm.vsockUds);
+              MemoryMax               = "64M";
+              TasksMax                = 32;
+            };
+          }
+        ) fido2Vms
+      ))
+    ];
 
-    security.sudo.extraRules    = lib.mkIf (cfg.isolateWaypipeUid && useSudo   && uniqUsers != [] && cfg.vms != {}) sudoWaypipeRules;
-    security.sudo-rs.extraRules = lib.mkIf (cfg.isolateWaypipeUid && useSudoRs && uniqUsers != [] && cfg.vms != {}) sudoWaypipeRules;
-    security.doas.extraRules    = lib.mkIf (cfg.isolateWaypipeUid && useDoas   && uniqUsers != [] && cfg.vms != {}) (
+    security.sudo.extraRules    = lib.mkIf (privSysUnits != [] && useSudo   && uniqUsers != []) sudoWaypipeRules;
+    security.sudo-rs.extraRules = lib.mkIf (privSysUnits != [] && useSudoRs && uniqUsers != []) sudoWaypipeRules;
+    security.doas.extraRules    = lib.mkIf (privSysUnits != [] && useDoas   && uniqUsers != []) (
       lib.mkAfter (lib.concatMap (u:
-        lib.concatMap (name:
+        lib.concatMap (unit:
           map (act: {
             users  = [ u ];
             runAs  = "root";
             noPass = true;
             cmd    = "${pkgs.systemd}/bin/systemctl";
-            args   = [ act "kikko-waypipe-${name}.service" ];
+            args   = [ act unit ];
           }) [ "start" "stop" "restart" ]
-        ) (builtins.attrNames cfg.vms)
+        ) privSysUnits
       ) uniqUsers)
     );
 
@@ -776,7 +878,28 @@ in
       ACTION=="add|change", SUBSYSTEM=="hidraw", KERNEL=="hidraw*", PROGRAM="${fido2Bin} --match-hidraw-rd /sys%p/device/report_descriptor", GROUP="fido", MODE="0660"
     '';
 
-    systemd.user.services = lib.concatMapAttrs (name: vm:
+    systemd.user.services = lib.mkMerge [
+      (lib.optionalAttrs isoFido2 {
+        "kikko-fido2-prompt" = {
+          description = "Kikko User-Session FIDO2 Confirmation Prompt Server (zero fido group)";
+          partOf      = [ "graphical-session.target" ];
+          environment = {
+            KIKKO_FUZZEL_BIN = "${pkgs.fuzzel}/bin/fuzzel";
+            KIKKO_NOTIFY_BIN = "${pkgs.libnotify}/bin/notify-send";
+          };
+          serviceConfig = userHardening // {
+            Type         = "simple";
+            UMask        = "0007";
+            LimitCORE    = 0;
+            ExecStartPre = "-${pkgs.coreutils}/bin/rm -f ${fido2PromptSock}";
+            ExecStart    = "${fido2PromptBin}";
+            ExecStopPost = "-${pkgs.coreutils}/bin/rm -f ${fido2PromptSock}";
+            Restart      = "on-failure";
+            RestartSec   = 2;
+          };
+        };
+      })
+      (lib.concatMapAttrs (name: vm:
       {
         "kikko-vm-wayland-${name}" = {
           description = "Kikko Wayland/Waypipe Bridge (${name}, CID ${toString vm.cid})";
@@ -811,7 +934,7 @@ in
           };
         };
       }
-      // lib.optionalAttrs vm.fido2.enable {
+      // lib.optionalAttrs (vm.fido2.enable && !cfg.isolateFido2Uid) {
         "kikko-vm-fido2-${name}" = {
           description = "Kikko Mediated CTAPHID/FIDO2 Broker (${name})";
           partOf      = [ "graphical-session.target" ];
@@ -846,7 +969,8 @@ in
           };
         };
       }
-    ) cfg.vms;
+      ) cfg.vms)
+    ];
 
     environment.etc = lib.mkMerge [
       (lib.mkIf (vmList != []) {

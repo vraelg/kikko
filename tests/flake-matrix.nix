@@ -1045,14 +1045,16 @@ in
     in
     if cfg.security.polkit.enable != false then
       throw "vm-gui-wayland unexpectedly enabled Polkit!"
-    else if !(us ? kikko-vm-wayland-dev) || !(us ? kikko-vm-audio-dev) || !(us ? kikko-vm-fido2-dev) || !(us ? kikko-vm-url-gate-dev) then
-      throw "vm-gui-wayland did not create expected Wayland/audio/FIDO2/URL systemd user units!"
+    else if !(us ? kikko-vm-wayland-dev) || !(us ? kikko-vm-audio-dev) || !(us ? kikko-fido2-prompt) || (us ? kikko-vm-fido2-dev) || !(us ? kikko-vm-url-gate-dev) then
+      throw "vm-gui-wayland did not create expected Wayland/audio/fido2-prompt/URL systemd user units (or left un-isolated kikko-vm-fido2-dev)!"
+    else if !(cfg.systemd.services ? kikko-fido2-dev) || (cfg.systemd.services.kikko-fido2-dev.serviceConfig.User or "") != "kikko-fido2" || (cfg.systemd.services.kikko-fido2-dev.serviceConfig.DevicePolicy or "") != "closed" || (cfg.systemd.services.kikko-fido2-dev.serviceConfig.DeviceAllow or []) != [ "char-hidraw rw" ] || (cfg.systemd.services.kikko-fido2-dev.serviceConfig.NoNewPrivileges or false) != true then
+      throw "vm-gui-wayland did not privilege-separate FIDO2 broker into hardened kikko-fido2-dev system unit!"
     else if !(cfg.systemd.services ? kikko-waypipe-dev) || (cfg.systemd.services.kikko-waypipe-dev.serviceConfig.User or "") != "kikko-wp-40210" || (cfg.systemd.services.kikko-waypipe-dev.serviceConfig.ProtectHome or "") != "tmpfs" || (cfg.systemd.services.kikko-waypipe-dev.serviceConfig.DevicePolicy or "") != "closed" || (cfg.systemd.services.kikko-waypipe-dev.serviceConfig.PrivateNetwork or false) != true then
       throw "vm-gui-wayland did not isolate Host waypipe client into locked kikko-wp-40210 system unit!"
     else if (cfg.users.users."kikko-wp-40210".extraGroups or [ "bad" ]) != [] then
       throw "vm-gui-wayland isolated waypipe user leaked non-empty extraGroups!"
-    else if !(builtins.elem "fido" cfg.users.users.admin.extraGroups) || !(builtins.elem "kikko-wp-40210" cfg.users.users.admin.extraGroups) then
-      throw "vm-gui-wayland did not add desktop user to fido and kikko-wp-40210 groups!"
+    else if builtins.elem "fido" cfg.users.users.admin.extraGroups || !(builtins.elem "kikko-fido2" cfg.users.users.admin.extraGroups) || !(builtins.elem "kikko-wp-40210" cfg.users.users.admin.extraGroups) || (cfg.users.users."kikko-fido2".extraGroups or []) != [ "fido" ] then
+      throw "vm-gui-wayland leaked fido group to desktop user or failed to isolate fido onto kikko-fido2!"
     else if cfg.kikko.bricks.vmGuiWayland.packages.waylandRelay.drvPath != flake.packages.x86_64-linux.kikko-wayland-relay.drvPath then
       throw "vm-gui-wayland kikko-wayland-relay drifted from flake.packages.x86_64-linux.kikko-wayland-relay!"
     else
@@ -1168,8 +1170,10 @@ in
       throw "app-hypervisor leaked shared /dev/vhost-vsock into QEMU under default vhost-user backend!"
     else if (ahCfg.systemd.services.kikko-virtiofs-app-antigravity.serviceConfig.ProtectProc or "") != "invisible" || (ahCfg.systemd.services.kikko-virtiofs-app-antigravity.serviceConfig.ProtectKernelTunables or false) != true then
       throw "app-hypervisor virtiofsd missing ProtectProc=invisible or ProtectKernelTunables=true!"
-    else if (ahCfg.systemd.user.services.kikko-vm-fido2-firefox.environment.KIKKO_EXPECTED_UID or "") != "10201" || (ahCfg.systemd.user.services.kikko-vm-fido2-firefox.environment.KIKKO_ALLOW_UNIX_PEER or "") != "1" then
-      throw "app-hypervisor Firefox FIDO2 broker missing kernel SO_PEERCRED KIKKO_EXPECTED_UID wiring!"
+    else if !(ahCfg.systemd.services ? kikko-fido2-firefox) || (ahCfg.systemd.services.kikko-fido2-firefox.serviceConfig.User or "") != "kikko-fido2" || (ahCfg.systemd.services.kikko-fido2-firefox.serviceConfig.SupplementaryGroups or []) != [ "fido" "kikko-vm-10201" ] || (ahCfg.systemd.services.kikko-fido2-firefox.environment.KIKKO_EXPECTED_UID or "") != "10201" || (ahCfg.systemd.services.kikko-fido2-firefox.environment.KIKKO_ALLOW_UNIX_PEER or "") != "1" || (ahCfg.systemd.services.kikko-fido2-firefox.environment.KIKKO_FIDO2_PROMPT_SOCK or "") != "/run/kikko-fido2-prompt/prompt.sock" || builtins.elem "fido" (ahCfg.users.users.admin.extraGroups or []) then
+      throw "app-hypervisor Firefox FIDO2 broker not privilege-separated onto kikko-fido2 with SO_PEERCRED & prompt-server IPC!"
+    else if !(builtins.elem "d /run/kikko-fido2-prompt 3770 root kikko-fido2 -" ahCfg.systemd.tmpfiles.rules) || !(builtins.elem "d /run/kikko-fido2 0700 kikko-fido2 kikko-fido2 -" ahCfg.systemd.tmpfiles.rules) then
+      throw "app-hypervisor missing sticky 3770 /run/kikko-fido2-prompt or 0700 /run/kikko-fido2 tmpfiles rules!"
     else if !(ahCfg.environment.etc ? "kikko/hypr-vm-borders.conf") || !(lib.hasInfix "windowrule = border_color" ahCfg.environment.etc."kikko/hypr-vm-borders.conf".text) || (lib.hasInfix "windowrulev2" ahCfg.environment.etc."kikko/hypr-vm-borders.conf".text) then
       throw "app-hypervisor /etc/kikko/hypr-vm-borders.conf missing Hyprland 0.55+ windowrule syntax!"
     else if !(lib.hasInfix "--translate-uid=squash-host:" (ahCfg.systemd.services.kikko-virtiofs-app-antigravity.serviceConfig.ExecStart or "")) then
@@ -1178,8 +1182,8 @@ in
       throw "app-hypervisor Antigravity guest-broker.json missing waypipeManagedBySystemd=true!"
     else if (ahCfg.systemd.user.services.kikko-vm-wayland-antigravity.serviceConfig.NoNewPrivileges or false) != false then
       throw "app-hypervisor kikko-vm-wayland supervisor must omit NoNewPrivileges when isolateWaypipeUid=true so cleanup sudo/doas systemctl stop works!"
-    else if !(ahCfg.systemd.user.services ? kikko-vm-wayland-antigravity) || !(ahCfg.systemd.user.services ? kikko-vm-wayland-firefox) || !(ahCfg.systemd.user.services ? kikko-vm-fido2-firefox) || !(ahCfg.systemd.user.services ? kikko-vm-audio-firefox) then
-      throw "app-hypervisor missing Host Wayland/FIDO2/audio user sidecar units!"
+    else if !(ahCfg.systemd.user.services ? kikko-vm-wayland-antigravity) || !(ahCfg.systemd.user.services ? kikko-vm-wayland-firefox) || !(ahCfg.systemd.user.services ? kikko-fido2-prompt) || (ahCfg.systemd.user.services ? kikko-vm-fido2-firefox) || !(ahCfg.systemd.user.services ? kikko-vm-audio-firefox) then
+      throw "app-hypervisor missing Host Wayland/fido2-prompt/audio user sidecar units (or left un-isolated kikko-vm-fido2-firefox)!"
     else if !(ahCfg.networking.nftables.tables ? kikko_filter) || !(ahCfg.networking.nftables.tables ? kikko_vm_egress) then
       throw "app-hypervisor missing composable nftables kikko_filter / kikko_vm_egress tables!"
     else if !(lib.hasInfix "ip daddr 127.0.0.1 meta l4proto { tcp, udp } th dport 53 accept" (ahCfg.networking.nftables.tables.kikko_vm_egress.content or "")) then

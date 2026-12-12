@@ -14,17 +14,18 @@
 use std::collections::VecDeque;
 use std::ffi::{CString, c_int, c_void};
 use std::fs;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::process;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kikko_sys::{
     self as sys, EAGAIN, EINTR, EINVAL, EIO, EWOULDBLOCK, LOCK_EX, LOCK_NB, O_CLOEXEC, O_CREAT,
     O_NOFOLLOW, O_NONBLOCK, O_RDWR, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, SIGCHLD,
-    SIGKILL, SIGPIPE, SIGTERM, SOCK_CLOEXEC, SOCK_NONBLOCK, STDERR_FILENO, STDIN_FILENO,
+    SIGINT, SIGKILL, SIGPIPE, SIGTERM, SOCK_CLOEXEC, SOCK_NONBLOCK, STDERR_FILENO, STDIN_FILENO,
     STDOUT_FILENO, WNOHANG,
 };
 
@@ -904,8 +905,11 @@ fn now_epoch_secs() -> u64 {
 }
 
 fn denial_cooldown_path(vm_label: &str) -> Option<String> {
-    let xdg = std::env::var("XDG_RUNTIME_DIR").ok().filter(|s| !s.is_empty())?;
-    Some(format!("{}/.kikko-fido2-{}.deny", xdg.trim_end_matches('/'), vm_label))
+    let dir = std::env::var("KIKKO_FIDO2_COOLDOWN_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("XDG_RUNTIME_DIR").ok().filter(|s| !s.is_empty()))?;
+    Some(format!("{}/.kikko-fido2-{}.deny", dir.trim_end_matches('/'), vm_label))
 }
 
 fn denial_cooldown_active(path: &str, now_sec: u64) -> bool {
@@ -1497,18 +1501,132 @@ fn run_ui_cmd(argv: &[String], stdin_bytes: Option<&[u8]>) -> Option<String> {
     run_ui_cmd_with_keepalive(argv, stdin_bytes, None)
 }
 
-fn prompt_ceremony_approval(vm_label: &str, ceremony_desc: &str, cid4: Option<[u8; 4]>) -> bool {
-    if std::env::var("KIKKO_FIDO2_CONFIRM").ok().as_deref() == Some("0") {
-        return true;
+static PROMPT_STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn prompt_stop_handler(_: c_int) {
+    PROMPT_STOP.store(true, Ordering::SeqCst);
+}
+
+fn sanitize_prompt_desc(s: &str) -> String {
+    let out: String = s
+        .bytes()
+        .filter(|&b| (0x20..=0x7E).contains(&b))
+        .take(160)
+        .map(|b| b as char)
+        .collect();
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        "FIDO2 Ceremony".to_string()
+    } else {
+        trimmed.to_string()
     }
-    if std::env::var("WAYLAND_DISPLAY").ok().unwrap_or_default().is_empty() {
+}
+
+fn parse_prompt_request(raw: &[u8]) -> Option<(String, String)> {
+    let line = std::str::from_utf8(raw).ok()?;
+    let line = line.strip_suffix('\n')?.trim_end_matches('\r');
+    let mut parts = line.split('\t');
+    if parts.next()? != "CONFIRM" {
+        return None;
+    }
+    let vm_raw = parts.next()?;
+    let desc_raw = parts.next()?;
+    if parts.next().is_some() || vm_raw.is_empty() || desc_raw.is_empty() {
+        return None;
+    }
+    Some((sanitize_label(Some(vm_raw)), sanitize_prompt_desc(desc_raw)))
+}
+
+fn resolve_passwd_uids_from_str(passwd: &str, users_csv: &str, self_uid: u32) -> Vec<u32> {
+    let wanted: Vec<&str> = users_csv
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let mut uids = Vec::new();
+    for line in passwd.lines() {
+        let mut fields = line.split(':');
+        let Some(name) = fields.next() else { continue };
+        let Some(_pw) = fields.next() else { continue };
+        let Some(uid_s) = fields.next() else { continue };
+        if wanted.contains(&name) {
+            if let Ok(uid) = uid_s.parse::<u32>() {
+                if uid != 0 && uid != self_uid && !uids.contains(&uid) {
+                    uids.push(uid);
+                }
+            }
+        }
+    }
+    uids
+}
+
+fn resolve_allowed_prompt_uids() -> Vec<u32> {
+    if let Ok(s) = std::env::var("KIKKO_FIDO2_PROMPT_UID") {
+        let mut out = Vec::new();
+        for tok in s.split(',') {
+            if let Ok(u) = tok.trim().parse::<u32>() {
+                if !out.contains(&u) {
+                    out.push(u);
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    if let Ok(users) = std::env::var("KIKKO_FIDO2_PROMPT_USERS") {
+        if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
+            let self_uid = unsafe { sys::getuid() };
+            return resolve_passwd_uids_from_str(&passwd, &users, self_uid);
+        }
+    }
+    Vec::new()
+}
+
+fn write_fd_all_timeout(fd: RawFd, data: &[u8], timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let mut off = 0usize;
+    while off < data.len() {
+        let w = unsafe {
+            sys::write(fd, data[off..].as_ptr() as *const c_void, data.len() - off)
+        };
+        if w > 0 {
+            off += w as usize;
+            continue;
+        }
+        if w < 0 {
+            let err = sys::last_errno();
+            if err == EINTR {
+                continue;
+            }
+            if err == EAGAIN || err == EWOULDBLOCK {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let rem = deadline.duration_since(now).as_millis().min(i32::MAX as u128) as c_int;
+                let mut pfd = PollFd { fd, events: POLLOUT, revents: 0 };
+                let r = unsafe { sys::poll(&mut pfd, 1, rem) };
+                if r < 0 && sys::last_errno() == EINTR {
+                    continue;
+                }
+                if r <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                    return false;
+                }
+                continue;
+            }
+        }
         return false;
     }
-    let cooldown_file = denial_cooldown_path(vm_label);
-    if let Some(ref cp) = cooldown_file {
-        if denial_cooldown_active(cp, now_epoch_secs()) {
-            return false;
-        }
+    true
+}
+
+fn prompt_ceremony_local(vm_label: &str, ceremony_desc: &str, cid4: Option<[u8; 4]>) -> bool {
+    if std::env::var("WAYLAND_DISPLAY").ok().unwrap_or_default().is_empty() {
+        return false;
     }
     let fuzzel_bin = std::env::var("KIKKO_FUZZEL_BIN")
         .ok()
@@ -1538,6 +1656,215 @@ fn prompt_ceremony_approval(vm_label: &str, ceremony_desc: &str, cid4: Option<[u
             format!("{} — touch your hardware security key if blinking", ceremony_desc),
         ];
         spawn_ui_cmd_detached(&n_argv);
+        true
+    } else {
+        false
+    }
+}
+
+/// Request user confirmation from the privilege-separated desktop prompt server
+/// (`kikko-fido2-broker --prompt-server`) over an `SO_PEERCRED`-verified `AF_UNIX`
+/// socket while keeping the Guest alive with `CTAPHID_KEEPALIVE(UPNEEDED)`.
+fn prompt_ceremony_via_socket(
+    sock_path: &str,
+    allowed_uids: &[u32],
+    vm_label: &str,
+    ceremony_desc: &str,
+    cid4: Option<[u8; 4]>,
+) -> bool {
+    if allowed_uids.is_empty() {
+        return false;
+    }
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = fs::symlink_metadata(sock_path) else {
+        return false;
+    };
+    let inode_uid = meta.uid();
+    if !allowed_uids.contains(&inode_uid) {
+        return false;
+    }
+    let Ok(fd) = sys::connect_unix_stream_verified(sock_path, true, 2000, Some(inode_uid)) else {
+        return false;
+    };
+    let req = format!(
+        "CONFIRM\t{}\t{}\n",
+        sanitize_label(Some(vm_label)),
+        sanitize_prompt_desc(ceremony_desc)
+    );
+    if !write_fd_all_timeout(fd.as_raw_fd(), req.as_bytes(), Duration::from_secs(2)) {
+        return false;
+    }
+
+    let mut resp = Vec::with_capacity(16);
+    let deadline = Instant::now() + Duration::from_secs(65);
+    let mut next_keepalive = Instant::now() + Duration::from_millis(500);
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        if let Some(c4) = cid4 {
+            if c4 != CTAPHID_BROADCAST_CID && now >= next_keepalive {
+                if !write_stdout_all(&build_ctaphid_keepalive(c4, CTAPHID_KEEPALIVE_UPNEEDED)) {
+                    return false;
+                }
+                next_keepalive = Instant::now() + Duration::from_millis(500);
+            }
+        }
+        let rem_dl = deadline.saturating_duration_since(now);
+        let wait = if cid4.is_some() {
+            rem_dl.min(next_keepalive.saturating_duration_since(now).max(Duration::from_millis(1)))
+        } else {
+            rem_dl
+        };
+        let mut pfd = PollFd { fd: fd.as_raw_fd(), events: POLLIN, revents: 0 };
+        let pr = unsafe { sys::poll(&mut pfd, 1, wait.as_millis().min(i32::MAX as u128) as c_int) };
+        if pr < 0 {
+            if sys::last_errno() == EINTR {
+                continue;
+            }
+            return false;
+        }
+        if pr == 0 {
+            continue;
+        }
+        if (pfd.revents & POLLNVAL) != 0 {
+            return false;
+        }
+        let mut tmp = [0u8; 32];
+        let n = unsafe { sys::read(fd.as_raw_fd(), tmp.as_mut_ptr() as *mut c_void, tmp.len()) };
+        if n > 0 {
+            let take = (n as usize).min(16usize.saturating_sub(resp.len()));
+            resp.extend_from_slice(&tmp[..take]);
+            if resp.contains(&b'\n') || resp.len() >= 16 {
+                break;
+            }
+        } else if n == 0 {
+            break;
+        } else {
+            let err = sys::last_errno();
+            if err != EINTR && err != EAGAIN && err != EWOULDBLOCK {
+                return false;
+            }
+        }
+    }
+    resp == b"ALLOW\n"
+}
+
+fn handle_prompt_conn(
+    conn: OwnedFd,
+    expected_peer_uid: u32,
+    approve_fn: &mut dyn FnMut(&str, &str) -> bool,
+) {
+    let Ok(cred) = sys::get_peer_cred(conn.as_raw_fd()) else {
+        return;
+    };
+    if cred.uid != expected_peer_uid {
+        return;
+    }
+    let _ = sys::set_nonblock(conn.as_raw_fd());
+    let mut buf = Vec::with_capacity(256);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let mut pfd = PollFd { fd: conn.as_raw_fd(), events: POLLIN, revents: 0 };
+        let rem = deadline.duration_since(now).as_millis().min(i32::MAX as u128) as c_int;
+        let pr = unsafe { sys::poll(&mut pfd, 1, rem) };
+        if pr < 0 {
+            if sys::last_errno() == EINTR {
+                continue;
+            }
+            return;
+        }
+        if pr == 0 {
+            return;
+        }
+        let mut tmp = [0u8; 256];
+        let n = unsafe { sys::read(conn.as_raw_fd(), tmp.as_mut_ptr() as *mut c_void, tmp.len()) };
+        if n > 0 {
+            let room = 512usize.saturating_sub(buf.len());
+            if room == 0 {
+                let _ = write_fd_all_timeout(conn.as_raw_fd(), b"DENY\n", Duration::from_secs(1));
+                return;
+            }
+            buf.extend_from_slice(&tmp[..(n as usize).min(room)]);
+            if buf.contains(&b'\n') {
+                break;
+            }
+        } else if n == 0 {
+            break;
+        } else {
+            let err = sys::last_errno();
+            if err != EINTR && err != EAGAIN && err != EWOULDBLOCK {
+                return;
+            }
+        }
+    }
+    let reply: &[u8] = match parse_prompt_request(&buf) {
+        Some((vm, desc)) if approve_fn(&vm, &desc) => b"ALLOW\n",
+        _ => b"DENY\n",
+    };
+    let _ = write_fd_all_timeout(conn.as_raw_fd(), reply, Duration::from_secs(2));
+}
+
+fn run_prompt_server(sock_path: &str, peer_uid: u32) -> i32 {
+    let _ = sys::harden_process();
+    PROMPT_STOP.store(false, Ordering::SeqCst);
+    let _ = sys::install_signal_handler(SIGINT, prompt_stop_handler, 0);
+    let _ = sys::install_signal_handler(SIGTERM, prompt_stop_handler, 0);
+
+    let listen_fd = match sys::bind_unix_listener(sock_path, 0o660, 8) {
+        Ok(fd) => fd,
+        Err(e) => {
+            eprintln!("kikko-fido2-broker --prompt-server: bind '{}' failed (errno={})", sock_path, e);
+            return 1;
+        }
+    };
+
+    while !PROMPT_STOP.load(Ordering::SeqCst) {
+        let mut pfd = PollFd { fd: listen_fd.as_raw_fd(), events: POLLIN, revents: 0 };
+        let pr = unsafe { sys::poll(&mut pfd, 1, 250) };
+        if pr <= 0 {
+            continue;
+        }
+        if (pfd.revents & POLLIN) == 0 {
+            continue;
+        }
+        let cfd = unsafe { sys::accept4(listen_fd.as_raw_fd(), ptr::null_mut(), ptr::null_mut(), SOCK_CLOEXEC) };
+        if cfd < 0 {
+            continue;
+        }
+        let conn = unsafe { OwnedFd::from_raw_fd(cfd) };
+        handle_prompt_conn(conn, peer_uid, &mut |vm, desc| prompt_ceremony_local(vm, desc, None));
+    }
+
+    if let Ok(cpath) = CString::new(sock_path) {
+        unsafe { sys::unlink(cpath.as_ptr()) };
+    }
+    0
+}
+
+fn prompt_ceremony_approval(vm_label: &str, ceremony_desc: &str, cid4: Option<[u8; 4]>) -> bool {
+    if std::env::var("KIKKO_FIDO2_CONFIRM").ok().as_deref() == Some("0") {
+        return true;
+    }
+    let cooldown_file = denial_cooldown_path(vm_label);
+    if let Some(ref cp) = cooldown_file {
+        if denial_cooldown_active(cp, now_epoch_secs()) {
+            return false;
+        }
+    }
+    let approved = match std::env::var("KIKKO_FIDO2_PROMPT_SOCK").ok().filter(|s| !s.is_empty()) {
+        Some(sock_path) => {
+            let allowed_uids = resolve_allowed_prompt_uids();
+            prompt_ceremony_via_socket(&sock_path, &allowed_uids, vm_label, ceremony_desc, cid4)
+        }
+        None => prompt_ceremony_local(vm_label, ceremony_desc, cid4),
+    };
+    if approved {
         true
     } else {
         if let Some(ref cp) = cooldown_file {
@@ -2308,6 +2635,64 @@ fn run_self_test() -> Result<(), String> {
         }
     }
 
+    // Privilege-separated prompt server protocol, SO_PEERCRED & /etc/passwd UID resolution tests
+    if parse_prompt_request(b"CONFIRM\tdev-vm\tMakeCredential (github.com)\n")
+        != Some(("dev-vm".into(), "MakeCredential (github.com)".into()))
+    {
+        return Err("parse_prompt_request rejected valid CONFIRM frame".into());
+    }
+    if parse_prompt_request(b"ALLOW\tdev-vm\tMakeCredential\n").is_some()
+        || parse_prompt_request(b"CONFIRM\tdev-vm\textra\ttab\n").is_some()
+        || parse_prompt_request(b"CONFIRM\t\tdesc\n").is_some()
+        || parse_prompt_request(b"CONFIRM\tdev-vm\tMakeCredential").is_some()
+    {
+        return Err("parse_prompt_request accepted malformed frame".into());
+    }
+    let passwd_sample = "root:x:0:0:root:/root:/bin/sh\nadmin:x:1000:100:Admin:/home/admin:/bin/bash\nkikko-fido2:x:20990:20990::/var/empty:/sbin/nologin\ndev:x:1001:100:Dev:/home/dev:/bin/bash\n";
+    let resolved = resolve_passwd_uids_from_str(passwd_sample, "root,admin,kikko-fido2,dev", 20990);
+    if resolved != vec![1000, 1001] {
+        return Err(format!("resolve_passwd_uids_from_str mismatch: {:?}", resolved));
+    }
+
+    // Real AF_UNIX prompt-server roundtrip (ALLOW, DENY, wrong client allowed_uids, wrong server peer_uid)
+    let my_uid = unsafe { sys::getuid() };
+    let prompt_sock = std::env::temp_dir()
+        .join(format!("kikko-fido2-prompt-test-{}.sock", unsafe { sys::getpid() }))
+        .to_string_lossy()
+        .to_string();
+    let listener = sys::bind_unix_listener(&prompt_sock, 0o600, 8)
+        .map_err(|e| format!("bind test prompt sock failed: {}", e))?;
+    let srv_fd = listener.as_raw_fd();
+    let srv = thread::spawn(move || {
+        // 1: matching UID -> ALLOW; 2: matching UID -> DENY; 3: mismatched peer_uid -> reject
+        let modes = [(my_uid, true), (my_uid, false), (my_uid.wrapping_add(1), true)];
+        for (expect_uid, allow) in modes {
+            let mut pfd = PollFd { fd: srv_fd, events: POLLIN, revents: 0 };
+            if unsafe { sys::poll(&mut pfd, 1, 5000) } <= 0 {
+                break;
+            }
+            let cfd = unsafe { sys::accept4(srv_fd, ptr::null_mut(), ptr::null_mut(), SOCK_CLOEXEC) };
+            if cfd < 0 {
+                break;
+            }
+            let conn = unsafe { OwnedFd::from_raw_fd(cfd) };
+            handle_prompt_conn(conn, expect_uid, &mut |_vm, _desc| allow);
+        }
+        drop(listener);
+    });
+    let r_allow = prompt_ceremony_via_socket(&prompt_sock, &[my_uid], "dev", "MakeCredential", None);
+    let r_deny = prompt_ceremony_via_socket(&prompt_sock, &[my_uid], "dev", "MakeCredential", None);
+    let r_bad_srv_uid = prompt_ceremony_via_socket(&prompt_sock, &[my_uid], "dev", "MakeCredential", None);
+    let r_bad_cli_uid = prompt_ceremony_via_socket(&prompt_sock, &[my_uid.wrapping_add(1)], "dev", "MakeCredential", None);
+    let _ = srv.join();
+    let _ = fs::remove_file(&prompt_sock);
+    if !r_allow || r_deny || r_bad_srv_uid || r_bad_cli_uid {
+        return Err(format!(
+            "prompt-server UDS matrix failed: allow={} deny={} bad_srv={} bad_cli={}",
+            r_allow, r_deny, r_bad_srv_uid, r_bad_cli_uid
+        ));
+    }
+
     println!("kikko-fido2-broker self-test ok");
     Ok(())
 }
@@ -2318,6 +2703,13 @@ fn main() {
 
     if args.len() == 3 && args[1] == "--match-hidraw-rd" {
         process::exit(match_hidraw_rd_file(&args[2]));
+    }
+    if args.len() == 5 && args[1] == "--prompt-server" && args[3] == "--peer-uid" {
+        let Ok(peer_uid) = args[4].parse::<u32>() else {
+            eprintln!("kikko-fido2-broker: invalid --peer-uid '{}'", args[4]);
+            process::exit(2);
+        };
+        process::exit(run_prompt_server(&args[2], peer_uid));
     }
     if args.len() >= 2 && args[1] == "--self-test" {
         if let Err(e) = run_self_test() {
