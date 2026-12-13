@@ -30,10 +30,18 @@
      boot volume, proves zero LUKS/GPT magic on the ciphertext disk (`isLuks`
      fails, `blkid` empty), mounts ext4, tears down, and verifies read-only
      LiveUSB recovery unlock.
-  8. `ephemeral-root` + `ssh-sftp-airlock` + `hashedPasswordFile`: sequential second
-     booted VM proving RAM `tmpfs` `/`, `/persist` backing store, persisted
-     `machine-id`, non-locked declarative password hash, `sshd_config_sftp` host-key
-     parity, and fail-closed `kikko-persist-audit`.
+  8. Full Voidvault (`tty-hardened`) + `ephemeral-root` + `ssh-sftp-airlock` +
+     `hashedPasswordFile` sequential second booted VM proving:
+     - RAM `tmpfs` `/`, `/persist` backing store, and `/var/lib/chrony` state bind-mount;
+     - `pam-hardening` (`UMASK 0027`, `pam_faillock.so`, `yescrypt`) and
+       `net-dnscrypt-nftables` (live kernel IPv6 disable, default-deny `inet kikko_filter`
+       table with `meta nfproto ipv6 drop` & direct port 53/853 egress block);
+     - Wave 3 pre-boot sealing parity: pre-seeded `/persist/static/{machine-id,
+       passwords/admin,ssh/ssh_host_ed25519_key}` survives `kikko-persist-prep`
+       and `sshd.service` byte-for-byte with zero Boot #1 drift;
+     - Full 4-stage `kikko-persist-audit` (`tmpfs` `/`, `SHA256SUMS` + `ssh-keygen -Y`,
+       `PERSIST-STATIC.mtree`, and `BOOT.sha256`), including fail-closed 1-byte tamper
+       rejection on BOTH `/boot` and `/persist/static/passwords/admin`.
 
   # Type
 
@@ -57,6 +65,17 @@
   : Standalone brick attrset (`import ../bricks`).
 */
 { pkgs, kikkoIpcHelpers, kikkoWaypipeGuest, bricks }:
+let
+  # Pre-generated tiny Ed25519 test host key seeded BEFORE `kikko-persist-prep`
+  # inside initrd (mirrors Wave 3 `run-install.sh` pre-creation so Boot #1 has zero
+  # `/persist/static` drift without pulling `openssh` into the initrd closure).
+  testSshHostKey = pkgs.runCommand "kikko-test-ssh-hostkey" {
+    nativeBuildInputs = [ pkgs.openssh ];
+  } ''
+    mkdir -p "$out"
+    ssh-keygen -q -t ed25519 -N "" -C "kikko-test-host" -f "$out/ssh_host_ed25519_key"
+  '';
+in
 pkgs.testers.runNixOSTest {
   name = "kikko-vm-runtime";
 
@@ -109,10 +128,12 @@ pkgs.testers.runNixOSTest {
   };
 
   # Sequential 2nd VM (booted ONLY after `machine.shutdown()` so peak RAM stays <= 768 MiB)
-  # proving live `ephemeral-root` + `ssh-sftp-airlock` + `hashedPasswordFile` boot semantics.
+  # proving the full Voidvault (`tty-hardened`) + `ephemeral-root` + `ssh-sftp-airlock` stack live.
   nodes.ephemeral = { pkgs, lib, ... }: {
     imports = [
       bricks.polkit-ban
+      bricks.pam-hardening
+      bricks.net-dnscrypt-nftables
       bricks.ssh-sftp-airlock
       bricks.ephemeral-root
     ];
@@ -126,17 +147,30 @@ pkgs.testers.runNixOSTest {
       allowedUsers      = [ "admin" ];
     };
 
-    # Seed declarative hashedPasswordFile before Stage-2 user activation inside initrd.
+    # Pre-seed `/persist/static/{machine-id,passwords/admin,ssh/ssh_host_ed25519_key}` BEFORE
+    # `kikko-persist-prep` runs (mirrors LiveUSB `run-install.sh` so Boot #1 causes zero drift).
+    boot.initrd.systemd.storePaths = [ "${testSshHostKey}" ];
     boot.initrd.systemd.services.kikko-test-seed-pw = {
-      description = "Seed Declarative Password Hash for Live Ephemeral-Root Test";
+      description = "Pre-Seed LiveUSB Static Identity for Ephemeral-Root Boot #1 Test";
       wantedBy    = [ "initrd-fs.target" ];
-      after       = [ "kikko-persist-prep.service" ];
-      before      = [ "initrd-fs.target" ];
-      unitConfig.DefaultDependencies = false;
+      before      = [ "kikko-persist-prep.service" "initrd-fs.target" ];
+      unitConfig = {
+        DefaultDependencies = false;
+        RequiresMountsFor   = [ "/sysroot/persist" ];
+      };
       serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
       script = ''
+        mkdir -p /sysroot/persist/static /sysroot/persist/static/nixos /sysroot/persist/static/passwords /sysroot/persist/static/ssh
+        chmod 0755 /sysroot/persist/static /sysroot/persist/static/nixos
+        chmod 0700 /sysroot/persist/static/passwords /sysroot/persist/static/ssh
+        printf '0123456789abcdef0123456789abcdef\n' > /sysroot/persist/static/machine-id
+        chmod 0444 /sysroot/persist/static/machine-id
         printf '%s\n' '$6$rounds=5000$kikkotest$abcdefghijklmnopqrstuvwxyz0123456789' > /sysroot/persist/static/passwords/admin
         chmod 0400 /sysroot/persist/static/passwords/admin
+        cp ${testSshHostKey}/ssh_host_ed25519_key /sysroot/persist/static/ssh/ssh_host_ed25519_key
+        cp ${testSshHostKey}/ssh_host_ed25519_key.pub /sysroot/persist/static/ssh/ssh_host_ed25519_key.pub
+        chmod 0600 /sysroot/persist/static/ssh/ssh_host_ed25519_key
+        chmod 0644 /sysroot/persist/static/ssh/ssh_host_ed25519_key.pub
       '';
     };
 
@@ -174,6 +208,12 @@ pkgs.testers.runNixOSTest {
           depends       = [ "/persist" ];
           neededForBoot = true;
         };
+        "/var/lib/chrony" = {
+          device  = "/persist/state/var/lib/chrony";
+          fsType  = "none";
+          options = [ "bind" "nodev" "nosuid" "noexec" ];
+          depends = [ "/persist" ];
+        };
         "/etc/machine-id" = {
           device        = "/persist/static/machine-id";
           fsType        = "none";
@@ -184,7 +224,7 @@ pkgs.testers.runNixOSTest {
       };
     };
 
-    environment.systemPackages = [ pkgs.openssh pkgs.util-linux pkgs.coreutils ];
+    environment.systemPackages = [ pkgs.openssh pkgs.util-linux pkgs.coreutils pkgs.nftables ];
   };
 
   testScript = ''
@@ -451,42 +491,78 @@ pkgs.testers.runNixOSTest {
     # Shut down machine before starting sequential ephemeral node so peak RAM stays <= 768 MiB.
     machine.shutdown()
 
-    with subtest("8. Live ephemeral-root + ssh-sftp-airlock + hashedPasswordFile boot verification"):
+    with subtest("8. Live Voidvault (tty-hardened) + ephemeral-root + ssh-sftp-airlock + 4-stage kikko-persist-audit"):
         ephemeral.start()
         ephemeral.wait_for_unit("multi-user.target")
         assert ephemeral.succeed("findmnt -n -o FSTYPE /").strip() == "tmpfs"
         assert ephemeral.succeed("findmnt -n -o FSTYPE /persist").strip() == "ext4"
+        chrony_src = ephemeral.succeed("findmnt -n -o SOURCE /var/lib/chrony").strip()
+        assert "/state/var/lib/chrony" in chrony_src, f"Unexpected /var/lib/chrony mount source: {chrony_src!r}"
+        ephemeral.fail("systemctl status polkit.service")
+
+        # Verify pre-seeded machine-id survived kikko-persist-prep untouched (zero Boot #1 drift)
         mid = ephemeral.succeed("cat /etc/machine-id").strip()
         pmid = ephemeral.succeed("cat /persist/static/machine-id").strip()
-        assert len(mid) == 32 and mid == pmid, f"machine-id not persisted cleanly: {mid!r} vs {pmid!r}"
+        assert mid == "0123456789abcdef0123456789abcdef" and mid == pmid, f"pre-seeded machine-id drifted: {mid!r} vs {pmid!r}"
         ephemeral.succeed("journalctl -b 0 -n 5 >/dev/null")
+
+        # Verify pam-hardening live in /etc
+        login_defs = ephemeral.succeed("cat /etc/login.defs")
+        assert "UMASK 0027" in login_defs, f"pam-hardening UMASK 0027 missing:\n{login_defs}"
+        pam_login = ephemeral.succeed("cat /etc/pam.d/login")
+        assert "pam_faillock.so" in pam_login, f"pam-hardening pam_faillock missing:\n{pam_login}"
+
+        # Verify net-dnscrypt-nftables live in kernel (IPv6 disabled + default-deny inet kikko_filter + direct DNS egress block)
+        assert ephemeral.succeed("cat /proc/sys/net/ipv6/conf/all/disable_ipv6").strip() == "1"
+        nft_rules = ephemeral.succeed("nft list table inet kikko_filter")
+        for needle in ["policy drop;", "meta nfproto ipv6 drop", "skuid != 391", "53, 853"]:
+            assert needle in nft_rules, f"Missing live nftables rule '{needle}':\n{nft_rules}"
 
         # Verify declarative hashedPasswordFile populated non-locked hash for admin (zero Boot #1 lockout)
         adm_shadow = ephemeral.succeed("grep '^admin:' /etc/shadow").strip()
         assert "$6$rounds=5000$kikkotest$" in adm_shadow, f"admin password hash missing from /etc/shadow: {adm_shadow}"
 
-        # Verify ephemeral-root won services.openssh.hostKeys over ssh-sftp-airlock & sshd_config_sftp matches
+        # Verify sshd.service preserves pre-seeded host key byte-for-byte & sshd_config_sftp matches
         ephemeral.succeed("systemctl start sshd.service")
-        ephemeral.succeed("test -s /persist/static/ssh/ssh_host_ed25519_key")
+        want_key_sha = ephemeral.succeed("sha256sum ${testSshHostKey}/ssh_host_ed25519_key | awk '{print $1}'").strip()
+        got_key_sha  = ephemeral.succeed("sha256sum /persist/static/ssh/ssh_host_ed25519_key | awk '{print $1}'").strip()
+        assert got_key_sha == want_key_sha, f"Boot #1 sshd.service clobbered pre-seeded host key: {got_key_sha} != {want_key_sha}"
         sftp_cfg = ephemeral.succeed(
             "cat $(systemctl cat sshd-sftp.service | grep -oE '/nix/store/[^[:space:]]+sshd_config_sftp' | head -n 1)"
         )
         assert "HostKey /persist/static/ssh/ssh_host_ed25519_key" in sftp_cfg, f"sshd_config_sftp missed persisted key:\n{sftp_cfg}"
 
-        # Verify kikko-persist-audit fails closed if SHA256SUMS.sig exists without allowed_signers, and passes with it
-        ephemeral.succeed("mkdir -p /run/eph-keys && ssh-keygen -q -t ed25519 -N \"\" -f /run/eph-keys/op")
+        # Verify full 4-stage kikko-persist-audit (tmpfs / + SHA256SUMS + PERSIST-STATIC.mtree + BOOT.sha256)
+        ephemeral.succeed("mkdir -p /run/eph-keys /boot/EFI/limine && ssh-keygen -q -t ed25519 -N \"\" -f /run/eph-keys/op")
         ephemeral.succeed("printf 'kikko-operator %s\n' \"$(cat /run/eph-keys/op.pub)\" > /run/eph-keys/allowed")
         ephemeral.succeed("printf '{}\n' > /persist/static/nixos/flake.nix")
+        ephemeral.succeed("printf 'BOOT_TEST_IMAGE_V1\n' > /boot/EFI/limine/BOOT.EFI")
+        ephemeral.succeed(
+            "(cd /boot && while IFS= read -r -d \"\" f; do sha256sum \"''${f#./}\"; done "
+            "< <(LC_ALL=C find . -type f -print0 | LC_ALL=C sort -z)) > /persist/static/nixos/BOOT.sha256"
+        )
         ephemeral.succeed(
             "cd /persist/static && LC_ALL=C bsdtar --format mtree "
             "--options '!all,type,uid,gid,mode,link,sha256digest' --exclude './nixos' -cf - . "
             "| LC_ALL=C sort > /persist/static/nixos/PERSIST-STATIC.mtree"
         )
-        ephemeral.succeed("cd /persist/static/nixos && sha256sum flake.nix PERSIST-STATIC.mtree > SHA256SUMS")
+        ephemeral.succeed("cd /persist/static/nixos && sha256sum BOOT.sha256 PERSIST-STATIC.mtree flake.nix > SHA256SUMS")
         ephemeral.succeed("ssh-keygen -Y sign -f /run/eph-keys/op -n kikko-seal-v1 < /persist/static/nixos/SHA256SUMS > /persist/static/nixos/SHA256SUMS.sig")
         rc_nosig, _ = ephemeral.execute("kikko-persist-audit 2>&1")
         assert rc_nosig != 0, "kikko-persist-audit silently skipped SHA256SUMS.sig verification!"
+        audit_out = ephemeral.succeed("kikko-persist-audit /run/eph-keys/allowed kikko-operator")
+        for ok_marker in ["SHA256SUMS OK", "PERSIST-STATIC.mtree OK", "BOOT.sha256 OK", "ALL CHECKS PASSED"]:
+            assert ok_marker in audit_out, f"Missing '{ok_marker}' in kikko-persist-audit output:\n{audit_out}"
+
+        # Negative 1-byte /boot tamper MUST fail Stage 4 (BOOT.sha256)
+        ephemeral.succeed("printf 'BOOT_TEST_IMAGE_PWN\n' > /boot/EFI/limine/BOOT.EFI")
+        ephemeral.fail("kikko-persist-audit /run/eph-keys/allowed kikko-operator")
+        ephemeral.succeed("printf 'BOOT_TEST_IMAGE_V1\n' > /boot/EFI/limine/BOOT.EFI")
         ephemeral.succeed("kikko-persist-audit /run/eph-keys/allowed kikko-operator")
+
+        # Negative 1-byte /persist/static/passwords/admin tamper MUST fail Stage 3 (PERSIST-STATIC.mtree)
+        ephemeral.succeed("printf 'pwned\n' > /persist/static/passwords/admin")
+        ephemeral.fail("kikko-persist-audit /run/eph-keys/allowed kikko-operator")
         ephemeral.shutdown()
   '';
 }
