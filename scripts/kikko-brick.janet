@@ -9,6 +9,7 @@
 
 (import ./lib/common)
 (import ./lib/json)
+(import ./lib/policy :as policy)
 
 (def- config-sentinel    "# --- config.h (redacted) ---")
 (def- sig-namespace      "kikko-provenance-v1")
@@ -89,13 +90,7 @@
       :tail (* :ws (? (* "#" (any 1))))
       :main (* ':ws ':ident '(* :ws "=" :ws) ':lit ";" ':tail -1)}))
 
-(defn- sha256-str
-  [s]
-  (def bin (or (common/which "sha256sum") (error "sha256sum not found on PATH")))
-  (def r (common/run-proc [bin] :stdin-str s))
-  (when (not= (get r :exit-code) 0)
-    (error (string "sha256sum failed: " (get r :stderr))))
-  (first (string/split " " (string/trim (get r :stdout)))))
+(def- sha256-str policy/sha256-str)
 
 (defn- mkdir-p
   [dir]
@@ -568,18 +563,7 @@
   (or (try (os/realpath p) ([_] nil))
       (error (string "cannot resolve canonical path: " p))))
 
-(defn- lexical-abs-path
-  [p]
-  (def abs (if (string/has-prefix? "/" p) p (common/path-join (os/cwd) p)))
-  (def segs @[])
-  (each part (string/split "/" abs)
-    (cond
-      (or (= part "") (= part ".")) nil
-      (= part "..") (when (> (length segs) 0) (array/pop segs))
-      (array/push segs part)))
-  (if (= (length segs) 0)
-    "/"
-    (string "/" (string/join segs "/"))))
+(def- lexical-abs-path policy/lexical-abs-path)
 
 (defn- ensure-out-of-band-path
   [tree-dir candidate label]
@@ -627,16 +611,7 @@
   [want-lit raw-val]
   (normalize-for-existing want-lit raw-val))
 
-(defn- parse-ack-downgrades
-  [raw-acks]
-  (def out @{})
-  (each spec (or raw-acks @[])
-    (def [lhs rhs] (parse-set-spec spec))
-    (def colon (string/find ":" lhs))
-    (when (or (nil? colon) (= colon 0) (= colon (- (length lhs) 1)))
-      (error (string "--ack-downgrade requires <brick>:<key>=<val>, got: " spec)))
-    (put out lhs rhs))
-  out)
+(def- parse-ack-downgrades policy/parse-ack-downgrades)
 
 (defn- parse-kikko-bricks-nix
   "Strict fail-closed parser for generated flake-linked `kikko-bricks.nix`; rejects arbitrary Nix, nested brick attrsets, `lib.mkForce`, and `imports`."
@@ -819,35 +794,8 @@
   [dir sign-key]
   (sign-file-ssh dir "PROVENANCE.json" sig-namespace sign-key))
 
-(defn- scan-regular-files-sorted
-  "Recursively walk `root` rejecting symlinks and return LC_ALL=C sorted relative paths of regular files."
-  [root &opt skip-pred]
-  (def out @[])
-  (defn walk [pfx]
-    (def cur (if (= pfx "") root (common/path-join root pfx)))
-    (each entry (sort (os/dir cur))
-      (def rel (if (= pfx "") entry (string pfx "/" entry)))
-      (when (not (and skip-pred (skip-pred rel)))
-        (def abs (common/path-join cur entry))
-        (def st (os/lstat abs))
-        (when (nil? st) (error (string "cannot lstat: " abs)))
-        (case (get st :mode)
-          :link (error (string "refusing symlink while hashing tree: " rel))
-          :directory (walk rel)
-          :file (array/push out rel)
-          (error (string "refusing special file while hashing tree: " rel))))))
-  (walk "")
-  (sort out))
-
-(defn- build-sha256-manifest
-  [root rels]
-  (def lines @[])
-  (each rel (sort (array/slice rels))
-    (def abs (common/path-join root rel))
-    (array/push lines (string (sha256-str (slurp abs)) "  " rel)))
-  (if (= (length lines) 0)
-    ""
-    (string (string/join lines "\n") "\n")))
+(def- scan-regular-files-sorted policy/scan-regular-files-sorted)
+(def- build-sha256-manifest     policy/build-sha256-manifest)
 
 (defn- write-deterministic-baseline-tar
   "Emit a byte-deterministic POSIX ustar `baseline.tar` of declarative config files."
@@ -1476,59 +1424,7 @@
   (when (not= (get st :mode) :file)
     (error (string label " must be a regular file (refusing symlink/special file)"))))
 
-(defn- check-allowed-keys
-  [tbl allowed ctx]
-  (when (not (dictionary? tbl))
-    (error (string "hardware-configuration.nix: expected attrset for " ctx)))
-  (each k (keys tbl)
-    (when (not (get allowed k))
-      (error (string "hardware-configuration.nix: unauthorized attribute '" ctx "." k "'")))))
-
-(defn- validate-hardware-configuration-nix
-  "Evaluate `hardware-configuration.nix` via real `nix-instantiate --eval --strict --json` against a pure stub and enforce a strict schema on the evaluated attrset (eliminates comment/quoting/multiline/initrd-RCE bypasses)."
-  [raw &opt file-path]
-  # Pre-reject raw constructs that could perform IO/IFD, hide code behind block comments, or override priorities.
-  (each bad ["/*" "*/" "builtins." "import " "import(" "readFile" "fetchurl" "fetchTarball"
-             "fetchGit" "exec" "mkForce" "mkOverride" "''" "${" "<"]
-    (when (string/find bad raw)
-      (error (string "hardware-configuration.nix: disallowed Nix construct '" bad "'"))))
-  # Write to a safe temp file if validating an in-memory string (self-test); otherwise evaluate file-path directly.
-  (var tmp-p nil)
-  (def eval-p
-    (if file-path
-      file-path
-      (do
-        (set tmp-p (string "/tmp/kikko-hw-val-" (os/time) "-" (math/floor (* (math/random) 1000000)) ".nix"))
-        (spit tmp-p raw)
-        tmp-p)))
-  (defer (when tmp-p (try (os/rm tmp-p) ([_] nil)))
-    (def abs-eval-p (os/realpath eval-p))
-    (def expr "{ hwPath }: let fn = import (/. + hwPath); in fn { config = {}; lib = { mkDefault = x: x; }; pkgs = {}; modulesPath = \"/kikko-stub-modules\"; }")
-    (def r (common/run-proc ["nix-instantiate" "--eval" "--strict" "--json" "--argstr" "hwPath" abs-eval-p "-E" expr]))
-    (when (not= (get r :exit-code) 0)
-      (error (string "hardware-configuration.nix failed pure Nix evaluation (must be a plain nixos-generate-config module):\n" (get r :stderr))))
-    (def evaluated (json/decode (get r :stdout)))
-    (check-allowed-keys evaluated
-      {"imports" true "boot" true "fileSystems" true "swapDevices" true
-       "networking" true "nixpkgs" true "hardware" true "powerManagement" true}
-      "root")
-    (when-let [imps (get evaluated "imports")]
-      (when (not (indexed? imps))
-        (error "hardware-configuration.nix: imports must be a list"))
-      (each imp imps
-        (when (not= imp "/kikko-stub-modules/installer/scan/not-detected.nix")
-          (error (string "hardware-configuration.nix: unauthorized import path '" imp "'")))))
-    (when-let [b (get evaluated "boot")]
-      (check-allowed-keys b {"initrd" true "kernelModules" true "extraModulePackages" true} "boot")
-      (when-let [initrd (get b "initrd")]
-        (check-allowed-keys initrd {"availableKernelModules" true "kernelModules" true "luks" true} "boot.initrd")))
-    (when-let [net (get evaluated "networking")]
-      (check-allowed-keys net {"useDHCP" true "interfaces" true} "networking"))
-    (when-let [np (get evaluated "nixpkgs")]
-      (check-allowed-keys np {"hostPlatform" true} "nixpkgs"))
-    (when-let [hw (get evaluated "hardware")]
-      (check-allowed-keys hw {"cpu" true "enableRedistributableFirmware" true} "hardware")))
-  true)
+(def- validate-hardware-configuration-nix policy/validate-hardware-configuration-nix)
 
 (def- allowed-tree-non-nix-files
   {"flake.lock" true
@@ -1542,43 +1438,7 @@
    "PERSIST-STATIC.mtree" true
    "baseline.tar" true})
 
-(defn- audit-git-dir
-  "Audit `.git/` inside target tree: reject ANY symlink inside `.git/`, any non-.sample hook, and any INI section/key capable of code execution (`[include]`, `[filter]`, `[alias]`, `[gpg]`, `[credential]`, `helper`, `external`, `fsmonitor`, `sshCommand`, `hooksPath`, `path`, etc.)."
-  [git-dir]
-  (defn check-no-symlinks [abs-d rel-p]
-    (each entry (sort (os/dir abs-d))
-      (def child (common/path-join abs-d entry))
-      (def rel (string rel-p "/" entry))
-      (def st (os/lstat child))
-      (when (nil? st) (error (string "cannot lstat " rel)))
-      (when (= (get st :mode) :link)
-        (error (string "refusing symlink inside .git/: " rel)))
-      (when (= (get st :mode) :directory)
-        (check-no-symlinks child rel))))
-  (check-no-symlinks git-dir ".git")
-  (def hooks-dir (common/path-join git-dir "hooks"))
-  (when (common/dir-exists? hooks-dir)
-    (each h (sort (os/dir hooks-dir))
-      (when (not (string/has-suffix? ".sample" h))
-        (error (string "refusing unauthorized git hook in target directory: .git/hooks/" h)))))
-  (def cfg-p (common/path-join git-dir "config"))
-  (when (common/file-exists? cfg-p)
-    (def bad-sections ["[include" "[filter" "[alias" "[gpg" "[credential"])
-    (def bad-keys {"fsmonitor" true "sshcommand" true "hookspath" true "askpass" true
-                   "pager" true "editor" true "helper" true "external" true "textconv" true
-                   "program" true "clean" true "smudge" true "process" true "driver" true
-                   "gitproxy" true "alternaterefscommand" true "path" true})
-    (each raw-ln (string/split "\n" (slurp cfg-p))
-      (def ln (string/ascii-lower (string/trim raw-ln)))
-      (when (and (> (length ln) 0) (not (string/has-prefix? "#" ln)) (not (string/has-prefix? ";" ln)))
-        (each sec bad-sections
-          (when (string/has-prefix? sec ln)
-            (error (string "refusing unsafe .git/config section '" ln "'"))))
-        (when-let [eq (string/find "=" ln)]
-          (def k (string/trim (string/slice ln 0 eq)))
-          (when (get bad-keys k)
-            (error (string "refusing unsafe .git/config key '" k "'")))))))
-  true)
+(def- audit-git-dir policy/audit-git-dir)
 
 (defn- scan-tree-all-files
   "Recursively walk EVERY file in `dir` with `os/lstat` (including hidden dotfiles, non-`.nix` files, and `.git/` audit), rejecting symlinks and returning `{:nix @[...] :other @[...]}`."
@@ -1779,18 +1639,6 @@
       (when (not (string/find (get meta "mapperName") rec-md))
         (error (string "RECOVERY.md missing effective LUKS mapperName: " (get meta "mapperName"))))))
   {:parsed parsed :hw-sha hw-sha})
-
-(defn- assert-no-symlink-ancestors-or-target
-  "Reject any symlink along existing ancestors of `path` or at `path` itself before writing."
-  [path label]
-  (def parts (string/split "/" path))
-  (var cur (if (string/has-prefix? "/" path) "" "."))
-  (each seg parts
-    (when (not= seg "")
-      (set cur (if (= cur "") (string "/" seg) (string cur "/" seg)))
-      (when-let [st (os/lstat cur)]
-        (when (= (get st :mode) :link)
-          (error (string label ": refusing symlink path component '" cur "'")))))))
 
 (defn- assert-safe-baseline-tar
   "Verify `baseline.tar` SHA-256 against `PROVENANCE.json` (verifying `.sig` first when requested) and reject any non-regular or traversal tar member."
