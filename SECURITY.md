@@ -8,7 +8,7 @@ Security reports should target Kikko's active **two-realm brick architecture**:
 - **Foundation Bricks & Disko Layouts**: [`bricks/`](./bricks/default.nix) (9 foundation bricks), [`bricks/disko/`](./bricks/disko/default.nix)
 - **Isolation Bricks**: [`bricks/vm-isolated-host.nix`](./bricks/vm-isolated-host.nix), [`bricks/vm-gui-wayland.nix`](./bricks/vm-gui-wayland.nix), [`bricks/vm-patch-airlock.nix`](./bricks/vm-patch-airlock.nix), [`bricks/vm-app-guests.nix`](./bricks/vm-app-guests.nix), [`bricks/vm-gpu-passthrough.nix`](./bricks/vm-gpu-passthrough.nix), [`bricks/vm-sys-gui.nix`](./bricks/vm-sys-gui.nix)
 - **Static-PIE `musl` Rust Boundary Tools**: `rust/bins/{kikko-wayland-relay,kikko-fido2-broker,kikko-vsock-gate,kikko-guest-ipc,kikko-fido2-guest,kikko-serial-hub,kikko-mcast-join}` and `rust/crates/*` built by [`pkgs/ipc-helpers.nix`](./pkgs/ipc-helpers.nix)
-- **Catalog, Unprivileged TUI Planner & Audit CLIs**: [`bricks/appliances.nix`](./bricks/appliances.nix), [`scripts/kikko-plan.janet`](./scripts/kikko-plan.janet), [`scripts/kikko-brick.janet`](./scripts/kikko-brick.janet), [`scripts/gen-wl-proto.janet`](./scripts/gen-wl-proto.janet)
+- **Catalog, Unprivileged TUI Planner & Audit CLIs**: [`bricks/appliances.nix`](./bricks/appliances.nix), [`scripts/kikko-plan.janet`](./scripts/kikko-plan.janet), [`scripts/kikko-brick.janet`](./scripts/kikko-brick.janet), [`scripts/lib/policy.janet`](./scripts/lib/policy.janet), [`scripts/gen-wl-proto.janet`](./scripts/gen-wl-proto.janet)
 
 The legacy monolith (`kikko.nix`, `modules/{host,cli,guest,microvm,storage}/`, `lib/engine.nix`, `guests/`, `resources/`) is frozen as a CI-verified reference and is **out of scope** for active security advisories.
 
@@ -30,4 +30,5 @@ Please **do not** open a public GitHub issue for an unpatched security vulnerabi
 
 Kikko supports stock-CLI integrity verification requiring **zero Kikko runtime trust**:
 
-- **Sealed Staging / Brick Trees (`kikko-brick.janet seal`)**: Emits plain-text `SHA256SUMS` + detached `SHA256SUMS.sig` (`kikko-seal-v1`) + `PERSIST-STATIC.mtree` + deterministic `baseline.tar`. Verify offline using only stock `ssh-keygen -Y verify`, `sha256sum -c --strict`, `bsdtar --format mtree`, `diff`, and `nix-store --verify --check-contents`.
+- **Option B Staging & Installed Trees (`kikko-plan.janet` / `run-install.sh`)**: Emits stock `SHA256SUMS` covering every staged/installed file (including `BOOT.sha256` and, under `ephemeral-root`, `PERSIST-STATIC.mtree`), verified offline with stock `sha256sum -c --strict`, `bsdtar --format mtree`, and `kikko-persist-audit`.
+- **Signed Sealed Brick Trees (`kikko-brick.janet seal`)**: Adds detached OpenSSH `SHA256SUMS.sig` (`kikko-seal-v1`) + deterministic `baseline.tar`. Verify offline using only stock `ssh-keygen -Y verify`, `sha256sum -c --strict`, `bsdtar --format mtree`, `diff`, and `nix-store --verify --check-contents`.

@@ -1,6 +1,6 @@
 # Manual Install (Clunky, Boring, Auditable)
 
-No wrapper installer, no phase-projection magic, no hidden state. Read `flake.nix`, `disko.nix`, and `configuration.nix` line-by-line (180 lines combined: 53 + 66 + 61), then run standard commands from a NixOS Minimal LiveUSB.
+No wrapper installer, no phase-projection magic, no hidden state. Read `flake.nix`, `disko.nix`, and `configuration.nix` line-by-line (184 lines combined: 53 + 66 + 65), then run standard commands from a NixOS Minimal LiveUSB.
 
 ## 1. UEFI Preflight, Check Target Disk & Edit `# --- config.h ---`
 

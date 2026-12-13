@@ -2,8 +2,8 @@
 
 Kikko currently splits its non-Nix code cleanly into two layers:
 
-1. **Keep in Rust (`rust/bins/*`, `rust/crates/*`)**: The 9 zero-crate static-PIE `musl` security-boundary daemons & low-level CLIs (`kikko-vm-cli`, `kikko-sys-cli`, `kikko-guest-ipc`, `kikko-fido2-broker`, `kikko-fido2-guest`, `kikko-mcast-join`, `kikko-serial-hub`, `kikko-vsock-gate`, `kikko-wayland-relay`). These talk directly to Linux kernel UAPI (`NETLINK_NETFILTER`, `uhid`/CTAPHID/CBOR, `AF_VSOCK`, `wp_security_context_v1`, `mlock` SecBuf, `openat` + `O_NOFOLLOW`, `ioctl(FICLONE)`) and stay static-PIE Rust permanently.
-2. **Replace with KikkoScript (`kk`)**: All **19 Janet scripts** (including the [`scripts/kikko-brick.janet`](../scripts/kikko-brick.janet) reference brick-catalog vendor/patch/verify/seal prototype) plus the Bash LiveUSB installer ([`resources/bin/kikko-install.sh`](../resources/bin/kikko-install.sh), 1,812 lines) — high-level orchestration, desktop menu/theming, binary-cache publishing, CLI/TUI bootstrap, repository verification, and agent hooks.
+1. **Keep in Rust (`rust/bins/*`, `rust/crates/*`)**: The 9 single-crate (`libc 0.2.180`) static-PIE `musl` security-boundary daemons & low-level CLIs (`kikko-vm-cli`, `kikko-sys-cli`, `kikko-guest-ipc`, `kikko-fido2-broker`, `kikko-fido2-guest`, `kikko-mcast-join`, `kikko-serial-hub`, `kikko-vsock-gate`, `kikko-wayland-relay`). These talk directly to Linux kernel UAPI (`NETLINK_NETFILTER`, `uhid`/CTAPHID/CBOR, `AF_VSOCK`, `wp_security_context_v1`, `mlock` SecBuf, `openat` + `O_NOFOLLOW`, `ioctl(FICLONE)`) and stay static-PIE Rust permanently.
+2. **Replace with KikkoScript (`kk`)**: All **22 Janet scripts** (including [`scripts/kikko-plan.janet`](../scripts/kikko-plan.janet), [`scripts/kikko-brick.janet`](../scripts/kikko-brick.janet), shared [`scripts/lib/policy.janet`](../scripts/lib/policy.janet), and [`scripts/gen-wl-proto.janet`](../scripts/gen-wl-proto.janet)) plus the frozen Bash LiveUSB installer ([`resources/bin/kikko-install.sh`](../resources/bin/kikko-install.sh), 1,812 lines) — high-level orchestration, desktop menu/theming, binary-cache publishing, CLI/TUI bootstrap, Wayland XML codegen, repository verification, and agent hooks.
 
 ---
 
@@ -23,16 +23,17 @@ Before writing any KikkoScript replacement, Kikko exposes stable RFC 8259 JSON c
 
 ---
 
-## 2. Exact Replacement Inventory (20 Files)
+## 2. Exact Replacement Inventory (23 Files)
 
 ### A. Bootstrap & Phase-2 Hydration (Priority 1 — New `kk` CLI/TUI Bootstrapper)
 
 | Current File | LoC | Role | Inputs / External Binaries | Self-Test |
 | :--- | ---: | :--- | :--- | :--- |
-| [`scripts/kikko-plan.janet`](../scripts/kikko-plan.janet) | 1,016 | Stage-1 unprivileged Option B monolithic TUI/CLI planner (`plan` / `--non-interactive --spec`): reads `flake.lib.planContract` + `lib/disko-builder.nix`, emits flat NixOS files + bespoke `disko.nix` (incl. detached LUKS2 headers) + `RECOVERY.md` + `shellcheck`-clean `run-install.sh` / `run-hydrate.sh`, and disappears | `flake.lib.planContract`, `lib/disko-builder.nix`, `lsblk`, `nix-instantiate` | `--self-test` |
-| [`scripts/kikko-brick.janet`](../scripts/kikko-brick.janet) | 2,780 | Paranoid brick fallback CLI for `flake.lib.brickCatalog`: `list`, `inspect`, `patch`, `emit`, fail-closed `verify` (15-brick `securityPolicy`, pure-Nix AST `hardware-configuration.nix` allowlist, full-tree dotfile/`.git/` scan, `bodySha256`/`localSha256`), `diff`, and `seal` | `flake.lib.brickCatalog`, `sha256sum`, `nix-instantiate`, `ssh-keygen`, `bsdtar`, `tar` | `--self-test` |
-| [`resources/bin/kikko-install.sh`](../resources/bin/kikko-install.sh) | 1,812 | LiveUSB 9-step installer (`workstation-phase1` / `--single-phase`, Disko, LUKS/TPM2, retry supervisor, Step `[0b/9]` cache gate, `--resume`, `--portable`) | `flake.lib.tuiContract` -> writes `./kikko-bootstrap.json`; invokes `nix`, `disko`, `cryptsetup`, `systemd-cryptenroll`, `nixos-install`, `nixos-enter`, `nixos-facter` | `bash -n` + `shellcheck` |
-| [`resources/bin/kikko-hydrate.janet`](../resources/bin/kikko-hydrate.janet) | 1,304 | On-NVMe resumable Phase-2 hydration (Stage 2a Desktop → 2b Custom Kernel → 2c Per-Profile GC-Rooted VMs → 2d Final Switch + rescue GC-root mgmt) | `nix eval --json`, `nix build`, `nixos-rebuild`, `/nix/var/nix/gcroots/kikko-*` | `--self-test` |
+| [`scripts/kikko-plan.janet`](../scripts/kikko-plan.janet) | 2,369 | Stage-1 unprivileged Option B monolithic TUI/CLI planner (`plan` / `verify` / `--non-interactive --spec`): reads `flake.lib.planContract` + `lib/disko-builder.nix`, enforces shared `policy.janet` 15-brick + per-VM/per-app `securityPolicy`, emits flat NixOS files + Day-2 `kikko-options.nix` + bespoke `disko.nix` (incl. detached LUKS2 headers) + `SHA256SUMS` + `RECOVERY.md` + `shellcheck`-clean `run-install.sh` / `run-hydrate.sh`, and disappears | `flake.lib.planContract`, `lib/disko-builder.nix`, `lsblk`, `nix-instantiate`, `sha256sum`, `shellcheck` | `--self-test` + `--eval-test` |
+| [`scripts/kikko-brick.janet`](../scripts/kikko-brick.janet) | 2,662 | Paranoid brick fallback CLI for `flake.lib.brickCatalog`: `list`, `inspect`, `patch`, `emit`, fail-closed `verify` (delegating shared policy/AST/manifest checks to `policy.janet`), `diff`, and `seal` | `flake.lib.brickCatalog`, `sha256sum`, `nix-instantiate`, `ssh-keygen`, `bsdtar`, `tar` | `--self-test` |
+| [`scripts/lib/policy.janet`](../scripts/lib/policy.janet) | 1,098 | Shared security-policy, strict positive Nix-subset grammar + `--restrict-eval` AST validation (`hardware-configuration.nix` & `kikko-options.nix`), full-graph `flake.lock` pin verification, strict positive `.git/config` audit, and stock-CLI `SHA256SUMS` primitives used by both `kikko-plan.janet` and `kikko-brick.janet` | `nix-instantiate`, `sha256sum` | Covered by `kikko-plan` & `kikko-brick` `--self-test` |
+| [`resources/bin/kikko-install.sh`](../resources/bin/kikko-install.sh) | 1,812 | Frozen monolith LiveUSB 9-step installer (`workstation-phase1` / `--single-phase`, Disko, LUKS/TPM2, retry supervisor, Step `[0b/9]` cache gate, `--resume`, `--portable`) | `flake.lib.tuiContract` -> writes `./kikko-bootstrap.json`; invokes `nix`, `disko`, `cryptsetup`, `systemd-cryptenroll`, `nixos-install`, `nixos-enter`, `nixos-facter` | `bash -n` + `shellcheck` |
+| [`resources/bin/kikko-hydrate.janet`](../resources/bin/kikko-hydrate.janet) | 1,304 | Frozen monolith on-NVMe resumable Phase-2 hydration (Stage 2a Desktop → 2b Custom Kernel → 2c Per-Profile GC-Rooted VMs → 2d Final Switch + rescue GC-root mgmt) | `nix eval --json`, `nix build`, `nixos-rebuild`, `/nix/var/nix/gcroots/kikko-*` | `--self-test` |
 
 ### B. Host Runtime Desktop & Ops CLIs (Priority 2 — Removes `pkgs.janet` from Host Closure)
 
@@ -51,7 +52,8 @@ Before writing any KikkoScript replacement, Kikko exposes stable RFC 8259 JSON c
 | :--- | ---: | :--- | :--- |
 | [`scripts/lib/common.janet`](../scripts/lib/common.janet) | 269 | Shared repo-root discovery, tree walker, process runner, SHA-256 tree digest | `git`, `sha256sum` |
 | [`scripts/lib/json.janet`](../scripts/lib/json.janet) | 191 | Pure-Janet RFC 8259 JSON parser/serializer | — |
-| [`scripts/verify.janet`](../scripts/verify.janet) | 636 | 5-stage master verification runner (`--flake`, stamp writer for `Stop` / `git commit` gate) | `nix-instantiate`, `nix`, `cargo`, `rustc`, `bash`, `shellcheck`, `gomplate`, `nvim`, `lua` |
+| [`scripts/verify.janet`](../scripts/verify.janet) | 667 | 5-stage master verification runner (`--flake`, stamp writer for `Stop` / `git commit` gate) | `nix-instantiate`, `nix`, `cargo`, `rustc`, `bash`, `shellcheck`, `gomplate`, `nvim`, `lua` |
+| [`scripts/gen-wl-proto.janet`](../scripts/gen-wl-proto.janet) | 606 | Deterministic upstream Wayland XML protocol codegen & `--check` drift gate for `rust/crates/kikko-wl-proto` | — |
 | [`scripts/check-nixdoc.janet`](../scripts/check-nixdoc.janet) | 385 | RFC 145 `/** ... */` docstring lexical & attachment validator across all `.nix` files | — |
 | [`scripts/gen-api-docs.janet`](../scripts/gen-api-docs.janet) | 380 | Compiles inline RFC 145 docstrings into offline Markdown (`lib.md`, `guests.md`, `modules.md`) | — |
 | [`scripts/check-docs.janet`](../scripts/check-docs.janet) | 352 | Markdown relative link & `#anchor` validator, scdoc header/fence check, language/guest doc sync | — |
@@ -67,6 +69,6 @@ Before writing any KikkoScript replacement, Kikko exposes stable RFC 8259 JSON c
 
 ## 3. Clean Migration Order
 
-1. **Wave KK-1 (Brick-Catalog Bootstrap CLI/TUI)**: Build `kk emit` / `kk install` / `kk recover` against `flake.lib.brickCatalog` (porting [`scripts/kikko-brick.janet`](../scripts/kikko-brick.janet)'s `# --- config.h ---` patching, `bodySha256`/`localSha256` verification, locked `.#disko` execution, and LiveUSB recovery). The legacy monolithic `tuiContract` / `kikko-install.sh` / `kikko-hydrate.janet` path stays frozen as a reference / salvage yard.
+1. **Wave KK-1 (Option B Planner + Shared Policy Engine & Brick Fallback)**: Port [`scripts/kikko-plan.janet`](../scripts/kikko-plan.janet), [`scripts/lib/policy.janet`](../scripts/lib/policy.janet), and [`scripts/kikko-brick.janet`](../scripts/kikko-brick.janet) into `kk plan` / `kk verify` / `kk emit` / `kk seal` / `kk recover` against `flake.lib.planContract` and `flake.lib.brickCatalog` (preserving the strict positive Nix grammar + `--restrict-eval` guards, full-graph `flake.lock` verification, locked `.#disko` execution, and zero-runtime disappearance). The legacy monolithic `tuiContract` / `kikko-install.sh` / `kikko-hydrate.janet` path stays frozen as a reference / salvage yard.
 2. **Wave KK-2 (Host Runtime CLIs — Frozen Monolith Optional)**: If maintaining the legacy reference workstation, port `kikko-menu`, `kikko-theme`, `kikko-kernel`, and `kikko-sync-bundle` to `kk` and drop `pkgs.janet` from the Host runtime closure.
 3. **Wave KK-3 (Verification & Hooks)**: Port `scripts/*.janet` + `.agents/hooks/*.janet` to `kk`, updating `Justfile`, `flake.nix` (`devShells.verify`), and `.agents/hooks.json` in one cutover commit.

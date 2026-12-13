@@ -26,7 +26,7 @@ This repository is **large** (it contains the storage/planning compiler, standal
 | :--- | :--- | :--- |
 | **Hardened TTY Host (Voidvault lane)** | Target `/etc/nixos/` | ~200–1,400 LOC plain Nix (vendored standalone bricks, `disko.nix`, `RECOVERY.md`). **Zero `inputs.kikko`**, zero custom binaries, zero installer runtime. |
 | **Hyprland + VM Isolation Workstation** | Target `/etc/nixos/` | Flat NixOS config + `inputs.kikko` pulling ~4.3k LOC isolation modules and 7 static-PIE `musl` Rust boundary daemons (~14.9k LOC Rust, 1 pinned crate: `libc 0.2.180`, `allowedReferences = []`). |
-| **Stage-1 TUI Planner & Storage Compiler** | Repo / LiveUSB only | `scripts/kikko-plan.janet`, `lib/storage.nix`, `lib/disko-builder.nix` (~3k LOC). Runs unprivileged, emits your config + `run-install.sh`, and **never installs itself on disk**. |
+| **Stage-1 TUI Planner & Storage Compiler** | Repo / LiveUSB only | `scripts/kikko-plan.janet`, `scripts/lib/policy.janet`, `lib/storage.nix`, `lib/disko-builder.nix` (~5.8k LOC). Runs unprivileged, enforces 15-brick `securityPolicy`, emits your config + `SHA256SUMS` + `run-install.sh`, and **never installs itself on disk**. |
 | **Paranoid Fallback CLI, Tests & Frozen Monolith** | Repo only | `scripts/kikko-brick.janet`, `tests/` (incl. live booted KVM `vm-runtime`), and the frozen `kikko.nix` / `modules/` / `resources/` reference monolith (~65k+ LOC salvage yard). |
 
 ---
@@ -44,16 +44,16 @@ nix --experimental-features "nix-command flakes" develop .#verify
 # Stage 1 (unprivileged): pick tty-hardened (Voidvault lane) or hyprland-vms (Kikko Workstation lane)
 janet ./scripts/kikko-plan.janet --out /tmp/kikko-plan
 
-# Stage 2 (human inspection gate): verify ZERO hidden files/symlinks, syntax & read every command before sudo
+# Stage 2 (human inspection gate): verify SHA256SUMS, brick digests, flake.lock pins, 15-brick securityPolicy, zero hidden files/symlinks & read every command before sudo
 janet ./scripts/kikko-plan.janet verify /tmp/kikko-plan
 find /tmp/kikko-plan -ls
 less /tmp/kikko-plan/run-install.sh /tmp/kikko-plan/kikko-options.nix /tmp/kikko-plan/disko.nix
 
-# Stage 3 (dumb execution & disappearance): zero git needed; partitions with locked .#disko, installs root-owned /etc/nixos + RECOVERY.md
+# Stage 3 (dumb execution & disappearance): zero git needed; partitions with locked .#disko, installs root-owned /etc/nixos + SHA256SUMS/BOOT.sha256 + RECOVERY.md
 sudo /tmp/kikko-plan/run-install.sh
 ```
 
-Day-2 feature toggles (e.g., enabling IPv6, switching display managers, or opening SSH) stay plain NixOS: edit one line at the top of `/etc/nixos/kikko-options.nix` (vendored `./bricks/*.nix` stay byte-for-byte untouched for `diff -u`) and run `sudo nixos-rebuild switch --flake /etc/nixos#<host>` — zero Kikko runtime required.
+Day-2 feature toggles (e.g., enabling IPv6, switching display managers, or opening SSH) stay plain NixOS: edit one line at the top of `/etc/nixos/kikko-options.nix` (vendored `./bricks/*.nix` stay byte-for-byte untouched for `diff -u`) and run `sudo nixos-rebuild switch --flake path:/etc/nixos#<host>` — zero Kikko runtime required.
 
 ### Manual Bare Starter Fallback (`templates/bare/`)
 

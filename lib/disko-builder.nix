@@ -239,9 +239,22 @@ let
           };
       errs = plan.errors or [];
       zfsHid = if plan.filesystem == "zfs" then (plan.zfs.hostId or "") else "";
+      standaloneUnsupportedErrs =
+        lib.optional ((plan.unlock.policy or "") == "cryptenroll")
+          "storage.unlock.policy = \"cryptenroll\" (TPM2/FIDO2 auto-enrollment) is not provisioned by standalone disko-builder.nix; use \"single-prompt\" or \"two-prompts\" and enroll tokens post-install via systemd-cryptenroll"
+        ++ lib.optional ((plan.unlock.policy or "") == "single-prompt" && (plan.boot.layout or "") == "split" && (plan.boot.hasGrubLuks or false))
+          "storage.unlock.policy = \"single-prompt\" with split encrypted GRUB /boot requires initrd keyfile provisioning not emitted by standalone disko-builder.nix; use unlock.policy = \"two-prompts\""
+        ++ lib.optional (plan.suspendLock or false)
+          "storage.suspendLock = true is not emitted by standalone disko-builder.nix; mask sleep targets in configuration.nix"
+        ++ lib.optional (plan.portable or false)
+          "storage.portable = true is not emitted by standalone disko-builder.nix"
+        ++ lib.optional (plan.boot.limine.biosSupport or false)
+          "storage.boot.limine.biosSupport = true (Legacy BIOS EF02 stage) is not supported by UEFI-only standalone disko-builder.nix";
     in
     if errs != [] then
       throw "lib/disko-builder.nix: invalid storage plan: ${lib.concatStringsSep "; " errs}"
+    else if standaloneUnsupportedErrs != [] then
+      throw "lib/disko-builder.nix: unsupported standalone storage option(s): ${lib.concatStringsSep "; " standaloneUnsupportedErrs}"
     else if plan.filesystem == "zfs" && (zfsHid == "" || builtins.elem (lib.toLower zfsHid) reservedZfsHostIds) then
       throw "lib/disko-builder.nix: storage.zfs.hostId must be a unique random 8-hex ID (reserved placeholders ${lib.concatStringsSep "/" reservedZfsHostIds} are forbidden)"
     else
@@ -830,10 +843,13 @@ let
         ];
       allMounts = fsMounts ++ bootMounts;
       preMountDirs = builtins.filter (t: t != "/mnt") (map (m: m.target) allMounts);
-      # Unmount `/tmp/kikko-hdr` BEFORE closing `bootMapper` to avoid EBUSY when `/boot` is encrypted.
+      # Unmount `/tmp/kikko-hdr` and Disko's `/run/kikko-boot-hdr` BEFORE closing `bootMapper` to avoid EBUSY when `/boot` is encrypted.
       teardownSteps =
         [ "sync" "sudo umount -R /mnt" ]
-        ++ lib.optional plan.detachedHeader "sudo umount /tmp/kikko-hdr 2>/dev/null || true"
+        ++ lib.optionals plan.detachedHeader [
+          "sudo umount /tmp/kikko-hdr 2>/dev/null || true"
+          "sudo umount ${detachedHdrStagingMount} 2>/dev/null || true"
+        ]
         ++ lib.optional (fs == "zfs") "sudo zpool export ${pool}"
         ++ lib.optional plan.lvm.enable "sudo vgchange -an ${vg}"
         ++ lib.optional plan.encryption.hasLuks "sudo cryptsetup close ${rootMapper}"

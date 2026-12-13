@@ -698,9 +698,11 @@
 
           (when-let [m (peg/match binding-line-peg ln)]
             (def k (get m 1))
+            (def lit (string/trim (get m 3)))
             (when (get seen-app-keys k)
               (error (string "kikko-bricks.nix:" lno ": duplicate key '" k "' in app '" cur-app "'")))
             (put seen-app-keys k true)
+            (put overrides (string "kikko.bricks.vmAppGuests.apps." cur-app "." k) lit)
             true)
           nil
 
@@ -774,6 +776,38 @@
                            " (hardened baseline requires " want-lit "); pass --ack-downgrade "
                            ack-key "=" live-lit " to explicitly accept and record this downgrade")))
           (put effective-acks ack-key live-lit)))))
+  # Per-app isolation policy parity with policy.janet for flake-linked kikko-bricks.nix (`vmAppGuests.apps.<app>.<key>`).
+  (when (= emit-mode "flake-linked")
+    (def app-pfx "kikko.bricks.vmAppGuests.apps.")
+    (def cat-apps (or (when catalog (get-in catalog ["isolation" "containedApps"])) {}))
+    (each [path live-lit] (sort-by first (pairs linked-ovs))
+      (when (string/has-prefix? app-pfx path)
+        (def rest (string/slice path (length app-pfx)))
+        (when-let [dot (string/find "." rest)]
+          (def aname (string/slice rest 0 dot))
+          (def k     (string/slice rest (+ dot 1)))
+          (def ca    (get cat-apps aname))
+          (def want-val
+            (case k
+              "clipboardMode"            "explicit"
+              "sharedDirReadOnly"        true
+              "allowUnsafeWritableShare" false
+              "urlOpenCommand"           ""
+              "extraGuestModules"        @[]
+              "allowUnfree"              (if ca (truthy? (get ca "allowUnfree")) false)
+              "allowUnfreePackages"      (if ca (or (get ca "allowUnfreePackages") @[]) @[])
+              :ignore))
+          (when (not= want-val :ignore)
+            (def want-lit (format-nix-lit want-val))
+            (when (not= live-lit want-lit)
+              (def ack-key (string "vm-app-guests:apps." aname "." k))
+              (def raw-ack (or (get extra-acks ack-key) (get recorded ack-key)))
+              (def norm-ack (when (string? raw-ack) (normalize-policy-ack-val want-lit raw-ack)))
+              (when (not= norm-ack live-lit)
+                (error (string "securityPolicy violation: " ack-key " is " live-lit
+                               " (hardened baseline requires " want-lit "); pass --ack-downgrade "
+                               ack-key "=" live-lit " to explicitly accept and record this downgrade")))
+              (put effective-acks ack-key live-lit)))))))
   effective-acks)
 
 (defn- sign-file-ssh
