@@ -780,6 +780,7 @@
   (when (= emit-mode "flake-linked")
     (def app-pfx "kikko.bricks.vmAppGuests.apps.")
     (def cat-apps (or (when catalog (get-in catalog ["isolation" "containedApps"])) {}))
+    (def prov-unfree (or (get prov "guestUnfreeAllowlists") {}))
     (each [path live-lit] (sort-by first (pairs linked-ovs))
       (when (string/has-prefix? app-pfx path)
         (def rest (string/slice path (length app-pfx)))
@@ -787,6 +788,15 @@
           (def aname (string/slice rest 0 dot))
           (def k     (string/slice rest (+ dot 1)))
           (def ca    (get cat-apps aname))
+          (def prov-pkgs (get prov-unfree aname))
+          (def want-unfree
+            (if ca
+              (truthy? (get ca "allowUnfree"))
+              (and (indexed? prov-pkgs) (> (length prov-pkgs) 0))))
+          (def want-pkgs
+            (if ca
+              (or (get ca "allowUnfreePackages") @[])
+              (if (indexed? prov-pkgs) prov-pkgs @[])))
           (def want-val
             (case k
               "clipboardMode"            "explicit"
@@ -794,8 +804,8 @@
               "allowUnsafeWritableShare" false
               "urlOpenCommand"           ""
               "extraGuestModules"        @[]
-              "allowUnfree"              (if ca (truthy? (get ca "allowUnfree")) false)
-              "allowUnfreePackages"      (if ca (or (get ca "allowUnfreePackages") @[]) @[])
+              "allowUnfree"              want-unfree
+              "allowUnfreePackages"      want-pkgs
               :ignore))
           (when (not= want-val :ignore)
             (def want-lit (format-nix-lit want-val))
@@ -2171,6 +2181,14 @@
       |(cmd-emit repo-root cat {:out (common/path-join tmp-base "bad-fl") :appliance "app-hypervisor"
                                 :sets @["pam-hardening:noSuchKnob=1"]}))
     (cmd-verify d3 cat false)
+    # Offline verify (catalog=nil) on app-hypervisor must honor prov.guestUnfreeAllowlists (P1-A)
+    (cmd-verify d3 nil false)
+    # Tampering per-app clipboardMode in kikko-bricks.nix MUST fail closed
+    (def kb3-p (common/path-join d3 "kikko-bricks.nix"))
+    (def orig-kb3 (string (slurp kb3-p)))
+    (spit kb3-p (string/replace "clipboardMode       = \"explicit\";" "clipboardMode       = \"bidirectional\";" orig-kb3))
+    (expect-err "flake-linked-app-unsafe-clipboard" |(cmd-verify d3 cat false))
+    (spit kb3-p orig-kb3)
     (each rel (common/walk-files d3 (fn [r _] (string/has-suffix? ".nix" r)))
       (def pr (common/run-proc ["nix-instantiate" "--parse" (common/path-join d3 rel)]))
       (when (not= (get pr :exit-code) 0) (error (string "nix-instantiate --parse failed on app-hv " rel))))

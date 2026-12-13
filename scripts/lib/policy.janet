@@ -469,7 +469,7 @@
   (expect-tok c :rbrace))
 
 (defn- parse-pkg-selector-lambda
-  "Strictly parse `p: [ p.pkgA p.sub.pkgB ... ]` for `vmAppGuests.apps.<n>.packages` ONLY."
+  "Strictly parse `p: [ p.pkgA p.sub.\"pkg.B\" ... ]` for `vmAppGuests.apps.<n>.packages` ONLY."
   [c]
   (def ptok (expect-tok c :ident))
   (def pname (get ptok :v))
@@ -478,10 +478,16 @@
   (while (not= (get (cur-tok c) :t) :rbrack)
     (expect-tok c :ident pname)
     (expect-tok c :dot)
-    (expect-tok c :ident)
+    (let [s1 (cur-tok c)]
+      (when (not (or (= (get s1 :t) :ident) (= (get s1 :t) :str)))
+        (error (string (get c :ctx) ": expected package attribute name, got '" (get s1 :v) "'")))
+      (next-tok c))
     (while (= (get (cur-tok c) :t) :dot)
       (next-tok c)
-      (expect-tok c :ident)))
+      (let [sk (cur-tok c)]
+        (when (not (or (= (get sk :t) :ident) (= (get sk :t) :str)))
+          (error (string (get c :ctx) ": expected package attribute name, got '" (get sk :v) "'")))
+        (next-tok c))))
   (expect-tok c :rbrack))
 
 (set parse-opt-val
@@ -785,8 +791,19 @@
             (when (not (get-in git-allowed-keys [cur-sec k]))
               (error (string "refusing non-allowlisted .git/config key '" cur-sec "." k "'")))
             (when (and (= cur-sec "remote") (or (= k "url") (= k "pushurl")))
-              (when (string/has-prefix? "ext::" (string/ascii-lower v))
-                (error (string "refusing git ext:: remote URL in .git/config: " v)))))))))
+              # Strip optional outer quotes and enforce a positive safe remote URL scheme (blocks `"ext::..."` and custom `<helper>::` helpers).
+              (def unq (if (and (>= (length v) 2) (string/has-prefix? "\"" v) (string/has-suffix? "\"" v))
+                         (string/slice v 1 (- (length v) 1))
+                         v))
+              (def lv (string/ascii-lower (string/trim unq)))
+              (when (or (string/find "::" lv)
+                        (not (or (string/has-prefix? "https://" lv)
+                                 (string/has-prefix? "http://" lv)
+                                 (string/has-prefix? "ssh://" lv)
+                                 (string/has-prefix? "git://" lv)
+                                 (string/has-prefix? "git@" lv)
+                                 (string/has-prefix? "file://" lv))))
+                (error (string "refusing non-allowlisted git remote URL in .git/config: " v)))))))))
   true)
 
 # ---------------------------------------------------------------------------
@@ -972,7 +989,9 @@
       (when (has-key? v "allowUnsafeWritableShare")
         (check-knob "vm-isolated-host" (string "vms." vname ".allowUnsafeWritableShare") false (get v "allowUnsafeWritableShare")))
       (when (has-key? v "execStart")
-        (check-knob "vm-isolated-host" (string "vms." vname ".execStart") "" (get v "execStart")))
+        (def ex (get v "execStart"))
+        (when (not (or (nil? ex) (= ex :null)))
+          (check-knob "vm-isolated-host" (string "vms." vname ".execStart") "" ex)))
       (when (has-key? v "extraQemuArgs")
         (check-knob "vm-isolated-host" (string "vms." vname ".extraQemuArgs") @[] (get v "extraQemuArgs")))))
 
@@ -997,19 +1016,24 @@
 # ---------------------------------------------------------------------------
 
 (defn- resolve-lock-input-ref
-  "Resolve a flake.lock input reference (either a node-name string or a `follows` path array) starting from `root-name`."
-  [nodes root-name ref]
+  "Resolve a flake.lock input reference (either a node-name string or a non-empty `follows` path array, depth-capped at 16) starting from `root-name`."
+  [nodes root-name ref &opt depth]
+  (def d (or depth 0))
+  (when (> d 16)
+    (error "flake.lock: cyclic or overly deep follows reference (> 16 hops)"))
   (cond
     (string? ref) ref
 
     (indexed? ref)
     (do
+      (when (= (length ref) 0)
+        (error "flake.lock: empty follows path array is forbidden"))
       (var cur root-name)
       (each seg ref
         (def next-ref (get-in nodes [cur "inputs" seg]))
         (when (nil? next-ref)
           (error (string "flake.lock: broken follows path segment '" seg "' from node '" cur "'")))
-        (set cur (if (string? next-ref) next-ref (resolve-lock-input-ref nodes root-name next-ref))))
+        (set cur (if (string? next-ref) next-ref (resolve-lock-input-ref nodes root-name next-ref (+ d 1)))))
       cur)
 
     (error (string "flake.lock: invalid input reference: " ref))))
