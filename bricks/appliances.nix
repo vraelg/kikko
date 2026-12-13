@@ -1000,7 +1000,7 @@ in
         "vm-isolated-host"
         "vm-sys-gui"
       ];
-      optionalBricks       = [ "ephemeral-root" "ssh-sftp-airlock" "kernel-hardened" "vm-gpu-passthrough" "vm-patch-airlock" ];
+      optionalBricks       = [ "ephemeral-root" "ssh-sftp-airlock" "kernel-hardened" "vm-gpu-passthrough" ];
       defaultContainedApps = [];
       whenBrickEnabled = {};
     };

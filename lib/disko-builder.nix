@@ -354,12 +354,34 @@ let
         extraArgs = unifiedXfsExtraArgs;
       };
 
-  mkLvmVg = plan:
+  # When `ephemeralRoot = true` on LVM, omit separate `/var` and `/var/lib/kikko-vms` LVs
+  # (which would collide with `ephemeral-root`'s Stage-1 `/var/lib/nixos` and `/var/lib/kikko-vms`
+  # bind mounts) and emit a dedicated `var_log` LV mounted at `/var/log`, preserving custom LV sizes.
+  effectiveLvmVolumes = plan: ephemeralRoot:
+    if !ephemeralRoot then
+      plan.lvm.resolvedVolumes
+    else
+      let
+        kept = builtins.filter (v: v.mountPoint != "/var" && v.mountPoint != "/var/lib/kikko-vms") plan.lvm.resolvedVolumes;
+        varVols = builtins.filter (v: v.mountPoint == "/var") plan.lvm.resolvedVolumes;
+        varLogSize = if varVols != [] then (builtins.head varVols).size else "16G";
+      in
+      kept ++ [
+        {
+          name       = "var_log";
+          size       = varLogSize;
+          mountPoint = "/var/log";
+          mountFlags = [ "nodev" "nosuid" "noexec" ];
+        }
+      ];
+
+  mkLvmVg = plan: ephemeralRoot:
     let
       fs       = plan.filesystem;
       vg       = plan.lvm.vgName;
       poolName = plan.lvm.thinPoolName;
       isThin   = plan.lvm.thinPool;
+      vols     = effectiveLvmVolumes plan ephemeralRoot;
       lvEntries = builtins.listToAttrs (map (vol: {
         name  = vol.name;
         value =
@@ -384,7 +406,7 @@ let
             # Ensure Disko creates fixed-size LVs before `%FREE` LVs (alphabetical order would starve `root`/`nix`/`var`).
             priority = 1500;
           };
-      }) plan.lvm.resolvedVolumes);
+      }) vols);
     in
     lib.optionalAttrs plan.lvm.enable {
       lvm_vg.${vg} = {
@@ -429,10 +451,11 @@ let
             keylocation = "prompt";
           };
         datasets = {
-          root      = { type = "zfs_fs"; mountpoint = "/";        options = { mountpoint = "legacy"; canmount = "noauto"; }; };
-          home      = { type = "zfs_fs"; mountpoint = "/home";    options = { mountpoint = "legacy"; canmount = "noauto"; devices = "off"; setuid = "off"; }; };
-          nix       = { type = "zfs_fs"; mountpoint = "/nix";     options = { mountpoint = "legacy"; canmount = "noauto"; atime = "off"; devices = "off"; setuid = "off"; }; };
-          "var/log" = { type = "zfs_fs"; mountpoint = "/var/log"; options = { mountpoint = "legacy"; canmount = "noauto"; devices = "off"; exec = "off"; setuid = "off"; }; };
+          root      = { type = "zfs_fs"; mountpoint = "/";        options = { canmount = "noauto"; }; };
+          home      = { type = "zfs_fs"; mountpoint = "/home";    options = { canmount = "noauto"; devices = "off"; setuid = "off"; }; };
+          nix       = { type = "zfs_fs"; mountpoint = "/nix";     options = { canmount = "noauto"; atime = "off"; devices = "off"; setuid = "off"; }; };
+          var       = { type = "zfs_fs"; options = { canmount = "off"; mountpoint = "none"; }; };
+          "var/log" = { type = "zfs_fs"; mountpoint = "/var/log"; options = { canmount = "noauto"; devices = "off"; exec = "off"; setuid = "off"; }; };
         };
       };
     };
@@ -453,12 +476,13 @@ let
     # Inputs
 
     `args`
-    : `{ storagePlan :: AttrSet }` or `{ storage ? AttrSet, allowDiscards ? Bool }`.
+    : `{ storagePlan :: AttrSet }` or `{ storage ? AttrSet, allowDiscards ? Bool, ephemeralRoot ? Bool }`.
   */
   mkDiskoDevices = args:
     let
       plan          = normalizePlan args;
       allowDiscards = args.allowDiscards or (plan.allowDiscards or false);
+      ephemeralRoot = args.ephemeralRoot or false;
       hdrMeta       = detachedBootMeta plan;
       espMount      = if plan.boot.isLimine then "/boot" else plan.boot.efiMountPoint;
       espPart = {
@@ -589,7 +613,7 @@ let
             };
           };
     in
-    { disk = disks; } // (mkLvmVg plan) // (mkZpool plan);
+    { disk = disks; } // (mkLvmVg plan ephemeralRoot) // (mkZpool plan);
 
   /**
     Build the companion NixOS module options required alongside `disko.devices`
@@ -715,17 +739,19 @@ let
     # Inputs
 
     `args`
-    : `{ storagePlan :: AttrSet }` or `{ storage ? AttrSet }`.
+    : `{ storagePlan :: AttrSet }` or `{ storage ? AttrSet, ephemeralRoot ? Bool }`.
   */
   mkRecoverySpec = args:
     let
-      plan       = normalizePlan args;
-      fs         = plan.filesystem;
+      plan          = normalizePlan args;
+      ephemeralRoot = args.ephemeralRoot or false;
+      fs            = plan.filesystem;
       hdrMeta    = detachedBootMeta plan;
       rootMapper = plan.luksRoot.mapperName;
       bootMapper = plan.luksBoot.mapperName;
       vg         = plan.lvm.vgName;
       pool       = plan.zfs.poolName;
+      zfsDevDir  = if plan.encryption.hasLuks then "/dev/mapper" else "/dev/disk/by-partlabel";
       espDev     = if plan.usesSeparateBootDisk then "/dev/disk/by-partlabel/disk-boot-esp" else "/dev/disk/by-partlabel/disk-main-esp";
       bootPart   = if plan.usesSeparateBootDisk then "/dev/disk/by-partlabel/disk-boot-boot" else "/dev/disk/by-partlabel/disk-main-boot";
       rootPart   = if plan.detachedHeader then plan.targetDisk else "/dev/disk/by-partlabel/disk-main-root";
@@ -745,11 +771,15 @@ let
             "sudo cryptsetup open --allow-discards ${rootPart} ${rootMapper}"
           ]
         )
-        ++ lib.optionals plan.lvm.enable [
+        ++ lib.optionals (plan.lvm.enable && plan.lvm.thinPool) [
+          "sudo modprobe dm_thin_pool"
+          "sudo vgchange -ay --config 'global/thin_check_executable=\"\"' ${vg}"
+        ]
+        ++ lib.optionals (plan.lvm.enable && !plan.lvm.thinPool) [
           "sudo vgchange -ay ${vg}"
         ]
         ++ lib.optionals (fs == "zfs") [
-          "sudo zpool import -f -R /mnt -N ${pool}"
+          "sudo zpool import -f -R /mnt -N -d ${zfsDevDir} ${pool}"
         ]
         ++ lib.optionals (fs == "zfs" && plan.encryption.hasNativeEncryption) [
           "sudo zfs load-key ${pool}"
@@ -783,18 +813,18 @@ let
           { device = rootDev; target = "/mnt/var/log";    fsType = "btrfs"; options = [ "subvol=@var_log" "compress=zstd:3" "noatime" "nodev" "nosuid" "noexec" ]; }
           { device = rootDev; target = "/mnt/.snapshots"; fsType = "btrfs"; options = [ "subvol=@snapshots" "compress=zstd:3" "noatime" "nodev" "nosuid" "noexec" ]; }
         ] else if fs == "zfs" then [
-          # Datasets use `mountpoint=legacy`, which OpenZFS mounts directly without `-o zfsutil`.
-          { device = "${pool}/root";    target = "/mnt";         fsType = "zfs"; options = []; }
-          { device = "${pool}/home";    target = "/mnt/home";    fsType = "zfs"; options = [ "nodev" "nosuid" ]; }
-          { device = "${pool}/nix";     target = "/mnt/nix";     fsType = "zfs"; options = [ "nodev" "nosuid" ]; }
-          { device = "${pool}/var/log"; target = "/mnt/var/log"; fsType = "zfs"; options = [ "nodev" "nosuid" "noexec" ]; }
+          # Datasets use `canmount=noauto` with native ZFS mountpoints (compatible with `ephemeral-root` `-o zfsutil`).
+          { device = "${pool}/root";    target = "/mnt";         fsType = "zfs"; options = [ "zfsutil" ]; }
+          { device = "${pool}/home";    target = "/mnt/home";    fsType = "zfs"; options = [ "zfsutil" "nodev" "nosuid" ]; }
+          { device = "${pool}/nix";     target = "/mnt/nix";     fsType = "zfs"; options = [ "zfsutil" "nodev" "nosuid" ]; }
+          { device = "${pool}/var/log"; target = "/mnt/var/log"; fsType = "zfs"; options = [ "zfsutil" "nodev" "nosuid" "noexec" ]; }
         ] else if plan.lvm.enable then
           map (vol: {
             device  = "/dev/${vg}/${vol.name}";
             target  = if vol.mountPoint == "/" then "/mnt" else "/mnt${vol.mountPoint}";
             fsType  = fs;
             options = [ "noatime" ] ++ vol.mountFlags;
-          }) plan.lvm.resolvedVolumes
+          }) (effectiveLvmVolumes plan ephemeralRoot)
         else [
           { device = rootDev; target = "/mnt"; fsType = fs; options = [ "noatime" ]; }
         ];

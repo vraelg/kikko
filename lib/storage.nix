@@ -727,7 +727,10 @@ let
 
       # Validation helpers:
       isMultipleOf8   = n: builtins.isInt n && (n - (n / 8) * 8 == 0);
-      validDiskPath   = p: builtins.isString p && lib.hasPrefix "/dev/" p && builtins.stringLength p > 5;
+      validDiskPath   = p:
+        builtins.isString p
+        && builtins.match "^/dev/[A-Za-z0-9._:/+-]+$" p != null
+        && !(lib.hasInfix ".." p);
       validMapperName = s:
         builtins.isString s
         && builtins.match "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$" s != null

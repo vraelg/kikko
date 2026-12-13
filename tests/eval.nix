@@ -7115,6 +7115,28 @@ let
               boot = { loader = "limine"; layout = "split"; encryption = "none"; };
             };
           };
+          xfsThinEph = builder.mkDiskoLayout {
+            ephemeralRoot = true;
+            storage = {
+              targetDisk = "/dev/nvme0n1";
+              filesystem = "xfs";
+              lvm = {
+                enable   = true;
+                thinPool = true;
+                volumes  = { root.size = "50G"; home.size = "300G"; };
+              };
+              encryption.mode = "luks";
+              boot = { loader = "limine"; layout = "split"; encryption = "none"; };
+            };
+          };
+          badDiskPathEval = builtins.tryEval (builder.mkDiskoLayout {
+            storage = {
+              targetDisk = "/dev/sda; id";
+              filesystem = "btrfs";
+              encryption.mode = "luks";
+              boot = { loader = "limine"; layout = "split"; encryption = "none"; };
+            };
+          }).devices;
         in
         {
           bcachefsLuks2LimineOk =
@@ -7128,7 +7150,14 @@ let
             && xfsThin.devices.lvm_vg.vg0.lvs.home.size == "300G"
             && xfsThin.nixosConfig.services.lvm.boot.thin.enable == true
             && hasSubstr "thin_pool_autoextend_threshold = 80" xfsThin.nixosConfig.environment.etc."lvm/lvm.conf".text
-            && hasSubstr "/dev/vg0/root" xfsThin.recovery.repairHint;
+            && builtins.any (s: hasSubstr "dm_thin_pool" s) xfsThin.recovery.unlockSteps
+            && builtins.any (s: hasSubstr "thin_check_executable" s) xfsThin.recovery.unlockSteps
+            && hasSubstr "/dev/vg0/root" xfsThin.recovery.repairHint
+            && xfsThinEph.devices.lvm_vg.vg0.lvs.root.size == "50G"
+            && xfsThinEph.devices.lvm_vg.vg0.lvs.home.size == "300G"
+            && (xfsThinEph.devices.lvm_vg.vg0.lvs ? var_log)
+            && !(xfsThinEph.devices.lvm_vg.vg0.lvs ? var)
+            && !(xfsThinEph.devices.lvm_vg.vg0.lvs ? ai-vms);
           detachedHeaderAndBootableDiskoOk =
             (detLimine.devices.disk ? boot)
             && detLimine.devices.disk.main.content.settings.header == "/run/kikko-boot-hdr/kikko-root-luks.hdr"
@@ -7145,9 +7174,13 @@ let
             hasSubstr "--persistent" (luks1Unified.devices.disk.main.content.partitions.root.content.preCreateHook or "")
             && builtins.elem "nrext64=0" (luks1Unified.devices.disk.main.content.partitions.root.content.content.extraArgs or [])
             && !zfsReservedEval.success
+            && !badDiskPathEval.success
             && zfsNat.nixosConfig.boot.zfs.devNodes == "/dev/disk/by-partlabel"
+            && (zfsNat.devices.zpool.rpool.datasets ? var)
+            && !(zfsNat.devices.zpool.rpool.datasets.root.options ? mountpoint)
+            && builtins.any (s: hasSubstr "-d /dev/disk/by-partlabel" s) zfsNat.recovery.unlockSteps
             && hasSubstr "zfsHostId = \"5e71c0de\";" zfsNat.standaloneDiskoNix
-            && !(builtins.any (m: builtins.elem "zfsutil" (m.options or [])) zfsNat.recovery.mounts)
+            && builtins.all (m: builtins.elem "zfsutil" (m.options or [])) (builtins.filter (m: m.fsType == "zfs") zfsNat.recovery.mounts)
             && hasSubstr "keyctl link @u @s" (bchNat.devices.disk.main.content.partitions.root.content.preMountHook or "")
             && linLvm.devices.lvm_vg.vg0.lvs.home.priority == 1500
             && !(linLvm.devices.lvm_vg.vg0.lvs.root ? priority)

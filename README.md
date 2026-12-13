@@ -41,18 +41,19 @@ Run the **unprivileged** Stage-1 planner ([`scripts/kikko-plan.janet`](./scripts
 git clone https://github.com/vraelg/kikko && cd kikko
 nix --experimental-features "nix-command flakes" develop .#verify
 
-# Stage 1 (unprivileged): generate flat NixOS files + RECOVERY.md + run-install.sh into a staging dir
+# Stage 1 (unprivileged): pick tty-hardened (Voidvault lane) or hyprland-vms (Kikko Workstation lane)
 janet ./scripts/kikko-plan.janet --out /tmp/kikko-plan
 
-# Stage 2 (human inspection gate): verify ZERO hidden files & read every command before invoking sudo
+# Stage 2 (human inspection gate): verify ZERO hidden files/symlinks, syntax & read every command before sudo
+janet ./scripts/kikko-plan.janet verify /tmp/kikko-plan
 find /tmp/kikko-plan -ls
-less /tmp/kikko-plan/run-install.sh /tmp/kikko-plan/disko.nix /tmp/kikko-plan/configuration.nix
+less /tmp/kikko-plan/run-install.sh /tmp/kikko-plan/kikko-options.nix /tmp/kikko-plan/disko.nix
 
-# Stage 3 (dumb execution & disappearance): partitions with locked .#disko, installs NixOS, copies /etc/nixos + RECOVERY.md
+# Stage 3 (dumb execution & disappearance): zero git needed; partitions with locked .#disko, installs root-owned /etc/nixos + RECOVERY.md
 sudo /tmp/kikko-plan/run-install.sh
 ```
 
-Day-2 feature toggles (e.g., enabling IPv6, switching display managers, or opening SSH) stay plain NixOS: edit one line in `/etc/nixos/kikko-bricks.nix` (or your vendored `./bricks/*.nix`) and run `sudo nixos-rebuild switch --flake /etc/nixos#<host>` — zero Kikko runtime required.
+Day-2 feature toggles (e.g., enabling IPv6, switching display managers, or opening SSH) stay plain NixOS: edit one line at the top of `/etc/nixos/kikko-options.nix` (vendored `./bricks/*.nix` stay byte-for-byte untouched for `diff -u`) and run `sudo nixos-rebuild switch --flake /etc/nixos#<host>` — zero Kikko runtime required.
 
 ### Manual Bare Starter Fallback (`templates/bare/`)
 

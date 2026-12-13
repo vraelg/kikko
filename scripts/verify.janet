@@ -586,7 +586,8 @@
        "barePlusAllPhase2ABricks" "standaloneDiskoModulesMatrix"
        "standaloneRustStaticTools" "tuiContractJsonExport"
        "brickCatalogJsonExport" "vmGuiWaylandStandaloneBrick"
-       "appliancesMaterializedMatrix" "preAuditHardeningMatrix"])
+       "appliancesMaterializedMatrix" "preAuditHardeningMatrix"
+       "optionBMatrix"])
     (def all-matrix-keys (array/concat @[] expected-drv-keys @["defaultWorkstationGuard"]))
     (def batch-size 20)
     (def mparsed @{})
@@ -629,7 +630,12 @@
           (string "tests/flake-matrix.nix [defaultWorkstationGuard]: unexpected " (describe guard-v))))
       (when matrix-ok
         (log (string "[PASS] [flake] tests/flake-matrix.nix verified "
-                     (length expected-drv-keys) " real-Nixpkgs .drvPath closures + workstation guard.")))))
+                     (length expected-drv-keys) " real-Nixpkgs .drvPath closures + workstation guard."))))
+    (def plan-eval-res (common/run-proc ["janet" (common/path-join repo-root "scripts/kikko-plan.janet") "--eval-test"] :cwd repo-root))
+    (if (= (get plan-eval-res :exit-code) 0)
+      (log (string/trim (get plan-eval-res :stdout)))
+      (array/push failures
+        (string "kikko-plan.janet --eval-test:\n" (string/trim (get plan-eval-res :stderr))))))
 
   (if (and eval-ok (get gomplate-res :ok) (get docs-res :ok) (get nvim-res :ok) (get helix-res :ok) (get hypr-res :ok))
     (log (string "[PASS] [5/5] eval, gomplate, docs, nvim, helix & hypr: " eval-passed-count "/" eval-passed-count
