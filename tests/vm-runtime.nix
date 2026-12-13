@@ -25,10 +25,11 @@
      + `--validate-patch` positive clean diff acceptance and negative hostile diff
      rejection (symlink `120000`, `.git/hooks/`, `.github/workflows/`, `.envrc`,
      ANSI OSC escape, and UTF-8 BiDi override).
-  7. `etc-overlay-audit`: live kernel-enforced immutable `ro` EROFS `/etc` with
-     writable `/var/lib/kikko-nixos` bind-mounted onto `/etc/nixos`, Chimera-style
-     `A`/`M`/`D` `kikko-audit --system`, chained signed Epoch Checkpoints,
-     fail-closed missing `--allowed-signers`, and C1 arithmetic-injection immunity.
+  7. Detached LUKS2 header live kernel round-trip: formats a partitionless
+     raw-ciphertext block image with `--offset 0 --header` staged on a separate
+     boot volume, proves zero LUKS/GPT magic on the ciphertext disk (`isLuks`
+     fails, `blkid` empty), mounts ext4, tears down, and verifies read-only
+     LiveUSB recovery unlock.
   8. `ephemeral-root` + `ssh-sftp-airlock` + `hashedPasswordFile`: sequential second
      booted VM proving RAM `tmpfs` `/`, `/persist` backing store, persisted
      `machine-id`, non-locked declarative password hash, `sshd_config_sftp` host-key
@@ -63,14 +64,7 @@ pkgs.testers.runNixOSTest {
     imports = [
       bricks.polkit-ban
       bricks.mounts-softpanorama
-      bricks.etc-overlay-audit
     ];
-
-    # Enable immutable EROFS /etc overlay (`mutable = false`) live inside the booted KVM VM.
-    kikko.bricks.etcOverlayAudit = {
-      mutable        = false;
-      enableZramSwap = false;
-    };
 
     # Conservative VM footprint so concurrent host workloads remain responsive.
     virtualisation = {
@@ -78,17 +72,11 @@ pkgs.testers.runNixOSTest {
       cores      = 2;
       graphics   = false;
       # NixOS's qemu-vm.nix overrides `fileSystems` via `mkVMOverride`; mirror
-      # mounts-softpanorama's hardened `/tmp` mount and etc-overlay-audit's `/etc/nixos`
-      # bind-mount into the VM so both run live on top of immutable EROFS `/etc`.
+      # mounts-softpanorama's hardened `/tmp` mount into the VM so it runs live.
       fileSystems."/tmp" = {
         device  = "tmpfs";
         fsType  = "tmpfs";
         options = [ "mode=1777" "strictatime" "nosuid" "nodev" "size=25%" "noexec" ];
-      };
-      fileSystems."/etc/nixos" = {
-        device  = "/var/lib/kikko-nixos";
-        fsType  = "none";
-        options = [ "bind" "nodev" "nosuid" "noexec" ];
       };
     };
 
@@ -115,6 +103,8 @@ pkgs.testers.runNixOSTest {
       pkgs.python3
       pkgs.util-linux
       pkgs.coreutils
+      pkgs.cryptsetup
+      pkgs.e2fsprogs
     ];
   };
 
@@ -414,101 +404,49 @@ pkgs.testers.runNixOSTest {
             rc, _ = machine.execute(f"printf '{payload}' | kikko-vsock-gate --validate-patch >/dev/null 2>&1")
             assert rc != 0, f"--validate-patch failed to reject hostile payload: {label}"
 
-    with subtest("7. Live etc-overlay-audit (immutable EROFS /etc + bind-mounted /etc/nixos) + Chimera A/M/D & C1/H1 guards"):
-        etc_fs = machine.succeed("findmnt -n -o FSTYPE /etc").strip()
-        etc_opts = machine.succeed("findmnt -n -o OPTIONS /etc").strip()
-        assert etc_fs == "overlay", f"Expected /etc overlayfs, got: {etc_fs}"
-        assert "ro" in etc_opts.split(","), f"Expected read-only EROFS /etc, got options: {etc_opts}"
-        rc_etc, out_etc = machine.execute("touch /etc/evil-implant 2>&1")
-        assert rc_etc != 0 and "Read-only file system" in out_etc, f"Expected EROFS on /etc write, got rc={rc_etc} out={out_etc!r}"
-
-        # C2 live check: /etc/nixos is bind-mounted writable from /var/lib/kikko-nixos over EROFS /etc!
-        machine.succeed("findmnt /etc/nixos >/dev/null")
-        machine.succeed("printf '{ description = \"clean\"; }\n' > /etc/nixos/flake.nix")
-        machine.succeed("printf '{}\n' > /etc/nixos/disko.nix")
-        machine.succeed("test -f /var/lib/kikko-nixos/flake.nix")
-
-        # Seed boot dir + out-of-band signing key
-        machine.succeed("mkdir -p /run/test-boot/EFI /run/cp-keys")
-        machine.succeed("printf 'LIMINE_EFI\n' > /run/test-boot/EFI/BOOTX64.EFI")
-        machine.succeed("ssh-keygen -q -t ed25519 -N \"\" -f /run/cp-keys/op")
-        machine.succeed("printf 'kikko-operator %s\n' \"$(cat /run/cp-keys/op.pub)\" > /run/cp-keys/allowed")
-
-        # In-tree circular checkpoint path MUST be rejected
-        rc_circ, _ = machine.execute("kikko-audit --checkpoint --boot-dir /run/test-boot --out /etc/nixos/cp 2>&1")
-        assert rc_circ != 0, "kikko-audit failed to reject in-tree circular checkpoint path"
-
-        # Epoch 1 signed out-of-band checkpoint on real /etc/nixos -> clean --system audit
+    with subtest("7. Live detached LUKS2 header format, ciphertext deniability & read-only recovery unlock"):
         machine.succeed(
-            "kikko-audit --checkpoint --boot-dir /run/test-boot "
-            "--out /var/lib/kikko-cp --sign-key /run/cp-keys/op"
+            "mkdir -p /run/det /run/kikko-boot-hdr /run/det-mnt && "
+            "truncate -s 48M /run/det/boot.img && "
+            "truncate -s 64M /run/det/main.img && "
+            "mkfs.ext4 -q /run/det/boot.img && "
+            "BOOT_LOOP=$(losetup -f --show /run/det/boot.img) && "
+            "MAIN_LOOP=$(losetup -f --show /run/det/main.img) && "
+            "printf '%s\\n' \"$BOOT_LOOP\" > /run/det/boot.loop && "
+            "printf '%s\\n' \"$MAIN_LOOP\" > /run/det/main.loop && "
+            "mount -t ext4 -o nodev,nosuid,noexec \"$BOOT_LOOP\" /run/kikko-boot-hdr && "
+            "(umask 0077 && : > /run/kikko-boot-hdr/kikko-root-luks.hdr) && "
+            "truncate -s 32M /run/kikko-boot-hdr/kikko-root-luks.hdr && "
+            "printf 'kikko-detached-pass' | cryptsetup luksFormat --batch-mode --type luks2 "
+            "  --cipher aes-xts-plain64 --key-size 512 --hash sha512 --pbkdf pbkdf2 --pbkdf-force-iterations 1000 "
+            "  --sector-size 4096 --offset 0 --header /run/kikko-boot-hdr/kikko-root-luks.hdr \"$MAIN_LOOP\" -"
         )
-        ep1 = machine.succeed("cat /var/lib/kikko-cp/EPOCH.json")
-        assert '"epoch": 1' in ep1 and '"prevEpochHash": "genesis"' in ep1, f"Unexpected EPOCH 1: {ep1}"
+        # Prove raw-ciphertext deniability: zero LUKS header or GPT magic on target disk!
+        machine.fail("cryptsetup isLuks \"$(cat /run/det/main.loop)\"")
+        rc_blkid, out_blkid = machine.execute("blkid \"$(cat /run/det/main.loop)\"")
+        assert rc_blkid != 0 and out_blkid.strip() == "", f"Expected zero signature on raw ciphertext disk, got rc={rc_blkid} out={out_blkid!r}"
+
+        # Open with detached header, format ext4, persist payload, and tear down cleanly
         machine.succeed(
-            "kikko-audit --system --boot-dir /run/test-boot "
-            "--checkpoint-dir /var/lib/kikko-cp --allowed-signers /run/cp-keys/allowed"
+            "MAIN_LOOP=$(cat /run/det/main.loop) && "
+            "printf 'kikko-detached-pass' | cryptsetup open --header /run/kikko-boot-hdr/kikko-root-luks.hdr \"$MAIN_LOOP\" kikko-det-test - && "
+            "mkfs.ext4 -q /dev/mapper/kikko-det-test && "
+            "mount /dev/mapper/kikko-det-test /run/det-mnt && "
+            "printf 'DETACHED_HEADER_VERIFIED\\n' > /run/det-mnt/secret.txt && "
+            "sync && umount /run/det-mnt && cryptsetup close kikko-det-test && umount /run/kikko-boot-hdr"
         )
 
-        # H1: --system MUST fail closed if CHECKPOINT.sha256.sig exists and --allowed-signers is omitted
-        rc_nosig_sys, _ = machine.execute(
-            "kikko-audit --system --boot-dir /run/test-boot --checkpoint-dir /var/lib/kikko-cp 2>&1"
-        )
-        assert rc_nosig_sys != 0, "H1 regression: kikko-audit --system skipped signature check without --allowed-signers!"
-
-        # Plant hidden dotfiles (.backdoor, .implant), modify flake.nix, delete disko.nix, add linger trap -> exact A/M/D!
-        machine.succeed("printf 'pwn\n' > /etc/nixos/.backdoor")
-        machine.succeed("printf 'evil\n' > /run/test-boot/EFI/.implant")
-        machine.succeed("printf '{ description = \"mutated\"; }\n' > /etc/nixos/flake.nix")
-        machine.succeed("rm /etc/nixos/disko.nix")
-        machine.succeed("mkdir -p /var/lib/systemd/linger && touch /var/lib/systemd/linger/pwn")
-        rc_amd, out_amd = machine.execute(
-            "kikko-audit --system --boot-dir /run/test-boot "
-            "--checkpoint-dir /var/lib/kikko-cp --allowed-signers /run/cp-keys/allowed"
-        )
-        assert rc_amd != 0, "kikko-audit --system failed to detect A/M/D drift!"
-        for expected_line in [
-            "A /etc/nixos/.backdoor",
-            "A /run/test-boot/EFI/.implant",
-            "M /etc/nixos/flake.nix",
-            "D /etc/nixos/disko.nix",
-            "A /var/lib/systemd/linger/pwn",
-        ]:
-            assert expected_line in out_amd, f"Missing expected Chimera-style finding {expected_line!r} in:\n{out_amd}"
-
-        # Clean up linger trap, create chained Epoch 2 checkpoint (verifying prior signed Epoch 1 via --allowed-signers)
-        machine.succeed("rm -f /var/lib/systemd/linger/pwn")
-        import json as _json
-        ep1_root = _json.loads(ep1)["epochRootSha256"]
-        machine.succeed(
-            "kikko-audit --checkpoint --boot-dir /run/test-boot "
-            "--out /var/lib/kikko-cp --sign-key /run/cp-keys/op --allowed-signers /run/cp-keys/allowed"
-        )
-        ep2 = _json.loads(machine.succeed("cat /var/lib/kikko-cp/EPOCH.json"))
-        assert ep2["epoch"] == 2 and ep2["prevEpochHash"] == ep1_root, f"Epoch 2 chain broken: {ep2}"
-        machine.succeed(
-            "kikko-audit --system --boot-dir /run/test-boot "
-            "--checkpoint-dir /var/lib/kikko-cp --allowed-signers /run/cp-keys/allowed"
-        )
-
-        # C1 immunity: forged unsigned checkpoint with Bash arithmetic payload in EPOCH.json MUST fail closed without executing
-        machine.succeed(
-            "mkdir -p /run/c1-cp && "
-            "printf '{\"epoch\": a[$(touch /tmp/pwn)], \"epochRootSha256\": \"genesis\"}\n' > /run/c1-cp/EPOCH.json && "
-            "printf 'stub\n' > /run/c1-cp/NIXOS.mtree && "
-            "(cd /run/c1-cp && sha256sum EPOCH.json NIXOS.mtree > CHECKPOINT.sha256)"
-        )
-        rc_c1, _ = machine.execute("kikko-audit --checkpoint --boot-dir /run/test-boot --out /run/c1-cp 2>&1")
-        assert rc_c1 != 0, "C1 regression: kikko-audit accepted non-numeric epoch payload!"
-        machine.fail("test -e /tmp/pwn")
-
-        # 1-byte signature tamper rejection on CHECKPOINT.sha256
-        machine.succeed("printf '#tamper\n' >> /var/lib/kikko-cp/CHECKPOINT.sha256")
-        rc_sig, _ = machine.execute(
-            "kikko-audit --system --boot-dir /run/test-boot "
-            "--checkpoint-dir /var/lib/kikko-cp --allowed-signers /run/cp-keys/allowed 2>&1"
-        )
-        assert rc_sig != 0, "kikko-audit failed to reject tampered CHECKPOINT.sha256 signature!"
+        # Simulate LiveUSB RECOVERY.md read-only boot mount + unlock + teardown
+        recovered = machine.succeed(
+            "BOOT_LOOP=$(cat /run/det/boot.loop) && MAIN_LOOP=$(cat /run/det/main.loop) && "
+            "mount -t ext4 -o ro,nodev,nosuid,noexec \"$BOOT_LOOP\" /run/kikko-boot-hdr && "
+            "printf 'kikko-detached-pass' | cryptsetup open --header /run/kikko-boot-hdr/kikko-root-luks.hdr \"$MAIN_LOOP\" kikko-det-test - && "
+            "mount -o ro /dev/mapper/kikko-det-test /run/det-mnt && "
+            "cat /run/det-mnt/secret.txt && "
+            "umount /run/det-mnt && umount /run/kikko-boot-hdr && cryptsetup close kikko-det-test && "
+            "losetup -d \"$MAIN_LOOP\" && losetup -d \"$BOOT_LOOP\""
+        ).strip()
+        assert recovered == "DETACHED_HEADER_VERIFIED", f"Detached header recovery mismatch: {recovered!r}"
 
     # Shut down machine before starting sequential ephemeral node so peak RAM stays <= 768 MiB.
     machine.shutdown()

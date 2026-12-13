@@ -6,8 +6,8 @@
 # Architectural contract ("Plan -> Inspect -> Dumb Execute -> Disappear"):
 #   Stage 1 (this tool, unprivileged): reads `lib/storage.nix` + `lib/disko-builder.nix`
 #     + `bricks/appliances.nix`, emits flat self-owned NixOS files (`flake.nix`,
-#     `disko.nix`, `configuration.nix`, optional `./bricks/*.nix`, `RECOVERY.md`,
-#     `PLAN-SUMMARY.txt`) plus a short, linear, readable `./run-install.sh`
+#     `disko.nix`, `configuration.nix`, `kikko-bricks.nix`, vendored `./bricks/*.nix`,
+#     `RECOVERY.md`, `PLAN-SUMMARY.txt`) plus a short, linear, readable `./run-install.sh`
 #     (and optional `./run-hydrate.sh` in two-phase mode) into a staging dir.
 #     NEVER opens `/dev/*`, NEVER runs `disko`/`cryptsetup`/`nixos-install`.
 #   Stage 2 (human): audits `find <dir> -ls`, reads `run-install.sh` & `.nix`.
@@ -65,7 +65,7 @@
             "inherit zfsHostId; zramSwap = zramSwap == \"true\"; }"))
   (nix-eval-json repo-root expr
                  [["specJson" spec-json]
-                  ["zfsHostId" (or zfs-host-id "a1b2c3d4")]
+                  ["zfsHostId" (or zfs-host-id "")]
                   ["zramSwap" (if zram-swap "true" "false")]]))
 
 (def- hostname-peg (peg/compile '(* (+ (range "az") (range "09")) (any (+ (range "az") (range "09") "-")) -1)))
@@ -75,6 +75,8 @@
 (def- locale-peg   (peg/compile '(* (some (+ (range "az") (range "AZ") (range "09") (set "_@.-"))) -1)))
 (def- url-peg      (peg/compile '(* (some (+ (range "az") (range "AZ") (range "09") (set "_.:/+-"))) -1)))
 (def- hex8-peg     (peg/compile '(* (repeat 8 (+ (range "09") (range "af"))) -1)))
+
+(def- reserved-zfs-host-ids {"8425e349" true "a1b2c3d4" true "00000000" true})
 
 (defn- valid-hostname?
   [s]
@@ -111,7 +113,26 @@
 
 (defn- valid-zfs-host-id?
   [s]
-  (and (string? s) (not= s "8425e349") (not (nil? (peg/match hex8-peg s)))))
+  (and (string? s)
+       (let [lo (string/ascii-lower s)]
+         (and (not (get reserved-zfs-host-ids lo))
+              (not (nil? (peg/match hex8-peg lo)))))))
+
+(defn- random-zfs-host-id
+  "Generate a fresh non-reserved 8-hex ZFS hostId from /dev/urandom."
+  []
+  (var hid "")
+  (var attempts 0)
+  (while (and (not (valid-zfs-host-id? hid)) (< attempts 16))
+    (++ attempts)
+    (with [f (file/open "/dev/urandom" :rb)]
+      (def raw (file/read f 4))
+      (when (and raw (= (length raw) 4))
+        (set hid (string/format "%02x%02x%02x%02x"
+                                (get raw 0) (get raw 1) (get raw 2) (get raw 3))))))
+  (when (not (valid-zfs-host-id? hid))
+    (error "failed to generate valid random 8-hex ZFS hostId from /dev/urandom"))
+  hid)
 
 (defn- nix-str
   "Encode a string as a Nix double-quoted string literal, escaping `${` to prevent interpolation."
@@ -163,6 +184,9 @@
        ""))
   (w "- **Encryption**: `" (get rec "encryption") "`")
   (w "- **Bootloader**: `" (get-in plan ["boot" "loader"]) "` (`" (get-in plan ["boot" "layout"]) "`)")
+  (when (truthy? (get plan "usesSeparateBootDisk"))
+    (w "- **Boot Disk**: `" (get plan "bootDisk") "`"
+       (if (truthy? (get plan "detachedHeader")) " (hosts detached LUKS header `/kikko-root-luks.hdr`)" "")))
   (w "- **Bootstrap Mode**: `" (get spec "bootstrapMode") "`")
   (w "- **Selected Bricks**: `" (if (> (length (get spec "bricks")) 0) (string/join (get spec "bricks") "`, `") "none (bare)") "`")
   (when-let [pkgs (get rec "liveUsbPackages")]
@@ -189,13 +213,19 @@
   (w "```bash")
   (def mounts (get rec "mounts"))
   (def root-m (first mounts))
-  (w "sudo mount -t " (get root-m "fsType") " -o " (string/join (get root-m "options") ",")
-     " " (get root-m "device") " " (get root-m "target"))
+  (def root-opts (get root-m "options"))
+  (if (and root-opts (> (length root-opts) 0))
+    (w "sudo mount -t " (get root-m "fsType") " -o " (string/join root-opts ",")
+       " " (get root-m "device") " " (get root-m "target"))
+    (w "sudo mount -t " (get root-m "fsType") " " (get root-m "device") " " (get root-m "target")))
   (each s (or (get rec "preMountSteps") @[]) (w s))
   (for i 1 (length mounts)
     (def m (get mounts i))
-    (w "sudo mount -t " (get m "fsType") " -o " (string/join (get m "options") ",")
-       " " (get m "device") " " (get m "target")))
+    (def m-opts (get m "options"))
+    (if (and m-opts (> (length m-opts) 0))
+      (w "sudo mount -t " (get m "fsType") " -o " (string/join m-opts ",")
+         " " (get m "device") " " (get m "target"))
+      (w "sudo mount -t " (get m "fsType") " " (get m "device") " " (get m "target"))))
   (w (get rec "verifyMountCmd"))
   (w (get rec "enterCmd"))
   (w "```")
@@ -210,24 +240,22 @@
   (each s (get rec "teardownSteps") (w s))
   (w "```")
   (w "")
-  (w "## 6. Post-Boot Integrity Audit (`kikko-audit` + Stock CLI)")
+  (w "## 6. Post-Boot Store Verification (Stock Nix CLI)")
   (w "```bash")
-  (w "# Chimera-style A/M/D stray-file audit across /etc, /, /boot, /etc/nixos, and /nix/store:")
-  (w "sudo kikko-audit --system --checkpoint-dir /media/usb/kikko-cp --allowed-signers /media/usb/allowed_signers --store")
-  (w "# Create an out-of-band Declarative Rebuild Epoch Checkpoint after nixos-rebuild:")
-  (w "sudo kikko-audit --checkpoint --out /media/usb/kikko-cp --sign-key /media/usb/operator_ed25519")
+  (w "# Verify active Nix closure contents against /nix/store hashes:")
+  (w "sudo nix-store --verify --check-contents")
   (w "```")
   (string buf))
 
 (defn- render-configuration-nix
   [spec plan needs-pw-file? pw-file-path]
-  (def is-limine (= (get-in plan ["boot" "loader"]) "limine"))
-  (def is-split  (= (get-in plan ["boot" "layout"]) "split"))
-  (def boot-enc  (get-in plan ["boot" "encryption"]))
+  (def is-limine     (= (get-in plan ["boot" "loader"]) "limine"))
+  (def limine-sb     (and is-limine (truthy? (get-in plan ["boot" "limine" "secureBoot"]))))
+  (def limine-enroll (and is-limine (truthy? (get-in plan ["boot" "limine" "enrollConfig"]))))
+  (def efi-mp        (or (get-in plan ["boot" "efiMountPoint"]) (if is-limine "/boot" "/boot/efi")))
+  (def boot-enc      (get-in plan ["boot" "encryption"]))
   (def has-grub-luks (or (= boot-enc "grub-luks1") (= boot-enc "grub-luks2")))
-  (def has-limine-brick (some |(= $ "boot-secure-limine") (get spec "bricks")))
-  (def has-ephemeral (some |(= $ "ephemeral-root") (get spec "bricks")))
-  (def has-etc-overlay (some |(= $ "etc-overlay-audit") (get spec "bricks")))
+  (def has-ephemeral (truthy? (some |(= $ "ephemeral-root") (get spec "bricks"))))
   (def buf @"")
   (defn w [& xs] (each x xs (buffer/push-string buf x)) (buffer/push-string buf "\n"))
   (w "# configuration.nix — Generated by kikko-plan (plain NixOS; zero kikkoVars)")
@@ -253,19 +281,22 @@
   (w "  boot.kernelPackages                  = lib.mkDefault pkgs.linuxPackages_6_18;")
   (w "  boot.initrd.systemd.enable           = lib.mkDefault true;")
   (w "  boot.loader.efi.canTouchEfiVariables = lib.mkDefault true;")
-  (if (and is-limine (not has-limine-brick))
+  (w "  boot.loader.efi.efiSysMountPoint     = lib.mkDefault " (nix-str efi-mp) ";")
+  (if is-limine
     (do
-      (w "  boot.loader.efi.efiSysMountPoint = lib.mkDefault \"/boot\";")
       (w "  boot.loader.limine = {")
       (w "    enable                  = lib.mkDefault true;")
       (w "    efiSupport              = lib.mkDefault true;")
+      (w "    biosSupport             = lib.mkDefault false;")
       (w "    enableEditor            = lib.mkDefault false;")
       (w "    validateChecksums       = lib.mkDefault true;")
       (w "    panicOnChecksumMismatch = lib.mkDefault true;")
+      (w "    enrollConfig            = lib.mkDefault " (if limine-enroll "true" "false") ";")
+      (when limine-sb
+        (w "    secureBoot.enable       = lib.mkDefault true;"))
       (w "    maxGenerations          = lib.mkDefault 10;")
       (w "  };"))
-    (when (not has-limine-brick)
-      (w "  boot.loader.efi.efiSysMountPoint = lib.mkDefault " (if is-split "\"/boot/efi\"" "\"/boot\"") ";")
+    (do
       (w "  boot.loader.grub = {")
       (w "    enable             = lib.mkDefault true;")
       (w "    efiSupport         = lib.mkDefault true;")
@@ -277,7 +308,7 @@
   (w "")
   (w "  nix.settings.experimental-features = [ \"nix-command\" \"flakes\" ];")
   (w "  services.openssh.enable            = lib.mkDefault false;")
-  (when (or has-ephemeral has-etc-overlay)
+  (when has-ephemeral
     (w "  users.mutableUsers                 = lib.mkDefault false;"))
   (w "")
   (w "  users.users.${user} = {")
@@ -290,6 +321,8 @@
   (w "  environment.systemPackages = with pkgs; [")
   (w "    git")
   (w "    vim")
+  (when limine-sb
+    (w "    sbctl"))
   (w "  ];")
   (w "")
   (w "  system.stateVersion = stateVersion;")
@@ -379,24 +412,22 @@
 
 (defn- render-run-install-sh
   [spec layout needs-pw-file? pw-install-path]
-  (def host-name (get spec "hostName"))
-  (def user-name (get spec "user"))
-  (def two-phase (= (get spec "bootstrapMode") "two-phase"))
-  (def target-attr (if two-phase (string host-name "-phase1") host-name))
-  (def plan (get layout "storagePlan"))
-  (def rec  (get layout "recovery"))
-  (def target-disk (get plan "targetDisk"))
-  (def has-ephemeral (some |(= $ "ephemeral-root") (get spec "bricks")))
-  (def has-etc-overlay (some |(= $ "etc-overlay-audit") (get spec "bricks")))
-  (def has-limine-sb (some |(= $ "boot-secure-limine") (get spec "bricks")))
+  (def host-name     (get spec "hostName"))
+  (def user-name     (get spec "user"))
+  (def two-phase     (= (get spec "bootstrapMode") "two-phase"))
+  (def target-attr   (if two-phase (string host-name "-phase1") host-name))
+  (def plan          (get layout "storagePlan"))
+  (def rec           (get layout "recovery"))
+  (def target-disk   (get plan "targetDisk"))
+  (def sep-boot?     (truthy? (get plan "usesSeparateBootDisk")))
+  (def boot-disk     (if sep-boot? (get plan "bootDisk") ""))
+  (def has-ephemeral (truthy? (some |(= $ "ephemeral-root") (get spec "bricks"))))
+  (def limine-sb     (and (= (get-in plan ["boot" "loader"]) "limine")
+                          (truthy? (get-in plan ["boot" "limine" "secureBoot"]))))
   # Backing location on target filesystem mounted at /mnt during LiveUSB install:
   # - ephemeral-root: Disko mounts the persistent root backing volume at /mnt, which mounts at /persist on Boot #1 -> /mnt/static/nixos becomes /persist/static/nixos (bind-mounted to /etc/nixos).
-  # - etc-overlay-audit: /etc is immutable EROFS on Boot #1, and /var/lib/kikko-nixos is bind-mounted onto /etc/nixos -> install flake directly to /mnt/var/lib/kikko-nixos.
-  (def nixos-dst
-    (cond
-      has-ephemeral   "/mnt/static/nixos"
-      has-etc-overlay "/mnt/var/lib/kikko-nixos"
-      "/mnt/etc/nixos"))
+  # - standard root: install directly into /mnt/etc/nixos.
+  (def nixos-dst (if has-ephemeral "/mnt/static/nixos" "/mnt/etc/nixos"))
   (def buf @"")
   (defn w [& xs] (each x xs (buffer/push-string buf x)) (buffer/push-string buf "\n"))
   (w "#!/usr/bin/env bash")
@@ -411,6 +442,8 @@
   (w "TARGET_ATTR=" (sh-sq target-attr))
   (w "USER_NAME=" (sh-sq user-name))
   (w "TARGET_DISK=" (sh-sq target-disk))
+  (when sep-boot?
+    (w "BOOT_DISK=" (sh-sq boot-disk)))
   (w "")
   (w "if [ \"$(id -u)\" -ne 0 ]; then")
   (w "  echo \"ERROR: run-install.sh must be executed as root (sudo $0)\" >&2")
@@ -422,13 +455,23 @@
   (w "fi")
   (w "")
   (w "echo \"=== KIKKO STAGE-3 INSTALLER (Host: $HOST, Attr: $TARGET_ATTR) ===\"")
-  (w "echo \"WARNING: Disko will DESTROY ALL DATA on $TARGET_DISK!\"")
-  (w "lsblk -o NAME,SIZE,MODEL,TRAN \"$TARGET_DISK\" || true")
-  (w "if [ \"$AUTO_YES\" -ne 1 ]; then")
-  (w "  printf 'Type YES to wipe %s and install NixOS: ' \"$TARGET_DISK\"")
-  (w "  read -r CONFIRM")
-  (w "  [ \"$CONFIRM\" = \"YES\" ] || { echo \"Aborted.\" >&2; exit 1; }")
-  (w "fi")
+  (if sep-boot?
+    (do
+      (w "echo \"WARNING: Disko will DESTROY ALL DATA on BOTH $TARGET_DISK AND $BOOT_DISK!\"")
+      (w "lsblk -o NAME,SIZE,MODEL,TRAN \"$TARGET_DISK\" \"$BOOT_DISK\" || true")
+      (w "if [ \"$AUTO_YES\" -ne 1 ]; then")
+      (w "  printf 'Type YES to wipe %s and %s and install NixOS: ' \"$TARGET_DISK\" \"$BOOT_DISK\"")
+      (w "  read -r CONFIRM")
+      (w "  [ \"$CONFIRM\" = \"YES\" ] || { echo \"Aborted.\" >&2; exit 1; }")
+      (w "fi"))
+    (do
+      (w "echo \"WARNING: Disko will DESTROY ALL DATA on $TARGET_DISK!\"")
+      (w "lsblk -o NAME,SIZE,MODEL,TRAN \"$TARGET_DISK\" || true")
+      (w "if [ \"$AUTO_YES\" -ne 1 ]; then")
+      (w "  printf 'Type YES to wipe %s and install NixOS: ' \"$TARGET_DISK\"")
+      (w "  read -r CONFIRM")
+      (w "  [ \"$CONFIRM\" = \"YES\" ] || { echo \"Aborted.\" >&2; exit 1; }")
+      (w "fi")))
   (w "")
   (w "cd \"$PLAN_DIR\"")
   (w "if [ ! -d .git ]; then")
@@ -487,8 +530,8 @@
   (when (not needs-pw-file?)
     (w "echo \"Set password for user '$USER_NAME':\"")
     (w "nixos-enter --root /mnt -- passwd -- \"$USER_NAME\""))
-  (when has-limine-sb
-    (w "echo \"NOTE: Boot once into UEFI Setup Mode, run 'sudo kikko-boot-enroll --create-keys && sudo kikko-boot-enroll --enroll-sbctl', then run 'sudo nixos-rebuild boot' to sign Limine EFI binaries BEFORE enabling Secure Boot in UEFI firmware.\""))
+  (when limine-sb
+    (w "echo \"NOTE: Limine Secure Boot was enabled — boot into UEFI Setup Mode, run 'sudo sbctl create-keys && sudo sbctl enroll-keys && sudo nixos-rebuild boot', then enable Secure Boot in UEFI.\""))
   (w "")
   (w "# 6. Clean unmount & storage teardown")
   (each step (get rec "teardownSteps")
@@ -514,7 +557,7 @@
   (w "  exit 1")
   (w "fi")
   (w "if [ ! -f /etc/nixos/flake.nix ]; then")
-  (w "  echo \"ERROR: /etc/nixos/flake.nix not found (check bind-mount backing directory).\" >&2")
+  (w "  echo \"ERROR: /etc/nixos/flake.nix not found.\" >&2")
   (w "  exit 1")
   (w "fi")
   (w "")
@@ -529,7 +572,7 @@
   (w "echo \"==> Phase-2 hydration built cleanly and installed as next boot default.\"")
   (w "echo \"==> Removing one-shot /etc/nixos/run-hydrate.sh so zero installer scripts remain.\"")
   (w "rm -f /etc/nixos/run-hydrate.sh")
-  (w "echo \"Reboot into your hydrated system, then seal an out-of-band checkpoint with: sudo kikko-audit --checkpoint --out /media/usb/kikko-cp\"")
+  (w "echo \"Reboot into your hydrated system.\"")
   (string buf))
 
 (defn- render-plan-summary
@@ -543,8 +586,10 @@
   (w "Storage:        " (get plan "filesystem")
      (if (get-in plan ["lvm" "enable"]) (if (get-in plan ["lvm" "thinPool"]) "+thin-lvm" "+lvm") "")
      " enc=" (get-in plan ["encryption" "mode"])
+     (if (truthy? (get plan "detachedHeader")) "+detached-header" "")
      " boot=" (get-in plan ["boot" "loader"]) "-" (get-in plan ["boot" "layout"])
-     " disk=" (get plan "targetDisk"))
+     " disk=" (get plan "targetDisk")
+     (if (truthy? (get plan "usesSeparateBootDisk")) (string " bootDisk=" (get plan "bootDisk")) ""))
   (w "Bootstrap mode: " (get spec "bootstrapMode"))
   (w "Bricks:         " (if (> (length (get spec "bricks")) 0) (string/join (get spec "bricks") ", ") "none"))
   (w "")
@@ -574,8 +619,8 @@
   (when (not (valid-timezone? time-zone)) (error (string "invalid timeZone: " time-zone)))
   (when (not (valid-locale? locale))      (error (string "invalid locale: " locale)))
   (when (not (valid-kikko-url? kikko-url)) (error (string "invalid kikkoUrl: " kikko-url)))
-  (when (and zfs-hid (not (valid-zfs-host-id? zfs-hid)))
-    (error (string "invalid zfsHostId (expected 8 lowercase hex chars, not 8425e349): " zfs-hid)))
+  (when (and zfs-hid (not= zfs-hid "") (not (valid-zfs-host-id? zfs-hid)))
+    (error (string "invalid zfsHostId (expected unique 8 lowercase hex chars, not 8425e349/a1b2c3d4/00000000): " zfs-hid)))
   (def boot-mode (or (get raw-spec "bootstrapMode") "single-phase"))
   (when (not (or (= boot-mode "single-phase") (= boot-mode "two-phase")))
     (error (string "invalid bootstrapMode (expected single-phase or two-phase): " boot-mode)))
@@ -584,8 +629,7 @@
 
   (def cat (load-catalog repo-root))
   (def bricks (or (get raw-spec "bricks")
-                  @["polkit-ban" "mounts-softpanorama" "pam-hardening" "net-dnscrypt-nftables"
-                    "etc-overlay-audit" "boot-secure-limine"]))
+                  @["polkit-ban" "mounts-softpanorama" "pam-hardening" "net-dnscrypt-nftables"]))
   (each b bricks
     (when (nil? (get-in cat ["bricks" b]))
       (error (string "unknown brick in plan: " b))))
@@ -599,25 +643,19 @@
   (def layout (compile-disko-layout repo-root storage-spec zfs-hid zram-swap))
   (def plan (get layout "storagePlan"))
 
-  (def has-ephemeral   (truthy? (some |(= $ "ephemeral-root") bricks)))
-  (def has-etc-overlay (truthy? (some |(= $ "etc-overlay-audit") bricks)))
-  (def has-limine-brk  (truthy? (some |(= $ "boot-secure-limine") bricks)))
-  (when (and has-ephemeral has-etc-overlay)
-    (error "bricks 'ephemeral-root' and 'etc-overlay-audit' conflict (choose either tmpfs / or immutable EROFS /etc)"))
-  (when (and has-limine-brk (not= (get-in plan ["boot" "loader"]) "limine"))
-    (error (string "brick 'boot-secure-limine' requires boot.loader = \"limine\" (got \"" (get-in plan ["boot" "loader"]) "\")")))
+  (def has-ephemeral (truthy? (some |(= $ "ephemeral-root") bricks)))
   (when has-ephemeral
     (def fs (get plan "filesystem"))
     (def lvm-en (truthy? (get-in plan ["lvm" "enable"])))
     (def has-luks (truthy? (get-in plan ["encryption" "hasLuks"])))
     (when (= fs "bcachefs")
-      (error "ephemeral-root auto layout does not support bcachefs; use etc-overlay-audit or configure ephemeralRoot.layout = \"custom\" manually"))
+      (error "ephemeral-root auto layout does not support bcachefs; configure ephemeralRoot.layout = \"custom\" manually"))
     (when (and (= fs "xfs") (not lvm-en))
-      (error "ephemeral-root with xfs requires LVM enabled (so /dev/vg0/root backs /persist); enable lvm or use etc-overlay-audit"))
+      (error "ephemeral-root with xfs requires LVM enabled (so /dev/vg0/root backs /persist)"))
     (when (and (= fs "ext4") lvm-en)
-      (error "ephemeral-root with ext4 expects direct LUKS (non-LVM); disable lvm or use xfs+lvm / etc-overlay-audit"))
+      (error "ephemeral-root with ext4 expects direct LUKS (non-LVM)"))
     (when (and (or (= fs "btrfs") (= fs "ext4")) (not has-luks))
-      (error (string "ephemeral-root auto layout on " fs " expects LUKS encryption (/dev/mapper/crypted-root); enable encryption.mode = \"luks\""))))
+      (error (string "ephemeral-root auto layout on " fs " expects LUKS encryption (/dev/mapper/crypted-root)"))))
 
   (def spec
     @{"hostName"      host-name
@@ -629,14 +667,9 @@
       "kikkoUrl"      kikko-url
       "bricks"        bricks})
 
-  (def needs-pw-file?  (truthy? (or has-ephemeral has-etc-overlay)))
-  # Runtime path read by NixOS on Boot #1 vs target path written under /mnt during LiveUSB install:
-  (def pw-runtime-path (if has-ephemeral
-                         (string "/persist/static/passwords/" user-name)
-                         (string "/var/lib/kikko-passwords/" user-name)))
-  (def pw-install-path (if has-ephemeral
-                         (string "/mnt/static/passwords/" user-name)
-                         (string "/mnt/var/lib/kikko-passwords/" user-name)))
+  (def needs-pw-file?  has-ephemeral)
+  (def pw-runtime-path (string "/persist/static/passwords/" user-name))
+  (def pw-install-path (string "/mnt/static/passwords/" user-name))
 
   # Determine standalone vendored bricks vs flake-linked bricks (kernel / VM isolation).
   (var needs-kikko-input? false)
@@ -702,19 +735,23 @@
   (def host-name (prompt-str "Hostname" "kikko"))
   (def user-name (prompt-str "Admin username" "admin"))
   (def system    (prompt-str "Target system (x86_64-linux | aarch64-linux)" "x86_64-linux"))
-  (def disk      (prompt-str "Target disk WIPED by Disko" "/dev/nvme0n1"))
   (def fs        (prompt-str "Filesystem (btrfs | bcachefs | zfs | xfs | ext4)" "btrfs"))
   (def use-lvm   (if (or (= fs "xfs") (= fs "ext4"))
                    (= (string/ascii-lower (prompt-str "Enable thin-LVM? (y/n)" "y")) "y")
                    false))
   (def enc       (prompt-str "Encryption (luks | native | luks+native | none)" (if (= fs "zfs") "native" "luks")))
+  (def detached  (if (or (= enc "luks") (= enc "luks+native"))
+                   (= (string/ascii-lower (prompt-str "Use detached LUKS2 header on a separate boot disk? (y/n)" "n")) "y")
+                   false))
+  (def disk      (prompt-str (if detached "Target raw-ciphertext disk (/dev/disk/by-id/...)" "Target disk WIPED by Disko")
+                             (if detached "/dev/disk/by-id/nvme-REPLACE_ME" "/dev/nvme0n1")))
+  (def boot-disk (if detached (prompt-str "Separate boot disk WIPED by Disko (hosts /boot + detached header)" "/dev/disk/by-id/usb-REPLACE_ME") nil))
   (def loader    (prompt-str "Bootloader (limine | grub)" "limine"))
   (def bmode     (prompt-str "Bootstrap mode (single-phase | two-phase)" "single-phase"))
-  (def add-desk  (= (string/ascii-lower (prompt-str "Include Hyprland + seatd + Wi-Fi (iwd)? (y/n)" "y")) "y"))
+  (def add-desk  (= (string/ascii-lower (prompt-str "Include Hyprland + seatd + Wi-Fi (iwd)? (y/n)" "n")) "y"))
   (def add-vm    (= (string/ascii-lower (prompt-str "Include isolated App VM hypervisor bricks? (y/n)" "n")) "y"))
 
-  (def bricks @["polkit-ban" "mounts-softpanorama" "pam-hardening" "net-dnscrypt-nftables" "etc-overlay-audit"])
-  (when (= loader "limine") (array/push bricks "boot-secure-limine"))
+  (def bricks @["polkit-ban" "mounts-softpanorama" "pam-hardening" "net-dnscrypt-nftables"])
   (when add-desk
     (array/push bricks "wifi-iwd-impala")
     (array/push bricks "desktop-hyprland-seatd"))
@@ -729,6 +766,10 @@
       "filesystem" fs
       "encryption" {"mode" enc "luksVersion" "luks2"}
       "boot"       {"loader" loader "layout" "split" "encryption" "none"}})
+  (when detached
+    (put storage "bootDisk" boot-disk)
+    (put storage "detachedHeader" true)
+    (put storage "luksRoot" {"payloadOffset" 0}))
   (when use-lvm
     (put storage "lvm" {"enable" true "thinPool" true}))
 
@@ -736,7 +777,7 @@
     @{"hostName" host-name "user" user-name "system" system
       "bootstrapMode" bmode "storage" storage "bricks" bricks})
   (when (= fs "zfs")
-    (put raw-spec "zfsHostId" "a1b2c3d4"))
+    (put raw-spec "zfsHostId" (random-zfs-host-id)))
 
   (def final-out (or out-dir (make-secure-staging-dir host-name)))
   (def res (materialize-plan repo-root raw-spec final-out))
@@ -755,34 +796,35 @@
   (rm-rf tmp-base)
   (mkdir-p tmp-base)
   (defer (rm-rf tmp-base)
-    # Test 1: Bespoke bcachefs-luks2 + Limine Secure Boot + etc-overlay-audit + two-phase hydrate (C2, H3, H6)
-    (def d1 (common/path-join tmp-base "bcachefs-plan"))
+    # Test 1: Detached LUKS2 header on separate bootDisk (btrfs + Limine + two-phase hydrate)
+    (def d1 (common/path-join tmp-base "detached-plan"))
     (materialize-plan repo-root
-                      {"hostName" "bchbox"
+                      {"hostName" "detbox"
                        "user" "ops"
                        "system" "x86_64-linux"
                        "bootstrapMode" "two-phase"
-                       "storage" {"targetDisk" "/dev/nvme0n1"
-                                  "filesystem" "bcachefs"
+                       "storage" {"targetDisk" "/dev/disk/by-id/nvme-TestRoot"
+                                  "bootDisk" "/dev/disk/by-id/usb-BootKey"
+                                  "detachedHeader" true
+                                  "filesystem" "btrfs"
                                   "encryption" {"mode" "luks" "luksVersion" "luks2"}
+                                  "luksRoot" {"payloadOffset" 0}
                                   "boot" {"loader" "limine" "layout" "split" "encryption" "none"}}
-                       "bricks" @["polkit-ban" "mounts-softpanorama" "etc-overlay-audit"
-                                  "boot-secure-limine" "kernel-hardened"]}
+                       "bricks" @["polkit-ban" "mounts-softpanorama" "pam-hardening" "kernel-hardened"]}
                       d1)
-    (def inst1 (slurp (common/path-join d1 "run-install.sh")))
-    (when (not (string/find "DEST_NIXOS='/mnt/var/lib/kikko-nixos'" inst1))
-      (error "C2 regression: etc-overlay-audit run-install.sh did not target /mnt/var/lib/kikko-nixos"))
+    (def inst1  (slurp (common/path-join d1 "run-install.sh")))
+    (def disko1 (slurp (common/path-join d1 "disko.nix")))
+    (def rec1   (slurp (common/path-join d1 "RECOVERY.md")))
+    (when (not (string/find "BOOT_DISK='/dev/disk/by-id/usb-BootKey'" inst1))
+      (error "detached-header run-install.sh missing BOOT_DISK wipe confirmation"))
     (when (not (string/find "git -c safe.directory=" inst1))
       (error "H6 regression: run-install.sh missing git -c safe.directory"))
-    (when (not (string/find "openssl passwd -6" inst1))
-      (error "H6 regression: run-install.sh missing openssl passwd -6 fallback"))
-    (when (not (string/find "sudo nixos-rebuild boot" inst1))
-      (error "H3 regression: run-install.sh missing nixos-rebuild boot reminder for Limine Secure Boot"))
+    (when (not (string/find "lib.mkForce \"/kikko-root-luks.hdr:/dev/disk/by-partlabel/disk-boot-esp\"" disko1))
+      (error "detached-header disko.nix missing Stage-1 crypttab header override"))
+    (when (not (string/find "--header /tmp/kikko-hdr/kikko-root-luks.hdr" rec1))
+      (error "detached-header RECOVERY.md missing --header unlock command"))
     (when (not (common/file-exists? (common/path-join d1 "run-hydrate.sh")))
       (error "two-phase plan missing run-hydrate.sh"))
-    (def rec1 (slurp (common/path-join d1 "RECOVERY.md")))
-    (when (not (string/find "bcachefs" rec1))
-      (error "bcachefs RECOVERY.md missing bcachefs instructions"))
 
     # Test 2: Custom-sized xfs-thin-lvm-luks2 + single-phase + zero hidden dotfiles
     (def d2 (common/path-join tmp-base "xfs-thin-plan"))
@@ -797,7 +839,7 @@
                                          "volumes" {"root" {"size" "50G"} "home" {"size" "300G"}}}
                                   "encryption" {"mode" "luks" "luksVersion" "luks2"}
                                   "boot" {"loader" "limine" "layout" "split" "encryption" "none"}}
-                       "bricks" @["polkit-ban" "mounts-softpanorama" "pam-hardening" "etc-overlay-audit" "boot-secure-limine"]}
+                       "bricks" @["polkit-ban" "mounts-softpanorama" "pam-hardening" "net-dnscrypt-nftables"]}
                       d2)
     (when (common/file-exists? (common/path-join d2 "run-hydrate.sh"))
       (error "single-phase plan unexpectedly emitted run-hydrate.sh"))
@@ -816,7 +858,7 @@
                                   "filesystem" "btrfs"
                                   "encryption" {"mode" "luks" "luksVersion" "luks2"}
                                   "boot" {"loader" "limine" "layout" "split" "encryption" "none"}}
-                       "bricks" @["polkit-ban" "mounts-softpanorama" "ephemeral-root" "boot-secure-limine"]}
+                       "bricks" @["polkit-ban" "mounts-softpanorama" "ephemeral-root"]}
                       d3)
     (def inst3 (slurp (common/path-join d3 "run-install.sh")))
     (def cfg3  (slurp (common/path-join d3 "configuration.nix")))
@@ -826,11 +868,13 @@
       (error "C6 regression: ephemeral-root DEST_NIXOS must be /mnt/static/nixos"))
     (when (string/find "/mnt/persist/static" inst3)
       (error "C6 regression: double /persist path /mnt/persist/static found in run-install.sh"))
+    (when (not (string/find "openssl passwd -6" inst3))
+      (error "H6 regression: run-install.sh missing openssl passwd -6 fallback"))
     (when (not (string/find "hashedPasswordFile    = \"/persist/static/passwords/ops\";" cfg3))
       (error "C6 regression: configuration.nix must read /persist/static/passwords/ops at runtime"))
 
-    # Test 4 (H2 + H6): GRUB split layout sets efiSysMountPoint = /boot/efi & uses passwd -- "$USER_NAME"
-    (def d4 (common/path-join tmp-base "grub-plan"))
+    # Test 4: GRUB unified LUKS1 (Voidvault classic single-prompt) sets efiSysMountPoint = /boot/efi & enableCryptodisk = true
+    (def d4 (common/path-join tmp-base "grub-unified-plan"))
     (materialize-plan repo-root
                       {"hostName" "grubbox"
                        "user" "ops"
@@ -838,18 +882,41 @@
                        "bootstrapMode" "single-phase"
                        "storage" {"targetDisk" "/dev/vda"
                                   "filesystem" "ext4"
-                                  "encryption" {"mode" "luks" "luksVersion" "luks2"}
-                                  "boot" {"loader" "grub" "layout" "split" "encryption" "none"}}
+                                  "encryption" {"mode" "luks" "luksVersion" "luks1"}
+                                  "boot" {"loader" "grub" "layout" "unified" "encryption" "grub-luks1"}}
                        "bricks" @["polkit-ban" "mounts-softpanorama"]}
                       d4)
     (def cfg4  (slurp (common/path-join d4 "configuration.nix")))
     (def inst4 (slurp (common/path-join d4 "run-install.sh")))
-    (when (not (string/find "boot.loader.efi.efiSysMountPoint = lib.mkDefault \"/boot/efi\";" cfg4))
-      (error "H2 regression: GRUB split layout missing efiSysMountPoint = /boot/efi"))
+    (when (not (string/find "boot.loader.efi.efiSysMountPoint     = lib.mkDefault \"/boot/efi\";" cfg4))
+      (error "GRUB unified layout missing efiSysMountPoint = /boot/efi"))
+    (when (not (string/find "enableCryptodisk   = lib.mkDefault true;" cfg4))
+      (error "GRUB unified LUKS1 missing enableCryptodisk = true"))
     (when (not (string/find "nixos-enter --root /mnt -- passwd -- \"$USER_NAME\"" inst4))
       (error "H6 regression: mutable user passwd missing -- separator"))
 
-    # Negative security/validation tests (C5, H2, H6, M2)
+    # Test 5: ZFS native with unique non-reserved zfsHostId + random generator check
+    (def rand-hid (random-zfs-host-id))
+    (when (not (valid-zfs-host-id? rand-hid))
+      (error (string "random-zfs-host-id returned invalid id: " rand-hid)))
+    (def d5 (common/path-join tmp-base "zfs-plan"))
+    (materialize-plan repo-root
+                      {"hostName" "zfsbox"
+                       "user" "ops"
+                       "system" "x86_64-linux"
+                       "bootstrapMode" "single-phase"
+                       "zfsHostId" "5e71c0de"
+                       "storage" {"targetDisk" "/dev/vda"
+                                  "filesystem" "zfs"
+                                  "encryption" {"mode" "native"}
+                                  "boot" {"loader" "limine" "layout" "split" "encryption" "none"}}
+                       "bricks" @["polkit-ban" "mounts-softpanorama"]}
+                      d5)
+    (def disko5 (slurp (common/path-join d5 "disko.nix")))
+    (when (not (string/find "zfsHostId = \"5e71c0de\";" disko5))
+      (error "ZFS disko.nix missing zfsHostId in config.h"))
+
+    # Negative security/validation tests
     (when (not= (nix-str "a${b}c") "\"a\\${b}c\"")
       (error "C5 regression: nix-str failed to escape ${ interpolation"))
     (expect-err "bad-hostname-upper"
@@ -862,14 +929,11 @@
       |(materialize-plan repo-root {"hostName" "good" "user" "ops" "timeZone" "${builtins.currentTime}"} (common/path-join tmp-base "neg4")))
     (expect-err "bad-kikko-url-interp"
       |(materialize-plan repo-root {"hostName" "good" "user" "ops" "kikkoUrl" "github:a/b${c}"} (common/path-join tmp-base "neg5")))
-    (expect-err "conflict-etc-overlay-and-ephemeral"
-      |(materialize-plan repo-root {"hostName" "good" "user" "ops" "bricks" @["etc-overlay-audit" "ephemeral-root"]} (common/path-join tmp-base "neg6")))
-    (expect-err "conflict-limine-brick-with-grub"
-      |(materialize-plan repo-root {"hostName" "good" "user" "ops"
-                                    "storage" {"targetDisk" "/dev/vda" "filesystem" "ext4"
-                                               "encryption" {"mode" "luks" "luksVersion" "luks2"}
-                                               "boot" {"loader" "grub" "layout" "split" "encryption" "none"}}
-                                    "bricks" @["boot-secure-limine"]} (common/path-join tmp-base "neg7")))
+    (expect-err "reserved-zfs-hostid"
+      |(materialize-plan repo-root {"hostName" "good" "user" "ops" "zfsHostId" "a1b2c3d4"
+                                    "storage" {"targetDisk" "/dev/vda" "filesystem" "zfs" "encryption" {"mode" "native"}
+                                               "boot" {"loader" "limine" "layout" "split" "encryption" "none"}}}
+                         (common/path-join tmp-base "neg6")))
     (expect-err "unsupported-ephemeral-bcachefs"
       |(materialize-plan repo-root {"hostName" "good" "user" "ops"
                                     "storage" {"targetDisk" "/dev/vda" "filesystem" "bcachefs"
@@ -890,7 +954,7 @@
 
     # Validate EVERY emitted .nix parses cleanly, EVERY .sh passes bash -n + shellcheck, and ZERO hidden dotfiles exist.
     (def sc-bin (common/which "shellcheck"))
-    (each d [d1 d2 d3 d4]
+    (each d [d1 d2 d3 d4 d5]
       (each rel (common/walk-files d (fn [_ _] true))
         (each seg (string/split "/" rel)
           (when (string/has-prefix? "." seg)
@@ -908,7 +972,7 @@
             (def sr (common/run-proc [sc-bin "-s" "bash" "-S" "warning" abs]))
             (when (not= (get sr :exit-code) 0)
               (error (string "shellcheck failed on " rel ":\n" (get sr :stdout) (get sr :stderr)))))))))
-  (print "[PASS] kikko-plan.janet --self-test (bcachefs-luks2 two-phase + custom xfs-thin-lvm + ephemeral-root C6 + GRUB split + C2/C5/H2/H3/H6 negative checks + nix-parse/bash/shellcheck passed)."))
+  (print "[PASS] kikko-plan.janet --self-test (detached LUKS2 header + xfs-thin-lvm + ephemeral-root C6 + GRUB unified LUKS1 + ZFS hostId + negative checks + nix-parse/bash/shellcheck passed)."))
 
 (defn main
   [& argv]

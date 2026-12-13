@@ -6866,7 +6866,7 @@ let
             && (catalog.bootstrapContract.architecture or "") == "option-b-plan-inspect-execute"
             && (catalog.bootstrapContract.referencePlanner or "") == "scripts/kikko-plan.janet"
             && (catalog.bootstrapContract.bodySha256Scope or "") == "upstream-logic-drift-detection-only"
-            && (catalog.bootstrapContract.integrityPolicy or "") == "out-of-band-mtree-checkpoint-and-detached-ssh-sig"
+            && (catalog.bootstrapContract.integrityPolicy or "") == "detached-ssh-sig-on-sealed-provenance"
             && (catalog.bootstrapContract.signatureNamespace or "") == "kikko-provenance-v1"
             && builtins.elem "recoveryMdSha256" (catalog.bootstrapContract.requiredRecoveryFields or [])
             && builtins.elem "acceptedDowngrades" (catalog.bootstrapContract.requiredRecoveryFields or [])
@@ -6876,9 +6876,6 @@ let
             && (catalog.bootstrapContract.securityPolicy.ssh-sftp-airlock.autoStart or true) == false
             && (catalog.bootstrapContract.securityPolicy.kernel-hardened.tier or "") == "strict"
             && (catalog.bootstrapContract.securityPolicy.kernel-hardened.enableIntelMei or true) == false
-            && (catalog.bootstrapContract.securityPolicy.etc-overlay-audit.mutable or true) == false
-            && (catalog.bootstrapContract.securityPolicy.boot-secure-limine.secureBoot or false) == true
-            && (catalog.bootstrapContract.securityPolicy.boot-secure-limine.enableEditor or true) == false
             && (catalog.bootstrapContract.securityPolicy.vm-isolated-host.vsockBackend or "") == "vhost-user"
             && (catalog.bootstrapContract.securityPolicy.net-dnscrypt-nftables.extraInputRules or "x") == ""
             && (catalog.bootstrapContract.securityPolicy.net-dnscrypt-nftables.allowedTcpPorts or [ 1 ]) == []
@@ -6928,7 +6925,7 @@ let
             && builtins.elem "RECOVERY.md" (catalog.bootstrapContract.emittedFiles or [])
             && builtins.elem "SHA256SUMS" (catalog.bootstrapContract.emittedFiles or [])
             && builtins.elem "baseline.tar" (catalog.bootstrapContract.emittedFiles or [])
-            && builtins.length foundationBrickNames == 11
+            && builtins.length foundationBrickNames == 9
             && builtins.length isolationBrickNames == 6
             && builtins.all (b: !(builtins.elem b isolationBrickNames)) foundationBrickNames
             && builtins.all (b: catalog.foundation.bricks.${b}.realm == "foundation") foundationBrickNames
@@ -6991,8 +6988,6 @@ let
           allElevenBricksExportedAndZeroKikkoVars =
             builtins.elem "polkit-ban" brickNames
             && builtins.elem "mounts-softpanorama" brickNames
-            && builtins.elem "etc-overlay-audit" brickNames
-            && builtins.elem "boot-secure-limine" brickNames
             && builtins.elem "pam-hardening" brickNames
             && builtins.elem "wifi-iwd-impala" brickNames
             && builtins.elem "net-dnscrypt-nftables" brickNames
@@ -7006,7 +7001,7 @@ let
             && builtins.elem "vm-app-guests" brickNames
             && builtins.elem "vm-gpu-passthrough" brickNames
             && builtins.elem "vm-sys-gui" brickNames
-            && builtins.length brickNames == 17
+            && builtins.length brickNames == 15
             && allBricksPureAndSmall
             && criticalBrickRegressionsGuarded;
 
@@ -7055,25 +7050,46 @@ let
               boot = { loader = "limine"; layout = "split"; encryption = "none"; };
             };
           };
-          detEval = builtins.tryEval (builder.mkDiskoLayout {
+          detLimine = builder.mkDiskoLayout {
             storage = {
-              targetDisk = "/dev/nvme0n1";
-              bootDisk   = "/dev/sda";
+              targetDisk     = "/dev/disk/by-id/nvme-Kikko_Root_Test";
+              bootDisk       = "/dev/disk/by-id/usb-Kikko_Boot_Test";
               detachedHeader = true;
-              filesystem = "ext4";
+              filesystem     = "btrfs";
               encryption.mode = "luks";
-              boot = { loader = "grub"; layout = "split"; encryption = "none"; };
-            };
-          }).devices;
-          luks1Eval = builtins.tryEval (builder.mkDiskoLayout {
-            storage = {
-              targetDisk = "/dev/vda";
-              filesystem = "ext4";
-              encryption = { mode = "luks"; luksVersion = "luks1"; };
+              luksRoot.payloadOffset = 0;
               boot = { loader = "limine"; layout = "split"; encryption = "none"; };
             };
-          }).devices;
+          };
+          detGrub = builder.mkDiskoLayout {
+            storage = {
+              targetDisk     = "/dev/disk/by-id/nvme-Kikko_Root_Test";
+              bootDisk       = "/dev/disk/by-id/usb-Kikko_Boot_Test";
+              detachedHeader = true;
+              filesystem     = "ext4";
+              encryption.mode = "luks";
+              luksRoot.payloadOffset = 0;
+              boot = { loader = "grub"; layout = "split"; encryption = "grub-luks2"; };
+            };
+          };
+          luks1Unified = builder.mkDiskoLayout {
+            storage = {
+              targetDisk = "/dev/vda";
+              filesystem = "xfs";
+              encryption = { mode = "luks"; luksVersion = "luks1"; };
+              boot = { loader = "grub"; layout = "unified"; encryption = "grub-luks1"; };
+            };
+          };
           zfsNat = builder.mkDiskoLayout {
+            storage = {
+              targetDisk = "/dev/vda";
+              filesystem = "zfs";
+              encryption.mode = "native";
+              zfs.hostId = "5e71c0de";
+              boot = { loader = "limine"; layout = "split"; encryption = "none"; };
+            };
+          };
+          zfsReservedEval = builtins.tryEval (builder.mkDiskoLayout {
             storage = {
               targetDisk = "/dev/vda";
               filesystem = "zfs";
@@ -7081,7 +7097,7 @@ let
               zfs.hostId = "a1b2c3d4";
               boot = { loader = "limine"; layout = "split"; encryption = "none"; };
             };
-          };
+          }).devices;
           bchNat = builder.mkDiskoLayout {
             storage = {
               targetDisk = "/dev/vda";
@@ -7099,13 +7115,12 @@ let
               boot = { loader = "limine"; layout = "split"; encryption = "none"; };
             };
           };
-          defHostKcfg = kcfgLib.mkHostHardenedKconfig {};
-          ovlHostKcfg = kcfgLib.mkHostHardenedKconfig { enableEtcOverlay = true; };
         in
         {
           bcachefsLuks2LimineOk =
             bch.devices.disk.main.content.partitions.root.content.content.format == "bcachefs"
             && bch.devices.disk.main.content.partitions.esp.content.mountpoint == "/boot"
+            && builtins.elem "bcachefs" (bch.nixosConfig.boot.initrd.kernelModules or [])
             && hasSubstr "# --- config.h ---" bch.standaloneDiskoNix
             && hasSubstr "bcachefs" bch.recovery.repairHint;
           xfsThinCustomSizesOk =
@@ -7114,27 +7129,35 @@ let
             && xfsThin.nixosConfig.services.lvm.boot.thin.enable == true
             && hasSubstr "thin_pool_autoextend_threshold = 80" xfsThin.nixosConfig.environment.etc."lvm/lvm.conf".text
             && hasSubstr "/dev/vg0/root" xfsThin.recovery.repairHint;
-          criticC4H2DiskoGuardsOk =
-            !detEval.success
-            && !luks1Eval.success
+          detachedHeaderAndBootableDiskoOk =
+            (detLimine.devices.disk ? boot)
+            && detLimine.devices.disk.main.content.settings.header == "/run/kikko-boot-hdr/kikko-root-luks.hdr"
+            && builtins.elem "--offset" detLimine.devices.disk.main.content.extraFormatArgs
+            && hasSubstr "umount \"/run/kikko-boot-hdr\"" (detLimine.devices.disk.main.content.postCreateHook or "")
+            && detLimine.nixosConfig.boot.initrd.luks.devices.crypted-root.header.content == "/kikko-root-luks.hdr:/dev/disk/by-partlabel/disk-boot-esp"
+            && hasSubstr "lib.mkForce \"/kikko-root-luks.hdr:/dev/disk/by-partlabel/disk-boot-esp\"" detLimine.standaloneDiskoNix
+            && builtins.any (s: hasSubstr "--header /tmp/kikko-hdr/kikko-root-luks.hdr" s) detLimine.recovery.unlockSteps
+            && detGrub.nixosConfig.boot.initrd.luks.devices.crypted-root.header.content == "/kikko-root-luks.hdr:/dev/mapper/crypted-boot"
+            && (detGrub.nixosConfig.boot.initrd.systemd.services ? "systemd-cryptsetup@crypted\\x2droot")
+            && builtins.elem "--sector-size" detGrub.devices.disk.boot.content.partitions.boot.content.extraFormatArgs
+            && builtins.any (s: hasSubstr "/dev/mapper/crypted-boot /tmp/kikko-hdr" s) detGrub.recovery.unlockSteps;
+          luks1ZfsAndBcachefsGuardsOk =
+            hasSubstr "--persistent" (luks1Unified.devices.disk.main.content.partitions.root.content.preCreateHook or "")
+            && builtins.elem "nrext64=0" (luks1Unified.devices.disk.main.content.partitions.root.content.content.extraArgs or [])
+            && !zfsReservedEval.success
             && zfsNat.nixosConfig.boot.zfs.devNodes == "/dev/disk/by-partlabel"
+            && hasSubstr "zfsHostId = \"5e71c0de\";" zfsNat.standaloneDiskoNix
             && !(builtins.any (m: builtins.elem "zfsutil" (m.options or [])) zfsNat.recovery.mounts)
-            && hasSubstr "bcachefs unlock" (bchNat.devices.disk.main.content.partitions.root.content.preMountHook or "")
+            && hasSubstr "keyctl link @u @s" (bchNat.devices.disk.main.content.partitions.root.content.preMountHook or "")
             && linLvm.devices.lvm_vg.vg0.lvs.home.priority == 1500
             && !(linLvm.devices.lvm_vg.vg0.lvs.root ? priority)
             && !(linLvm.nixosConfig ? environment);
-          etcOverlayKconfigOptIn =
-            !(defHostKcfg ? EROFS_FS)
-            && !(defHostKcfg ? BLK_DEV_LOOP)
-            && (ovlHostKcfg ? EROFS_FS)
-            && (ovlHostKcfg ? OVERLAY_FS)
-            && (ovlHostKcfg ? BLK_DEV_LOOP);
         };
       expected = {
-        bcachefsLuks2LimineOk  = true;
-        xfsThinCustomSizesOk   = true;
-        criticC4H2DiskoGuardsOk = true;
-        etcOverlayKconfigOptIn = true;
+        bcachefsLuks2LimineOk          = true;
+        xfsThinCustomSizesOk           = true;
+        detachedHeaderAndBootableDiskoOk = true;
+        luks1ZfsAndBcachefsGuardsOk    = true;
       };
     };
   };

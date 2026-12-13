@@ -48,9 +48,9 @@ in
     isNormalUser = true;
     extraGroups  = [ "wheel" ];
     # NOTE: `nixos-install` sets ONLY `root`'s password. Set `hashedPasswordFile`
-    # above (required when `users.mutableUsers = false`, e.g. `etc-overlay-audit`
-    # or `ephemeral-root`), or run `sudo nixos-enter --root /mnt -c 'passwd admin'`
-    # before rebooting (required when `pam-hardening` disables root console login).
+    # above (required when `users.mutableUsers = false`, e.g. `ephemeral-root`),
+    # or run `sudo nixos-enter --root /mnt -c 'passwd admin'` before rebooting
+    # (required when `pam-hardening` disables root console login).
   } // lib.optionalAttrs (hashedPasswordFile != "") {
     inherit hashedPasswordFile;
   };
