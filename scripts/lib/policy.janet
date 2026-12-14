@@ -12,6 +12,20 @@
 (import ./common :as common)
 (import ./json :as json)
 
+(defn refuse-root!
+  "Unconditionally refuse to run as root (effective UID 0 or real UID 0), following Arch's `makepkg` and Void's `xbps-src` fail-safe contract (zero `--allow-root` escape hatch)."
+  [tool-name]
+  (def euid-r (common/run-proc ["id" "-u"]))
+  (def ruid-r (common/run-proc ["id" "-ru"]))
+  (when (or (not= (get euid-r :exit-code) 0) (not= (get ruid-r :exit-code) 0))
+    (error (string tool-name ": failed to determine UID via 'id' (fail-closed)")))
+  (def euid (string/trim (get euid-r :stdout)))
+  (def ruid (string/trim (get ruid-r :stdout)))
+  (when (or (= euid "0") (= ruid "0"))
+    (error (string tool-name
+                   " refuses to run as root (UID/EUID 0; no --allow-root override, following Arch makepkg & Void xbps-src). "
+                   "Drop privileges first, e.g.: runuser -u nixos -- janet ./scripts/" tool-name ".janet ..."))))
+
 (defn lexical-abs-path
   "Resolve `p` lexically against `(os/cwd)` collapsing `.` and `..` without following symlinks."
   [p]

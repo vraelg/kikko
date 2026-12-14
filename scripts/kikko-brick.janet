@@ -2521,6 +2521,10 @@
     (eprint "Usage: kikko-brick.janet <list|inspect|patch|emit|verify|diff|seal|--self-test> [options]")
     (os/exit 1))
   (def cmd (first args))
+  (when (or (= cmd "-h") (= cmd "--help"))
+    (print "Usage: kikko-brick.janet <list|inspect|patch|emit|verify|diff|seal|--self-test> [options]")
+    (os/exit 0))
+  (policy/refuse-root! "kikko-brick")
   (def rest (array/slice args 1))
   (def repo-root (try (common/find-repo-root) ([_] (os/cwd))))
   (case cmd

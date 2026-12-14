@@ -2311,7 +2311,6 @@
   (var self-test? false)
   (var eval-test? false)
   (var non-interactive? false)
-  (var allow-root? false)
   (var skip-catalog? false)
   (var verify-dir nil)
   (var spec-path nil)
@@ -2324,7 +2323,6 @@
       "--self-test"       (set self-test? true)
       "--eval-test"       (set eval-test? true)
       "--non-interactive" (set non-interactive? true)
-      "--allow-root"      (set allow-root? true)
       "--skip-catalog"    (set skip-catalog? true)
       "--spec"            (do (++ i) (set spec-path (get args i)))
       "--out"             (do (++ i) (set out-dir (get args i)))
@@ -2342,10 +2340,12 @@
                               (error "verify requires a staging directory path: kikko-plan.janet verify <dir>"))
                             (set verify-dir vd))
       "plan"              nil
-      "-h"                (do (print "Usage: kikko-plan.janet [plan|verify <dir>] [--profile <name>] [--out <dir>] [--ack-downgrade <brick>:<key>=<val>] [--skip-catalog] [--non-interactive --spec <plan.json>] [--allow-root] [--self-test] [--eval-test]") (os/exit 0))
-      "--help"            (do (print "Usage: kikko-plan.janet [plan|verify <dir>] [--profile <name>] [--out <dir>] [--ack-downgrade <brick>:<key>=<val>] [--skip-catalog] [--non-interactive --spec <plan.json>] [--allow-root] [--self-test] [--eval-test]") (os/exit 0))
+      "-h"                (do (print "Usage: kikko-plan.janet [plan|verify <dir>] [--profile <name>] [--out <dir>] [--ack-downgrade <brick>:<key>=<val>] [--skip-catalog] [--non-interactive --spec <plan.json>] [--self-test] [--eval-test]") (os/exit 0))
+      "--help"            (do (print "Usage: kikko-plan.janet [plan|verify <dir>] [--profile <name>] [--out <dir>] [--ack-downgrade <brick>:<key>=<val>] [--skip-catalog] [--non-interactive --spec <plan.json>] [--self-test] [--eval-test]") (os/exit 0))
       (error (string "unknown kikko-plan flag: " (get args i))))
     (++ i))
+
+  (policy/refuse-root! "kikko-plan")
 
   (when self-test?
     (run-self-test repo-root)
@@ -2366,11 +2366,6 @@
                     "catalog/securityPolicy SKIPPED (--skip-catalog)"))
     (print (string "[PASS] kikko-plan verify: " (get vr :files) " staged file(s) clean (SHA256SUMS, " cat-note ", zero hidden dotfiles/symlinks, " sc-note ")."))
     (os/exit 0))
-
-  (when (not allow-root?)
-    (def idr (common/run-proc ["id" "-u"]))
-    (when (= (string/trim (get idr :stdout)) "0")
-      (error "kikko-plan refuses to run as root (Stage-1 planner is unprivileged; pass --allow-root only on a root-only LiveUSB)")))
 
   (if non-interactive?
     (do

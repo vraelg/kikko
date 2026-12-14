@@ -35,7 +35,7 @@ This repository is **large** (it contains the storage/planning compiler, standal
 
 ### Primary Path — Unprivileged Stage-1 Planner (`kikko-plan` → `run-install.sh`)
 
-Run the **unprivileged** Stage-1 planner ([`scripts/kikko-plan.janet`](./scripts/kikko-plan.janet), backed by `flake.lib.planContract` and `flake.lib.mkDiskoLayout` — zero `sudo`, zero block-device I/O). It compiles Voidvault-grade storage topologies (`btrfs-luks2`, `bcachefs-luks2`, custom-sized `xfs-thin-lvm-luks2`, `zfs-native`, **detached LUKS2 headers** on a separate boot disk, GRUB unified LUKS1/split LUKS2, or Limine, single-phase or two-phase hydrate) into flat NixOS files + a readable `run-install.sh`, then disappears:
+Run the **unprivileged** Stage-1 planner ([`scripts/kikko-plan.janet`](./scripts/kikko-plan.janet), backed by `flake.lib.planContract` and `flake.lib.mkDiskoLayout` — unconditionally refuses `uid 0` like Arch `makepkg` & Void `xbps-src`, zero `sudo`, zero block-device I/O). It compiles Voidvault-grade storage topologies (`btrfs-luks2`, `bcachefs-luks2`, custom-sized `xfs-thin-lvm` [LUKS2], `zfs-native`, **detached LUKS2 headers** on a separate boot disk, GRUB unified LUKS1/split LUKS2, or Limine, single-phase or two-phase hydrate) into flat NixOS files + a readable `run-install.sh`, then disappears:
 
 ```bash
 git clone https://github.com/vraelg/kikko && cd kikko
@@ -43,9 +43,12 @@ nix --experimental-features "nix-command flakes" develop .#verify
 
 # Stage 1 (unprivileged): pick tty-hardened (Voidvault lane) or hyprland-vms (Kikko Workstation lane)
 janet ./scripts/kikko-plan.janet --out /tmp/kikko-plan
+# Optional zero-device / zero-$HOME / zero-network empty-root bubblewrap cage (Linux):
+# ./scripts/kikko-plan-sandbox.sh --out /tmp/kikko-plan
 
 # Stage 2 (human inspection gate): verify SHA256SUMS, brick digests, flake.lock pins, 15-brick securityPolicy, zero hidden files/symlinks & read every command before sudo
 janet ./scripts/kikko-plan.janet verify /tmp/kikko-plan
+# Or inside the read-only empty-root sandbox: ./scripts/kikko-plan-sandbox.sh verify /tmp/kikko-plan
 find /tmp/kikko-plan -ls
 less /tmp/kikko-plan/run-install.sh /tmp/kikko-plan/kikko-options.nix /tmp/kikko-plan/disko.nix
 
@@ -78,7 +81,7 @@ Once booted into your encrypted TTY (or before rebooting on Wi-Fi-only laptops �
 
 ## Two Realms at a Glance
 
-- **Foundation (`foundation`)** — **9** Host OS bricks (`polkit-ban`, `mounts-softpanorama`, `pam-hardening`, `wifi-iwd-impala`, `net-dnscrypt-nftables`, `ssh-sftp-airlock`, `kernel-hardened` with opt-in `enableVfio`, `desktop-hyprland-seatd` with TTY default + opt-in Polkit-free `tuigreet`/`ly`/`agreety`, and opt-in `ephemeral-root`) + 4 dual-mode Disko layouts (`btrfs-luks2`, `ext4-luks2`, `xfs-thin-lvm`, `zfs-native`) + bespoke zero-`kikkoVars` `flake.lib.mkDiskoLayout` compiler (`bcachefs-luks2`, custom-sized `xfs-thin-lvm-luks2`, detached LUKS2 headers, dual-disk `/boot`). Zero user apps, zero compilers, zero unfree software.
+- **Foundation (`foundation`)** — **9** Host OS bricks (`polkit-ban`, `mounts-softpanorama`, `pam-hardening`, `wifi-iwd-impala`, `net-dnscrypt-nftables`, `ssh-sftp-airlock`, `kernel-hardened` with opt-in `enableVfio`, `desktop-hyprland-seatd` with TTY default + opt-in Polkit-free `tuigreet`/`ly`/`agreety`, and opt-in `ephemeral-root`) + 4 dual-mode Disko layouts (`btrfs-luks2`, `ext4-luks2`, `xfs-thin-lvm` [LUKS2], `zfs-native`) + bespoke zero-`kikkoVars` `flake.lib.mkDiskoLayout` compiler (`bcachefs-luks2`, custom-sized `xfs-thin-lvm` [LUKS2], detached LUKS2 headers, dual-disk `/boot`). Zero user apps, zero compilers, zero unfree software.
 - **Isolation (`isolation`)** — **6** VM containment bricks (`vm-isolated-host` with headless `pkgs.qemu_test`, per-VM `vhost-device-vsock`, & default read-only `sharedDir` structurally banning writable `/home/*`; `vm-gui-wayland` with isolated `kikko-wp-*` `waypipe --no-gpu` UIDs, privilege-separated `kikko-fido2` UID with per-VM `allowedRpIds`/SAK, XML-generated strict Wayland `--allowlist` + `S_ISREG` FD gating + `--no-fullscreen`, & linear Rust `--scrub-clip`/`--validate-url`; `vm-patch-airlock` pure-data patch/bare-Git export; `vm-app-guests` with Guest-only patched `waypipe 0.11.0 --local-clipboard` & per-Guest `allowUnfreePackages`; `vm-gpu-passthrough` Architecture A Studio/AI VFIO VMs; and `vm-sys-gui` Architecture B headless Dom0 + ephemeral offline `sys-gui` compositor VM), 7 standalone static-PIE `musl` Rust tools (`allowedReferences = []`, single pinned `libc 0.2.180` crate), 4 declarative App Guests (`antigravity`, `firefox`, `libreoffice`, `dev-sandbox`), and 7 transparent appliances.
 
 See **[docs/bricks.md](./docs/bricks.md)** for the full brick catalog and composition recipes, **[docs/sys-gui.md](./docs/sys-gui.md)** for Architecture A & B VFIO passthrough, and **[docs/security-audit-guide.md](./docs/security-audit-guide.md)** for the trust-boundary matrix, Host parser inventory, and invariant ledger.
