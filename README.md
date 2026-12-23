@@ -35,7 +35,7 @@ This repository is **large** (it contains the storage/planning compiler, standal
 
 | Surface | Lives Where | Footprint & Dependencies |
 | :--- | :--- | :--- |
-| **Blessed Path — Hardened Host / Disposable AI Box (`tty-hardened` / `bare`)** | Target `/etc/nixos/` | **~480–1,980 LOC** plain Nix + linear `run-install.sh` + `RECOVERY.md` (vendored standalone foundation bricks, `disko.nix`, `kikko-options.nix`). **Zero `inputs.kikko`**, zero custom binaries, zero installer runtime. |
+| **Blessed Path — Hardened TTY / AI Box (`tty-hardened`) & Personal Laptop (`personal-desktop`)** | Target `/etc/nixos/` | **~480–1,980 LOC** plain Nix + linear `run-install.sh` + `RECOVERY.md` (vendored standalone foundation bricks, `disko.nix`, boilerplate-free single-phase `kikko-options.nix`). **Zero `inputs.kikko`**, zero custom binaries, zero installer runtime. |
 | **Higher-TCB Consolidation (`hyprland-vms` — opt-in, discouraged vs. physical separation)** | Target `/etc/nixos/` | Flat NixOS config + `inputs.kikko` pulling ~4.3k LOC isolation modules and 7 static-PIE `musl` Rust boundary daemons (~14.9k LOC AI-generated Rust with `unsafe` FFI, 1 pinned crate: `libc 0.2.180`, `allowedReferences = []`). |
 | **Stage-1 TUI Planner & Storage Compiler** | Repo / LiveUSB only | `scripts/kikko-plan.janet`, `scripts/lib/policy.janet`, `lib/storage.nix`, `lib/disko-builder.nix` (~5.9k LOC). Runs unprivileged (refuses `uid 0`), enforces 16-brick `securityPolicy`, emits your config + `SHA256SUMS` + `run-install.sh`, and **never installs itself on disk**. |
 | **Paranoid Fallback CLI, Tests & Frozen Monolith** | Repo only | `scripts/kikko-brick.janet`, `tests/` (incl. live booted KVM `vm-runtime`), and the frozen `kikko.nix` / `modules/` / `resources/` reference monolith (~65k+ LOC salvage yard). |
@@ -52,8 +52,9 @@ Run the **unprivileged** Stage-1 planner ([`scripts/kikko-plan.janet`](./scripts
 git clone https://github.com/vraelg/kikko && cd kikko
 nix --experimental-features "nix-command flakes" develop .#verify
 
-# Stage 1 (unprivileged): choose 1) tty-hardened (blessed path — personal host or disposable physical AI box)
-#                         or 2) hyprland-vms (higher-TCB single-machine consolidation; see CAUTION above)
+# Stage 1 (unprivileged): choose 1a) tty-hardened (servers / disposable AI box)
+#                         or 1b) personal-desktop (hardened Polkit-free Wayland laptop, zero VMs, zero inputs.kikko)
+#                         or 2)  hyprland-vms (higher-TCB single-machine consolidation; see CAUTION above)
 janet ./scripts/kikko-plan.janet --out /tmp/kikko-plan
 # Optional zero-device / zero-$HOME / zero-network empty-root bubblewrap cage (Linux):
 # ./scripts/kikko-plan-sandbox.sh --out /tmp/kikko-plan

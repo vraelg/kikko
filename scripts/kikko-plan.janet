@@ -231,8 +231,15 @@
 # First-class North Star profile lanes (+ direct lookup of any catalog appliance).
 (def- builtin-profiles
   {"tty-hardened"
-   {:description "Blessed path (Voidvault lane): trust-minimized, afternoon-scannable hardened encrypted Linux TTY for personal hosts or disposable physical AI boxes (Polkit-free, hidepid=2, PAM, encrypted DNS + nftables; zero GUI, zero inputs.kikko)."
+   {:description "Blessed path (Voidvault lane): trust-minimized, afternoon-scannable hardened encrypted Linux TTY for servers or disposable physical AI boxes (Polkit-free, hidepid=2, PAM, encrypted DNS + nftables; zero GUI, zero inputs.kikko)."
     :bricks @["polkit-ban" "mounts-softpanorama" "pam-hardening" "net-dnscrypt-nftables"]
+    :containedApps @[]
+    :defaultBootstrapMode "single-phase"}
+
+   "personal-desktop"
+   {:description "Blessed personal laptop lane: hardened Polkit-free Wayland laptop (Hyprland + seatd + iwd Wi-Fi + encrypted DNS/firewall; zero VMs, zero inputs.kikko)."
+    :bricks @["polkit-ban" "mounts-softpanorama" "pam-hardening" "net-dnscrypt-nftables"
+              "wifi-iwd-impala" "desktop-hyprland-seatd"]
     :containedApps @[]
     :defaultBootstrapMode "single-phase"}
 
@@ -595,6 +602,9 @@
   (def has-appvm (truthy? (get seen "vm-app-guests")))
   (def has-etcov (truthy? (get seen "etc-overlay-audit")))
   (def has-ipv6  (or has-net has-wifi has-ssh has-kern has-vm has-appvm))
+  (def two-phase? (= (get spec "bootstrapMode") "two-phase"))
+  (def needs-lib? (or two-phase? (and has-net has-ssh)))
+  (def ind        (if two-phase? "        " "      "))
 
   # Compute per-brick option blocks first so `bare` / zero-block plans emit minimal Nix with zero unused bindings.
   (def blocks @[])
@@ -611,49 +621,49 @@
 
     (when (and uk (not= uk :null))
       (mark uk)
-      (a "        " uk " = [ " (nix-str user-name) " ];"))
+      (a ind uk " = [ " (nix-str user-name) " ];"))
     (case b
       "net-dnscrypt-nftables"
       (do
         (mark "disableIpv6" "blockDirectDns" "randomizeEtherMac")
-        (a "        inherit disableIpv6 blockDirectDns;")
-        (a "        randomizeEtherMac = randomizeMac;")
+        (a ind "inherit disableIpv6 blockDirectDns;")
+        (a ind "randomizeEtherMac = randomizeMac;")
         (when has-ssh
           (mark "allowedTcpPorts")
-          (a "        allowedTcpPorts = lib.optional sshOpenPort22 22;")))
+          (a ind "allowedTcpPorts = lib.optional sshOpenPort22 22;")))
       "wifi-iwd-impala"
       (do
         (mark "disableIpv6" "randomizeMac")
-        (a "        inherit disableIpv6 randomizeMac;"))
+        (a ind "inherit disableIpv6 randomizeMac;"))
       "ssh-sftp-airlock"
       (do
         (mark "disableIpv6" "autoStart")
-        (a "        inherit disableIpv6;")
-        (a "        autoStart = sshAutoStart;"))
+        (a ind "inherit disableIpv6;")
+        (a ind "autoStart = sshAutoStart;"))
       "kernel-hardened"
       (do
         (mark "disableIpv6")
-        (a "        inherit disableIpv6;"))
+        (a ind "inherit disableIpv6;"))
       "desktop-hyprland-seatd"
       (do
         (mark "displayManager" "enableXwayland")
-        (a "        inherit displayManager enableXwayland;"))
+        (a ind "inherit displayManager enableXwayland;"))
       "vm-sys-gui"
       (do
         (mark "displayManager")
-        (a "        inherit displayManager;"))
+        (a ind "inherit displayManager;"))
       "vm-isolated-host"
       (do
         (mark "disableIpv6" "blockVmLanEgress")
-        (a "        inherit disableIpv6 blockVmLanEgress;"))
+        (a ind "inherit disableIpv6 blockVmLanEgress;"))
       "vm-app-guests"
       (do
         (mark "disableIpv6")
-        (a "        inherit disableIpv6;"))
+        (a ind "inherit disableIpv6;"))
       "etc-overlay-audit"
       (do
         (mark "mutable")
-        (a "        mutable = etcMutable;"))
+        (a ind "mutable = etcMutable;"))
       "ephemeral-root"
       (do
         (def pdev
@@ -662,20 +672,20 @@
             (truthy? (get-in plan ["lvm" "enable"])) (string "/dev/" (or (get-in plan ["lvm" "vgName"]) "vg0") "/root")
             (string "/dev/mapper/" (or (get-in plan ["luksRoot" "mapperName"]) "crypted-root"))))
         (mark "persistDevice")
-        (a "        persistDevice = " (nix-str pdev) ";")
+        (a ind "persistDevice = " (nix-str pdev) ";")
         (when (= fs "zfs")
           (mark "zfsPool")
-          (a "        zfsPool = " (nix-str (or (get-in plan ["zfs" "poolName"]) "rpool")) ";"))))
+          (a ind "zfsPool = " (nix-str (or (get-in plan ["zfs" "poolName"]) "rpool")) ";"))))
 
     # Cross-brick & appliance overrides (sorted deterministically; skip keys already emitted above)
     (each [k v] (sort-by first (pairs ovs))
       (when (not (get written-keys k))
         (mark k)
-        (a "        " k " = " (format-nix-val v) ";")))
+        (a ind k " = " (format-nix-val v) ";")))
 
     # Contained App VMs under vm-app-guests
     (when (and (= b "vm-app-guests") (> (length apps) 0))
-      (a "        apps = {")
+      (a ind "apps = {")
       (each aname apps
         (def ca (get-in catalog ["isolation" "containedApps" aname]))
         (def sdir (get ca "sharedDirDefault"))
@@ -683,34 +693,55 @@
                         (string/replace-all "<user>" user-name sdir)
                         nil))
         (def pkgs-list (map format-pkg-ref (get ca "packages")))
-        (a "          " aname " = {")
-        (a "            uid                 = " (format-nix-val (get ca "uid")) ";")
-        (a "            cid                 = " (format-nix-val (get ca "cid")) ";")
-        (a "            allowUnfree         = " (format-nix-val (get ca "allowUnfree")) ";")
-        (a "            allowUnfreePackages = " (format-nix-val (get ca "allowUnfreePackages")) ";")
-        (a "            offline             = " (format-nix-val (get ca "offline")) ";")
-        (a "            ephemeral           = " (format-nix-val (get ca "ephemeral")) ";")
-        (a "            clipboardMode       = " (format-nix-val (get ca "clipboardMode")) ";")
-        (a "            audio               = " (format-nix-val (get ca "audio")) ";")
-        (a "            fido2               = " (format-nix-val (get ca "fido2")) ";")
-        (a "            urlBroker           = " (format-nix-val (get ca "urlBroker")) ";")
-        (a "            memoryMiB           = " (format-nix-val (get ca "memoryMiB")) ";")
-        (a "            vcpus               = " (format-nix-val (get ca "vcpus")) ";")
-        (a "            diskSizeGiB         = " (format-nix-val (get ca "diskSizeGiB")) ";")
+        (a ind "  " aname " = {")
+        (a ind "    uid                 = " (format-nix-val (get ca "uid")) ";")
+        (a ind "    cid                 = " (format-nix-val (get ca "cid")) ";")
+        (a ind "    allowUnfree         = " (format-nix-val (get ca "allowUnfree")) ";")
+        (a ind "    allowUnfreePackages = " (format-nix-val (get ca "allowUnfreePackages")) ";")
+        (a ind "    offline             = " (format-nix-val (get ca "offline")) ";")
+        (a ind "    ephemeral           = " (format-nix-val (get ca "ephemeral")) ";")
+        (a ind "    clipboardMode       = " (format-nix-val (get ca "clipboardMode")) ";")
+        (a ind "    audio               = " (format-nix-val (get ca "audio")) ";")
+        (a ind "    fido2               = " (format-nix-val (get ca "fido2")) ";")
+        (a ind "    urlBroker           = " (format-nix-val (get ca "urlBroker")) ";")
+        (a ind "    memoryMiB           = " (format-nix-val (get ca "memoryMiB")) ";")
+        (a ind "    vcpus               = " (format-nix-val (get ca "vcpus")) ";")
+        (a ind "    diskSizeGiB         = " (format-nix-val (get ca "diskSizeGiB")) ";")
         (when eff-sdir
-          (a "            sharedDir           = " (nix-str eff-sdir) ";")
-          (a "            sharedDirReadOnly   = " (format-nix-val (get ca "sharedDirReadOnly")) ";"))
+          (a ind "    sharedDir           = " (nix-str eff-sdir) ";")
+          (a ind "    sharedDirReadOnly   = " (format-nix-val (get ca "sharedDirReadOnly")) ";"))
         (when-let [bc (get ca "borderColor")]
           (when (string? bc)
-            (a "            borderColor         = " (nix-str bc) ";")))
-        (a "            command             = " (nix-str (get ca "command")) ";")
-        (a "            desktopName         = " (nix-str (get ca "desktopName")) ";")
-        (a "            packages            = p: [ " (string/join pkgs-list " ") " ];")
-        (a "          };"))
-      (a "        };"))
+            (a ind "    borderColor         = " (nix-str bc) ";")))
+        (a ind "    command             = " (nix-str (get ca "command")) ";")
+        (a ind "    desktopName         = " (nix-str (get ca "desktopName")) ";")
+        (a ind "    packages            = p: [ " (string/join pkgs-list " ") " ];")
+        (a ind "  };"))
+      (a ind "};"))
 
     (when (> (length lines) 0)
       (array/push blocks [camel lines])))
+
+  (def toggle-lines @[])
+  (defn wt [& xs] (array/push toggle-lines (string ;xs)))
+  (when has-ipv6
+    (wt "  disableIpv6      = " (format-nix-val (get t "disableIpv6")) "; # Flip to false to enable IPv6 across kernel, firewall, Wi-Fi, SSH, and VMs"))
+  (when has-net
+    (wt "  blockDirectDns   = " (format-nix-val (get t "blockDirectDns")) "; # Flip to false to allow direct port 53/853 bypassing dnscrypt-proxy"))
+  (when (or has-net has-wifi)
+    (wt "  randomizeMac     = " (format-nix-val (get t "randomizeMac")) "; # Flip to false for static Ethernet/Wi-Fi MAC addresses"))
+  (when has-ssh
+    (wt "  sshAutoStart     = " (format-nix-val (get t "sshAutoStart")) "; # Flip to true to start sshd at boot (add pubkey to users.users." user-name ".openssh.authorizedKeys.keys)")
+    (when has-net
+      (wt "  sshOpenPort22    = " (format-nix-val (get t "sshOpenPort22")) "; # Flip to true alongside sshAutoStart to open TCP port 22 in nftables")))
+  (when (or has-desk has-sysg)
+    (wt "  displayManager   = " (nix-str (get t "displayManager")) "; # \"none\" (TTY) | \"tuigreet\" | \"ly\" | \"agreety\""))
+  (when has-desk
+    (wt "  enableXwayland   = " (format-nix-val (get t "enableXwayland")) "; # Flip to true only if a legacy X11 app needs XWayland on Host"))
+  (when has-vm
+    (wt "  blockVmLanEgress = " (format-nix-val (get t "blockVmLanEgress")) "; # Flip to false to allow VM access to RFC1918 LAN"))
+  (when has-etcov
+    (wt "  etcMutable       = " (format-nix-val (get t "etcMutable")) "; # Flip to true for mutable /.rw-etc/upper with Chimera-style kikko-etc-diff A/M/D tracking"))
 
   (def buf @"")
   (defn w [& xs] (each x xs (buffer/push-string buf x)) (buffer/push-string buf "\n"))
@@ -723,41 +754,41 @@
       (w "{")
       (w "  # No brick option overrides active (bare configuration).")
       (w "}"))
-    (do
-      (w "{ lib, options, ... }:")
-      (w "let")
-      (w "  # --- Day-2 Feature Toggles (plain Nix literals; zero Kikko runtime) ---")
-      (when has-ipv6
-        (w "  disableIpv6      = " (format-nix-val (get t "disableIpv6")) "; # Flip to false to enable IPv6 across kernel, firewall, Wi-Fi, SSH, and VMs"))
-      (when has-net
-        (w "  blockDirectDns   = " (format-nix-val (get t "blockDirectDns")) "; # Flip to false to allow direct port 53/853 bypassing dnscrypt-proxy"))
-      (when (or has-net has-wifi)
-        (w "  randomizeMac     = " (format-nix-val (get t "randomizeMac")) "; # Flip to false for static Ethernet/Wi-Fi MAC addresses"))
-      (when has-ssh
-        (w "  sshAutoStart     = " (format-nix-val (get t "sshAutoStart")) "; # Flip to true to start sshd at boot (add pubkey to users.users." user-name ".openssh.authorizedKeys.keys)")
-        (when has-net
-          (w "  sshOpenPort22    = " (format-nix-val (get t "sshOpenPort22")) "; # Flip to true alongside sshAutoStart to open TCP port 22 in nftables")))
-      (when (or has-desk has-sysg)
-        (w "  displayManager   = " (nix-str (get t "displayManager")) "; # \"none\" (TTY) | \"tuigreet\" | \"ly\" | \"agreety\""))
-      (when has-desk
-        (w "  enableXwayland   = " (format-nix-val (get t "enableXwayland")) "; # Flip to true only if a legacy X11 app needs XWayland on Host"))
-      (when has-vm
-        (w "  blockVmLanEgress = " (format-nix-val (get t "blockVmLanEgress")) "; # Flip to false to allow VM access to RFC1918 LAN"))
-      (when has-etcov
-        (w "  etcMutable       = " (format-nix-val (get t "etcMutable")) "; # Flip to true for mutable /.rw-etc/upper with Chimera-style kikko-etc-diff A/M/D tracking"))
-      (w "")
-      (w "  hasBrick = name: (options ? kikko) && (options.kikko ? bricks) && (options.kikko.bricks ? ${name});")
-      (w "in")
-      (w "{")
-      (w "  config = lib.mkMerge [")
-      (each [camel lines] blocks
-        (w "    (lib.optionalAttrs (hasBrick " (nix-str camel) ") {")
-        (w "      kikko.bricks." camel " = {")
-        (each ln lines (w ln))
-        (w "      };")
-        (w "    })"))
-      (w "  ];")
-      (w "}")))
+    (if two-phase?
+      (do
+        (w "{ lib, options, ... }:")
+        (w "let")
+        (when (> (length toggle-lines) 0)
+          (w "  # --- Day-2 Feature Toggles (plain Nix literals; zero Kikko runtime) ---")
+          (each tl toggle-lines (w tl))
+          (w ""))
+        (w "  hasBrick = name: (options ? kikko) && (options.kikko ? bricks) && (options.kikko.bricks ? ${name});")
+        (w "in")
+        (w "{")
+        (w "  config = lib.mkMerge [")
+        (each [camel lines] blocks
+          (w "    (lib.optionalAttrs (hasBrick " (nix-str camel) ") {")
+          (w "      kikko.bricks." camel " = {")
+          (each ln lines (w ln))
+          (w "      };")
+          (w "    })"))
+        (w "  ];")
+        (w "}"))
+      (do
+        (w (if needs-lib? "{ lib, ... }:" "{ ... }:"))
+        (when (> (length toggle-lines) 0)
+          (w "let")
+          (w "  # --- Day-2 Feature Toggles (plain Nix literals; zero Kikko runtime) ---")
+          (each tl toggle-lines (w tl))
+          (w "in"))
+        (w "{")
+        (w "  config.kikko.bricks = {")
+        (each [camel lines] blocks
+          (w "    " camel " = {")
+          (each ln lines (w ln))
+          (w "    };"))
+        (w "  };")
+        (w "}"))))
   (string buf))
 
 (defn- render-flake-nix
@@ -1583,15 +1614,18 @@
       (prin (get lr :stdout))))
   (print "")
   (print "Primary Lanes:")
-  (print "  1) tty-hardened   — BLESSED PATH: afternoon-scannable hardened NixOS TTY for personal hosts & disposable physical AI boxes (zero GUI, zero inputs.kikko)")
-  (print "  2) hyprland-vms   — HIGHER-TCB CONSOLIDATION (NOT recommended if physical separation is possible; pulls ~15k LOC AI-generated Rust/unsafe Wayland+FIDO2 FFI)")
-  (print "  3) specialized    — bare | server-airlock | laptop-minimal | hypervisor-minimal | app-hypervisor | studio-workstation | headless-sys-gui")
-  (def lane-choice (or init-profile (prompt-str "Choose lane (1 | 2 | 3 or profile name)" "1")))
+  (print "  1a) tty-hardened     — BLESSED PATH: afternoon-scannable hardened NixOS TTY for servers & disposable physical AI boxes (zero GUI, zero inputs.kikko)")
+  (print "  1b) personal-desktop — BLESSED PATH: hardened Polkit-free Wayland laptop (Hyprland + seatd + iwd; zero VMs, zero inputs.kikko)")
+  (print "  2)  hyprland-vms     — HIGHER-TCB CONSOLIDATION (NOT recommended if physical separation is possible; pulls ~15k LOC AI-generated Rust/unsafe Wayland+FIDO2 FFI)")
+  (print "  3)  specialized      — bare | server-airlock | laptop-minimal | hypervisor-minimal | app-hypervisor | studio-workstation | headless-sys-gui")
+  (def lane-choice (or init-profile (prompt-str "Choose lane (1a | 1b | 2 | 3 or profile name)" "1a")))
   (def profile
     (case lane-choice
-      "1" "tty-hardened"
-      "2" "hyprland-vms"
-      "3" (prompt-str "Specialized profile (bare | server-airlock | laptop-minimal | hypervisor-minimal | app-hypervisor | studio-workstation | headless-sys-gui)" "server-airlock")
+      "1"  "tty-hardened"
+      "1a" "tty-hardened"
+      "1b" "personal-desktop"
+      "2"  "hyprland-vms"
+      "3"  (prompt-str "Specialized profile (bare | server-airlock | laptop-minimal | hypervisor-minimal | app-hypervisor | studio-workstation | headless-sys-gui)" "server-airlock")
       lane-choice))
 
   (when (or (= profile "hyprland-vms") (= profile "hypervisor-minimal") (= profile "app-hypervisor")
@@ -1638,6 +1672,9 @@
       (array/push extra-bricks "wifi-iwd-impala"))
     (when (= (string/ascii-lower (prompt-str "Include closed-by-default SSH/SFTP airlock? (y/n)" "n")) "y")
       (array/push extra-bricks "ssh-sftp-airlock")))
+  (when (= profile "personal-desktop")
+    (when (= (string/ascii-lower (prompt-str "Include closed-by-default SSH/SFTP airlock? (y/n)" "n")) "y")
+      (array/push extra-bricks "ssh-sftp-airlock")))
   (when (and (not= profile "bare")
              (= (string/ascii-lower (prompt-str "Enable etc-overlay-audit (immutable EROFS /etc + Chimera-style kikko-etc-diff)? (y/n)" "n")) "y"))
     (array/push extra-bricks "etc-overlay-audit"))
@@ -1659,8 +1696,8 @@
       (when (= (string/ascii-lower (prompt-str "Record explicit securityPolicy acknowledgement for IPv6? (y/n)" "y")) "y")
         (array/push interactive-acks "net-dnscrypt-nftables:disableIpv6=false")
         (array/push interactive-acks "vm-app-guests:disableIpv6=false"))))
-  (when (or (= profile "hyprland-vms") (= profile "laptop-minimal") (= profile "hypervisor-minimal")
-            (= profile "app-hypervisor") (= profile "studio-workstation"))
+  (when (or (= profile "personal-desktop") (= profile "hyprland-vms") (= profile "laptop-minimal")
+            (= profile "hypervisor-minimal") (= profile "app-hypervisor") (= profile "studio-workstation"))
     (put toggles "displayManager" (prompt-str "Display manager (none [TTY] | tuigreet | ly | agreety)" "none")))
   (when (= profile "headless-sys-gui")
     (put toggles "displayManager" (prompt-str "sys-gui display manager (tuigreet | agreety | ly | none)" "tuigreet")))
@@ -2071,6 +2108,8 @@
       (error "run-install.sh missing BOOT.sha256 generation"))
     (when (not (string/find "disableIpv6      = false;" opts1))
       (error "Day-2 toggle disableIpv6 = false missing in kikko-options.nix"))
+    (when (or (string/find "hasBrick" opts1) (string/find "lib.mkMerge" opts1))
+      (error "single-phase tty-hardened kikko-options.nix should omit hasBrick and lib.mkMerge boilerplate"))
     (when (not (string/find "BOOT_DISK='/dev/disk/by-id/usb-BootKey'" inst1))
       (error "detached-header run-install.sh missing BOOT_DISK wipe confirmation"))
     (when (not (string/find "lib.mkForce \"/kikko-root-luks.hdr:/dev/disk/by-partlabel/disk-boot-esp\"" disko1))
@@ -2231,7 +2270,25 @@
               (not (string/find "PW_DEST='/mnt/static/passwords/ops'" inst7)))
       (error "composed ephemeral-root + etc-overlay-audit must defer DEST_NIXOS & PW_DEST to /mnt/static/*"))
 
-    (each d [d2 d3 d4 d5 d6 d7]
+    # Test 7: Blessed personal-desktop lane (Polkit-free Wayland laptop, zero VMs, zero inputs.kikko, zero hasBrick)
+    (def d8 (common/path-join tmp-base "personal-desktop-plan"))
+    (materialize-plan repo-root
+                      {"hostName" "mylaptop"
+                       "user" "ops"
+                       "system" "x86_64-linux"
+                       "profile" "personal-desktop"
+                       "toggles" {"displayManager" "tuigreet"}}
+                      d8)
+    (def flk8  (string (slurp (common/path-join d8 "flake.nix"))))
+    (def opts8 (string (slurp (common/path-join d8 "kikko-options.nix"))))
+    (when (string/find "kikko.url" flk8)
+      (error "personal-desktop lane unexpectedly depended on inputs.kikko"))
+    (when (or (string/find "hasBrick" opts8) (string/find "lib.mkMerge" opts8))
+      (error "single-phase personal-desktop kikko-options.nix should omit hasBrick and lib.mkMerge"))
+    (when (not (string/find "displayManager   = \"tuigreet\";" opts8))
+      (error "personal-desktop kikko-options.nix missing displayManager = tuigreet"))
+
+    (each d [d2 d3 d4 d5 d6 d7 d8]
       (cmd-verify-staging d repo-root))
     (run-self-test-verify-gates repo-root d1 d2)
     (run-self-test-negatives repo-root tmp-base)
@@ -2259,6 +2316,7 @@
      :zfs-eph (common/path-join tmp-base "zfs-eph")
      :etc-ov  (common/path-join tmp-base "etc-ov")
      :eph-etc (common/path-join tmp-base "eph-etc")
+     :pdesk   (common/path-join tmp-base "personal-desktop")
      :bare    (common/path-join tmp-base "bare")
      :sysgui  (common/path-join tmp-base "sysgui")})
   (materialize-plan repo-root
@@ -2307,6 +2365,10 @@
                      "profile" "tty-hardened" "extraBricks" @["ephemeral-root" "etc-overlay-audit" "ssh-sftp-airlock"]}
                     (get paths :eph-etc))
   (materialize-plan repo-root
+                    {"hostName" "pdeskbox" "user" "ops" "system" "x86_64-linux"
+                     "profile" "personal-desktop" "toggles" {"displayManager" "tuigreet"}}
+                    (get paths :pdesk))
+  (materialize-plan repo-root
                     {"hostName" "barebox" "user" "ops" "system" "x86_64-linux" "profile" "bare"}
                     (get paths :bare))
   (materialize-plan repo-root
@@ -2352,6 +2414,7 @@
         "  zfsEphCfg   = (evalEmitted " (get p :zfs-eph) " false).nixosConfigurations.zfseph.config;\n"
         "  etcOvCfg    = (evalEmitted " (get p :etc-ov)  " false).nixosConfigurations.etcovbox.config;\n"
         "  ephEtcCfg   = (evalEmitted " (get p :eph-etc) " false).nixosConfigurations.ephetcbox.config;\n"
+        "  pdeskCfg    = (evalEmitted " (get p :pdesk)   " false).nixosConfigurations.pdeskbox.config;\n"
         "  bareCfg     = (evalEmitted " (get p :bare)    " false).nixosConfigurations.barebox.config;\n"
         "  sysGuiCfg   = (evalEmitted " (get p :sysgui)  " true).nixosConfigurations.sysguibox.config;\n"
         "in {\n"
@@ -2396,6 +2459,10 @@
         "  ephEtcNixosBind = ephEtcCfg.fileSystems.\"/etc/nixos\".device == \"/persist/static/nixos\";\n"
         "  ephEtcSshKey    = (builtins.head ephEtcCfg.services.openssh.hostKeys).path == \"/persist/static/ssh/ssh_host_ed25519_key\";\n"
         "  ephEtcDrv       = builtins.isString ephEtcCfg.system.build.toplevel.drvPath;\n"
+        "  pdeskAsserts    = checkAsserts pdeskCfg;\n"
+        "  pdeskDm         = pdeskCfg.kikko.bricks.desktopHyprlandSeatd.displayManager == \"tuigreet\";\n"
+        "  pdeskPolkitOff  = !pdeskCfg.security.polkit.enable;\n"
+        "  pdeskDrv        = builtins.isString pdeskCfg.system.build.toplevel.drvPath;\n"
         "  bareAsserts     = checkAsserts bareCfg;\n"
         "  bareDrv         = builtins.isString bareCfg.system.build.toplevel.drvPath;\n"
         "  sysGuiDm        = sysGuiCfg.kikko.bricks.vmSysGui.displayManager == \"tuigreet\";\n"
@@ -2409,7 +2476,7 @@
     (each [k v] (pairs res)
       (when (not= v true)
         (error (string "kikko-plan --eval-test assertion '" k "' returned: " v)))))
-  (print "[PASS] kikko-plan.janet --eval-test (11 real locked-Nixpkgs nixosSystem closures: tty-hardened detached-LUKS2, Day-2 IPv6 flip, hyprland-vms P1/P2/IPv6, xfs-thin-lvm+ephemeral+VM, zfs+ephemeral, etc-overlay-audit standalone, ephemeral+etc-overlay composed, bare, sys-gui)."))
+  (print "[PASS] kikko-plan.janet --eval-test (12 real locked-Nixpkgs nixosSystem closures: tty-hardened detached-LUKS2, Day-2 IPv6 flip, personal-desktop, hyprland-vms P1/P2/IPv6, xfs-thin-lvm+ephemeral+VM, zfs+ephemeral, etc-overlay-audit standalone, ephemeral+etc-overlay composed, bare, sys-gui)."))
 
 (defn main
   [& argv]
