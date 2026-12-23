@@ -1,11 +1,19 @@
 # Security Policy
 
+## Recommended Posture & Threat-Model Assumptions
+
+- **Physical Isolation First**: Kikko's primary, blessed deliverable is a **trust-minimized, afternoon-scannable NixOS bootstrapper** (`tty-hardened` / `foundation` bricks, zero `inputs.kikko` on disk) intended to provision both **hardened personal hosts** and **disposable physical AI development machines** on separate physical hardware.
+- **"Home Sweet Home" Physical Security Default**: By default, Kikko defends powered-off data at rest (4K LUKS2 Argon2id / native OpenZFS) while assuming you physically trust your home/office desk rather than layering complex TPM2 or Secure Boot attestation daemons. For travel or hostile-physical-access scenarios, use **GRUB encrypted `/boot`** or **detached LUKS2 headers on a separate USB boot key** (`flake.lib.mkDiskoLayout` / `kikko-plan.janet`).
+- **Higher-TCB Single-Machine Consolidation (`isolation` / `hyprland-vms`)**: Single-machine KVM + Wayland VM consolidation pulls **~14,900 LOC of AI-generated Rust performing `unsafe` FFI over Wayland and CTAPHID/CBOR protocols**. It is **explicitly discouraged** when running AI agents on a separate physical machine is feasible, and is offered only for operators who accept that expanded TCB.
+
+---
+
 ## Scope
 
 Security reports should target Kikko's active **two-realm brick architecture**:
 
 - **Bare Encrypted Starter & Bespoke Storage Compiler**: [`templates/bare/`](./templates/bare/INSTALL.md), [`lib/disko-builder.nix`](./lib/disko-builder.nix)
-- **Foundation Bricks & Disko Layouts**: [`bricks/`](./bricks/default.nix) (9 foundation bricks), [`bricks/disko/`](./bricks/disko/default.nix)
+- **Foundation Bricks & Disko Layouts**: [`bricks/`](./bricks/default.nix) (10 foundation bricks), [`bricks/disko/`](./bricks/disko/default.nix)
 - **Isolation Bricks**: [`bricks/vm-isolated-host.nix`](./bricks/vm-isolated-host.nix), [`bricks/vm-gui-wayland.nix`](./bricks/vm-gui-wayland.nix), [`bricks/vm-patch-airlock.nix`](./bricks/vm-patch-airlock.nix), [`bricks/vm-app-guests.nix`](./bricks/vm-app-guests.nix), [`bricks/vm-gpu-passthrough.nix`](./bricks/vm-gpu-passthrough.nix), [`bricks/vm-sys-gui.nix`](./bricks/vm-sys-gui.nix)
 - **Static-PIE `musl` Rust Boundary Tools**: `rust/bins/{kikko-wayland-relay,kikko-fido2-broker,kikko-vsock-gate,kikko-guest-ipc,kikko-fido2-guest,kikko-serial-hub,kikko-mcast-join}` and `rust/crates/*` built by [`pkgs/ipc-helpers.nix`](./pkgs/ipc-helpers.nix)
 - **Catalog, Unprivileged TUI Planner & Audit CLIs**: [`bricks/appliances.nix`](./bricks/appliances.nix), [`scripts/kikko-plan.janet`](./scripts/kikko-plan.janet), [`scripts/kikko-brick.janet`](./scripts/kikko-brick.janet), [`scripts/lib/policy.janet`](./scripts/lib/policy.janet), [`scripts/gen-wl-proto.janet`](./scripts/gen-wl-proto.janet)

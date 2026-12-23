@@ -7,11 +7,11 @@
   Accentuates the architectural boundary between:
   1. **`foundation`**: bare-metal Host OS plumbing — Disko storage layouts with
      exact LiveUSB recovery specs (`disko --mode mount` + offline `cryptsetup`/
-     `lvm`/`zpool` + `mount` sequences) and 9 Host hardening/storage/network/desktop/kernel
+     `lvm`/`zpool` + `mount` sequences) and 10 Host hardening/storage/network/desktop/kernel
      bricks (zero user applications, zero compilers, zero unfree software).
-  2. **`isolation`**: VM containment machinery (6 VM/Wayland/Airlock/App-VM/GPU-VFIO/sys-gui
-     bricks + 7 static-PIE `musl` Rust boundary daemons backed by a single pinned
-     `libc` crate) and an open catalog of
+  2. **`isolation`**: higher-TCB single-machine VM containment machinery (6 VM/Wayland/Airlock/
+     App-VM/GPU-VFIO/sys-gui bricks + 7 static-PIE `musl` Rust boundary daemons backed by a
+     single pinned `libc` crate) and an open catalog of
      VM-isolated ancillary applications (`containedApps`) quarantined strictly
      inside KVM Guests with explicit per-Guest `allowUnfreePackages` allowlists.
 
@@ -242,7 +242,19 @@ let
       userOption           = null;
       implies              = [];
       conflicts            = [];
-      description          = "Opt-in advanced filesystem-agnostic ephemeral blank root (bounded tmpfs `/` across btrfs/ext4/xfs/zfs) with strict `/persist/static` vs `/persist/state` separation, `mutableUsers = false` lockout guard, and fail-closed stock-CLI `kikko-persist-audit`.";
+      description          = "Opt-in symlink-free filesystem-agnostic ephemeral blank root (bounded tmpfs `/` + kernel bind mounts across btrfs/ext4/xfs/zfs) with strict `/persist/static` vs `/persist/state` separation, `kikko-persist-diff`, `kikko-persist-passwd`, and fail-closed stock-CLI `kikko-persist-audit`.";
+    };
+    etc-overlay-audit = withProvenance {
+      realm                = "foundation";
+      file                 = "bricks/etc-overlay-audit.nix";
+      optionRoot           = "kikko.bricks.etcOverlayAudit";
+      layer                = "hardening";
+      standaloneCopy       = true;
+      requiresBuildOrCache = false;
+      userOption           = null;
+      implies              = [];
+      conflicts            = [];
+      description          = "Opt-in NixOS EROFS + composefs `/etc` overlay (default kernel read-only `mutable = false`, or `mutable = true` with `/.rw-etc/upper`) + minimal Chimera-style `A`/`M`/`D` `kikko-etc-diff` drift helper.";
     };
   };
 
@@ -691,9 +703,9 @@ in
       maxBlocksPerFile           = 1;
       canonicalRedactionSentinel = configSentinel;
     };
-    # Complete 15-brick hardened baseline enforced on vendored & flake-linked trees by
-    # `kikko-brick.janet emit/verify/seal`. Weakening any knob below (or omitting a required
-    # appliance brick) fails closed unless acknowledged via `--ack-downgrade`.
+    # Complete 16-brick hardened baseline enforced on vendored & flake-linked trees by
+    # `kikko-plan.janet` and `kikko-brick.janet emit/verify/seal`. Weakening any knob below
+    # (or omitting a required appliance brick) fails closed unless acknowledged via `--ack-downgrade`.
     securityPolicy = {
       polkit-ban = {
         enable = true;
@@ -747,6 +759,10 @@ in
       ephemeral-root = {
         enable           = true;
         persistMachineId = true;
+      };
+      etc-overlay-audit = {
+        enable  = true;
+        mutable = false;
       };
       vm-isolated-host = {
         enable           = true;
@@ -884,7 +900,7 @@ in
       defaultDisko         = "btrfs-luks2";
       foundationBricks     = [];
       isolationBricks      = [];
-      optionalBricks       = [ "polkit-ban" "mounts-softpanorama" "pam-hardening" "ssh-sftp-airlock" ];
+      optionalBricks       = [ "polkit-ban" "mounts-softpanorama" "pam-hardening" "ssh-sftp-airlock" "etc-overlay-audit" "ephemeral-root" ];
       defaultContainedApps = [];
       userOptions          = [];
       whenBrickEnabled     = {};
@@ -901,7 +917,7 @@ in
         "ssh-sftp-airlock"
       ];
       isolationBricks      = [];
-      optionalBricks       = [ "kernel-hardened" "vm-isolated-host" ];
+      optionalBricks       = [ "etc-overlay-audit" "ephemeral-root" "kernel-hardened" "vm-isolated-host" ];
       defaultContainedApps = [];
       whenBrickEnabled = {
         kernel-hardened = {
@@ -922,7 +938,7 @@ in
         "desktop-hyprland-seatd"
       ];
       isolationBricks      = [];
-      optionalBricks       = [ "ssh-sftp-airlock" "kernel-hardened" ];
+      optionalBricks       = [ "etc-overlay-audit" "ephemeral-root" "ssh-sftp-airlock" "kernel-hardened" ];
       defaultContainedApps = [];
       whenBrickEnabled = {};
     };
@@ -961,7 +977,7 @@ in
         "vm-patch-airlock"
         "vm-app-guests"
       ];
-      optionalBricks       = [ "ssh-sftp-airlock" "kernel-hardened" ];
+      optionalBricks       = [ "etc-overlay-audit" "ephemeral-root" "ssh-sftp-airlock" "kernel-hardened" ];
       defaultContainedApps = [ "antigravity" "firefox" ];
       whenBrickEnabled = {};
     };

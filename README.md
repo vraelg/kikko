@@ -1,6 +1,6 @@
 # Kikko
 
-**Kikko** (亀甲 — tortoise-shell armor; inspired by [Voidvault](https://github.com/atweiden/voidvault)) is an unprivileged NixOS bootstrap compiler and modular hardening/VM-isolation catalog that emits flat, self-owned NixOS configs (from hardened TTY hosts to Polkit-free Hyprland + KVM App VMs) into a staging directory, runs once, and leaves zero installer framework on the target disk.
+**Kikko** (亀甲 — tortoise-shell armor; inspired by [Voidvault](https://github.com/atweiden/voidvault)) is a **trust-minimized, afternoon-scannable NixOS bootstrapper** designed for both **hardened personal hosts** and **disposable physical AI development boxes**. Its unprivileged Stage-1 planner compiles encrypted NixOS storage topologies and standalone hardening bricks into flat, self-owned files in a staging directory (`~480–1,980` LOC on the blessed path, zero `inputs.kikko`), runs once, and disappears from the target disk. Single-machine `hyprland-vms` consolidation is also available, strictly behind explicit higher-TCB disclaimers.
 
 > [!WARNING]
 > Running Disko **destroys all partitions and data** on the configured target disk (and separate boot disk, if enabled). Always inspect `lsblk` and `run-install.sh` first.
@@ -18,15 +18,26 @@ Its real audience is **humans who want to rip through it like a junkyard** — s
 
 ---
 
+## Design Posture: Physical Isolation First, "Home Sweet Home" by Default
+
+1. **Blessed Path — Physically Separate Your Personal Box and Your AI Box**: The most defensible way to contain untrusted AI agents is **two physical machines** — a hardened personal host and a disposable physical AI development box, both bootstrapped cleanly via Kikko's `tty-hardened` lane in plain Nix that a single human can read in an afternoon (**zero `inputs.kikko`**, zero custom binaries, zero daemon runtime).
+2. **Physical Threat Model ("Home Sweet Home")**: By default, Kikko assumes you physically trust your own desk/home and focuses on strong at-rest encryption (4K LUKS2 Argon2id / native OpenZFS) plus low-complexity, auditable NixOS hardening rather than brittle TPM2/attestation stacks. When you travel or want raw-ciphertext deniability, Kikko natively supports **GRUB encrypted `/boot`** and **detached LUKS2 headers on a separate USB boot key** — without adding extra runtime daemons.
+3. **Single-Machine `hyprland-vms` Consolidation (Higher-TCB — Discouraged When Physical Separation Is Feasible)**:
+
+> [!CAUTION]
+> **Read before using `hyprland-vms` or any `isolation` brick**: Single-machine KVM + Wayland VM consolidation pulls `inputs.kikko` and **~14,900 lines of AI-generated Rust performing `unsafe` FFI over low-level Wayland and CTAPHID/CBOR protocols** (plus ~4,275 lines of VM NixOS modules). **Do not rely on `hyprland-vms` if you can physically separate your AI development hardware from your personal machine.** Physical separation eliminates an entire class of compositor, hypervisor, and AI-written parser risk at zero TCB cost; `hyprland-vms` exists strictly as an opt-in consolidation fallback for operators who explicitly choose to audit and accept that larger TCB.
+
+---
+
 ## What's in This Repo vs. What Lands on Your Disk
 
-This repository is **large** (it contains the storage/planning compiler, standalone Host/VM modules, static-PIE Rust boundary daemons, a booted QEMU/KVM test suite, and a frozen legacy monolith kept as a salvage yard). What actually lands in `/etc/nixos/` on your target machine is deliberately small and self-owned:
+This repository is **large** (it contains the storage/planning compiler, standalone Host/VM modules, static-PIE Rust boundary daemons, a booted QEMU/KVM test suite, and a frozen legacy monolith kept as a salvage yard). What actually lands in `/etc/nixos/` on your target machine on the blessed path is deliberately small, flat, and afternoon-scannable:
 
 | Surface | Lives Where | Footprint & Dependencies |
 | :--- | :--- | :--- |
-| **Hardened TTY Host (Voidvault lane)** | Target `/etc/nixos/` | ~200–1,400 LOC plain Nix (vendored standalone bricks, `disko.nix`, `RECOVERY.md`). **Zero `inputs.kikko`**, zero custom binaries, zero installer runtime. |
-| **Hyprland + VM Isolation Workstation** | Target `/etc/nixos/` | Flat NixOS config + `inputs.kikko` pulling ~4.3k LOC isolation modules and 7 static-PIE `musl` Rust boundary daemons (~14.9k LOC Rust, 1 pinned crate: `libc 0.2.180`, `allowedReferences = []`). |
-| **Stage-1 TUI Planner & Storage Compiler** | Repo / LiveUSB only | `scripts/kikko-plan.janet`, `scripts/lib/policy.janet`, `lib/storage.nix`, `lib/disko-builder.nix` (~5.8k LOC). Runs unprivileged, enforces 15-brick `securityPolicy`, emits your config + `SHA256SUMS` + `run-install.sh`, and **never installs itself on disk**. |
+| **Blessed Path — Hardened Host / Disposable AI Box (`tty-hardened` / `bare`)** | Target `/etc/nixos/` | **~480–1,980 LOC** plain Nix + linear `run-install.sh` + `RECOVERY.md` (vendored standalone foundation bricks, `disko.nix`, `kikko-options.nix`). **Zero `inputs.kikko`**, zero custom binaries, zero installer runtime. |
+| **Higher-TCB Consolidation (`hyprland-vms` — opt-in, discouraged vs. physical separation)** | Target `/etc/nixos/` | Flat NixOS config + `inputs.kikko` pulling ~4.3k LOC isolation modules and 7 static-PIE `musl` Rust boundary daemons (~14.9k LOC AI-generated Rust with `unsafe` FFI, 1 pinned crate: `libc 0.2.180`, `allowedReferences = []`). |
+| **Stage-1 TUI Planner & Storage Compiler** | Repo / LiveUSB only | `scripts/kikko-plan.janet`, `scripts/lib/policy.janet`, `lib/storage.nix`, `lib/disko-builder.nix` (~5.9k LOC). Runs unprivileged (refuses `uid 0`), enforces 16-brick `securityPolicy`, emits your config + `SHA256SUMS` + `run-install.sh`, and **never installs itself on disk**. |
 | **Paranoid Fallback CLI, Tests & Frozen Monolith** | Repo only | `scripts/kikko-brick.janet`, `tests/` (incl. live booted KVM `vm-runtime`), and the frozen `kikko.nix` / `modules/` / `resources/` reference monolith (~65k+ LOC salvage yard). |
 
 ---
@@ -41,12 +52,13 @@ Run the **unprivileged** Stage-1 planner ([`scripts/kikko-plan.janet`](./scripts
 git clone https://github.com/vraelg/kikko && cd kikko
 nix --experimental-features "nix-command flakes" develop .#verify
 
-# Stage 1 (unprivileged): pick tty-hardened (Voidvault lane) or hyprland-vms (Kikko Workstation lane)
+# Stage 1 (unprivileged): choose 1) tty-hardened (blessed path — personal host or disposable physical AI box)
+#                         or 2) hyprland-vms (higher-TCB single-machine consolidation; see CAUTION above)
 janet ./scripts/kikko-plan.janet --out /tmp/kikko-plan
 # Optional zero-device / zero-$HOME / zero-network empty-root bubblewrap cage (Linux):
 # ./scripts/kikko-plan-sandbox.sh --out /tmp/kikko-plan
 
-# Stage 2 (human inspection gate): verify SHA256SUMS, brick digests, flake.lock pins, 15-brick securityPolicy, zero hidden files/symlinks & read every command before sudo
+# Stage 2 (human inspection gate): verify SHA256SUMS, brick digests, flake.lock pins, 16-brick securityPolicy, zero hidden files/symlinks & read every command before sudo
 janet ./scripts/kikko-plan.janet verify /tmp/kikko-plan
 # Or inside the read-only empty-root sandbox: ./scripts/kikko-plan-sandbox.sh verify /tmp/kikko-plan
 find /tmp/kikko-plan -ls
@@ -81,8 +93,8 @@ Once booted into your encrypted TTY (or before rebooting on Wi-Fi-only laptops �
 
 ## Two Realms at a Glance
 
-- **Foundation (`foundation`)** — **9** Host OS bricks (`polkit-ban`, `mounts-softpanorama`, `pam-hardening`, `wifi-iwd-impala`, `net-dnscrypt-nftables`, `ssh-sftp-airlock`, `kernel-hardened` with opt-in `enableVfio`, `desktop-hyprland-seatd` with TTY default + opt-in Polkit-free `tuigreet`/`ly`/`agreety`, and opt-in `ephemeral-root`) + 4 dual-mode Disko layouts (`btrfs-luks2`, `ext4-luks2`, `xfs-thin-lvm` [LUKS2], `zfs-native`) + bespoke zero-`kikkoVars` `flake.lib.mkDiskoLayout` compiler (`bcachefs-luks2`, custom-sized `xfs-thin-lvm` [LUKS2], detached LUKS2 headers, dual-disk `/boot`). Zero user apps, zero compilers, zero unfree software.
-- **Isolation (`isolation`)** — **6** VM containment bricks (`vm-isolated-host` with headless `pkgs.qemu_test`, per-VM `vhost-device-vsock`, & default read-only `sharedDir` structurally banning writable `/home/*`; `vm-gui-wayland` with isolated `kikko-wp-*` `waypipe --no-gpu` UIDs, privilege-separated `kikko-fido2` UID with per-VM `allowedRpIds`/SAK, XML-generated strict Wayland `--allowlist` + `S_ISREG` FD gating + `--no-fullscreen`, & linear Rust `--scrub-clip`/`--validate-url`; `vm-patch-airlock` pure-data patch/bare-Git export; `vm-app-guests` with Guest-only patched `waypipe 0.11.0 --local-clipboard` & per-Guest `allowUnfreePackages`; `vm-gpu-passthrough` Architecture A Studio/AI VFIO VMs; and `vm-sys-gui` Architecture B headless Dom0 + ephemeral offline `sys-gui` compositor VM), 7 standalone static-PIE `musl` Rust tools (`allowedReferences = []`, single pinned `libc 0.2.180` crate), 4 declarative App Guests (`antigravity`, `firefox`, `libreoffice`, `dev-sandbox`), and 7 transparent appliances.
+- **Foundation (`foundation` — Blessed Afternoon-Scannable Path)** — **10** Host OS bricks (`polkit-ban`, `mounts-softpanorama`, `pam-hardening`, `wifi-iwd-impala`, `net-dnscrypt-nftables`, `ssh-sftp-airlock`, `kernel-hardened` with opt-in `enableVfio`, `desktop-hyprland-seatd` with TTY default + opt-in Polkit-free `tuigreet`/`ly`/`agreety`, opt-in symlink-free `ephemeral-root` with `kikko-persist-diff`/`kikko-persist-passwd`/`kikko-persist-audit`, and opt-in slim `etc-overlay-audit` with immutable EROFS `/etc` + Chimera-style `A`/`M`/`D` `kikko-etc-diff`) + 4 dual-mode Disko layouts (`btrfs-luks2`, `ext4-luks2`, `xfs-thin-lvm` [LUKS2], `zfs-native`) + bespoke zero-`kikkoVars` `flake.lib.mkDiskoLayout` compiler (`bcachefs-luks2`, custom-sized `xfs-thin-lvm` [LUKS2], detached LUKS2 headers, dual-disk `/boot`). Zero user apps, zero compilers, zero unfree software.
+- **Isolation (`isolation` — Higher-TCB Opt-In Consolidation; Physical Separation Recommended Instead)** — **6** VM containment bricks (`vm-isolated-host` with headless `pkgs.qemu_test`, per-VM `vhost-device-vsock`, & default read-only `sharedDir` structurally banning writable `/home/*`; `vm-gui-wayland` with isolated `kikko-wp-*` `waypipe --no-gpu` UIDs, privilege-separated `kikko-fido2` UID with per-VM `allowedRpIds`/SAK, XML-generated strict Wayland `--allowlist` + `S_ISREG` FD gating + `--no-fullscreen`, & linear Rust `--scrub-clip`/`--validate-url`; `vm-patch-airlock` pure-data patch/bare-Git export; `vm-app-guests` with Guest-only patched `waypipe 0.11.0 --local-clipboard` & per-Guest `allowUnfreePackages`; `vm-gpu-passthrough` Architecture A Studio/AI VFIO VMs; and `vm-sys-gui` Architecture B headless Dom0 + ephemeral offline `sys-gui` compositor VM), 7 standalone static-PIE `musl` Rust tools (`allowedReferences = []`, single pinned `libc 0.2.180` crate), 4 declarative App Guests (`antigravity`, `firefox`, `libreoffice`, `dev-sandbox`), and 7 transparent appliances.
 
 See **[docs/bricks.md](./docs/bricks.md)** for the full brick catalog and composition recipes, **[docs/sys-gui.md](./docs/sys-gui.md)** for Architecture A & B VFIO passthrough, and **[docs/security-audit-guide.md](./docs/security-audit-guide.md)** for the trust-boundary matrix, Host parser inventory, and invariant ledger.
 

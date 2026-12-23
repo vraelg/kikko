@@ -25,14 +25,21 @@
      + `--validate-patch` positive clean diff acceptance and negative hostile diff
      rejection (symlink `120000`, `.git/hooks/`, `.github/workflows/`, `.envrc`,
      ANSI OSC escape, and UTF-8 BiDi override).
-  7. Detached LUKS2 header live kernel round-trip: formats a partitionless
-     raw-ciphertext block image with `--offset 0 --header` staged on a separate
-     boot volume, proves zero LUKS/GPT magic on the ciphertext disk (`isLuks`
-     fails, `blkid` empty), mounts ext4, tears down, and verifies read-only
-     LiveUSB recovery unlock.
-  8. Full Voidvault (`tty-hardened`) + `ephemeral-root` + `ssh-sftp-airlock` +
-     `hashedPasswordFile` sequential second booted VM proving:
+  7. Detached LUKS2 header live kernel round-trip + slim `etc-overlay-audit`
+     immutable `ro` EROFS `/etc`: formats a partitionless raw-ciphertext block
+     image with `--offset 0 --header` staged on a separate boot volume, proves
+     zero LUKS/GPT magic (`isLuks` fails, `blkid` empty), verifies read-only
+     recovery unlock, and proves live kernel read-only EROFS `/etc` + writable
+     `/var/lib/kikko-nixos` `/etc/nixos` bind-mount + `kikko-etc-diff` linger
+     and `/root` dotfile detection.
+  8. Full Voidvault (`tty-hardened`) + `ephemeral-root` + `etc-overlay-audit`
+     (`mutable = true`) + `ssh-sftp-airlock` + `hashedPasswordFile` sequential
+     second booted VM proving:
      - RAM `tmpfs` `/`, `/persist` backing store, and `/var/lib/chrony` state bind-mount;
+     - Live Chimera-style `A`/`M`/`D` OverlayFS `/etc` diffing (`kikko-etc-diff`),
+       including real kernel `0:0` whiteout `D` detection;
+     - Daily-admin `kikko-persist-diff` (`tmpfs` `/var/lib/*` & ephemeral file scan)
+       and `kikko-persist-passwd` (atomic yescrypt update + manifest refresh);
      - `pam-hardening` (`UMASK 0027`, `pam_faillock.so`, `yescrypt`) and
        `net-dnscrypt-nftables` (live kernel IPv6 disable, default-deny `inet kikko_filter`
        table with `meta nfproto ipv6 drop` & direct port 53/853 egress block);
@@ -83,7 +90,10 @@ pkgs.testers.runNixOSTest {
     imports = [
       bricks.polkit-ban
       bricks.mounts-softpanorama
+      bricks.etc-overlay-audit
     ];
+
+    kikko.bricks.etcOverlayAudit.mutable = false;
 
     # Conservative VM footprint so concurrent host workloads remain responsive.
     virtualisation = {
@@ -91,11 +101,17 @@ pkgs.testers.runNixOSTest {
       cores      = 2;
       graphics   = false;
       # NixOS's qemu-vm.nix overrides `fileSystems` via `mkVMOverride`; mirror
-      # mounts-softpanorama's hardened `/tmp` mount into the VM so it runs live.
+      # mounts-softpanorama's hardened `/tmp` mount and etc-overlay-audit's `/etc/nixos`
+      # bind-mount into the VM so both run live on top of immutable EROFS `/etc`.
       fileSystems."/tmp" = {
         device  = "tmpfs";
         fsType  = "tmpfs";
         options = [ "mode=1777" "strictatime" "nosuid" "nodev" "size=25%" "noexec" ];
+      };
+      fileSystems."/etc/nixos" = {
+        device  = "/var/lib/kikko-nixos";
+        fsType  = "none";
+        options = [ "bind" "nodev" "nosuid" "noexec" ];
       };
     };
 
@@ -136,12 +152,14 @@ pkgs.testers.runNixOSTest {
       bricks.net-dnscrypt-nftables
       bricks.ssh-sftp-airlock
       bricks.ephemeral-root
+      bricks.etc-overlay-audit
     ];
 
     kikko.bricks.ephemeralRoot = {
       layout           = "custom";
       persistMachineId = true;
     };
+    kikko.bricks.etcOverlayAudit.mutable = true;
     kikko.bricks.sshSftpAirlock = {
       enableSftpDropbox = true;
       allowedUsers      = [ "admin" ];
@@ -488,6 +506,24 @@ pkgs.testers.runNixOSTest {
         ).strip()
         assert recovered == "DETACHED_HEADER_VERIFIED", f"Detached header recovery mismatch: {recovered!r}"
 
+        # Live slim etc-overlay-audit (immutable ro EROFS /etc + writable /etc/nixos bind-mount + kikko-etc-diff)
+        etc_fs = machine.succeed("findmnt -n -o FSTYPE /etc").strip()
+        etc_opts = machine.succeed("findmnt -n -o OPTIONS /etc").strip()
+        assert etc_fs == "overlay", f"Expected /etc overlayfs, got: {etc_fs}"
+        assert "ro" in etc_opts.split(","), f"Expected read-only EROFS /etc, got options: {etc_opts}"
+        rc_ro, _ = machine.execute("touch /etc/evil-implant 2>&1")
+        assert rc_ro != 0, "Immutable EROFS /etc unexpectedly permitted creating /etc/evil-implant!"
+        machine.succeed("printf '{ }\n' > /etc/nixos/test.nix && rm -f /etc/nixos/test.nix")
+        etc_clean = machine.succeed("kikko-etc-diff")
+        assert "immutable EROFS" in etc_clean and "CLEAN" in etc_clean, f"Unexpected kikko-etc-diff ro output:\n{etc_clean}"
+        machine.succeed("mkdir -p /var/lib/systemd/linger && touch /var/lib/systemd/linger/pwn /root/.bashrc")
+        rc_drift, out_drift = machine.execute("kikko-etc-diff")
+        assert rc_drift != 0, "kikko-etc-diff failed to exit non-zero on linger/root drift!"
+        for needle in ["A /var/lib/systemd/linger/pwn", "A /root/.bashrc"]:
+            assert needle in out_drift, f"Missing '{needle}' in kikko-etc-diff output:\n{out_drift}"
+        machine.succeed("rm -f /var/lib/systemd/linger/pwn /root/.bashrc")
+        machine.succeed("kikko-etc-diff")
+
     # Shut down machine before starting sequential ephemeral node so peak RAM stays <= 768 MiB.
     machine.shutdown()
 
@@ -563,6 +599,37 @@ pkgs.testers.runNixOSTest {
         # Negative 1-byte /persist/static/passwords/admin tamper MUST fail Stage 3 (PERSIST-STATIC.mtree)
         ephemeral.succeed("printf 'pwned\n' > /persist/static/passwords/admin")
         ephemeral.fail("kikko-persist-audit /run/eph-keys/allowed kikko-operator")
+
+        # Live Chimera-style A/M/D OverlayFS diffing on mutable etc-overlay-audit + ephemeral-root
+        eph_etc_fs = ephemeral.succeed("findmnt -n -o FSTYPE /etc").strip()
+        assert eph_etc_fs == "overlay", f"Expected overlay /etc on ephemeral node, got {eph_etc_fs}"
+        ephemeral.succeed(
+            "printf 'added\n' > /etc/kikko-added && "
+            "rm -f /etc/hosts && printf '127.0.0.1 kikko-mod\n' > /etc/hosts && "
+            "rm -f /etc/issue"
+        )
+        rc_amd, out_amd = ephemeral.execute("kikko-etc-diff")
+        assert rc_amd != 0, "kikko-etc-diff did not report non-zero on mutable /etc A/M/D changes!"
+        for needle in ["A /etc/kikko-added", "M /etc/hosts", "D /etc/issue"]:
+            assert needle in out_amd, f"Missing Chimera-style '{needle}' in kikko-etc-diff output:\n{out_amd}"
+
+        # Live kikko-persist-diff: detect unpersisted /var/lib/* dir + ephemeral file on tmpfs /
+        ephemeral.succeed("mkdir -p /var/lib/kikko-ephemeral-app && printf 'x\n' > /var/ephemeral-note.txt")
+        diff_out = ephemeral.succeed("kikko-persist-diff")
+        for needle in ["/var/lib/kikko-ephemeral-app", "/var/ephemeral-note.txt"]:
+            assert needle in diff_out, f"Missing '{needle}' in kikko-persist-diff output:\n{diff_out}"
+
+        # Live kikko-persist-passwd: atomic yescrypt update + auto-refresh mtree & SHA256SUMS + re-sign audit PASS
+        pw_out = ephemeral.succeed("printf 'KikkoNewPass!42\nKikkoNewPass!42\n' | kikko-persist-passwd admin 2>&1")
+        assert "re-sign SHA256SUMS.sig" in pw_out, f"kikko-persist-passwd missed signed-manifest warning:\n{pw_out}"
+        pw_hash = ephemeral.succeed("cat /persist/static/passwords/admin").strip()
+        assert pw_hash.startswith("$y$"), f"Expected yescrypt ($y$) hash, got: {pw_hash!r}"
+        pw_mode = ephemeral.succeed("stat -c '%a' /persist/static/passwords/admin").strip()
+        assert pw_mode == "400", f"Expected 0400 mode on password file, got: {pw_mode}"
+        # Old signature MUST now fail closed until operator re-signs; after re-sign, 4-stage audit MUST pass!
+        ephemeral.fail("kikko-persist-audit /run/eph-keys/allowed kikko-operator")
+        ephemeral.succeed("ssh-keygen -Y sign -f /run/eph-keys/op -n kikko-seal-v1 < /persist/static/nixos/SHA256SUMS > /persist/static/nixos/SHA256SUMS.sig")
+        ephemeral.succeed("kikko-persist-audit /run/eph-keys/allowed kikko-operator")
         ephemeral.shutdown()
   '';
 }

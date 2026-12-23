@@ -2120,7 +2120,7 @@
 (defn- run-self-test
   [repo-root]
   (def cat (load-catalog repo-root nil))
-  # 1. Byte-exact sha256 + bodySha256 parity across ALL 23 cataloged files
+  # 1. Byte-exact sha256 + bodySha256 parity across ALL 24 cataloged files
   (var checked 0)
   (defn check-catalog-file [rel meta]
     (def info (analyze-file (slurp (common/path-join repo-root rel)) rel))
@@ -2134,7 +2134,7 @@
   (each [_ b] (pairs (get cat "bricks")) (check-catalog-file (get b "file") b))
   (each [_ d] (pairs (get cat "diskoModules")) (check-catalog-file (get d "file") d))
   (each [rel f] (pairs (get-in cat ["bootstrapContract" "bareTemplateFiles"])) (check-catalog-file rel f))
-  (when (< checked 23) (error (string "expected >= 23 cataloged files, got " checked)))
+  (when (< checked 24) (error (string "expected >= 24 cataloged files, got " checked)))
 
   # 2. Fail-closed redactor & literal-smuggling negative cases
   (expect-err "nested"       |(analyze-file "a\n# --- config.h ---\n# --- config.h ---\n# --- /config.h ---\n" "t"))

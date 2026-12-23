@@ -940,7 +940,7 @@
     parsed))
 
 (defn enforce-options-security-policy
-  "Verify resolved brick settings across all 15 bricks PLUS per-VM/per-app submodule scopes (`vmAppGuests.apps.*`, `vmIsolatedHost.vms.*`, `vmGuiWayland.vms.*`) against `catalog.bootstrapContract.securityPolicy`. Fails closed unless weakened knobs are explicitly accepted in `ack-map`."
+  "Verify resolved brick settings across all 16 bricks PLUS per-VM/per-app submodule scopes (`vmAppGuests.apps.*`, `vmIsolatedHost.vms.*`, `vmGuiWayland.vms.*`) against `catalog.bootstrapContract.securityPolicy`. Fails closed unless weakened knobs are explicitly accepted in `ack-map`."
   [catalog selected-bricks resolved-bricks-opts ack-map]
   (def pol (or (get-in catalog ["bootstrapContract" "securityPolicy"]) {}))
   (def accepted @[])
@@ -957,7 +957,7 @@
                        "); pass --ack-downgrade " ack-key "=" (format-policy-val actual)
                        " (or include in spec.ackDowngrades) to explicitly accept")))))
 
-  # 1. All 15 bricks top-level policy knobs
+  # 1. All 16 bricks top-level policy knobs
   (each b (sort (array/slice selected-bricks))
     (when-let [bpol (get pol b)]
       (def root (get-in catalog ["bricks" b "optionRoot"]))

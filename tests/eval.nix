@@ -6807,9 +6807,17 @@ let
             && !(hasSubstr "\"virtio-balloon-pci\"" brickSrcs."vm-sys-gui")
             && builtins.pathExists ../docs/sys-gui.md
             && hasSubstr "kikko-persist-audit" brickSrcs."ephemeral-root"
+            && hasSubstr "kikko-persist-diff" brickSrcs."ephemeral-root"
+            && hasSubstr "kikko-persist-passwd" brickSrcs."ephemeral-root"
             && hasSubstr "bsdtar --format mtree" brickSrcs."ephemeral-root"
             && hasSubstr "users.mutableUsers == false" brickSrcs."ephemeral-root"
             && hasSubstr "/var/lib/systemd/linger" brickSrcs."ephemeral-root"
+            && hasSubstr "kikko-etc-diff" brickSrcs."etc-overlay-audit"
+            && hasSubstr "system.etc.overlay" brickSrcs."etc-overlay-audit"
+            && hasSubstr "0:0" brickSrcs."etc-overlay-audit"
+            && !(hasSubstr "EPOCH.json" brickSrcs."etc-overlay-audit")
+            && !(hasSubstr "zramSwap" brickSrcs."etc-overlay-audit")
+            && !(builtins.pathExists ../bricks/boot-secure-limine.nix)
             && hasSubstr "SUBSYSTEM==\"hidraw\", GROUP=\"fido\"" brickSrcs."vm-app-guests"
             && hasSubstr "GROUP=\"kikko-uhid\"" brickSrcs."vm-app-guests"
             && hasSubstr "allowUnfreePredicate" brickSrcs."vm-app-guests"
@@ -6876,6 +6884,7 @@ let
             && (catalog.bootstrapContract.securityPolicy.ssh-sftp-airlock.autoStart or true) == false
             && (catalog.bootstrapContract.securityPolicy.kernel-hardened.tier or "") == "strict"
             && (catalog.bootstrapContract.securityPolicy.kernel-hardened.enableIntelMei or true) == false
+            && (catalog.bootstrapContract.securityPolicy.etc-overlay-audit.mutable or true) == false
             && (catalog.bootstrapContract.securityPolicy.vm-isolated-host.vsockBackend or "") == "vhost-user"
             && (catalog.bootstrapContract.securityPolicy.net-dnscrypt-nftables.extraInputRules or "x") == ""
             && (catalog.bootstrapContract.securityPolicy.net-dnscrypt-nftables.allowedTcpPorts or [ 1 ]) == []
@@ -6925,7 +6934,7 @@ let
             && builtins.elem "RECOVERY.md" (catalog.bootstrapContract.emittedFiles or [])
             && builtins.elem "SHA256SUMS" (catalog.bootstrapContract.emittedFiles or [])
             && builtins.elem "baseline.tar" (catalog.bootstrapContract.emittedFiles or [])
-            && builtins.length foundationBrickNames == 9
+            && builtins.length foundationBrickNames == 10
             && builtins.length isolationBrickNames == 6
             && builtins.all (b: !(builtins.elem b isolationBrickNames)) foundationBrickNames
             && builtins.all (b: catalog.foundation.bricks.${b}.realm == "foundation") foundationBrickNames
@@ -6995,13 +7004,14 @@ let
             && builtins.elem "kernel-hardened" brickNames
             && builtins.elem "desktop-hyprland-seatd" brickNames
             && builtins.elem "ephemeral-root" brickNames
+            && builtins.elem "etc-overlay-audit" brickNames
             && builtins.elem "vm-isolated-host" brickNames
             && builtins.elem "vm-gui-wayland" brickNames
             && builtins.elem "vm-patch-airlock" brickNames
             && builtins.elem "vm-app-guests" brickNames
             && builtins.elem "vm-gpu-passthrough" brickNames
             && builtins.elem "vm-sys-gui" brickNames
-            && builtins.length brickNames == 15
+            && builtins.length brickNames == 16
             && allBricksPureAndSmall
             && criticalBrickRegressionsGuarded;
 

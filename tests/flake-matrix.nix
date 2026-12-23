@@ -1661,7 +1661,7 @@ in
       lib = flake.inputs.nixpkgs.lib;
       nm  = flake.nixosModules;
 
-      # 1. ephemeral-root + ssh-sftp-airlock hostKeys priority & sshd_config_sftp parity
+      # 1. ephemeral-root + ssh-sftp-airlock + slim etc-overlay-audit (standalone & composed)
       ephSshSys = flake.inputs.nixpkgs.lib.nixosSystem {
         system = "x86_64-linux";
         modules = [
@@ -1670,6 +1670,7 @@ in
           ../templates/bare/configuration.nix
           nm.ssh-sftp-airlock
           nm.ephemeral-root
+          nm.etc-overlay-audit
           {
             kikko.bricks.sshSftpAirlock.enableSftpDropbox = true;
             users.users.admin.hashedPassword = "$6$rounds=5000$test$test";
@@ -1677,6 +1678,35 @@ in
         ];
       };
       cEphSsh = ephSshSys.config;
+
+      etcOvOnlySys = flake.inputs.nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          flake.inputs.disko.nixosModules.disko
+          flake.diskoModules.ext4-luks2
+          ../templates/bare/configuration.nix
+          nm.ssh-sftp-airlock
+          nm.etc-overlay-audit
+          {
+            users.users.admin.hashedPassword = "$6$rounds=5000$test$test";
+          }
+        ];
+      };
+      cEtcOv = etcOvOnlySys.config;
+
+      etcOvMutSys = flake.inputs.nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          flake.inputs.disko.nixosModules.disko
+          flake.diskoModules.ext4-luks2
+          ../templates/bare/configuration.nix
+          nm.etc-overlay-audit
+          {
+            kikko.bricks.etcOverlayAudit.mutable = true;
+          }
+        ];
+      };
+      cEtcOvMut = etcOvMutSys.config;
 
       # 2. Bespoke mkDiskoLayout evaluating REAL generated standaloneDiskoNix under locked disko + nixosSystem
       detLimineLayout = flake.lib.mkDiskoLayout {
@@ -1759,8 +1789,16 @@ in
       # 4. Pure-JSON planContract export
       pcJson = builtins.toJSON flake.lib.planContract;
     in
-    if (builtins.head cEphSsh.services.openssh.hostKeys).path != "/persist/static/ssh/ssh_host_ed25519_key" then
-      throw "optionBMatrix: ephemeral-root failed to win services.openssh.hostKeys over ssh-sftp-airlock!"
+    if (builtins.filter (a: !a.assertion) cEphSsh.assertions) != [] || (builtins.filter (a: !a.assertion) cEtcOv.assertions) != [] || (builtins.filter (a: !a.assertion) cEtcOvMut.assertions) != [] then
+      throw "optionBMatrix: ephemeral-root / etc-overlay-audit failed NixOS assertions!"
+    else if (builtins.head cEphSsh.services.openssh.hostKeys).path != "/persist/static/ssh/ssh_host_ed25519_key" then
+      throw "optionBMatrix: ephemeral-root failed to win services.openssh.hostKeys over ssh-sftp-airlock and etc-overlay-audit!"
+    else if (cEphSsh.fileSystems."/etc/nixos".device or "") != "/persist/static/nixos" || !(cEphSsh.system.etc.overlay.enable or false) || (cEphSsh.system.etc.overlay.mutable or true) then
+      throw "optionBMatrix: composed ephemeral-root + etc-overlay-audit did not preserve /persist/static/nixos bind-mount or ro EROFS /etc!"
+    else if (cEtcOv.fileSystems."/etc/nixos".device or "") != "/var/lib/kikko-nixos" || (builtins.head cEtcOv.services.openssh.hostKeys).path != "/var/lib/kikko-ssh/ssh_host_ed25519_key" then
+      throw "optionBMatrix: standalone etc-overlay-audit missing /var/lib/kikko-nixos bind-mount or /var/lib/kikko-ssh hostKey!"
+    else if !(cEtcOvMut.system.etc.overlay.enable or false) || !(cEtcOvMut.system.etc.overlay.mutable or false) then
+      throw "optionBMatrix: mutable etc-overlay-audit did not enable mutable overlayfs!"
     else if !(lib.hasInfix "HostKey /persist/static/ssh/ssh_host_ed25519_key" (builtins.head cEphSsh.systemd.services.sshd-sftp.restartTriggers).text) then
       throw "optionBMatrix: sshd_config_sftp did not inherit persisted SSH hostKey path!"
     else if (builtins.filter (a: !a.assertion) cDetLim.assertions) != [] || (builtins.filter (a: !a.assertion) cDetGrb.assertions) != [] then
