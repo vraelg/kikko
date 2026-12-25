@@ -1,17 +1,15 @@
 # Kikko
 
-**Kikko** (亀甲 — tortoise-shell armor; inspired by [Voidvault](https://github.com/atweiden/voidvault)) is a **trust-minimized, afternoon-scannable NixOS bootstrapper** designed for both **hardened personal hosts** and **disposable physical AI development boxes**. Its unprivileged Stage-1 planner compiles encrypted NixOS storage topologies and standalone hardening bricks into flat, self-owned files in a staging directory (`~480–1,980` LOC on the blessed path, zero `inputs.kikko`), runs once, and disappears from the target disk. Single-machine `hyprland-vms` consolidation is also available, strictly behind explicit higher-TCB disclaimers.
+**Kikko** (亀甲 — tortoise-shell armor; following [Archvault](https://github.com/atweiden/archvault) and [Voidvault](https://github.com/atweiden/voidvault)) is a **trust-minimized, afternoon-scannable NixOS bootstrapper** designed for both **hardened personal hosts** and **disposable physical AI development boxes**. Its unprivileged Stage-1 planner runs strictly inside the LiveUSB (or staging) environment, compiling encrypted NixOS storage topologies and standalone hardening bricks into flat, self-owned `/etc/nixos/` files (`~480–1,980` LOC on the blessed path, zero `inputs.kikko`). Save for those plain NixOS configs plus recovery documentation and verification checksums (`RECOVERY.md`, `SHA256SUMS`, `BOOT.sha256`), nothing lands on the target disk beyond stock NixOS — Kikko itself never leaves the LiveUSB environment. Single-machine `hyprland-vms` consolidation is also available, strictly behind explicit higher-TCB disclaimers.
 
 > [!WARNING]
 > Running Disko **destroys all partitions and data** on the configured target disk (and separate boot disk, if enabled). Always inspect `lsblk` and `run-install.sh` first.
 
 ## Disclaimer & Authorship (Read This First)
 
-**Kikko is a bikeshed.** Take it no more seriously than the average Vim plugin hosted on GitHub — or even less seriously than that. Treat it as having no more import than a kitchen recipe.
+Kikko is ultimately a **sophisticated dev-environment setup script** — not much different from a heavily refined dotfiles repository on GitHub, informed by years of daily-driving Linux and two prior CLI/TUI Linux installers written pre-AI and still actively maintained: [Archvault](https://github.com/atweiden/archvault) and [Voidvault](https://github.com/atweiden/voidvault). It started primarily because Omarchy is far too integrated with AI, and because past experience with out-of-the-box Linux meta-distributions (such as ArchBang) pushed toward stock Linux distros customized with purpose-built scripts rather than meta-distros (such as the Omarchy-derived Ryoku for NixOS). In that narrow sense, Kikko is a personal bikeshed.
 
-In particular, note the central irony: **this entire NixOS flake was written by Gemini inside Google's Antigravity**, yet its stated purpose is to build a contained, VM-isolated environment for writing AI-generated software inside… Google's Antigravity. In other words, it is AI containment software written — ironically, and seemingly inherently to the detriment of that containment — by that very same AI.
-
-Its real audience is **humans who want to rip through it like a junkyard** — scavenging parts, Kconfig fragments, systemd isolation patterns, NixOS module ideas, or static Rust boundary helpers, and discarding whatever doesn't survive scrutiny.
+Unlike Archvault and Voidvault, however, **Kikko was created by Gemini inside Google's Antigravity.** Note the central irony: a project built to isolate AI-assisted software development (including inside Google's Antigravity) was itself written by that AI. That tension is why the CLI/TUI bootstrapper adopts a single **blessed path** aimed at AI trust minimization through obvious, simple solutions — emitting a small, plain NixOS configuration a human can inspect in an afternoon rather than asking anyone to trust opaque tooling. (Only the opt-in higher-TCB `isolation` VM modules and the frozen legacy monolith remain in the repository as secondary reference parts to audit, borrow from, or discard.)
 
 - **AI-Generated Works — Gavriel Aela (`<aela@tuta.com>`)**: A house pen name credited for all AI-generated code, documentation, and even the Git commit messages. None of those artifacts are hand-written by a human.
 - **Ideation — Andrew Weidenbaum (`<atweiden@ioiojo.com>`)**: The legal person responsible solely for *acknowledging the existence of the idea* — bringing the idea to a coding agent, staying with it across many rounds of massaging and revision until willing to publish the result, and then typing `git push` and pressing Enter.
@@ -31,22 +29,22 @@ Its real audience is **humans who want to rip through it like a junkyard** — s
 
 ## What's in This Repo vs. What Lands on Your Disk
 
-This repository is **large** (it contains the storage/planning compiler, standalone Host/VM modules, static-PIE Rust boundary daemons, a booted QEMU/KVM test suite, and a frozen legacy monolith kept as a salvage yard). What actually lands in `/etc/nixos/` on your target machine on the blessed path is deliberately small, flat, and afternoon-scannable:
+This repository is **large** (it contains the storage/planning compiler, standalone Host/VM modules, static-PIE Rust boundary daemons, a booted QEMU/KVM test suite, and a frozen legacy monolith kept for reference). What actually lands in `/etc/nixos/` on your target machine on the blessed path is deliberately small, flat, and afternoon-scannable:
 
 | Surface | Lives Where | Footprint & Dependencies |
 | :--- | :--- | :--- |
-| **Blessed Path — Hardened TTY / AI Box (`tty-hardened`) & Personal Laptop (`personal-desktop`)** | Target `/etc/nixos/` | **~480–1,980 LOC** plain Nix + linear `run-install.sh` + `RECOVERY.md` (vendored standalone foundation bricks, `disko.nix`, boilerplate-free single-phase `kikko-options.nix`). **Zero `inputs.kikko`**, zero custom binaries, zero installer runtime. |
+| **Blessed Path — Hardened TTY / AI Box (`tty-hardened`) & Personal Laptop (`personal-desktop`)** | Target `/etc/nixos/` | **~480–1,980 LOC** plain Nix (`flake.nix`, `disko.nix`, `configuration.nix`, boilerplate-free single-phase `kikko-options.nix`, vendored standalone foundation bricks) + recovery docs & checksums (`RECOVERY.md`, `SHA256SUMS`, `BOOT.sha256`). **Zero `inputs.kikko`**, zero custom binaries, zero Kikko runtime. |
 | **Higher-TCB Consolidation (`hyprland-vms` — opt-in, discouraged vs. physical separation)** | Target `/etc/nixos/` | Flat NixOS config + `inputs.kikko` pulling ~4.3k LOC isolation modules and 7 static-PIE `musl` Rust boundary daemons (~14.9k LOC AI-generated Rust with `unsafe` FFI, 1 pinned crate: `libc 0.2.180`, `allowedReferences = []`). |
-| **Stage-1 TUI Planner & Storage Compiler** | Repo / LiveUSB only | `scripts/kikko-plan.janet`, `scripts/lib/policy.janet`, `lib/storage.nix`, `lib/disko-builder.nix` (~5.9k LOC). Runs unprivileged (refuses `uid 0`), enforces 16-brick `securityPolicy`, emits your config + `SHA256SUMS` + `run-install.sh`, and **never installs itself on disk**. |
-| **Paranoid Fallback CLI, Tests & Frozen Monolith** | Repo only | `scripts/kikko-brick.janet`, `tests/` (incl. live booted KVM `vm-runtime`), and the frozen `kikko.nix` / `modules/` / `resources/` reference monolith (~65k+ LOC salvage yard). |
+| **Stage-1 TUI Planner & Storage Compiler** | Repo / LiveUSB only | `scripts/kikko-plan.janet`, `scripts/lib/policy.janet`, `lib/storage.nix`, `lib/disko-builder.nix` (~5.9k LOC). Runs unprivileged (refuses `uid 0`), enforces 16-brick `securityPolicy`, emits your config + `SHA256SUMS` + LiveUSB-only `run-install.sh`, and **never leaves the LiveUSB environment**. |
+| **Paranoid Fallback CLI, Tests & Frozen Monolith** | Repo only | `scripts/kikko-brick.janet`, `tests/` (incl. live booted KVM `vm-runtime`), and the frozen `kikko.nix` / `modules/` / `resources/` reference monolith (~65k+ LOC). |
 
 ---
 
-## Quickstart (Plan → Inspect → Dumb Execute → Disappear)
+## Quickstart (Plan → Inspect → Dumb Execute)
 
 ### Primary Path — Unprivileged Stage-1 Planner (`kikko-plan` → `run-install.sh`)
 
-Run the **unprivileged** Stage-1 planner ([`scripts/kikko-plan.janet`](./scripts/kikko-plan.janet), backed by `flake.lib.planContract` and `flake.lib.mkDiskoLayout` — unconditionally refuses `uid 0` like Arch `makepkg` & Void `xbps-src`, zero `sudo`, zero block-device I/O). It compiles Voidvault-grade storage topologies (`btrfs-luks2`, `bcachefs-luks2`, custom-sized `xfs-thin-lvm` [LUKS2], `zfs-native`, **detached LUKS2 headers** on a separate boot disk, GRUB unified LUKS1/split LUKS2, or Limine, single-phase or two-phase hydrate) into flat NixOS files + a readable `run-install.sh`, then disappears:
+Run the **unprivileged** Stage-1 planner ([`scripts/kikko-plan.janet`](./scripts/kikko-plan.janet), backed by `flake.lib.planContract` and `flake.lib.mkDiskoLayout` — unconditionally refuses `uid 0` like Arch `makepkg` & Void `xbps-src`, zero `sudo`, zero block-device I/O). It compiles Voidvault-grade storage topologies (`btrfs-luks2`, `bcachefs-luks2`, custom-sized `xfs-thin-lvm` [LUKS2], `zfs-native`, **detached LUKS2 headers** on a separate boot disk, GRUB unified LUKS1/split LUKS2, or Limine, single-phase or two-phase hydrate) into flat NixOS files + a readable LiveUSB-only `run-install.sh`, never installing Kikko onto the target disk:
 
 ```bash
 git clone https://github.com/vraelg/kikko && cd kikko
@@ -65,7 +63,7 @@ janet ./scripts/kikko-plan.janet verify /tmp/kikko-plan
 find /tmp/kikko-plan -ls
 less /tmp/kikko-plan/run-install.sh /tmp/kikko-plan/kikko-options.nix /tmp/kikko-plan/disko.nix
 
-# Stage 3 (dumb execution & disappearance): zero git needed; partitions with locked .#disko, installs root-owned /etc/nixos + SHA256SUMS/BOOT.sha256 + RECOVERY.md
+# Stage 3 (dumb execution — Kikko stays on LiveUSB): zero git needed; partitions with locked .#disko, installs stock NixOS + root-owned /etc/nixos + SHA256SUMS/BOOT.sha256 + RECOVERY.md
 sudo /tmp/kikko-plan/run-install.sh
 ```
 
@@ -125,4 +123,4 @@ nix build --no-link .#checks.x86_64-linux.vm-runtime  # Booted QEMU/KVM live con
 - **[docs/kernels.md](./docs/kernels.md)** — Pinned `anthraxx/linux-hardened`, reproducible signing modes, and binary cache matrix
 - **[docs/agentic-workflow.md](./docs/agentic-workflow.md)** & **[AGENTS.md](./AGENTS.md)** — Verification harness, hooks, and engineering invariants
 
-*Frozen reference monolith*: [`kikko.nix`](./kikko.nix) (`nixosConfigurations.workstation`) remains CI-verified as a salvage yard — see [bootstrap](./docs/bootstrap.md), [VM profiles](./docs/vm-profiles.md), [languages & editor](./docs/languages-and-editor.md), [WireGuard](./docs/wireguard.md), and [KikkoScript migration](./docs/kikkoscript-migration.md).
+*Frozen reference monolith*: [`kikko.nix`](./kikko.nix) (`nixosConfigurations.workstation`) remains CI-verified for reference — see [bootstrap](./docs/bootstrap.md), [VM profiles](./docs/vm-profiles.md), [languages & editor](./docs/languages-and-editor.md), [WireGuard](./docs/wireguard.md), and [KikkoScript migration](./docs/kikkoscript-migration.md).
